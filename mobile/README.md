@@ -139,7 +139,7 @@ Détail et sécurité : [`bridge/README.md`](bridge/README.md).
 powershell -ExecutionPolicy Bypass -File tools/run-tests.ps1
 ```
 
-* **58 tests Node** (`lib`, `agent`, `e2e`, `dom`) : markdown sûr (XSS), fusion action+observation,
+* **59 tests Node** (`lib`, `agent`, `e2e`, `dom`) : markdown sûr (XSS), fusion action+observation,
   clients HTTP (URL/params/erreurs), dispatch GitHub, outils de l'agent (traversée de chemin refusée),
   cohérence du bundle (chaque asset, chaque icône, chaque import, chaque export, tokens desktop,
   safe-areas) **et un vrai DOM (jsdom)** : démarrage de la coquille, routage, palette, rendu de la
