@@ -1,0 +1,60 @@
+{
+  "tools": [
+    {
+      "name": "terminal",
+      "user_selectable": true,
+      "usable": true,
+      "in_default_set": true,
+      "description": "Run shell commands in a persistent terminal."
+    },
+    {
+      "name": "file_editor",
+      "user_selectable": true,
+      "usable": true,
+      "in_default_set": true,
+      "description": "View, create and edit files."
+    },
+    {
+      "name": "task_tracker",
+      "user_selectable": true,
+      "usable": true,
+      "in_default_set": true,
+      "description": "Plan and track multi-step work."
+    },
+    {
+      "name": "browser_tool_set",
+      "user_selectable": true,
+      "usable": true,
+      "in_default_set": true,
+      "description": "Browse and interact with web pages."
+    },
+    {
+      "name": "switch_llm",
+      "user_selectable": true,
+      "usable": true,
+      "in_default_set": true,
+      "description": "Switch to another configured LLM mid-conversation."
+    },
+    {
+      "name": "task_tool_set",
+      "user_selectable": true,
+      "usable": true,
+      "in_default_set": false,
+      "description": "Delegate work to sub-agents."
+    },
+    {
+      "name": "glob",
+      "user_selectable": true,
+      "usable": true,
+      "in_default_set": false,
+      "description": "Find files by glob pattern."
+    },
+    {
+      "name": "grep",
+      "user_selectable": true,
+      "usable": true,
+      "in_default_set": false,
+      "description": "Search file contents with regular expressions."
+    }
+  ]
+}

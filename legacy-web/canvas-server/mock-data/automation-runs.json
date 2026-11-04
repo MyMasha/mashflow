@@ -1,0 +1,324 @@
+{
+  "dumped_at": "2026-10-16T07:20:26.504Z",
+  "runs": {
+    "a1000000-0000-0000-0000-000000000001": [
+      {
+        "id": "r1-01",
+        "status": "COMPLETED",
+        "conversation_id": "conv-r1-01",
+        "bash_command_id": "cmd-r1-01",
+        "error_detail": null,
+        "started_at": "2026-10-16T07:00:00.000Z",
+        "completed_at": "2026-10-16T07:02:00.000Z"
+      },
+      {
+        "id": "r1-02",
+        "status": "COMPLETED",
+        "conversation_id": "conv-r1-02",
+        "bash_command_id": "cmd-r1-02",
+        "error_detail": null,
+        "started_at": "2026-10-15T07:00:00.000Z",
+        "completed_at": "2026-10-15T07:02:00.000Z"
+      },
+      {
+        "id": "r1-03",
+        "status": "FAILED",
+        "conversation_id": "conv-r1-03",
+        "bash_command_id": "cmd-r1-03",
+        "error_detail": "Process exited with code 1",
+        "phase_code": "sandbox_provisioning",
+        "phase_label": null,
+        "phase_updated_at": "2026-10-14T07:00:00.000Z",
+        "started_at": "2026-10-14T07:00:00.000Z",
+        "completed_at": "2026-10-14T07:02:00.000Z"
+      },
+      {
+        "id": "r1-04",
+        "status": "COMPLETED",
+        "conversation_id": "conv-r1-04",
+        "bash_command_id": "cmd-r1-04",
+        "error_detail": null,
+        "phase_code": "running_agent",
+        "phase_label": null,
+        "phase_updated_at": "2026-10-13T07:00:00.000Z",
+        "started_at": "2026-10-13T07:00:00.000Z",
+        "completed_at": "2026-10-13T07:02:00.000Z"
+      },
+      {
+        "id": "r1-05",
+        "status": "COMPLETED",
+        "conversation_id": "conv-r1-05",
+        "bash_command_id": "cmd-r1-05",
+        "error_detail": null,
+        "started_at": "2026-10-12T07:00:00.000Z",
+        "completed_at": "2026-10-12T07:02:00.000Z"
+      },
+      {
+        "id": "r1-06",
+        "status": "COMPLETED",
+        "conversation_id": "conv-r1-06",
+        "bash_command_id": "cmd-r1-06",
+        "error_detail": null,
+        "started_at": "2026-10-09T07:00:00.000Z",
+        "completed_at": "2026-10-09T07:02:00.000Z"
+      },
+      {
+        "id": "r1-07",
+        "status": "FAILED",
+        "conversation_id": "conv-r1-07",
+        "bash_command_id": "cmd-r1-07",
+        "error_detail": "Process exited with code 1",
+        "started_at": "2026-10-08T07:00:00.000Z",
+        "completed_at": "2026-10-08T07:02:00.000Z"
+      },
+      {
+        "id": "r1-08",
+        "status": "COMPLETED",
+        "conversation_id": "conv-r1-08",
+        "bash_command_id": "cmd-r1-08",
+        "error_detail": null,
+        "started_at": "2026-10-07T07:00:00.000Z",
+        "completed_at": "2026-10-07T07:02:00.000Z"
+      },
+      {
+        "id": "r1-09",
+        "status": "COMPLETED",
+        "conversation_id": "conv-r1-09",
+        "bash_command_id": "cmd-r1-09",
+        "error_detail": null,
+        "started_at": "2026-10-06T07:00:00.000Z",
+        "completed_at": "2026-10-06T07:02:00.000Z"
+      },
+      {
+        "id": "r1-10",
+        "status": "COMPLETED",
+        "conversation_id": "conv-r1-10",
+        "bash_command_id": "cmd-r1-10",
+        "error_detail": null,
+        "started_at": "2026-10-05T07:00:00.000Z",
+        "completed_at": "2026-10-05T07:02:00.000Z"
+      }
+    ],
+    "a1000000-0000-0000-0000-000000000002": [
+      {
+        "id": "r2-00",
+        "status": "PENDING",
+        "conversation_id": null,
+        "bash_command_id": null,
+        "error_detail": null,
+        "phase_code": "queued",
+        "phase_label": null,
+        "phase_updated_at": "2026-10-16T07:18:26.367Z",
+        "started_at": "2026-10-16T07:18:26.367Z",
+        "completed_at": null
+      },
+      {
+        "id": "r2-01",
+        "status": "COMPLETED",
+        "conversation_id": "conv-r2-01",
+        "bash_command_id": "cmd-r2-01",
+        "error_detail": null,
+        "started_at": "2026-10-15T23:00:00.000Z",
+        "completed_at": "2026-10-15T23:02:00.000Z"
+      },
+      {
+        "id": "r2-02",
+        "status": "COMPLETED",
+        "conversation_id": "conv-r2-02",
+        "bash_command_id": "cmd-r2-02",
+        "error_detail": null,
+        "started_at": "2026-10-14T23:00:00.000Z",
+        "completed_at": "2026-10-14T23:02:00.000Z"
+      },
+      {
+        "id": "r2-03",
+        "status": "COMPLETED",
+        "conversation_id": "conv-r2-03",
+        "bash_command_id": "cmd-r2-03",
+        "error_detail": null,
+        "started_at": "2026-10-13T23:00:00.000Z",
+        "completed_at": "2026-10-13T23:02:00.000Z"
+      },
+      {
+        "id": "r2-04",
+        "status": "FAILED",
+        "conversation_id": "conv-r2-04",
+        "bash_command_id": "cmd-r2-04",
+        "error_detail": "Process exited with code 1",
+        "started_at": "2026-10-12T23:00:00.000Z",
+        "completed_at": "2026-10-12T23:02:00.000Z"
+      },
+      {
+        "id": "r2-05",
+        "status": "COMPLETED",
+        "conversation_id": "conv-r2-05",
+        "bash_command_id": "cmd-r2-05",
+        "error_detail": null,
+        "started_at": "2026-10-11T23:00:00.000Z",
+        "completed_at": "2026-10-11T23:02:00.000Z"
+      }
+    ],
+    "a1000000-0000-0000-0000-000000000003": [
+      {
+        "id": "r3-00",
+        "status": "RUNNING",
+        "conversation_id": "conv-r3-00",
+        "bash_command_id": "cmd-r3-00",
+        "error_detail": null,
+        "phase_code": "diffing_docs_tree",
+        "phase_label": "Diffing 340 changed files against main",
+        "phase_updated_at": "2026-10-16T06:39:26.367Z",
+        "started_at": "2026-10-16T06:28:26.367Z",
+        "completed_at": null
+      },
+      {
+        "id": "r3-01",
+        "status": "COMPLETED",
+        "conversation_id": "conv-r3-01",
+        "bash_command_id": "cmd-r3-01",
+        "error_detail": null,
+        "started_at": "2026-10-15T07:00:00.000Z",
+        "completed_at": "2026-10-15T07:02:00.000Z"
+      },
+      {
+        "id": "r3-02",
+        "status": "CANCELLED",
+        "conversation_id": "conv-r3-02",
+        "bash_command_id": "cmd-r3-02",
+        "error_detail": null,
+        "started_at": "2026-10-14T07:00:00.000Z",
+        "completed_at": "2026-10-14T07:02:00.000Z"
+      },
+      {
+        "id": "r3-03",
+        "status": "SKIPPED",
+        "conversation_id": null,
+        "bash_command_id": null,
+        "error_detail": null,
+        "started_at": "2026-10-13T07:00:00.000Z",
+        "completed_at": "2026-10-13T07:02:00.000Z"
+      }
+    ],
+    "a1000000-0000-0000-0000-000000000004": [
+      {
+        "id": "r4-01",
+        "status": "FAILED",
+        "conversation_id": null,
+        "bash_command_id": null,
+        "error_detail": "Process exited with code 1",
+        "started_at": "2026-10-02T09:00:00.000Z",
+        "completed_at": "2026-10-02T09:02:00.000Z"
+      },
+      {
+        "id": "r4-02",
+        "status": "COMPLETED",
+        "conversation_id": "conv-r4-02",
+        "bash_command_id": "cmd-r4-02",
+        "error_detail": null,
+        "started_at": "2026-09-25T09:00:00.000Z",
+        "completed_at": "2026-09-25T09:02:00.000Z"
+      }
+    ],
+    "a1000000-0000-0000-0000-000000000005": [],
+    "a1000000-0000-0000-0000-000000000006": [
+      {
+        "id": "r6-00",
+        "status": "RUNNING",
+        "conversation_id": "conv-r6-00",
+        "bash_command_id": "cmd-r6-00",
+        "error_detail": null,
+        "phase_code": null,
+        "phase_label": "Running QA checks on PR #4821",
+        "phase_updated_at": "2026-10-16T07:16:26.367Z",
+        "started_at": "2026-10-16T07:07:26.367Z",
+        "completed_at": null
+      },
+      {
+        "id": "r6-06",
+        "status": "RUNNING",
+        "conversation_id": "conv-r6-06",
+        "bash_command_id": "cmd-r6-06",
+        "error_detail": null,
+        "phase_code": "checking_out",
+        "phase_label": null,
+        "phase_updated_at": "2026-10-16T07:18:26.367Z",
+        "started_at": "2026-10-16T07:14:26.367Z",
+        "completed_at": null
+      },
+      {
+        "id": "r6-07",
+        "status": "RUNNING",
+        "conversation_id": "conv-r6-07",
+        "bash_command_id": "cmd-r6-07",
+        "error_detail": null,
+        "started_at": "2026-10-16T06:59:26.367Z",
+        "completed_at": null
+      },
+      {
+        "id": "r6-01",
+        "status": "COMPLETED",
+        "conversation_id": "conv-r6-01",
+        "bash_command_id": "cmd-r6-01",
+        "error_detail": null,
+        "started_at": "2026-10-16T12:00:00.000Z",
+        "completed_at": "2026-10-16T12:02:00.000Z"
+      },
+      {
+        "id": "r6-02",
+        "status": "COMPLETED",
+        "conversation_id": "conv-r6-02",
+        "bash_command_id": "cmd-r6-02",
+        "error_detail": null,
+        "started_at": "2026-10-16T09:00:00.000Z",
+        "completed_at": "2026-10-16T09:02:00.000Z"
+      },
+      {
+        "id": "r6-03",
+        "status": "FAILED",
+        "conversation_id": "conv-r6-03",
+        "bash_command_id": "cmd-r6-03",
+        "error_detail": "Process exited with code 1",
+        "started_at": "2026-10-15T14:00:00.000Z",
+        "completed_at": "2026-10-15T14:02:00.000Z"
+      },
+      {
+        "id": "r6-04",
+        "status": "COMPLETED",
+        "conversation_id": "conv-r6-04",
+        "bash_command_id": "cmd-r6-04",
+        "error_detail": null,
+        "started_at": "2026-10-14T08:00:00.000Z",
+        "completed_at": "2026-10-14T08:02:00.000Z"
+      },
+      {
+        "id": "r6-05",
+        "status": "COMPLETED",
+        "conversation_id": "conv-r6-05",
+        "bash_command_id": "cmd-r6-05",
+        "error_detail": null,
+        "started_at": "2026-10-13T07:00:00.000Z",
+        "completed_at": "2026-10-13T07:02:00.000Z"
+      }
+    ],
+    "a1000000-0000-0000-0000-000000000007": [
+      {
+        "id": "r7-01",
+        "status": "COMPLETED",
+        "conversation_id": "conv-r7-01",
+        "bash_command_id": "cmd-r7-01",
+        "error_detail": null,
+        "started_at": "2026-10-13T13:00:00.000Z",
+        "completed_at": "2026-10-13T13:02:00.000Z"
+      },
+      {
+        "id": "r7-02",
+        "status": "COMPLETED",
+        "conversation_id": "conv-r7-02",
+        "bash_command_id": "cmd-r7-02",
+        "error_detail": null,
+        "started_at": "2026-10-06T10:00:00.000Z",
+        "completed_at": "2026-10-06T10:02:00.000Z"
+      }
+    ]
+  }
+}

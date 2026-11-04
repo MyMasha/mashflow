@@ -1,0 +1,57 @@
+{
+  "profiles": [
+    {
+      "schema_version": 1,
+      "revision": 1,
+      "mcp_server_refs": null,
+      "agent_kind": "openhands",
+      "llm_profile_ref": "default",
+      "agent": "CodeActAgent",
+      "skills": [],
+      "system_message_suffix": null,
+      "condenser": null,
+      "verification": {
+        "critic_enabled": false,
+        "critic_mode": "off",
+        "enable_iterative_refinement": false,
+        "critic_threshold": 0.5,
+        "max_refinement_iterations": 3,
+        "critic_server_url": null,
+        "critic_model_name": null
+      },
+      "tool_concurrency_limit": 1,
+      "id": "3f1c1b7e-0000-4000-8000-000000000001",
+      "name": "default"
+    },
+    {
+      "schema_version": 1,
+      "revision": 1,
+      "mcp_server_refs": null,
+      "agent_kind": "openhands",
+      "llm_profile_ref": "default",
+      "agent": "CodeActAgent",
+      "skills": [],
+      "system_message_suffix": null,
+      "condenser": null,
+      "verification": {
+        "critic_enabled": false,
+        "critic_mode": "off",
+        "enable_iterative_refinement": false,
+        "critic_threshold": 0.5,
+        "max_refinement_iterations": 3,
+        "critic_server_url": null,
+        "critic_model_name": null
+      },
+      "tool_concurrency_limit": 4,
+      "id": "3f1c1b7e-0000-4000-8000-000000000002",
+      "name": "research",
+      "tools": [
+        {
+          "name": "task_tool_set",
+          "params": {}
+        }
+      ]
+    }
+  ],
+  "active_agent_profile_id": "3f1c1b7e-0000-4000-8000-000000000001"
+}

@@ -1,0 +1,37 @@
+{
+  "id": "table-demo",
+  "events": [
+    {
+      "id": "table-demo-user-1",
+      "timestamp": "2026-06-23T12:00:00.000Z",
+      "source": "user",
+      "llm_message": {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Can you compare several coding agents in a wide table?"
+          }
+        ]
+      },
+      "activated_skills": [],
+      "extended_content": []
+    },
+    {
+      "id": "table-demo-agent-1",
+      "timestamp": "2026-06-23T12:01:00.000Z",
+      "source": "agent",
+      "llm_message": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Here is a wide comparison table. Scroll horizontally to read every column:\n\n| Feature | OpenHands | Claude Code | Codex | Gemini CLI | Cursor | Windsurf | Cline | Aider | Devin | Continue |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| CLI | Yes | Yes | Yes | Yes | IDE | IDE | IDE | Terminal | Cloud | IDE |\n| MCP support | Yes | Yes | Partial | Partial | Yes | Yes | Yes | No | Yes | Yes |\n| Local models | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | No | Yes |\n| Browser tools | Yes | Yes | Yes | Limited | Yes | Yes | Yes | No | Yes | Yes |\n| Git integration | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |\n| Best for | General coding | Anthropic stack | OpenAI stack | Google stack | IDE users | IDE users | VS Code | Terminal | Autonomous | IDE users |"
+          }
+        ]
+      },
+      "activated_skills": [],
+      "extended_content": []
+    }
+  ]
+}

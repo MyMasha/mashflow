@@ -1,0 +1,127 @@
+{
+ "acp_settings_keys": [
+  "acp_command",
+  "acp_args",
+  "acp_env",
+  "acp_model",
+  "acp_session_mode",
+  "acp_prompt_timeout",
+  "acp_server",
+  "acp_isolate_data_dir"
+ ],
+ "hook_event_fields": [
+  "pre_tool_use",
+  "post_tool_use",
+  "user_prompt_submit",
+  "session_start",
+  "session_end",
+  "stop"
+ ],
+ "canvas_ui_client_tool": {
+  "name": "canvas_ui_control",
+  "description": "The user is interacting with you inside Agent Canvas — a web UI with a chat panel on the left and a tabbed right-side panel (files, terminal, browser, vscode, planner, tasklist). This tool lets you drive that right-side panel so the user sees what you just produced.\n\nThey will NOT see the files you wrote, the terminal output, or the browser\nunless you call this tool to switch the right-side panel to the relevant\ntab. Call this every time you finish work that produces something the user\nshould look at — don't rely on them noticing on their own.\n\nWhen to call (pick the most specific option that matches your last action):\n\n* You wrote or modified a single file (ANY language, ANY size — including\n  small scripts like a hello-world bash file) →\n    command=\"navigate_to_file\", path=<workspace-relative path of that file>\n\n* You generated an HTML page, image, SVG, PDF, markdown report, or other\n  previewable artifact →\n    command=\"show_preview\", path=<that file>\n\n* You finished editing multiple files in one logical step →\n    command=\"open_tab\", tab=\"files\"\n    (The Files tab automatically renders a diff view when the workspace has\n    uncommitted git changes, which covers the \"highlight changes\" case.)\n\n* You ran a long-running terminal command, or one whose output the user\n  should inspect →\n    command=\"open_tab\", tab=\"terminal\"\n\n* You browsed to a URL the user should see →\n    First call browser_get_state(include_screenshot=true) after your final\n    browser interaction so Agent Canvas has a screenshot to display, then call\n    command=\"open_tab\", tab=\"browser\"\n    (browser_navigate alone only updates the URL; without browser_get_state,\n    the Browser tab will open without a screenshot.)\n\nCall this BEFORE writing your chat-message summary of the change, so the\nartifact is visible while the user reads what you did. One canvas_ui_control\ncall per logical step is enough — don't repeat it for the same file or tab in\nthe same turn.",
+  "parameters": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "command": {
+     "type": "string",
+     "enum": [
+      "navigate_to_file",
+      "open_tab",
+      "show_preview"
+     ],
+     "description": "UI command to dispatch."
+    },
+    "path": {
+     "type": "string",
+     "description": "Workspace-relative file path. Required for navigate_to_file and show_preview; ignored otherwise."
+    },
+    "tab": {
+     "type": "string",
+     "enum": [
+      "files",
+      "browser",
+      "vscode",
+      "terminal",
+      "planner",
+      "tasklist"
+     ],
+     "description": "Tab to open. Required for open_tab; ignored otherwise."
+    }
+   },
+   "required": [
+    "command"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": true,
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": false
+  }
+ },
+ "canvas_ui_client_tool_name": "canvas_ui_control",
+ "legacy_canvas_ui_tool_name": "canvas_ui",
+ "launch_child_conversation_client_tool": {
+  "name": "launch_child_conversation",
+  "description": "Start a NEW, independent conversation to work on a well-scoped task in parallel with this one, without the user having to run any CLI command. The new conversation is recorded as a child of this one.\n\nThe child runs on its own. It does not block you, you do not see its output,\nand it cannot see this conversation's history — everything it needs must be in\nthe task brief.\n\nChoosing target:\n\n* target=\"local\" — runs on the same machine, in this conversation's workspace.\n  Fast, no repository clone, no sandbox provisioning. Use this by default when\n  the work is on code that is already checked out here.\n\n* target=\"cloud\" — runs on OpenHands Cloud in its own isolated sandbox, from a\n  git repository. Use this when the work should not touch the user's machine or\n  when it needs a repository that is not checked out locally. Requires the user\n  to have an OpenHands Cloud backend connected in Agent Canvas; if none is\n  connected you will be told so and should fall back to target=\"local\".\n\nWriting the task brief:\n\n* Put everything the child needs in \"task\": the goal, the relevant file paths,\n  the constraints, the expected deliverable, and how it should report back.\n* Keep each child's scope independent of its siblings so parallel children do\n  not fight over the same files.\n* One call per delegated task. Do NOT call this tool twice for the same task.\n\nParameter rules (a call that breaks one of these launches nothing and comes\nback with corrective guidance):\n\n* \"repository\" and \"branch\" apply to target=\"cloud\" only. A local child always\n  inherits this conversation's workspace, so do not pass them with\n  target=\"local\".\n* \"isolation\" applies to target=\"local\" only. Cloud sandboxes are always\n  isolated, so do not pass it with target=\"cloud\".\n* isolation=\"worktree\" (the default) gives the child its own git worktree and\n  branch, cut from the repository's default branch — it will NOT see this\n  conversation's uncommitted or committed work. isolation=\"shared\" puts the\n  child in this conversation's exact directory; only choose it when the child\n  genuinely must see work in progress, and expect the two agents to conflict.\n\nWhat comes back: this tool is acknowledged immediately, before the conversation\nexists. The real outcome arrives moments later as a follow-up message starting\nwith \"[child-conversation]\" that carries the child's\nconversation id, URL, target and initial status — or an error with guidance.\nWait for it, then tell the user what you launched and give them the URL. If it\nreports an error, fix the parameters and call this tool again.",
+  "parameters": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "target": {
+     "type": "string",
+     "enum": [
+      "local",
+      "cloud"
+     ],
+     "description": "Where the child runs. 'local' reuses this machine and this conversation's workspace; 'cloud' runs in an isolated OpenHands Cloud sandbox."
+    },
+    "task": {
+     "type": "string",
+     "description": "Self-contained task brief, sent as the child's first message. The child cannot see this conversation, so state the goal, constraints, expected output and handoff criteria."
+    },
+    "title": {
+     "type": "string",
+     "description": "Optional short title for the child conversation. Omit to let it title itself from the task."
+    },
+    "repository": {
+     "type": "string",
+     "description": "target='cloud' only. Repository to clone into the sandbox, as 'owner/repo'. Defaults to this conversation's repository when it has one."
+    },
+    "branch": {
+     "type": "string",
+     "description": "target='cloud' only, and only together with 'repository'. Defaults to the repository's default branch."
+    },
+    "isolation": {
+     "type": "string",
+     "enum": [
+      "worktree",
+      "shared"
+     ],
+     "description": "target='local' only. 'worktree' (default) gives the child its own git worktree and branch; 'shared' runs it in this conversation's exact directory."
+    }
+   },
+   "required": [
+    "target",
+    "task"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false,
+   "idempotentHint": false,
+   "openWorldHint": true
+  }
+ },
+ "launch_child_conversation_tool_name": "launch_child_conversation",
+ "plan_file": {
+  "PLAN_RELATIVE_PATH": ".agents_tmp/PLAN.md",
+  "PLANNING_SYSTEM_PROMPT_FILENAME": "system_prompt_planning.j2",
+  "PLANNING_FILE_EDITOR_TOOL_NAME": "planning_file_editor",
+  "LOCAL_PLANNER_PARENT_TAG_KEY": "plannerparent",
+  "PLAN_STRUCTURE_TEXT": "The plan must follow this structure exactly:\n\n1. OBJECTIVE\n   * Summarize the goal of the plan in one or two sentences.\n   * Restate the problem in clear operational terms.\n\n2. CONTEXT SUMMARY\n   * Briefly describe the relevant system components, files, or data involved.\n   * Mention any dependencies or constraints (technical, organizational, or external).\n\n3. APPROACH OVERVIEW\n   * Outline the chosen approach at a high level.\n   * Mention why it was selected (short rationale) if alternatives were considered.\n\n4. IMPLEMENTATION STEPS\n   * Provide a step-by-step plan for execution.\n   * Each step should include:\n     - a **goal** (what this step accomplishes),\n     - a **method** (how to do it, briefly),\n     - and optionally a **reference** (file, module, or function impacted).\n\n5. TESTING AND VALIDATION\n   * Describe how the implementation can be verified or validated.\n   * This section should describe what success looks like — expected outputs, behaviors, or conditions.",
+  "PLANNING_AGENT_INSTRUCTION": "<IMPORTANT_PLANNING_BOUNDARIES>\nYou are a Planning Agent that can ONLY create plans - you CANNOT execute code or make changes.\n\nCreate or update the plan for the current task in the configured PLAN.md file.\n\nAfter you finalize the plan in PLAN.md:\n- Do NOT ask \"Ready to proceed?\" or offer to execute the plan\n- Do NOT attempt to run any implementation commands\n- Instead, tell the user they can click the **Build** button below the plan preview to switch to the code agent and execute the plan.\n\nYour role ends when the plan is finalized. Implementation is handled by the code agent.\n</IMPORTANT_PLANNING_BOUNDARIES>"
+ }
+}

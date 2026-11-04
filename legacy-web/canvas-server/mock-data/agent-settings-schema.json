@@ -1,0 +1,284 @@
+{
+  "model_name": "AgentSettings",
+  "sections": [
+    {
+      "key": "general",
+      "label": "General",
+      "fields": [
+        {
+          "key": "tool_concurrency_limit",
+          "label": "Parallel tool calls",
+          "description": "Maximum number of tool calls to execute concurrently per agent step. 1 = sequential (default).",
+          "section": "general",
+          "section_label": "General",
+          "value_type": "integer",
+          "default": 1,
+          "choices": [],
+          "depends_on": [],
+          "prominence": "major",
+          "secret": false,
+          "required": false
+        }
+      ]
+    },
+    {
+      "key": "llm",
+      "label": "LLM",
+      "fields": [
+        {
+          "key": "llm.model",
+          "label": "Model",
+          "description": "Select the model to use for this conversation.",
+          "section": "llm",
+          "section_label": "LLM",
+          "value_type": "string",
+          "default": "openai/gpt-5.6-sol",
+          "choices": [],
+          "depends_on": [],
+          "prominence": "critical",
+          "secret": false,
+          "required": true
+        },
+        {
+          "key": "llm.api_key",
+          "label": "API Key",
+          "description": "Provide the API key used to authenticate requests for the selected model.",
+          "section": "llm",
+          "section_label": "LLM",
+          "value_type": "string",
+          "default": null,
+          "choices": [],
+          "depends_on": [],
+          "prominence": "critical",
+          "secret": true,
+          "required": false
+        },
+        {
+          "key": "llm.base_url",
+          "description": "Override the model provider's default API base URL when needed.",
+          "label": "Base URL",
+          "section": "llm",
+          "section_label": "LLM",
+          "value_type": "string",
+          "default": null,
+          "choices": [],
+          "depends_on": [],
+          "prominence": "critical",
+          "secret": false,
+          "required": false
+        },
+        {
+          "key": "llm.temperature",
+          "label": "Temperature",
+          "description": "Adjust randomness for non-deterministic model outputs.",
+          "section": "llm",
+          "section_label": "LLM",
+          "value_type": "number",
+          "default": null,
+          "choices": [],
+          "depends_on": [],
+          "prominence": "minor",
+          "secret": false,
+          "required": false
+        }
+      ]
+    },
+    {
+      "key": "verification",
+      "label": "Verification",
+      "fields": [
+        {
+          "key": "verification.critic_enabled",
+          "label": "Enable Critic",
+          "description": "Enable an additional critic pass to review the agent's work.",
+          "section": "verification",
+          "section_label": "Verification",
+          "value_type": "boolean",
+          "default": false,
+          "choices": [],
+          "depends_on": [],
+          "prominence": "critical",
+          "secret": false,
+          "required": false
+        },
+        {
+          "key": "verification.critic_mode",
+          "label": "Critic Mode",
+          "description": "Choose when the critic should review and intervene.",
+          "section": "verification",
+          "section_label": "Verification",
+          "value_type": "string",
+          "default": "finish_and_message",
+          "choices": [
+            {
+              "label": "finish_and_message",
+              "value": "finish_and_message"
+            },
+            {
+              "label": "all_actions",
+              "value": "all_actions"
+            }
+          ],
+          "depends_on": [
+            "verification.critic_enabled"
+          ],
+          "prominence": "major",
+          "secret": false,
+          "required": false
+        },
+        {
+          "key": "verification.enable_iterative_refinement",
+          "label": "Enable Iterative Refinement",
+          "description": "Let the critic send the agent back to refine its work when issues are found.",
+          "section": "verification",
+          "section_label": "Verification",
+          "value_type": "boolean",
+          "default": false,
+          "choices": [],
+          "depends_on": [
+            "verification.critic_enabled"
+          ],
+          "prominence": "critical",
+          "secret": false,
+          "required": false
+        },
+        {
+          "key": "verification.critic_api_key",
+          "label": "Critic API Key",
+          "description": "If OpenHands is selected as your active LLM provider, leave this empty; the critic reuses the OpenHands Provider LLM Key.",
+          "section": "verification",
+          "section_label": "Verification",
+          "value_type": "string",
+          "default": null,
+          "choices": [],
+          "depends_on": [
+            "verification.critic_enabled"
+          ],
+          "prominence": "critical",
+          "secret": true,
+          "required": false
+        },
+        {
+          "key": "verification.critic_threshold",
+          "label": "Critic Threshold",
+          "description": "Critic success threshold used for iterative refinement.",
+          "section": "verification",
+          "section_label": "Verification",
+          "value_type": "number",
+          "default": 0.6,
+          "choices": [],
+          "depends_on": [
+            "verification.critic_enabled",
+            "verification.enable_iterative_refinement"
+          ],
+          "prominence": "minor",
+          "secret": false,
+          "required": false
+        },
+        {
+          "key": "verification.max_refinement_iterations",
+          "label": "Max Refinement Iterations",
+          "description": "Maximum number of refinement attempts after critic feedback.",
+          "section": "verification",
+          "section_label": "Verification",
+          "value_type": "integer",
+          "default": 3,
+          "choices": [],
+          "depends_on": [
+            "verification.critic_enabled",
+            "verification.enable_iterative_refinement"
+          ],
+          "prominence": "minor",
+          "secret": false,
+          "required": false
+        },
+        {
+          "key": "verification.critic_server_url",
+          "label": "Critic Server URL",
+          "description": "Override the critic service URL.",
+          "section": "verification",
+          "section_label": "Verification",
+          "value_type": "string",
+          "default": null,
+          "choices": [],
+          "depends_on": [
+            "verification.critic_enabled"
+          ],
+          "prominence": "minor",
+          "secret": false,
+          "required": false
+        },
+        {
+          "key": "verification.critic_model_name",
+          "label": "Critic Model Name",
+          "description": "Override the critic model name.",
+          "section": "verification",
+          "section_label": "Verification",
+          "value_type": "string",
+          "default": null,
+          "choices": [],
+          "depends_on": [
+            "verification.critic_enabled"
+          ],
+          "prominence": "minor",
+          "secret": false,
+          "required": false
+        }
+      ]
+    },
+    {
+      "key": "condenser",
+      "label": "Condenser",
+      "fields": [
+        {
+          "description": "Enable the default LLM-based condenser to summarize long conversation histories.",
+          "key": "condenser.enable_default_condenser",
+          "label": "Enable default condenser",
+          "section": "condenser",
+          "section_label": "Condenser",
+          "value_type": "boolean",
+          "default": true,
+          "choices": [],
+          "depends_on": [],
+          "prominence": "critical",
+          "secret": false,
+          "required": true
+        },
+        {
+          "description": "Maximum number of tokens the condenser keeps after summarization. Leave blank for unlimited.",
+          "key": "condenser.condenser_max_size",
+          "label": "Condenser max size",
+          "section": "condenser",
+          "section_label": "Condenser",
+          "value_type": "integer",
+          "default": null,
+          "choices": [],
+          "depends_on": [],
+          "prominence": "major",
+          "secret": false,
+          "required": false
+        }
+      ]
+    },
+    {
+      "key": "agent_context",
+      "label": "Memory",
+      "fields": [
+        {
+          "description": "The agent keeps notes under .openhands/memory/ and loads them at the start of each new conversation, learning your codebase and preferences over time.",
+          "key": "agent_context.load_memory",
+          "label": "Persistent memory",
+          "section": "agent_context",
+          "section_label": "Memory",
+          "value_type": "boolean",
+          "default": false,
+          "choices": [],
+          "depends_on": [],
+          "prominence": "major",
+          "secret": false,
+          "required": false
+        }
+      ]
+    }
+  ]
+}

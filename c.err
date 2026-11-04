@@ -1,0 +1,155 @@
+   Compiling canvas-desktop v1.26.1 (C:\Users\rawsq\Documents\OpenHands-main\MashNais\crates\canvas-desktop)
+warning: value assigned to `close` is never read
+    --> crates\canvas-desktop\src\app.rs:1757:13
+     |
+1757 |             close = true;
+     |             ^^^^^^^^^^^^
+     |
+     = help: maybe it is overwritten before being read?
+     = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+     --> crates\canvas-desktop\src\app.rs:11279:33
+      |
+11279 | ...                   let mut event = std::mem::replace(&mut events[slot], ChatEvent::default());
+      |                           ----^^^^^
+      |                           |
+      |                           help: remove this `mut`
+      |
+      = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+    --> crates\canvas-desktop\src\tools.rs:1534:9
+     |
+1534 |     let mut stdout = child.stdout.take()?;
+     |         ----^^^^^^
+     |         |
+     |         help: remove this `mut`
+
+warning: field `new_profile_prompt` is never read
+   --> crates\canvas-desktop\src\app.rs:334:5
+    |
+187 | pub struct DesktopApp {
+    |            ---------- field in this struct
+...
+334 |     new_profile_prompt: String,
+    |     ^^^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `preference` is never read
+ --> crates\canvas-desktop\src\i18n.rs:9:5
+  |
+8 | pub struct I18n {
+  |            ---- field in this struct
+9 |     preference: String,
+  |     ^^^^^^^^^^
+
+warning: associated items `new` and `preference` are never used
+  --> crates\canvas-desktop\src\i18n.rs:31:12
+   |
+30 | impl I18n {
+   | --------- associated items in this implementation
+31 |     pub fn new() -> Self {
+   |            ^^^
+...
+60 |     pub fn preference(&self) -> &str {
+   |            ^^^^^^^^^^
+
+warning: fields `conv_id`, `role`, `mode`, `status`, and `last_step` are never read
+   --> crates\canvas-desktop\src\engine.rs:327:9
+    |
+325 | pub struct SubagentStatus {
+    |            -------------- fields in this struct
+326 |     pub id: String,
+327 |     pub conv_id: String,
+    |         ^^^^^^^
+328 |     pub role: String,
+    |         ^^^^
+329 |     pub mode: String,
+    |         ^^^^
+330 |     pub status: String,
+    |         ^^^^^^
+331 |     pub last_step: String,
+    |         ^^^^^^^^^
+    |
+    = note: `SubagentStatus` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: function `list_subagents` is never used
+   --> crates\canvas-desktop\src\engine.rs:341:8
+    |
+341 | pub fn list_subagents(conv_id: &str) -> Vec<SubagentStatus> {
+    |        ^^^^^^^^^^^^^^
+
+warning: function `complete_streaming` is never used
+   --> crates\canvas-desktop\src\llm.rs:145:8
+    |
+145 | pub fn complete_streaming(
+    |        ^^^^^^^^^^^^^^^^^^
+
+warning: method `group_key` is never used
+  --> crates\canvas-desktop\src\model.rs:77:12
+   |
+50 | impl Conversation {
+   | ----------------- method in this implementation
+...
+77 |     pub fn group_key(&self, grouped_by_workspace: bool) -> (String, String) {
+   |            ^^^^^^^^^
+
+warning: function `add_usage` is never used
+   --> crates\canvas-desktop\src\store.rs:598:8
+    |
+598 | pub fn add_usage(id: &str, usage: &crate::llm::Usage) {
+    |        ^^^^^^^^^
+
+warning: function `update_automation` is never used
+    --> crates\canvas-desktop\src\store.rs:1271:8
+     |
+1271 | pub fn update_automation(id: &str, name: &str, prompt: &str, model: &str) -> Result<(), String> {
+     |        ^^^^^^^^^^^^^^^^^
+
+warning: variant `Left` is never constructed
+   --> crates\canvas-desktop\src\theme.rs:177:5
+    |
+176 | pub enum Chevron {
+    |          ------- variant in this enum
+177 |     Left,
+    |     ^^^^
+    |
+    = note: `Chevron` has a derived impl for the trait `Clone`, but this is intentionally ignored during dead code analysis
+
+warning: function `play` is never used
+   --> crates\canvas-desktop\src\theme.rs:214:8
+    |
+214 | pub fn play(painter: &egui::Painter, center: egui::Pos2, radius: f32, color: egui::Color32) {
+    |        ^^^^
+
+warning: function `eye_icon` is never used
+   --> crates\canvas-desktop\src\theme.rs:624:8
+    |
+624 | pub fn eye_icon(
+    |        ^^^^^^^^
+
+warning: function `trash_icon` is never used
+   --> crates\canvas-desktop\src\theme.rs:657:8
+    |
+657 | pub fn trash_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, color: egui::Color32) {
+    |        ^^^^^^^^^^
+
+warning: function `more_vertical` is never used
+   --> crates\canvas-desktop\src\theme.rs:681:8
+    |
+681 | pub fn more_vertical(painter: &egui::Painter, center: egui::Pos2, color: egui::Color32) {
+    |        ^^^^^^^^^^^^^
+
+warning: function `url_encode_Simple` should have a snake case name
+   --> crates\canvas-desktop\src\browser.rs:175:4
+    |
+175 | fn url_encode_Simple(input: &str) -> String {
+    |    ^^^^^^^^^^^^^^^^^ help: convert the identifier to snake case (notice the capitalization): `url_encode_simple`
+    |
+    = note: `#[warn(non_snake_case)]` (part of `#[warn(nonstandard_style)]`) on by default
+
+warning: `canvas-desktop` (bin "MashFlow" test) generated 18 warnings (run `cargo fix --bin "MashFlow" -p canvas-desktop --tests` to apply 2 suggestions)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 14.46s
+     Running unittests src\main.rs (target\debug\deps\MashFlow-d9046025330973c5.exe)

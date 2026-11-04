@@ -1,0 +1,1586 @@
+[
+ {
+  "id": "github-pr-reviewer",
+  "version": "1.9.2",
+  "name": "GitHub code review",
+  "category": "Code review",
+  "description": "Review requested pull-request heads, resume an outstanding reviewer request on a schedule once its checks are green, classify all open non-draft pull requests that nobody requested and review eligible green heads, drain the backlog oldest-first under a small per-scan new-conversation bound, record exact-head decisions, stop early on out-of-scope changes, and optionally request a code-aware human maintainer after approval or a maintainer-decision scope stop.",
+  "requires": {
+   "integrations": {},
+   "features": [
+    "customTarball",
+    "agentProfiles"
+   ]
+  },
+  "popularityRank": 100,
+  "estimatedSetupMinutes": 4,
+  "exampleImplementation": "A scheduled scan of the trigger label, of open PRs (including drafts) holding an outstanding reviewer request, and of every open non-draft PR nobody requested whose current head may be green and unreviewed, or a GitHub reviewer-request event, selects a PR head and submits an idempotent subject turn. Each scheduled scan classifies the full backlog, while the global per-run quota limits only newly created review conversations; blocked and pending heads consume no launch slot, and explicit requests retain priority. The scheduled scan orders eligible heads with explicit requests first and then oldest-first, and starts at most a small configurable number of new conversations per scan across every repository. The profile-backed agent clones that exact head in its runtime, applies an early repository-ownership and product/architecture scope gate, then reuses the established review workflow, runs appropriate tests, and publishes a readable native review. A native approval, or a maintainer-decision scope stop, can then be handed to a code-aware human maintainer.",
+  "impact": {
+   "basis": "completed-runs",
+   "one": "1 PR review sweep completed",
+   "other": "{{count}} PR review sweeps completed"
+  },
+  "setup": {
+   "version": "1.0",
+   "mode": "direct",
+   "form": {
+    "triggers": {
+     "cron": {
+      "schedule": {
+       "type": "cron",
+       "label": "Check frequency",
+       "help": "How often to look for newly labelled pull requests, outstanding reviewer requests whose checks have not yet finished, and open non-draft pull requests nobody requested that still need a review.",
+       "default": "*/5 * * * *",
+       "required": true
+      },
+      "timezone": {
+       "type": "timezone",
+       "label": "Timezone",
+       "help": "Timezone the schedule is interpreted in.",
+       "default": "UTC",
+       "required": true
+      }
+     },
+     "event": {
+      "on": {
+       "type": "select",
+       "label": "GitHub events",
+       "help": "Handle requests for the configured bot and its resulting native reviews.",
+       "default": "*",
+       "required": true,
+       "options": [
+        {
+         "value": "*",
+         "label": "Reviewer request and completion"
+        }
+       ]
+      }
+     }
+    },
+    "args": {
+     "repositories": {
+      "type": "repo-picker",
+      "label": "Repositories",
+      "help": "The repositories whose pull requests will be reviewed. Each is polled independently and keeps its own state, so pull request numbers never collide between them.",
+      "provider": "github",
+      "multiple": true,
+      "required": true
+     },
+     "triggerLabel": {
+      "type": "text",
+      "label": "Trigger label",
+      "help": "Pull requests carrying this label are reviewed. An open, non-draft pull request that nobody requested is also reviewed once its current head is green and carries no review yet, with the whole backlog classified each scan and only newly launched reviews counting against the configured quota.",
+      "default": "openhands-review",
+      "required": true,
+      "constraints": {
+       "minLength": 1,
+       "maxLength": 50
+      }
+     },
+     "triggerReviewer": {
+      "type": "text",
+      "label": "Requested reviewer",
+      "help": "GitHub login whose review request starts an event-driven review.",
+      "default": "all-hands-bot",
+      "required": true,
+      "constraints": {
+       "minLength": 1,
+       "maxLength": 39
+      }
+     },
+     "maxNewPerRun": {
+      "type": "number",
+      "label": "New reviews per scan",
+      "help": "Most new review conversations one scheduled scan may start, counted across every repository. Keeps a first scan over a large backlog from starting an agent for every eligible pull request at once. Reviews that are already running are resumed without counting against it.",
+      "default": 2,
+      "required": true,
+      "constraints": {
+       "min": 1
+      }
+     },
+     "reviewTone": {
+      "type": "select",
+      "label": "Review tone",
+      "help": "How detailed the review comments should be.",
+      "default": "concise",
+      "required": true,
+      "options": [
+       {
+        "value": "concise",
+        "label": "Concise"
+       },
+       {
+        "value": "thorough",
+        "label": "Thorough"
+       },
+       {
+        "value": "friendly",
+        "label": "Friendly"
+       }
+      ]
+     },
+     "maintainers": {
+      "type": "text",
+      "label": "Maintainers",
+      "help": "Optional comma-separated GitHub collaborator logins. Include at least two so a maintainer-authored PR still has an eligible reviewer. After an exact-head approval, request one based on changed-path history and current review load.",
+      "default": "",
+      "required": false
+     },
+     "githubTokenSecret": {
+      "type": "text",
+      "label": "GitHub token secret",
+      "help": "Name of a saved Agent Server secret. Include it in the selected profile so the delegated agent can use GitHub.",
+      "default": "GITHUB_PERSONAL_ACCESS_TOKEN",
+      "required": true
+     }
+    }
+   },
+   "bundle": {
+    "version": "1.9.2",
+    "entrypoint": "python3 worker.py",
+    "timeout": 300,
+    "files": {
+     "main.py": "skills/github-pr-reviewer/scripts/main.py",
+     "agent_conversation.py": "skills/github/scripts/agent_conversation.py",
+     "github_client.py": "skills/github/scripts/github_client.py",
+     "maintainer_handoff.py": "skills/github-pr-reviewer/scripts/maintainer_handoff.py",
+     "worker.py": "skills/github-pr-reviewer/scripts/worker.py"
+    },
+    "config": {
+     "repos": "{{form.repositories}}",
+     "trigger_label": "{{form.triggerLabel}}",
+     "trigger_reviewer": "{{form.triggerReviewer}}",
+     "max_new_per_run": "{{form.maxNewPerRun}}",
+     "review_tone": "{{form.reviewTone}}",
+     "maintainers": "{{form.maintainers}}",
+     "github_token_secret": "{{form.githubTokenSecret}}"
+    }
+   },
+   "filter": "contains({{form.repositories}}, repository.full_name) && contains(keys(@), 'pull_request') && ((action == 'review_requested' && requested_reviewer.login == '{{form.triggerReviewer}}') || (action == 'submitted' && contains(keys(@), 'review') && review.user.login == '{{form.triggerReviewer}}'))",
+   "message": "Configure the repositories, trigger, review tone, optional maintainer roster, credential name, per-scan new-review bound, and agent profile."
+  }
+ },
+ {
+  "id": "custom-automation",
+  "name": "Custom automation",
+  "category": "Custom",
+  "icon": "sparkles",
+  "description": "Create a custom automation from a prompt, plugin-powered prompt, or uploaded script tarball.",
+  "requires": {
+   "integrations": {
+    "github": {
+     "message": "Optional. Used when you choose a GitHub repository to clone or trigger from GitHub events.",
+     "required": false
+    }
+   }
+  },
+  "popularityRank": 99,
+  "estimatedSetupMinutes": 5,
+  "skill": "openhands-automation",
+  "exampleImplementation": "Action: a user-selected prompt, plugin, or uploaded tarball creation path\nTrigger: a user-selected cron schedule or event source and event type\n\n1. Ask whether the automation should run a prompt, run a prompt with plugins, or upload a tarball.\n2. Render only the fields for the selected creation path.\n3. Create prompt automations through /v1/preset/prompt, plugin automations through /v1/preset/plugin, and uploaded tarball automations by uploading to /v1/uploads then creating through /v1.\n4. The selected trigger and common run settings are shared by all creation paths.",
+  "setup": {
+   "version": "1.0",
+   "mode": "direct",
+   "form": {
+    "note": "Choose whether this custom automation runs a plain prompt, a prompt with plugins, or your own uploaded tarball. Prompt and plugin runs use the LLM; uploaded tarballs are best for deterministic scripts.",
+    "triggers": {
+     "cron": {
+      "schedule": {
+       "type": "cron",
+       "label": "Schedule",
+       "help": "How often this automation should run.",
+       "default": "0 9 * * *",
+       "required": true
+      },
+      "timezone": {
+       "type": "timezone",
+       "label": "Timezone",
+       "help": "Timezone used to evaluate the schedule.",
+       "default": "UTC",
+       "required": true
+      }
+     },
+     "event": {
+      "source": {
+       "type": "event-source",
+       "label": "Event source",
+       "help": "Webhook source that starts the automation.",
+       "default": "github",
+       "required": true
+      },
+      "on": {
+       "type": "event-type",
+       "label": "Event type",
+       "help": "Event key or wildcard pattern that starts the automation.",
+       "placeholder": "issue_comment.created",
+       "required": true
+      },
+      "filter": {
+       "type": "textarea",
+       "label": "Event filter",
+       "help": "Optional JMESPath expression evaluated against the event payload.",
+       "placeholder": "glob(repository.full_name, 'OpenHands/*')",
+       "required": false,
+       "constraints": {
+        "maxLength": 2000
+       }
+      }
+     }
+    },
+    "args": {
+     "name": {
+      "type": "text",
+      "label": "Automation name",
+      "help": "Name shown in the automations list.",
+      "placeholder": "Daily repository summary",
+      "required": true,
+      "constraints": {
+       "minLength": 1,
+       "maxLength": 500
+      }
+     },
+     "model": {
+      "type": "llm-profile",
+      "label": "LLM profile",
+      "help": "Optional model profile used for automation runs. Leave blank to use the active profile.",
+      "required": false
+     },
+     "timeout": {
+      "type": "number",
+      "label": "Timeout (seconds)",
+      "help": "Maximum time a single run may take. Leave blank for the service default.",
+      "required": false,
+      "constraints": {
+       "min": 1,
+       "max": 1800
+      }
+     }
+    }
+   },
+   "actions": {
+    "prompt": {
+     "label": "Prompt",
+     "help": "Run a natural-language prompt with the default OpenHands agent.",
+     "features": [
+      "presetPrompt"
+     ],
+     "args": {
+      "prompt": {
+       "type": "textarea",
+       "label": "Prompt",
+       "help": "Instructions the agent follows every time the automation runs.",
+       "placeholder": "Summarize recent repository activity and post the result to Slack.",
+       "required": true,
+       "constraints": {
+        "minLength": 1,
+        "maxLength": 50000
+       }
+      },
+      "repository": {
+       "type": "repo-picker",
+       "label": "Repository",
+       "help": "Optional GitHub repository to clone before each run.",
+       "provider": "github",
+       "required": false
+      },
+      "ref": {
+       "type": "text",
+       "label": "Branch or ref",
+       "help": "Branch, tag, or commit to check out when a repository is selected.",
+       "placeholder": "main",
+       "required": false,
+       "constraints": {
+        "minLength": 1,
+        "maxLength": 255
+       }
+      }
+     },
+     "prompt": "{{form.prompt}}"
+    },
+    "plugin": {
+     "label": "Plugin",
+     "help": "Run a prompt with one or more OpenHands plugins loaded.",
+     "features": [
+      "presetPlugin"
+     ],
+     "args": {
+      "plugins": {
+       "type": "plugin-sources",
+       "label": "Plugins",
+       "help": "One or more plugin sources to load. Each source may include an optional ref and repository path.",
+       "required": true
+      },
+      "prompt": {
+       "type": "textarea",
+       "label": "Prompt",
+       "help": "Instructions the agent follows after loading the plugins.",
+       "placeholder": "Use the plugin commands to inspect the repository and summarize findings.",
+       "required": true,
+       "constraints": {
+        "minLength": 1,
+        "maxLength": 50000
+       }
+      },
+      "repository": {
+       "type": "repo-picker",
+       "label": "Repository",
+       "help": "Optional GitHub repository to clone before each run.",
+       "provider": "github",
+       "required": false
+      },
+      "ref": {
+       "type": "text",
+       "label": "Branch or ref",
+       "help": "Branch, tag, or commit to check out when a repository is selected.",
+       "placeholder": "main",
+       "required": false,
+       "constraints": {
+        "minLength": 1,
+        "maxLength": 255
+       }
+      }
+     },
+     "prompt": "{{form.prompt}}",
+     "plugins": "{{form.plugins}}"
+    },
+    "upload": {
+     "label": "Upload tarball",
+     "help": "Upload a .tar or .tar.gz containing the automation code to run.",
+     "features": [
+      "customTarball"
+     ],
+     "args": {
+      "tarball": {
+       "type": "tarball-upload",
+       "label": "Tarball",
+       "help": "A .tar or .tar.gz archive containing the automation code. Maximum size is enforced by the automation service.",
+       "required": true
+      },
+      "entrypoint": {
+       "type": "text",
+       "label": "Entrypoint",
+       "help": "Command to run after the tarball is extracted.",
+       "default": "python3 main.py",
+       "placeholder": "python3 main.py",
+       "required": true,
+       "constraints": {
+        "minLength": 1,
+        "maxLength": 500
+       }
+      },
+      "setupScript": {
+       "type": "text",
+       "label": "Setup script",
+       "help": "Optional path inside the tarball to run before the entrypoint.",
+       "placeholder": "setup.sh",
+       "required": false,
+       "constraints": {
+        "minLength": 1,
+        "maxLength": 255
+       }
+      }
+     },
+     "tarballPath": "{{form.tarball}}",
+     "entrypoint": "{{form.entrypoint}}",
+     "setupScript": "{{form.setupScript}}"
+    }
+   },
+   "filter": "{{form.filter}}",
+   "message": "This deployment cannot create custom automations directly. Set it up in this conversation instead: choose prompt, plugin, or uploaded tarball mode; confirm the selected trigger, model profile, timeout, and mode-specific fields; then create the automation."
+  }
+ },
+ {
+  "id": "github-repo-monitor",
+  "version": "1.0.0",
+  "name": "GitHub repository monitor",
+  "category": "Developer tools",
+  "description": "Watch a repository for @OpenHands mentions in issues and PR comments, start a conversation, and post the agent's reply back to GitHub.",
+  "requires": {
+   "integrations": {
+    "github": {
+     "message": "Used to read issue and pull request comments and post replies."
+    }
+   },
+   "features": [
+    "repoClone",
+    "presetPrompt"
+   ]
+  },
+  "popularityRank": 98,
+  "estimatedSetupMinutes": 5,
+  "exampleImplementation": "Trigger: cron polling (e.g. every 15 minutes, configurable)\nRequired secret: GITHUB_PERSONAL_ACCESS_TOKEN\n\n1. Poll GitHub for new issue and PR comments since the last run.\n2. Match comments containing the trigger phrase (case-insensitive, default: @OpenHands).\n3. Post an acknowledgment comment with a link to the new OpenHands conversation.\n4. Forward follow-up replies in the same thread to the running conversation.\n5. Post the agent's final response back to GitHub when the conversation completes.",
+  "impact": {
+   "basis": "completed-runs",
+   "one": "1 repo scan completed",
+   "other": "{{count}} repo scans completed"
+  },
+  "setup": {
+   "version": "1.0",
+   "mode": "direct",
+   "form": {
+    "triggers": {
+     "cron": {
+      "schedule": {
+       "type": "cron",
+       "label": "Check frequency",
+       "help": "How often to look for new comments to respond to.",
+       "default": "*/15 * * * *",
+       "required": true
+      },
+      "timezone": {
+       "type": "timezone",
+       "label": "Timezone",
+       "help": "Timezone the schedule is interpreted in.",
+       "default": "UTC",
+       "required": true
+      }
+     }
+    },
+    "args": {
+     "repository": {
+      "type": "repo-picker",
+      "label": "Repository",
+      "help": "The repository or repositories to watch for mentions.",
+      "provider": "github",
+      "required": true
+     },
+     "triggerPhrase": {
+      "type": "text",
+      "label": "Trigger phrase",
+      "help": "Only comments containing this phrase start a conversation. Matched case-insensitively.",
+      "default": "@openhands",
+      "required": true,
+      "constraints": {
+       "minLength": 2,
+       "maxLength": 50
+      }
+     },
+     "ref": {
+      "type": "text",
+      "label": "Base branch",
+      "help": "Branch checked out when the agent responds.",
+      "default": "main",
+      "required": true,
+      "constraints": {
+       "minLength": 1,
+       "maxLength": 255
+      }
+     }
+    }
+   },
+   "prompt": "Poll {{form.repository}} for any new issue or pull request comments since the last run. For every comment mentioning '{{form.triggerPhrase}}', read the surrounding issue or pull request context and post a helpful reply as a comment on the same thread.",
+   "message": "This deployment cannot run the scheduled monitor directly. Set it up in this conversation instead: confirm the repository to watch, the trigger phrase, and the polling schedule, then create the automation."
+  }
+ },
+ {
+  "id": "github-issue-to-pr",
+  "name": "GitHub issue to PR",
+  "category": "Software development",
+  "description": "Implement ready GitHub issues, address pull request feedback, and publish tested changes for review.",
+  "requires": {
+   "integrations": {},
+   "features": [
+    "customTarball",
+    "agentProfiles"
+   ]
+  },
+  "popularityRank": 95,
+  "estimatedSetupMinutes": 4,
+  "exampleImplementation": "A scheduled scanner selects every ready issue and each pull request whose exact head failed review. It submits one idempotent subject turn for each item. The profile-backed agent then clones the repository in its own runtime, implements or revises the change, tests it, pushes it, and requests independent review.",
+  "impact": {
+   "basis": "completed-runs",
+   "one": "1 issue sweep completed",
+   "other": "{{count}} issue sweeps completed"
+  },
+  "setup": {
+   "version": "1.0",
+   "mode": "direct",
+   "form": {
+    "triggers": {
+     "cron": {
+      "schedule": {
+       "type": "cron",
+       "label": "Check frequency",
+       "help": "How often to look for newly labelled issues.",
+       "default": "*/15 * * * *",
+       "required": true
+      },
+      "timezone": {
+       "type": "timezone",
+       "label": "Timezone",
+       "help": "Timezone the schedule is interpreted in.",
+       "default": "UTC",
+       "required": true
+      }
+     }
+    },
+    "args": {
+     "repositories": {
+      "type": "repo-picker",
+      "label": "Repositories",
+      "help": "The repositories whose labelled issues are implemented. Each is polled independently and keeps its own state, so issue numbers never collide between them.",
+      "provider": "github",
+      "multiple": true,
+      "required": true
+     },
+     "triggerLabel": {
+      "type": "text",
+      "label": "Trigger label",
+      "help": "Only issues carrying this label are worked on.",
+      "default": "openhands",
+      "required": true,
+      "constraints": {
+       "minLength": 1,
+       "maxLength": 50
+      }
+     },
+     "branchPrefix": {
+      "type": "text",
+      "label": "Branch prefix",
+      "help": "Branches are named after this prefix and the issue number, such as openhands/issue-42.",
+      "default": "openhands/issue",
+      "required": true,
+      "constraints": {
+       "minLength": 1,
+       "maxLength": 50
+      }
+     },
+     "pullRequestMode": {
+      "type": "select",
+      "label": "Pull request mode",
+      "help": "Whether the pull request is opened as a draft or ready for review.",
+      "default": "draft",
+      "required": true,
+      "options": [
+       {
+        "value": "draft",
+        "label": "Draft"
+       },
+       {
+        "value": "ready",
+        "label": "Ready for review"
+       }
+      ]
+     },
+     "githubTokenSecret": {
+      "type": "text",
+      "label": "GitHub token secret",
+      "help": "Name of a saved Agent Server secret. Include it in the selected profile so the delegated agent can use GitHub.",
+      "default": "GITHUB_PERSONAL_ACCESS_TOKEN",
+      "required": true
+     }
+    }
+   },
+   "bundle": {
+    "version": "1.2.2",
+    "entrypoint": "python3 worker.py",
+    "timeout": 300,
+    "files": {
+     "main.py": "skills/github-issue-to-pr/scripts/main.py",
+     "agent_conversation.py": "skills/github/scripts/agent_conversation.py",
+     "github_client.py": "skills/github/scripts/github_client.py",
+     "worker.py": "skills/github-issue-to-pr/scripts/worker.py"
+    },
+    "config": {
+     "repos": "{{form.repositories}}",
+     "trigger_label": "{{form.triggerLabel}}",
+     "branch_prefix": "{{form.branchPrefix}}",
+     "pull_request_mode": "{{form.pullRequestMode}}",
+     "github_token_secret": "{{form.githubTokenSecret}}"
+    }
+   },
+   "message": "Configure the repositories, labels, branch prefix, pull request mode, agent profile, and schedule."
+  },
+  "version": "1.2.2"
+ },
+ {
+  "id": "slack-standup-digest",
+  "name": "Slack standup digest",
+  "category": "Team updates",
+  "description": "Summarize yesterday’s Slack activity into an async standup note with blockers, decisions, and owners.",
+  "requires": {
+   "integrations": {
+    "slack": {
+     "message": "Reads recent channel activity and posts the digest."
+    }
+   }
+  },
+  "popularityRank": 94,
+  "estimatedSetupMinutes": 5,
+  "exampleImplementation": "Trigger: cron, weekday mornings\nRequired MCP: Slack\n\n1. Search configured channels for messages since the last digest window.\n2. Cluster updates into shipped work, active work, blockers, and decisions.\n3. TODO: choose a safe allowlist for channels and whether DMs are excluded.\n4. Draft a Slack message with owners, links, and unanswered questions.\n5. Optionally post to the configured standup channel."
+ },
+ {
+  "id": "slack-channel-monitor",
+  "name": "Slack channel monitor",
+  "category": "Team communication",
+  "description": "Watch Slack channels for @openhands mentions, open a conversation with the message context, reply when the agent finishes, and continue the same conversation from triggered Slack thread follow-ups.",
+  "requires": {
+   "integrations": {
+    "slack": {
+     "message": "Reads channel messages and posts replies back to the thread."
+    }
+   }
+  },
+  "popularityRank": 92,
+  "estimatedSetupMinutes": 7,
+  "exampleImplementation": "Trigger: cron, every minute\nRequired secret: SLACK_BOT_TOKEN or SLACK_USER_TOKEN\n\n1. Poll up to 10 configured Slack channels for new messages since the last run.\n2. Match messages containing the trigger phrase (default: @openhands).\n3. React with 👀 and start an OpenHands conversation with the message and recent channel context.\n4. Post a thread reply with a link to the conversation, then post the agent response when done.\n5. Keep the thread in a short follow-up watch window and forward only replies that repeat the trigger phrase to the same conversation, with per-thread backoff for quiet threads."
+ },
+ {
+  "id": "linear-triage-assistant",
+  "name": "Linear issue triage assistant",
+  "category": "Project management",
+  "description": "Classify new Linear issues, suggest labels, find duplicates, and ask clarifying questions.",
+  "requires": {
+   "integrations": {
+    "linear": {
+     "message": "Reads new issues and applies labels, comments, and duplicate links."
+    }
+   }
+  },
+  "popularityRank": 90,
+  "estimatedSetupMinutes": 3,
+  "skill": "linear-triage",
+  "exampleImplementation": "Trigger: linear Issue create\nRequired MCP: Linear\n\n1. Load the new issue, team context, project, labels, and recent similar issues.\n2. Score priority and classify the request as bug, feature, support, or chore.\n3. TODO: map local team labels and priority conventions.\n4. Add a triage comment with rationale and suggested next actions.\n5. Optionally update labels, priority, and assignee."
+ },
+ {
+  "id": "linear-issue-to-github-pr",
+  "name": "Linear issue to GitHub PR",
+  "category": "Project management",
+  "description": "Watch Linear for implementation-ready issues, start an agent to make the requested code change, and open a GitHub pull request.",
+  "requires": {
+   "integrations": {
+    "linear": {
+     "message": "Reads implementation-ready issues and posts progress back to Linear."
+    },
+    "github": {
+     "message": "Clones the target repository, pushes a branch, and opens the pull request."
+    }
+   },
+   "features": [
+    "conversationDispatch"
+   ]
+  },
+  "popularityRank": 89,
+  "estimatedSetupMinutes": 6,
+  "skill": "ticket-to-code-change",
+  "exampleImplementation": "Trigger: Linear issue marked implementation-ready\nRequired integrations: Linear, GitHub\n\n1. Watch the selected Linear team or project for issues carrying a configurable implementation-ready label or state.\n2. Deduplicate issue IDs so each transition dispatches once.\n3. Read the issue, linked dependencies, acceptance criteria, and target repository.\n4. Start an independent OpenHands conversation that clones the GitHub repository, creates an issue-keyed branch, implements and tests the change, and opens a pull request.\n5. Post the conversation and pull request links back to the Linear issue and update its status according to the team's workflow."
+ },
+ {
+  "id": "gitlab-issue-to-mr",
+  "name": "GitLab issue to MR",
+  "category": "Software development",
+  "description": "Watch for a configurable label on GitLab issues, implement the issue in a clone of the default branch, and open a merge request for each label event.",
+  "requires": {
+   "integrations": {
+    "gitlab": {
+     "message": "Used to read labelled issues, push the branch, and open the merge request."
+    }
+   },
+   "features": [
+    "customTarball"
+   ]
+  },
+  "popularityRank": 88,
+  "estimatedSetupMinutes": 4,
+  "exampleImplementation": "Trigger: cron polling for open GitLab issues with a configured label such as openhands\nRequired secret: GITLAB_TOKEN, a personal or project access token with the api scope and at least the Developer role\n\n1. Read the projects, trigger label, branch prefix, merge request mode, GitLab API URL, and polling schedule from setup.\n2. Poll each project independently, with its own state, so issue IIDs never collide.\n3. List open labelled issues and find the latest matching GitLab label resource event for each.\n4. Deduplicate on the label event ID so every label application queues exactly one attempt.\n5. Clone the default branch into a directory of its own, create the working branch, and start an OpenHands conversation with that directory as its workspace. The clone carries no credential and the agent is handed no secrets, because the prompt is built from an issue body that anyone can write.\n6. Comment on the issue with the branch and the conversation link.\n7. Once the conversation has stopped, commit whatever the agent left, push the branch, open a merge request titled after the issue and prefixed with Draft:, and comment the link on the issue. An agent that made no changes gets its answer posted instead.\n8. Remove the clone once the conversation has stopped, so nothing accumulates between runs.",
+  "impact": {
+   "basis": "completed-runs",
+   "one": "1 issue sweep completed",
+   "other": "{{count}} issue sweeps completed"
+  },
+  "setup": {
+   "version": "1.0",
+   "mode": "direct",
+   "form": {
+    "triggers": {
+     "cron": {
+      "schedule": {
+       "type": "cron",
+       "label": "Check frequency",
+       "help": "How often to look for newly labelled issues.",
+       "default": "*/15 * * * *",
+       "required": true
+      },
+      "timezone": {
+       "type": "timezone",
+       "label": "Timezone",
+       "help": "Timezone the schedule is interpreted in.",
+       "default": "UTC",
+       "required": true
+      }
+     }
+    },
+    "args": {
+     "projects": {
+      "type": "repo-picker",
+      "label": "Projects",
+      "help": "The GitLab projects whose labelled issues are implemented. Each is polled independently and keeps its own state, so issue numbers never collide between them.",
+      "provider": "gitlab",
+      "multiple": true,
+      "required": true
+     },
+     "triggerLabel": {
+      "type": "text",
+      "label": "Trigger label",
+      "help": "Only issues carrying this label are worked on.",
+      "default": "openhands",
+      "required": true,
+      "constraints": {
+       "minLength": 1,
+       "maxLength": 50
+      }
+     },
+     "branchPrefix": {
+      "type": "text",
+      "label": "Branch prefix",
+      "help": "Branches are named after this prefix and the issue number, such as openhands/issue-42.",
+      "default": "openhands/issue",
+      "required": true,
+      "constraints": {
+       "minLength": 1,
+       "maxLength": 50
+      }
+     },
+     "mergeRequestMode": {
+      "type": "select",
+      "label": "Merge request mode",
+      "help": "Whether the merge request is opened as a draft or ready for review. GitLab marks a draft by prefixing its title with Draft:.",
+      "default": "draft",
+      "required": true,
+      "options": [
+       {
+        "value": "draft",
+        "label": "Draft"
+       },
+       {
+        "value": "ready",
+        "label": "Ready for review"
+       }
+      ]
+     },
+     "gitlabApiUrl": {
+      "type": "text",
+      "label": "GitLab API URL",
+      "help": "The API root of the GitLab instance. Change it for a self-managed instance, such as https://gitlab.example.com/api/v4.",
+      "default": "https://gitlab.com/api/v4",
+      "required": true,
+      "constraints": {
+       "minLength": 1,
+       "maxLength": 200
+      }
+     }
+    }
+   },
+   "bundle": {
+    "version": "1.1.0",
+    "entrypoint": "python3 main.py",
+    "timeout": 900,
+    "files": {
+     "main.py": "skills/gitlab-issue-to-mr/scripts/main.py"
+    },
+    "config": {
+     "projects": "{{form.projects}}",
+     "trigger_label": "{{form.triggerLabel}}",
+     "branch_prefix": "{{form.branchPrefix}}",
+     "merge_request_mode": "{{form.mergeRequestMode}}",
+     "gitlab_api_url": "{{form.gitlabApiUrl}}"
+    }
+   },
+   "message": "This deployment cannot run the scheduled issue-to-MR automation directly. Set it up in this conversation instead: confirm the GitLab projects to watch, the trigger label, the branch prefix, whether merge requests open as drafts, the GitLab API URL, and the polling schedule, then create the automation."
+  }
+ },
+ {
+  "id": "linear-issue-to-gitlab-mr",
+  "name": "Linear issue to GitLab MR",
+  "category": "Project management",
+  "description": "Watch Linear for implementation-ready issues, start an agent to make the requested code change, and open a GitLab merge request.",
+  "requires": {
+   "integrations": {
+    "linear": {
+     "message": "Reads implementation-ready issues and posts progress back to Linear."
+    },
+    "gitlab": {
+     "message": "Clones the target repository, pushes a branch, and opens the merge request."
+    }
+   },
+   "features": [
+    "conversationDispatch"
+   ]
+  },
+  "popularityRank": 88,
+  "estimatedSetupMinutes": 6,
+  "skill": "ticket-to-code-change",
+  "exampleImplementation": "Trigger: Linear issue marked implementation-ready\nRequired integrations: Linear, GitLab\n\n1. Watch the selected Linear team or project for issues carrying a configurable implementation-ready label or state.\n2. Deduplicate issue IDs so each transition dispatches once.\n3. Read the issue, linked dependencies, acceptance criteria, and target repository.\n4. Start an independent OpenHands conversation that clones the GitLab repository, creates an issue-keyed branch, implements and tests the change, and opens a merge request.\n5. Post the conversation and merge request links back to the Linear issue and update its status according to the team's workflow."
+ },
+ {
+  "id": "linear-issue-to-bitbucket-pr",
+  "name": "Linear issue to Bitbucket PR",
+  "category": "Project management",
+  "description": "Watch Linear for implementation-ready issues, start an agent to make the requested code change, and open a Bitbucket pull request.",
+  "requires": {
+   "integrations": {
+    "linear": {
+     "message": "Reads implementation-ready issues and posts progress back to Linear."
+    },
+    "bitbucket": {
+     "message": "Clones the target repository, pushes a branch, and opens the pull request."
+    }
+   },
+   "features": [
+    "conversationDispatch"
+   ]
+  },
+  "popularityRank": 87,
+  "estimatedSetupMinutes": 6,
+  "skill": "ticket-to-code-change",
+  "exampleImplementation": "Trigger: Linear issue marked implementation-ready\nRequired integrations: Linear, Bitbucket\n\n1. Watch the selected Linear team or project for issues carrying a configurable implementation-ready label or state.\n2. Deduplicate issue IDs so each transition dispatches once.\n3. Read the issue, linked dependencies, acceptance criteria, and target repository.\n4. Start an independent OpenHands conversation that clones the Bitbucket repository, creates an issue-keyed branch, implements and tests the change, and opens a pull request.\n5. Post the conversation and pull request links back to the Linear issue and update its status according to the team's workflow."
+ },
+ {
+  "id": "jira-issue-to-pr",
+  "name": "Jira issue to GitHub PR",
+  "category": "Project management",
+  "description": "Watch a Jira Cloud project for issues with a configurable label and automatically open a GitHub pull request for each new issue found. The target GitHub repo is read from the ticket body - no repo parameter required at deploy time.",
+  "requires": {
+   "integrations": {
+    "atlassian-rovo": {
+     "message": "Provides the Atlassian Rovo MCP connection used to access Jira data."
+    },
+    "github": {
+     "message": "Opens a pull request on the repository named in the ticket."
+    }
+   }
+  },
+  "popularityRank": 85,
+  "estimatedSetupMinutes": 5,
+  "exampleImplementation": "Trigger: cron polling (e.g. every 5 minutes)\nRequired integrations: Atlassian Rovo MCP for Jira access and a GitHub MCP connection. The poller also needs a Jira API token and a GitHub personal access token (repo + workflow scope) as secrets for its direct API calls.\n\n1. Connect Atlassian Rovo MCP and GitHub, then collect the Jira base URL, email, API token secret name, label to watch, and cron schedule from the user. No GitHub repo is needed at deploy time - each ticket must include the target repo (owner/repo) in its body.\n2. Poll POST /rest/api/3/search/jql on the Jira Cloud instance to find open issues carrying the configured label.\n3. Deduplicate against a KV-store-backed set of already-processed issue keys so re-runs never create duplicate PRs.\n4. For each new issue, start an independent OpenHands agent conversation that extracts the GitHub repo from the ticket body, clones it, creates a branch named after the Jira key, implements or scaffolds the requested change, and opens a pull request.\n5. Immediately after the conversation is created, post a Jira comment on the issue: 'I'm on it: <conversation URL>'.\n6. Persist the processed issue key immediately after dispatching so the next poll skips it."
+ },
+ {
+  "id": "qa-changes",
+  "name": "QA changes",
+  "category": "Code review",
+  "description": "When a pull request is opened for review, run the QA changes methodology — set up the environment, exercise the changed behavior as a real user would, and post the outcome by editing the PR description with a QA Agent section.",
+  "requires": {
+   "integrations": {
+    "github": {
+     "message": "Used to read the pull request, check the author's commit history, and edit the PR description."
+    }
+   },
+   "features": [
+    "repoClone",
+    "presetPrompt",
+    "webhookDelivery"
+   ]
+  },
+  "popularityRank": 85,
+  "estimatedSetupMinutes": 5,
+  "skill": "qa-changes",
+  "exampleImplementation": "Trigger: GitHub pull_request.opened and pull_request.ready_for_review events\nRequired secret: GITHUB_TOKEN\n\n1. Receive a GitHub pull_request event (opened or ready_for_review).\n2. Filter: the PR must not be a draft (draft == false), the PR description must not already contain a QA Agent section, and the PR author must have more than 3 commits already in main.\n3. Start an OpenHands conversation that clones the repo, checks out the PR head, and runs the /qa-changes methodology: understand the change, set up the environment, exercise the changed behavior as a real user would.\n4. Instead of posting a review comment, edit the PR description to append a horizontal rule followed by a QA Agent section containing the structured QA report.",
+  "setup": {
+   "version": "1.0",
+   "mode": "direct",
+   "form": {
+    "triggers": {
+     "event": {
+      "on": {
+       "type": "select",
+       "label": "Trigger on",
+       "help": "Which GitHub pull request event starts a QA run. Opened fires when a non-draft PR is created; Ready for review fires when a draft PR is marked ready.",
+       "default": "pull_request.opened",
+       "required": true,
+       "options": [
+        {
+         "value": "pull_request.opened",
+         "label": "Pull request opened"
+        },
+        {
+         "value": "pull_request.ready_for_review",
+         "label": "Pull request ready for review"
+        }
+       ]
+      }
+     }
+    },
+    "args": {
+     "repository": {
+      "type": "repo-picker",
+      "label": "Repository",
+      "help": "The repository whose pull requests will be QA'd.",
+      "provider": "github",
+      "required": true
+     },
+     "ref": {
+      "type": "text",
+      "label": "Base branch",
+      "help": "Branch checked out when the agent runs QA.",
+      "default": "main",
+      "required": true,
+      "constraints": {
+       "minLength": 1,
+       "maxLength": 255
+      }
+     }
+    }
+   },
+   "prompt": "A pull request was opened or marked ready for review in {{form.repository}}. Before doing any QA work, run these gate checks and stop immediately (making no changes) if any fails:\n\n1. The PR must not be a draft — it must be open for review. If the PR is a draft, stop.\n2. The PR author (the human who opened it) must have more than 3 commits already merged into the {{form.ref}} branch. Use the GitHub API to count the author's commits in {{form.ref}}. If the count is 3 or fewer, stop without making any changes.\n3. The PR description must not already contain a section named QA Agent (i.e., a header like ## QA Agent or ### QA Agent). If that section already exists, stop without making any changes or starting a conversation.\n\nIf all gate checks pass, proceed with the QA validation using the /qa-changes skill methodology:\n\n- Phase 1: Understand the change. Read the PR diff, title, and description. Identify the goal of the PR. Classify every changed file. Form a hypothesis about what the PR should achieve.\n- Phase 2: Set up the environment. Read the repo's bootstrap instructions, install dependencies, and build if needed. Note CI status but do not re-run tests.\n- Phase 3: Exercise the changed behavior. Actually run the software the way a real user would — start servers, run CLI commands, make HTTP requests, open browsers. Do NOT run the test suite, linters, or code analysis. For bug fixes, reproduce the bug before and after the fix. Show before/after evidence.\n- Phase 4: Report results.\n\nIMPORTANT — how to post your report:\nDo NOT post a new comment, review, or inline review comment. Instead, EDIT the PR description (the pull request body) to append your QA report at the very end, after a horizontal rule (---), under a new section titled QA Agent. Use the GitHub API (PATCH /repos/{owner}/{repo}/pulls/{pr_number} with a body field) to update the PR description. Append the following structure to the existing PR body:\n\n---\n\n## QA Agent\n\n{Your full QA report following the /qa-changes skill report format: verdict, summary, Does this PR achieve its stated goal? section, status table, collapsible evidence in details blocks, and issues found.}\n\nDo not make any other changes to the PR description — only append the QA Agent section at the end. Do not post any comments or reviews.",
+   "filter": "!pull_request.draft && !icontains(pull_request.body, 'QA Agent') && glob(repository.full_name, '{{form.repository}}')",
+   "message": "This deployment cannot run the webhook-driven QA automation directly. Set it up in this conversation instead: confirm the repository to QA, the base branch, and the PR event to trigger on, then create the automation."
+  }
+ },
+ {
+  "id": "jira-issue-to-gitlab-mr",
+  "name": "Jira issue to GitLab MR",
+  "category": "Project management",
+  "description": "Watch Jira for implementation-ready issues, start an agent to make the requested code change, and open a GitLab merge request.",
+  "requires": {
+   "integrations": {
+    "jira": {
+     "message": "Reads implementation-ready issues and posts progress back to Jira."
+    },
+    "gitlab": {
+     "message": "Clones the target repository, pushes a branch, and opens the merge request."
+    }
+   },
+   "features": [
+    "conversationDispatch"
+   ]
+  },
+  "popularityRank": 84,
+  "estimatedSetupMinutes": 6,
+  "skill": "ticket-to-code-change",
+  "exampleImplementation": "Trigger: Jira issue marked implementation-ready\nRequired integrations: Jira, GitLab\n\n1. Watch the selected Jira team or project for issues carrying a configurable implementation-ready label or state.\n2. Deduplicate issue IDs so each transition dispatches once.\n3. Read the issue, linked dependencies, acceptance criteria, and target repository.\n4. Start an independent OpenHands conversation that clones the GitLab repository, creates an issue-keyed branch, implements and tests the change, and opens a merge request.\n5. Post the conversation and merge request links back to the Jira issue and update its status according to the team's workflow."
+ },
+ {
+  "id": "research-brief-writer",
+  "name": "Research brief writer",
+  "category": "Research",
+  "description": "Monitor a topic, gather sources from the web, and publish a short brief for your team.",
+  "requires": {
+   "integrations": {
+    "tavily": {
+     "message": "Searches the web for sources on the topic."
+    },
+    "notion": {
+     "message": "Publishes the finished brief."
+    }
+   }
+  },
+  "popularityRank": 84,
+  "estimatedSetupMinutes": 7,
+  "skill": "research-brief",
+  "exampleImplementation": "Trigger: cron, weekly or daily\nRequired MCPs: Tavily, Notion\n\n1. Run focused Tavily searches for configured topics and competitors.\n2. Deduplicate sources and rank them by freshness and authority.\n3. TODO: confirm citation format and destination Notion database schema.\n4. Write an executive summary, implications, and recommended actions.\n5. Create or update a Notion page with citations and source links."
+ },
+ {
+  "id": "jira-issue-to-bitbucket-pr",
+  "name": "Jira issue to Bitbucket PR",
+  "category": "Project management",
+  "description": "Watch Jira for implementation-ready issues, start an agent to make the requested code change, and open a Bitbucket pull request.",
+  "requires": {
+   "integrations": {
+    "jira": {
+     "message": "Reads implementation-ready issues and posts progress back to Jira."
+    },
+    "bitbucket": {
+     "message": "Clones the target repository, pushes a branch, and opens the pull request."
+    }
+   },
+   "features": [
+    "conversationDispatch"
+   ]
+  },
+  "popularityRank": 83,
+  "estimatedSetupMinutes": 6,
+  "skill": "ticket-to-code-change",
+  "exampleImplementation": "Trigger: Jira issue marked implementation-ready\nRequired integrations: Jira, Bitbucket\n\n1. Watch the selected Jira team or project for issues carrying a configurable implementation-ready label or state.\n2. Deduplicate issue IDs so each transition dispatches once.\n3. Read the issue, linked dependencies, acceptance criteria, and target repository.\n4. Start an independent OpenHands conversation that clones the Bitbucket repository, creates an issue-keyed branch, implements and tests the change, and opens a pull request.\n5. Post the conversation and pull request links back to the Jira issue and update its status according to the team's workflow."
+ },
+ {
+  "id": "github-agents-md-maintainer",
+  "name": "AGENTS.md Maintainer",
+  "category": "Documentation",
+  "icon": "bot",
+  "description": "Keep AGENTS.md current in your repositories. On a schedule, an agent reads the repository, creates or updates AGENTS.md, and opens a pull request - and stays quiet while one of its pull requests is still open.",
+  "requires": {
+   "integrations": {
+    "github": {
+     "message": "Used to read the repository, push the branch, and open the pull request."
+    }
+   },
+   "features": [
+    "customTarball"
+   ]
+  },
+  "popularityRank": 80,
+  "estimatedSetupMinutes": 3,
+  "exampleImplementation": "Trigger: cron, weekly by default (0 9 * * 1)\nRequired secret: GITHUB_PERSONAL_ACCESS_TOKEN, with permission to write contents and pull requests\n\n1. Read the repositories, branch prefix, pull request mode, and schedule from setup.\n2. Process each repository independently, with its own state, so one falling behind never blocks another.\n3. Key one unit of work to the ISO week, so a cron that fires more often, a retried run, or a restarted service cannot open the same pull request twice.\n4. Skip a repository whose previous pull request from this automation is still open; a second one would edit the same file.\n5. Ask GitHub whether AGENTS.md exists, which decides create vs update and the pull request title.\n6. Clone the default branch into a directory of its own, create the working branch, and start an OpenHands conversation with that directory as its workspace.\n7. The agent reads the repository, edits AGENTS.md, commits, pushes, and opens the pull request; the script verifies that on GitHub and opens it itself when the agent did not.\n8. Record no-changes when AGENTS.md is already accurate, which is the expected result most weeks.\n9. Remove the clone once the conversation has stopped.",
+  "impact": {
+   "basis": "completed-runs",
+   "one": "1 maintenance pass completed",
+   "other": "{{count}} maintenance passes completed"
+  },
+  "setup": {
+   "version": "1.0",
+   "mode": "direct",
+   "form": {
+    "triggers": {
+     "cron": {
+      "schedule": {
+       "type": "cron",
+       "label": "Check frequency",
+       "help": "How often to review AGENTS.md. Work is keyed by ISO week, so a schedule more frequent than weekly only polls.",
+       "default": "0 9 * * 1",
+       "required": true
+      },
+      "timezone": {
+       "type": "timezone",
+       "label": "Timezone",
+       "help": "Timezone the schedule is interpreted in.",
+       "default": "UTC",
+       "required": true
+      }
+     }
+    },
+    "args": {
+     "repositories": {
+      "type": "repo-picker",
+      "label": "Repositories",
+      "help": "The repositories whose AGENTS.md is maintained. Each keeps its own state and its own weekly claim.",
+      "provider": "github",
+      "multiple": true,
+      "required": true
+     },
+     "branchPrefix": {
+      "type": "text",
+      "label": "Branch prefix",
+      "help": "Branches are named after this prefix and the ISO week, such as openhands/agents-md-2026-W34. It is also how the automation recognises its own open pull requests.",
+      "default": "openhands/agents-md",
+      "required": true,
+      "constraints": {
+       "minLength": 1,
+       "maxLength": 50
+      }
+     },
+     "pullRequestMode": {
+      "type": "select",
+      "label": "Pull request mode",
+      "help": "Whether the pull request is opened as a draft or ready for review.",
+      "default": "draft",
+      "required": true,
+      "options": [
+       {
+        "value": "draft",
+        "label": "Draft"
+       },
+       {
+        "value": "ready",
+        "label": "Ready for review"
+       }
+      ]
+     }
+    }
+   },
+   "bundle": {
+    "version": "1.1.0",
+    "entrypoint": "python3 main.py",
+    "timeout": 900,
+    "files": {
+     "main.py": "skills/github-agents-md-maintainer/scripts/main.py",
+     "github_client.py": "skills/github/scripts/github_client.py"
+    },
+    "config": {
+     "repos": "{{form.repositories}}",
+     "branch_prefix": "{{form.branchPrefix}}",
+     "pull_request_mode": "{{form.pullRequestMode}}"
+    }
+   },
+   "message": "This deployment cannot run the scheduled AGENTS.md automation directly. Set it up in this conversation instead: confirm the repositories to maintain, the branch prefix, whether pull requests open as drafts, and the schedule, then create the automation."
+  }
+ },
+ {
+  "id": "github-delivery-watchdog",
+  "version": "1.0.0",
+  "name": "GitHub delivery watchdog",
+  "category": "Project management",
+  "description": "Periodically check pull requests and merge only current heads with independent review, tests, and passing CI.",
+  "requires": {
+   "integrations": {},
+   "features": [
+    "customTarball"
+   ]
+  },
+  "estimatedSetupMinutes": 3,
+  "exampleImplementation": "Run a deterministic scheduled scanner using its configured GitHub credential. It creates no agent or conversation. For each managed PR, it rechecks the exact head, independent review and test statuses, GitHub Actions, base freshness, and mergeability before issuing a SHA-pinned squash merge.",
+  "setup": {
+   "version": "1.0",
+   "mode": "direct",
+   "form": {
+    "triggers": {
+     "cron": {
+      "schedule": {
+       "type": "cron",
+       "label": "Check frequency",
+       "help": "How often to check repository progress.",
+       "default": "*/5 * * * *",
+       "required": true
+      },
+      "timezone": {
+       "type": "timezone",
+       "label": "Timezone",
+       "help": "Timezone for the schedule.",
+       "default": "UTC",
+       "required": true
+      }
+     }
+    },
+    "args": {
+     "repositories": {
+      "type": "repo-picker",
+      "provider": "github",
+      "multiple": true,
+      "label": "Repositories",
+      "help": "Repositories this automation may work on.",
+      "required": true
+     },
+     "githubTokenSecret": {
+      "type": "text",
+      "label": "GitHub token secret",
+      "help": "Name of a saved Agent Server secret. Enter its name, not its value.",
+      "default": "GITHUB_PERSONAL_ACCESS_TOKEN",
+      "required": true
+     },
+     "branchPrefix": {
+      "type": "text",
+      "label": "Delivery branch prefix",
+      "help": "Only merge branches with this prefix and an issue number. Match the developer and reviewer settings.",
+      "default": "openhands/issue",
+      "required": true
+     }
+    }
+   },
+   "bundle": {
+    "version": "1.0.0",
+    "entrypoint": "python3 worker.py",
+    "timeout": 300,
+    "files": {
+     "worker.py": "skills/github-delivery-watchdog/scripts/worker.py",
+     "github_client.py": "skills/github/scripts/github_client.py"
+    },
+    "config": {
+     "repos": "{{form.repositories}}",
+     "github_token_secret": "{{form.githubTokenSecret}}",
+     "branch_prefix": "{{form.branchPrefix}}"
+    }
+   },
+   "message": "Configure the repositories, credential name, delivery branch prefix, and schedule."
+  },
+  "popularityRank": 80
+ },
+ {
+  "id": "github-issue-triage",
+  "version": "1.3.1",
+  "name": "GitHub issue triage",
+  "category": "Project management",
+  "description": "Prioritize open issues and establish acceptance criteria before marking them ready for development.",
+  "requires": {
+   "integrations": {},
+   "features": [
+    "customTarball",
+    "agentProfiles"
+   ]
+  },
+  "estimatedSetupMinutes": 3,
+  "exampleImplementation": "Select an agent profile with Issues: read and write. Run this workflow independently on a schedule.",
+  "setup": {
+   "version": "1.0",
+   "mode": "direct",
+   "form": {
+    "triggers": {
+     "cron": {
+      "schedule": {
+       "type": "cron",
+       "label": "Check frequency",
+       "help": "How often to check repository progress.",
+       "default": "*/5 * * * *",
+       "required": true
+      },
+      "timezone": {
+       "type": "timezone",
+       "label": "Timezone",
+       "help": "Timezone for the schedule.",
+       "default": "UTC",
+       "required": true
+      }
+     }
+    },
+    "args": {
+     "repositories": {
+      "type": "repo-picker",
+      "provider": "github",
+      "multiple": true,
+      "label": "Repositories",
+      "help": "Repositories this automation may work on.",
+      "required": true
+     },
+     "githubTokenSecret": {
+      "type": "text",
+      "label": "GitHub token secret",
+      "help": "Name of a saved secret allowed by the selected agent profile. Enter its name, not its value.",
+      "default": "GITHUB_PERSONAL_ACCESS_TOKEN",
+      "required": true
+     }
+    }
+   },
+   "bundle": {
+    "version": "1.3.1",
+    "entrypoint": "python3 worker.py",
+    "timeout": 300,
+    "files": {
+     "worker.py": "skills/github-issue-triage/scripts/worker.py",
+     "agent_conversation.py": "skills/github/scripts/agent_conversation.py",
+     "github_client.py": "skills/github/scripts/github_client.py"
+    },
+    "config": {
+     "repos": "{{form.repositories}}",
+     "github_token_secret": "{{form.githubTokenSecret}}"
+    }
+   },
+   "message": "Select an agent profile and configure this scheduled automation in the conversation."
+  },
+  "popularityRank": 80
+ },
+ {
+  "id": "upstream-fork-sync",
+  "name": "Upstream fork sync",
+  "category": "Developer tools",
+  "description": "Keep a long-lived fork current with its upstream by re-running a nightly job that fetches upstream changes, rebases local customizations on top, verifies the software still works, and replaces the running version when it does.",
+  "requires": {
+   "integrations": {
+    "github": {
+     "message": "Used to fetch upstream changes and push the rebased fork."
+    }
+   },
+   "features": [
+    "repoClone",
+    "presetPrompt"
+   ]
+  },
+  "popularityRank": 80,
+  "estimatedSetupMinutes": 4,
+  "exampleImplementation": "Trigger: cron, nightly (configurable)\nRequired secret: GITHUB_PERSONAL_ACCESS_TOKEN\n\n1. Clone the fork repository and fetch the latest from its upstream remote.\n2. Rebase every local customization commit on top of the newest upstream HEAD.\n3. Run the configured verification command to confirm the software works as intended.\n4. If verification passes, force-push the rebased branch and replace the currently deployed version with the freshly built one.\n5. If verification fails, leave the running version untouched and report the conflict.",
+  "setup": {
+   "version": "1.0",
+   "mode": "direct",
+   "form": {
+    "triggers": {
+     "cron": {
+      "schedule": {
+       "type": "cron",
+       "label": "Sync schedule",
+       "help": "How often to fetch upstream and rebase local changes. Nightly is the default.",
+       "default": "0 3 * * *",
+       "required": true
+      },
+      "timezone": {
+       "type": "timezone",
+       "label": "Timezone",
+       "help": "Timezone the schedule is interpreted in.",
+       "default": "UTC",
+       "required": true
+      }
+     }
+    },
+    "args": {
+     "repository": {
+      "type": "repo-picker",
+      "label": "Repository",
+      "help": "The long-lived fork to keep synchronized with upstream.",
+      "provider": "github",
+      "required": true
+     },
+     "upstreamRemote": {
+      "type": "text",
+      "label": "Upstream remote",
+      "help": "The remote (URL or owner/repo) the fork tracks. Defaults to the repository's parent.",
+      "default": "",
+      "required": false,
+      "constraints": {
+       "maxLength": 255
+      }
+     },
+     "localChanges": {
+      "type": "text",
+      "label": "Local changes",
+      "help": "Plain-language description of the customizations to preserve across rebase.",
+      "default": "",
+      "required": false,
+      "constraints": {
+       "maxLength": 2000
+      }
+     },
+     "verifyCommand": {
+      "type": "text",
+      "label": "Verify command",
+      "help": "The command that confirms the software works as intended (e.g. `make test`). If blank, the agent infers a sensible check.",
+      "default": "",
+      "required": false,
+      "constraints": {
+       "maxLength": 500
+      }
+     }
+    }
+   },
+   "prompt": "Fetch the latest upstream changes for the fork {{form.repository}} and rebase all local changes on top of upstream. Local changes to preserve: {{form.localChanges}}. Check that the software works as intended; if it does, replace the current version, otherwise leave the running version untouched and report what failed.",
+   "message": "This deployment cannot run the scheduled fork-sync automation directly. Set it up in this conversation instead: confirm the fork repository, the upstream remote, the local changes to preserve, the verification command, and the nightly schedule, then create the automation."
+  }
+ },
+ {
+  "id": "incident-retrospective-drafter",
+  "name": "Incident retrospective drafter",
+  "category": "Reliability",
+  "description": "Collect incident chatter and issue updates, then draft a timeline and follow-up checklist.",
+  "requires": {
+   "integrations": {
+    "slack": {
+     "message": "Reads incident discussion and timestamps."
+    },
+    "linear": {
+     "message": "Reads follow-up tickets, owners, and status."
+    },
+    "notion": {
+     "message": "Publishes the drafted retrospective. Can be connected later during setup.",
+     "required": false
+    }
+   },
+   "features": [
+    "mcpTools",
+    "conversationDispatch"
+   ]
+  },
+  "popularityRank": 78,
+  "estimatedSetupMinutes": 8,
+  "skill": "incident-retrospective",
+  "exampleImplementation": "Trigger: manual, cron, or incident label added\nRequired MCPs: Slack, Linear, Notion\n\n1. Gather incident messages, timestamps, and linked issue references.\n2. Pull Linear follow-up tickets, owners, and status.\n3. TODO: define the incident identifier format and approved Notion template.\n4. Build a timeline, impact summary, root-cause hypotheses, and action items.\n5. Publish a draft retrospective and notify the incident owner.",
+  "setup": {
+   "version": "1.0",
+   "mode": "assisted",
+   "form": {
+    "note": "These answers start the conversation. Anything left blank is something the agent will ask about.",
+    "args": {
+     "incidentChannel": {
+      "type": "text",
+      "label": "Incident channel",
+      "help": "The Slack channel where incidents are discussed.",
+      "placeholder": "#incidents",
+      "required": false,
+      "constraints": {
+       "maxLength": 100
+      }
+     },
+     "linearTeam": {
+      "type": "text",
+      "label": "Linear team",
+      "help": "The team whose follow-up tickets belong in the retrospective.",
+      "required": false,
+      "constraints": {
+       "maxLength": 100
+      }
+     },
+     "notionDestination": {
+      "type": "text",
+      "label": "Notion destination",
+      "help": "Page or database where drafts should be published. Leave blank to decide during setup.",
+      "required": false,
+      "constraints": {
+       "maxLength": 200
+      }
+     },
+     "triggerPreference": {
+      "type": "select",
+      "label": "How should it run?",
+      "help": "A starting preference only. The agent confirms the exact trigger before creating anything.",
+      "default": "undecided",
+      "required": false,
+      "options": [
+       {
+        "value": "undecided",
+        "label": "Let the agent recommend one"
+       },
+       {
+        "value": "scheduled",
+        "label": "On a schedule"
+       },
+       {
+        "value": "onIncidentLabel",
+        "label": "When an incident is labelled"
+       },
+       {
+        "value": "manual",
+        "label": "Only when I run it"
+       }
+      ]
+     },
+     "notes": {
+      "type": "textarea",
+      "label": "Anything else the agent should know?",
+      "help": "Incident naming conventions, an existing retro template, who should be notified.",
+      "required": false,
+      "constraints": {
+       "maxLength": 2000
+      }
+     }
+    }
+   },
+   "message": "The user supplied these starting points. Confirm each one, ask about anything left blank, then create the automation.\n\n- Incident channel: {{form.incidentChannel}}\n- Linear team: {{form.linearTeam}}\n- Notion destination: {{form.notionDestination}}\n- Preferred trigger: {{form.triggerPreference}}\n- Notes: {{form.notes}}\n\nStill undecided and required before creation: the incident identifier format and the approved Notion retrospective template."
+  }
+ },
+ {
+  "id": "news-digest",
+  "name": "Daily news digest",
+  "category": "Research",
+  "icon": "activity",
+  "description": "Read a list of public RSS and Atom feeds on a schedule, hand an agent everything new, and have it pick out what matters for your topics and write a short digest. Connects to nothing and needs no credentials.",
+  "requires": {
+   "integrations": {},
+   "features": [
+    "customTarball"
+   ]
+  },
+  "popularityRank": 78,
+  "estimatedSetupMinutes": 2,
+  "exampleImplementation": "Trigger: cron, daily by default (0 8 * * *)\nRequired secret: none. The feeds are public URLs and, on a local Agent Canvas, the conversation is started with an empty secret allow-list and no MCP servers. On OpenHands Cloud and Enterprise it is started with the user's own settings.\n\n1. Read the feed list, the topics, and the schedule from setup.\n2. Key one unit of work to the UTC date, so a cron that fires more often, a retried run, or a restarted service cannot write the same digest twice.\n3. Fetch every feed over plain HTTPS and parse RSS 2.0, RSS 1.0/RDF and Atom by local element name. A feed that is down, moved, or no longer a feed is reported and skipped; the run fails only when every feed fails.\n4. Drop stories already covered by an earlier digest and stories older than the lookback window. Do not judge what a story is about: that has no right answer and is the agent's call.\n5. Start no conversation at all when nothing new was published, and leave the day open for a later run. A quiet day costs no tokens.\n6. Otherwise start an OpenHands conversation with the newest stories and the topics in the prompt, and let it decide which are relevant, group them, merge duplicate coverage, and write the digest.\n7. Deliver it three ways that need no credentials: it stays in the conversation, it is printed into the run log, and its opening is kept in state.\n8. Remember the reported stories only once a digest exists, so a failed run is recovered by the next one rather than lost.",
+  "impact": {
+   "basis": "completed-runs",
+   "one": "1 feed check completed",
+   "other": "{{count}} feed checks completed"
+  },
+  "setup": {
+   "version": "1.0",
+   "mode": "direct",
+   "form": {
+    "triggers": {
+     "cron": {
+      "schedule": {
+       "type": "cron",
+       "label": "Digest time",
+       "help": "When the digest is written. Work is keyed by UTC date, so a schedule more frequent than daily only polls until there is something new.",
+       "default": "0 8 * * *",
+       "required": true
+      },
+      "timezone": {
+       "type": "timezone",
+       "label": "Timezone",
+       "help": "Timezone the schedule is interpreted in.",
+       "default": "UTC",
+       "required": true
+      }
+     }
+    },
+    "args": {
+     "feeds": {
+      "type": "textarea",
+      "label": "Feeds",
+      "help": "One RSS or Atom feed URL per line. They must be public: this automation signs in to nothing, so a feed behind a login will simply fail and be skipped.",
+      "default": "https://news.ycombinator.com/rss\nhttps://feeds.arstechnica.com/arstechnica/index\nhttps://www.theverge.com/rss/index.xml",
+      "required": true,
+      "constraints": {
+       "minLength": 8,
+       "maxLength": 4000
+      }
+     },
+     "topics": {
+      "type": "textarea",
+      "label": "Topics of interest",
+      "help": "One topic per line, or separated by commas. The agent reads every new story and decides which ones are about these, so write them the way you would explain your interests to a colleague rather than as search terms. Leave this empty to cover whatever is most significant.",
+      "default": "artificial intelligence, open source, developer tools",
+      "required": false,
+      "constraints": {
+       "maxLength": 2000
+      }
+     }
+    }
+   },
+   "bundle": {
+    "version": "1.1.0",
+    "entrypoint": "python3 main.py",
+    "timeout": 900,
+    "files": {
+     "main.py": "skills/news-digest/scripts/main.py"
+    },
+    "config": {
+     "feeds": "{{form.feeds}}",
+     "topics": "{{form.topics}}"
+    }
+   },
+   "message": "This deployment cannot run the scheduled news digest directly. Set it up in this conversation instead: confirm the feeds to read, the topics to watch for, and the schedule, then create the automation."
+  }
+ },
+ {
+  "id": "github-stale-ci-pr-closer",
+  "version": "1.0.1",
+  "name": "GitHub stale CI cleanup",
+  "category": "Code review",
+  "description": "Warn and close abandoned pull requests whose required CI remains failing.",
+  "requires": {
+   "integrations": {},
+   "features": [
+    "customTarball"
+   ]
+  },
+  "estimatedSetupMinutes": 3,
+  "exampleImplementation": "A deterministic scheduled scan reads the required checks that apply to each pull request's base branch. It warns seven days after the newest required-check failure and closes seven days later only when the author has neither pushed nor commented.",
+  "setup": {
+   "version": "1.0",
+   "mode": "direct",
+   "form": {
+    "triggers": {
+     "cron": {
+      "schedule": {
+       "type": "cron",
+       "label": "Check frequency",
+       "help": "How often to reconcile failing pull requests.",
+       "default": "0 * * * *",
+       "required": true
+      },
+      "timezone": {
+       "type": "timezone",
+       "label": "Timezone",
+       "help": "Timezone for the schedule.",
+       "default": "UTC",
+       "required": true
+      }
+     }
+    },
+    "args": {
+     "repositories": {
+      "type": "repo-picker",
+      "provider": "github",
+      "multiple": true,
+      "label": "Repositories",
+      "help": "Repositories whose open pull requests should be maintained.",
+      "required": true
+     },
+     "githubTokenSecret": {
+      "type": "text",
+      "label": "GitHub token secret",
+      "help": "Name of a saved GitHub token with rules and CI read access plus issue and pull-request write access.",
+      "default": "GITHUB_TOKEN_REVIEW",
+      "required": true
+     }
+    }
+   },
+   "bundle": {
+    "version": "1.0.1",
+    "entrypoint": "python3 worker.py",
+    "timeout": 300,
+    "files": {
+     "worker.py": "skills/github-stale-ci-pr-closer/scripts/worker.py",
+     "github_client.py": "skills/github/scripts/github_client.py"
+    },
+    "config": {
+     "repos": "{{form.repositories}}",
+     "github_token_secret": "{{form.githubTokenSecret}}"
+    }
+   },
+   "message": "Configure the repositories, credential name, and schedule."
+  },
+  "popularityRank": 77
+ }
+]

@@ -1,0 +1,31 @@
+[package]
+name = "canvas-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Agent Canvas static server, reverse proxy and mock Agent Server (Rust port of scripts/static-server.mjs + src/mocks)"
+
+[[bin]]
+name = "agent-canvas"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.26"
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+http-body-util = "0.1"
+bytes = "1"
+mime_guess = "2"
+percent-encoding = "2"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+flate2 = "1"
+rand = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+

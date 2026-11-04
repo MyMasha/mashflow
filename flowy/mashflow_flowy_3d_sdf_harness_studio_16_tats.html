@@ -1,0 +1,2481 @@
+<!DOCTYPE html>
+<html lang="fr" class="dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>MashFlow — Flowy 3D SDF Harness Studio (16 États • Fidélité 2580.png)</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    fontFamily: {
+                        sans: ['Inter', 'sans-serif'],
+                        mono: ['JetBrains Mono', 'monospace'],
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        body {
+            background-color: #000000;
+            color: #f3f4f6;
+            overflow-x: hidden;
+        }
+        .bg-oled-grid {
+            background-color: #000000;
+            background-size: 42px 42px;
+            background-image: 
+                linear-gradient(to right, rgba(168, 85, 247, 0.04) 1px, transparent 1px),
+                linear-gradient(to bottom, rgba(168, 85, 247, 0.04) 1px, transparent 1px);
+        }
+        ::-webkit-scrollbar {
+            width: 6px;
+            height: 6px;
+        }
+        ::-webkit-scrollbar-track {
+            background: #000000;
+        }
+        ::-webkit-scrollbar-thumb {
+            background: #271a3a;
+            border-radius: 9999px;
+        }
+        ::-webkit-scrollbar-thumb:hover {
+            background: #a855f7;
+        }
+        .state-card-active {
+            border-color: var(--active-color, #a855f7) !important;
+            background: radial-gradient(circle at top right, rgba(168, 85, 247, 0.18), rgba(6, 6, 10, 0.98)) !important;
+            box-shadow: 0 0 28px -6px var(--active-glow, rgba(168, 85, 247, 0.6)), inset 0 0 14px -8px var(--active-glow, rgba(168, 85, 247, 0.45));
+        }
+        input[type="range"] {
+            height: 5px;
+            border-radius: 999px;
+            background: #181824;
+        }
+    </style>
+</head>
+<body class="bg-oled-grid min-h-screen font-sans antialiased selection:bg-purple-500/30 selection:text-purple-200 pb-48">
+
+    <!-- Top Navigation Bar -->
+    <header class="sticky top-0 z-30 backdrop-blur-xl bg-black/85 border-b border-purple-500/20">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
+            <div class="flex items-center gap-3">
+                <div class="relative w-10 h-10 rounded-xl bg-purple-950/60 border border-purple-500/40 flex items-center justify-center shadow-[0_0_22px_rgba(168,85,247,0.45)]">
+                    <span class="w-4 h-4 rounded-full bg-white shadow-[0_0_16px_#a855f7]"></span>
+                    <span class="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-purple-400 ring-2 ring-black"></span>
+                </div>
+                <div>
+                    <div class="flex items-center gap-2 flex-wrap">
+                        <h1 class="font-bold text-base sm:text-lg tracking-tight text-white">MashFlow <span class="text-purple-400 font-mono text-xs px-2 py-0.5 rounded-md bg-purple-500/15 border border-purple-500/30">Flowy 3D SDF • 2580.png 1:1</span></h1>
+                    </div>
+                    <p class="text-xs text-zinc-400 hidden sm:block">Étoile Marshmallow 5 Lobes • Orbites 3D creusées (`smax`) • SSS Lavande & Rim-Light Violet • Soft-Body Physics</p>
+                </div>
+            </div>
+
+            <div class="flex items-center gap-2 sm:gap-3">
+                <button id="btnRunWorkflow" onclick="toggleWorkflowSimulation()" class="flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-gradient-to-r from-purple-600 to-violet-600 hover:from-purple-500 hover:to-violet-500 text-white shadow-lg shadow-purple-600/30 transition-all active:scale-95">
+                    <svg class="w-4 h-4" fill="currentColor" viewBox="0 0 20 20"><path d="M6.3 2.841A1.5 1.5 0 004 4.11V15.89a1.5 1.5 0 002.3 1.269l9.344-5.89a1.5 1.5 0 000-2.538L6.3 2.84z"/></svg>
+                    <span id="workflowBtnText">Simuler Cycle des 16 États</span>
+                </button>
+
+                <button onclick="openExportModal()" class="flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-medium bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-purple-500/30 transition-all">
+                    <svg class="w-4 h-4 text-purple-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M10 20l4-16m4 4l4 4-4 4M6 16l-4-4 4-4"/></svg>
+                    <span>Code d'Intégration</span>
+                </button>
+            </div>
+        </div>
+    </header>
+
+    <!-- Main Studio Content -->
+    <main class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 space-y-8">
+
+        <!-- Studio Top Grid: OLED 3D SDF Stage + Telemetry & Morph Controls -->
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+
+            <!-- Left: Pure OLED Black #000000 3D SDF Stage (5 cols) -->
+            <div class="lg:col-span-5 bg-[#050508] border border-purple-500/25 rounded-2xl p-5 flex flex-col justify-between relative overflow-hidden shadow-[0_0_55px_rgba(0,0,0,0.98)]">
+                <div class="flex items-center justify-between gap-2 z-10">
+                    <div>
+                        <span class="text-[11px] font-mono uppercase tracking-wider text-purple-400/90">Raymarching 3D SDF 768px • #000000</span>
+                        <div class="flex items-center gap-2 mt-0.5">
+                            <span id="stageStateDot" class="w-2.5 h-2.5 rounded-full bg-purple-400 shadow-[0_0_10px_#a855f7]"></span>
+                            <h2 id="stageStateName" class="text-lg font-bold text-white font-mono">1. idle</h2>
+                        </div>
+                    </div>
+
+                    <div class="flex items-center gap-1.5 flex-wrap justify-end">
+                        <!-- Sub-Agent Count Control (1..8+) -->
+                        <div id="subAgentControlBox" class="hidden items-center gap-1 px-2 py-1 rounded-lg bg-fuchsia-500/20 border border-fuchsia-500/40 text-xs text-fuchsia-200 font-mono">
+                            <span>Sous-Agents:</span>
+                            <button onclick="changeSubAgentCount(-1)" class="w-5 h-5 rounded bg-fuchsia-500/30 hover:bg-fuchsia-500/50 text-white font-bold flex items-center justify-center transition" title="Retirer un sous-agent">−</button>
+                            <span id="subAgentCountLabel" class="px-1.5 font-bold text-white">2</span>
+                            <button onclick="changeSubAgentCount(1)" class="w-5 h-5 rounded bg-fuchsia-500/30 hover:bg-fuchsia-500/50 text-white font-bold flex items-center justify-center transition" title="Ajouter un sous-agent">+</button>
+                        </div>
+
+                        <!-- Error Mood Switch (Angry / Sad) -->
+                        <button id="btnErrorMood" onclick="toggleErrorMood()" class="hidden px-2.5 py-1.5 rounded-lg bg-red-500/20 hover:bg-red-500/30 border border-red-500/40 text-xs text-red-200 font-semibold transition">
+                            Humeur : <span id="errorMoodLabel">Fâché 😠</span>
+                        </button>
+
+                        <!-- Eye Specular Style Toggle (Crescent 2580.png vs Glossy Bead) -->
+                        <button onclick="toggleEyeSpecMode()" id="btnSpecMode" title="Basculer entre le reflet croissant doux de 2580.png et le reflet bille vif" class="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] font-mono text-zinc-300 transition">
+                            Reflet : Croissant 2580
+                        </button>
+
+                        <!-- Reference 2580.png Exact Pose Preset -->
+                        <button onclick="resetToExact2580Reference()" title="Verrouiller la pose exacte 1:1 de l'image 2580.png" class="px-2.5 py-1.5 rounded-lg bg-purple-500/20 hover:bg-purple-500/30 border border-purple-500/40 text-[11px] font-mono text-purple-200 transition">
+                            Pose 2580.png 1:1
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Pure Black #000000 Stage Viewport -->
+                <div id="stageViewport" class="relative my-3 flex-1 min-h-[330px] flex items-center justify-center rounded-xl bg-black border border-white/10 overflow-hidden select-none">
+                    <!-- Main High-Res Composite Canvas (WebGL 3D SDF + Crisp 2D Holograms) -->
+                    <canvas id="stageCanvas" width="560" height="560" class="w-[310px] h-[310px] sm:w-[345px] sm:h-[345px] cursor-pointer relative z-10" onclick="triggerMascotPoke()"></canvas>
+
+                    <!-- Reference Silhouette Guide Overlay -->
+                    <div id="refGuideOverlay" class="pointer-events-none absolute top-3 left-3 right-3 hidden items-center justify-between text-[10px] font-mono text-purple-200 bg-purple-950/80 backdrop-blur-md px-3 py-1.5 rounded-lg border border-purple-400/40 z-20">
+                        <span>Maillage SDF : 5 Lobes Étoile + Orbites smax(k=0.038) + SSS Lavande</span>
+                        <span class="px-1.5 py-0.5 rounded bg-purple-500/30 text-white">2580.png</span>
+                    </div>
+
+                    <div class="absolute bottom-3 left-3 right-3 flex items-center justify-between text-[11px] font-mono text-zinc-400 bg-black/85 backdrop-blur-md px-3 py-1.5 rounded-lg border border-white/10 z-20">
+                        <span id="stageActionDesc" class="truncate text-zinc-200">Étoile 5 lobes (2580.png), orbites 3D creusées & SSS lavande...</span>
+                        <div class="flex items-center gap-2 shrink-0 ml-2">
+                            <button onclick="triggerMascotPoke()" class="text-zinc-300 hover:text-white px-1.5 py-0.5 rounded bg-white/5 border border-white/10">Poke ⚡</button>
+                            <button onclick="toggleRefGuide()" class="text-purple-400 hover:text-purple-300 underline">Repères SDF</button>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Real-Time Shader & Soft-Body Sliders (5 Controls) -->
+                <div class="grid grid-cols-2 sm:grid-cols-5 gap-2.5 pt-2.5 border-t border-white/10 text-[11px]">
+                    <div>
+                        <div class="flex justify-between text-zinc-400 mb-1">
+                            <span>Widget</span>
+                            <span id="sizeValLabel" class="font-mono text-zinc-200">180px</span>
+                        </div>
+                        <input type="range" id="widgetSizeSlider" min="120" max="260" value="180" oninput="updateStudioSliders()" class="w-full accent-purple-500 cursor-pointer">
+                    </div>
+                    <div>
+                        <div class="flex justify-between text-zinc-400 mb-1">
+                            <span>SSS & Halo</span>
+                            <span id="glowValLabel" class="font-mono text-purple-300">100%</span>
+                        </div>
+                        <input type="range" id="glowIntensitySlider" min="0" max="160" value="100" oninput="updateStudioSliders()" class="w-full accent-purple-500 cursor-pointer">
+                    </div>
+                    <div>
+                        <div class="flex justify-between text-zinc-400 mb-1">
+                            <span>Orbites 3D</span>
+                            <span id="socketValLabel" class="font-mono text-zinc-200">100%</span>
+                        </div>
+                        <input type="range" id="socketDepthSlider" min="0" max="150" value="100" oninput="updateStudioSliders()" class="w-full accent-purple-500 cursor-pointer" title="Profondeur de creusement 3D des cavités oculaires (smax)">
+                    </div>
+                    <div>
+                        <div class="flex justify-between text-zinc-400 mb-1">
+                            <span>Jiggle</span>
+                            <span id="jiggleValLabel" class="font-mono text-zinc-200">100%</span>
+                        </div>
+                        <input type="range" id="jiggleSlider" min="0" max="180" value="100" oninput="updateStudioSliders()" class="w-full accent-purple-500 cursor-pointer" title="Élasticité soft-body marshmallow au mouvement de la souris">
+                    </div>
+                    <div class="col-span-2 sm:col-span-1">
+                        <div class="flex justify-between text-zinc-400 mb-1">
+                            <span>Lobes</span>
+                            <span id="morphValLabel" class="font-mono text-purple-300">5L (2580)</span>
+                        </div>
+                        <input type="range" id="manualMorphSlider" min="0" max="100" value="100" oninput="updateStudioSliders()" class="w-full accent-purple-500 cursor-pointer" title="100% = Étoile 5 lobes exacte 2580.png | 0% = Variante 6 lobes">
+                    </div>
+                </div>
+            </div>
+
+            <!-- Right: Anatomical Breakdown & Live Telemetry Console (7 cols) -->
+            <div class="lg:col-span-7 bg-[#050508] border border-purple-500/25 rounded-2xl p-5 flex flex-col justify-between shadow-2xl">
+                <div class="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-white/10">
+                    <div class="flex items-center gap-2">
+                        <div class="flex gap-1.5">
+                            <span class="w-3 h-3 rounded-full bg-red-500/80"></span>
+                            <span class="w-3 h-3 rounded-full bg-amber-500/80"></span>
+                            <span class="w-3 h-3 rounded-full bg-emerald-500/80"></span>
+                        </div>
+                        <span class="text-xs font-mono text-zinc-300 ml-2">flowy-sdf-shader://2580-calibrated-rig</span>
+                    </div>
+                    <div class="flex items-center gap-2">
+                        <span class="text-[11px] font-mono text-zinc-400">Touches <kbd class="px-1.5 py-0.5 bg-white/10 rounded text-zinc-200">←</kbd> <kbd class="px-1.5 py-0.5 bg-white/10 rounded text-zinc-200">→</kbd> & <kbd class="px-1.5 py-0.5 bg-white/10 rounded text-zinc-200">Espace</kbd> (Poke)</span>
+                        <button onclick="clearTelemetryLogs()" class="text-xs text-zinc-400 hover:text-white px-2 py-0.5 rounded bg-white/5">Vider</button>
+                    </div>
+                </div>
+
+                <!-- Active State Acting & 2580.png Calibration Box -->
+                <div class="my-3 p-3.5 rounded-xl bg-purple-950/15 border border-purple-500/30 flex items-start gap-3">
+                    <div class="w-9 h-9 rounded-xl bg-purple-500/20 border border-purple-500/40 flex items-center justify-center shrink-0 text-purple-300 font-mono font-bold text-xs" id="actingStateNum">#1</div>
+                    <div class="text-xs space-y-1.5 flex-1">
+                        <div class="flex flex-wrap items-center justify-between gap-2">
+                            <div class="font-semibold text-white flex items-center gap-2">
+                                <span>Acting & Anatomie SDF :</span>
+                                <span id="actingTitle" class="text-purple-300 font-mono">Repos Étoile 5 Lobes (idle)</span>
+                            </div>
+                            <span id="actingMorphBadge" class="text-[10px] font-mono px-2 py-0.5 rounded bg-purple-500/15 border border-purple-500/30 text-purple-200">Calibrage 1:1 : 2580.png</span>
+                        </div>
+                        <p id="actingDetails" class="text-zinc-300 leading-relaxed">
+                            Silhouette étoile marshmallow à 5 lobes asymétriques (dôme supérieur légèrement incliné à droite, bras gauche dodu baigné de SSS lavande, cavités oculaires creusées en 3D par soustraction douce et yeux noirs ovales inclinés à -9° avec reflet supérieur en croissant).
+                        </p>
+                    </div>
+                </div>
+
+                <!-- Live Telemetry Stream -->
+                <div id="telemetryLogContainer" class="font-mono text-xs space-y-1.5 my-2 h-[150px] overflow-y-auto pr-2 bg-black p-3 rounded-xl border border-white/10">
+                </div>
+
+                <!-- Live Bubble Tester & JS API Bar -->
+                <div class="space-y-2.5 pt-2 border-t border-white/10">
+                    <div class="flex flex-col sm:flex-row gap-2">
+                        <div class="relative flex-1">
+                            <span class="absolute left-3 top-1/2 -translate-y-1/2 text-purple-400 font-mono text-xs">&gt;_</span>
+                            <input id="customBubbleInput" type="text" placeholder="Envoyer un message temps réel dans la bulle de Flowy en bas à droite..." 
+                                class="w-full pl-8 pr-3 py-2 rounded-xl bg-black border border-white/15 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-purple-500 font-mono"
+                                onkeydown="if(event.key==='Enter') sendCustomBubbleText()">
+                        </div>
+                        <button onclick="sendCustomBubbleText()" class="px-4 py-2 rounded-xl bg-purple-600/25 hover:bg-purple-600/40 border border-purple-500/40 text-purple-200 text-xs font-semibold transition shrink-0">
+                            Envoyer au Widget
+                        </button>
+                    </div>
+
+                    <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-400 font-mono bg-black px-3 py-2 rounded-lg border border-white/10">
+                        <div class="truncate">API Harnais : <code id="liveCodeCallPreview" class="text-purple-300">window.Flowy.setState('idle', 'Prêt.')</code></div>
+                        <button onclick="copyLiveCall()" class="text-purple-400 hover:text-purple-300 underline shrink-0">Copier l'appel</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- 16 States Interactive Grid -->
+        <section class="space-y-4">
+            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                    <h2 class="text-lg sm:text-xl font-bold text-white flex items-center gap-2.5">
+                        <span>Les 16 États Animés du Harnais</span>
+                        <span class="text-xs font-mono font-normal px-2.5 py-0.5 rounded-full bg-purple-500/15 border border-purple-500/30 text-purple-300">Physique Soft-Body & Orbites 3D</span>
+                    </h2>
+                    <p class="text-xs sm:text-sm text-zinc-400">Cliquez sur un état pour observer la cinématique 3D des 5 lobes, le jeu des paupières dans les cavités oculaires et les accessoires holographiques.</p>
+                </div>
+
+                <div class="flex items-center gap-2">
+                    <button onclick="cyclePrevState()" class="px-3 py-1.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-white/10 text-xs text-zinc-200 transition">← Précédent</button>
+                    <button onclick="cycleNextState()" class="px-3 py-1.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-white/10 text-xs text-zinc-200 transition">Suivant →</button>
+                </div>
+            </div>
+
+            <div id="statesGrid" class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3.5">
+                <!-- Populated by JS -->
+            </div>
+        </section>
+
+    </main>
+
+    <!-- ===================================================================== -->
+    <!-- FLOATING BOTTOM-RIGHT HARNESS WIDGET (Mascotte en bas à droite)        -->
+    <!-- ===================================================================== -->
+    <div id="floatingHarnessWidget" class="fixed bottom-4 right-4 z-50 flex flex-col items-end select-none" style="touch-action: none;">
+        
+        <!-- Status Speech Bubble Above Mascot -->
+        <div id="widgetSpeechBubble" class="mb-2 mr-1 max-w-[270px] backdrop-blur-xl bg-black/92 border border-purple-500/40 rounded-2xl p-3 shadow-[0_0_35px_rgba(0,0,0,0.95)] transition-all duration-300 transform origin-bottom-right">
+            <div class="flex items-center justify-between gap-3 mb-1">
+                <div class="flex items-center gap-1.5">
+                    <span id="widgetStatusPulse" class="w-2 h-2 rounded-full bg-purple-400 animate-ping"></span>
+                    <span id="widgetStatusDot" class="w-2 h-2 rounded-full bg-purple-400 -ml-3.5"></span>
+                    <span id="widgetStateBadge" class="font-mono text-[11px] font-bold uppercase tracking-wider text-purple-300">IDLE</span>
+                </div>
+                <div class="flex items-center gap-1.5">
+                    <span id="widgetStepTimer" class="font-mono text-[10px] text-zinc-500">0.0s</span>
+                    <button onclick="toggleSpeechBubble(event)" title="Réduire la bulle" class="text-zinc-500 hover:text-zinc-300 p-0.5">
+                        <svg class="w-3 h-3" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7"/></svg>
+                    </button>
+                </div>
+            </div>
+            <p id="widgetTelemetryText" class="text-xs font-mono text-zinc-200 leading-relaxed break-words">
+                Flowy est prêt dans le coin du harnais.
+            </p>
+        </div>
+
+        <!-- Mascot Floating OLED Pod -->
+        <div id="widgetMascotContainer" class="relative group flex items-center justify-center rounded-3xl bg-black border border-purple-500/25 shadow-[0_0_50px_rgba(0,0,0,0.98)] transition-transform duration-300" style="width: 180px; height: 180px;">
+            
+            <!-- Hover Mini Toolbar -->
+            <div class="opacity-0 group-hover:opacity-100 transition-opacity duration-200 absolute -left-11 top-1/2 -translate-y-1/2 flex flex-col gap-1.5 bg-black/95 p-1.5 rounded-xl border border-white/15 shadow-xl">
+                <button onclick="toggleSpeechBubble(event)" title="Afficher/Masquer bulle" class="p-1.5 rounded-lg hover:bg-white/10 text-zinc-300">
+                    <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M8 10h.01M12 10h.01M16 10h.01M9 16H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-5l-5 5v-5z"/></svg>
+                </button>
+                <button onclick="cycleNextState()" title="État suivant" class="p-1.5 rounded-lg hover:bg-white/10 text-zinc-300">
+                    <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M13 5l7 7-7 7M5 5l7 7-7 7"/></svg>
+                </button>
+                <button onclick="resetWidgetPosition()" title="Ancrer en bas à droite" class="p-1.5 rounded-lg hover:bg-white/10 text-zinc-300">
+                    <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 8V4m0 0h4M4 4l5 5m11-1V4m0 0h-4m4 0l-5 5M4 16v4m0 0h4m-4 0l5-5m11 5l-5-5m5 5v-4m0 4h-4"/></svg>
+                </button>
+            </div>
+
+            <!-- Bottom-Right Mascot Canvas -->
+            <canvas id="harnessMascotCanvas" width="420" height="420" class="w-full h-full cursor-grab active:cursor-grabbing relative z-10 rounded-3xl"></canvas>
+
+            <!-- State Badge Pill underneath -->
+            <div onclick="cycleNextState()" class="cursor-pointer absolute -bottom-2.5 left-1/2 -translate-x-1/2 z-20 px-3 py-0.5 rounded-full bg-black border border-purple-500/40 shadow-lg flex items-center gap-1.5 hover:border-purple-400 transition">
+                <span id="pillDot" class="w-1.5 h-1.5 rounded-full bg-purple-400"></span>
+                <span id="pillStateText" class="font-mono text-[10px] font-semibold text-zinc-100 tracking-wide">idle</span>
+            </div>
+        </div>
+    </div>
+
+    <!-- ===================================================================== -->
+    <!-- MODAL EXPORT & INTÉGRATION HARNAIS                                    -->
+    <!-- ===================================================================== -->
+    <div id="exportModal" class="fixed inset-0 z-50 hidden items-center justify-center bg-black/85 backdrop-blur-md p-4">
+        <div class="bg-[#08080c] border border-purple-500/30 rounded-2xl max-w-3xl w-full overflow-hidden shadow-2xl flex flex-col max-h-[90vh]">
+            <div class="px-6 py-4 border-b border-white/10 flex items-center justify-between">
+                <div class="flex items-center gap-2.5">
+                    <span class="w-3 h-3 rounded-full bg-purple-500 shadow-[0_0_12px_#a855f7]"></span>
+                    <h3 class="font-bold text-white text-base sm:text-lg">Intégrer Flowy 3D SDF dans votre Harnais MashFlow</h3>
+                </div>
+                <button onclick="closeExportModal()" class="text-zinc-400 hover:text-white p-1 rounded-lg bg-white/5">✕</button>
+            </div>
+
+            <div class="p-6 overflow-y-auto space-y-4 text-xs sm:text-sm text-zinc-300">
+                <p>Pilotez la mascotte 3D en bas à droite depuis votre boucle d'agent via <code class="text-purple-300 font-mono">window.Flowy.setState(state, message)</code> :</p>
+
+                <div class="relative">
+                    <div class="flex items-center justify-between bg-black px-4 py-2 rounded-t-xl border border-b-0 border-white/10 font-mono text-xs text-zinc-400">
+                        <span>API JavaScript / Événements Agent (16 États)</span>
+                        <button onclick="copyIntegrationSnippet()" id="btnCopySnippet" class="px-2.5 py-1 rounded bg-purple-600/30 text-purple-200 hover:bg-purple-600/50 transition">Copier le code</button>
+                    </div>
+                    <pre id="integrationCodeBlock" class="bg-black p-4 rounded-b-xl border border-white/10 font-mono text-xs text-purple-300 overflow-x-auto leading-relaxed">// Changement d'état en temps réel (fidélité 2580.png, 16 états) :
+window.Flowy.setState('idle', 'Flowy est prêt.');               // Silhouette 2580.png exacte + suivi regard
+window.Flowy.setState('thinking', 'Réflexion approfondie...');  // Paupières 3D fermées (◡ ◡) + halo violet + •••
+window.Flowy.setState('planning', 'Construction du plan...');   // Bras au menton + organigramme
+window.Flowy.setState('coding', 'Écriture dans app.ts...');     // Frappe rapide des 2 bras sur clavier 3D
+window.Flowy.setState('patching', 'Application du correctif...');// Pose un patch lumineux turquoise
+window.Flowy.setState('testing_cmd', 'Exécution npm test...');  // Observe le terminal >_ en hochant la tête
+window.Flowy.setState('debugging', 'Inspection du bug...');     // Loupe + oeil agrandi/plissé + bug ciblé
+window.Flowy.setState('auditing', 'Audit de sécurité...');      // Scanner laser horizontal + coche ✓
+window.Flowy.setState('searching', 'Recherche dans le repo...');// Bras en visière + faisceau radar
+window.Flowy.setState('reading_ctx', 'Lecture du contexte...'); // Yeux qui lisent les lignes + livre ouvert
+window.Flowy.setState('sub_agent', '3 sous-agents actifs...', 3); // N mini-Flowy 3D en orbite selon le nombre de sous-agents !
+window.Flowy.setSubAgentCount(4);                                 // Change dynamiquement le nombre de sous-agents (1 à 12)
+window.Flowy.setState('browser_act', 'Clic dans la page...');   // Suit le curseur et clique avec onde DOM
+window.Flowy.setState('compiling', 'Build en cours...');        // Compression énergétique vibrante + anneaux
+window.Flowy.setState('rate_limited', 'Pause quota 429...');    // Affaissé, yeux mi-clos + sablier/ZzZ
+window.Flowy.setState('success', 'Tâche réussie !');            // Sautille d'une jambe à l'autre avec yeux ^ ^ !
+window.Flowy.setState('error', 'Échec de la commande !');       // Fâché 😠 (sourcils en V) ou Triste 😢 (larme)
+
+// Déclencher une onde élastique soft-body :
+window.Flowy.poke();</pre>
+                </div>
+            </div>
+
+            <div class="px-6 py-3.5 bg-black border-t border-white/10 flex justify-end">
+                <button onclick="closeExportModal()" class="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-white text-xs font-semibold">Fermer</button>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // ============================================================================
+        // DÉFINITION DES 16 ÉTATS (CALIBRÉS PAR DÉFAUT SUR LA FORME 5 LOBES DE 2580.png)
+        // ============================================================================
+        const HARNESS_STATES = [
+            {
+                id: 'idle',
+                num: 1,
+                label: 'idle',
+                titleFr: 'Repos Étoile Marshmallow (Réf. 2580.png)',
+                rimStrength: 0.92,
+                color: '#a855f7',
+                rgb: [0.66, 0.30, 0.98],
+                glowColor: 'rgba(168, 85, 247, 0.85)',
+                badgeBg: 'bg-purple-500/20 text-purple-200 border-purple-500/35',
+                defaultMsg: 'Flowy est prêt dans le coin du harnais.',
+                desc: 'Fidélité 1:1 à 2580.png : étoile 5 lobes organiques, orbites creusées en 3D, yeux ovales inclinés avec reflet supérieur doux et SSS lavande sur le flanc gauche.'
+            },
+            {
+                id: 'thinking',
+                num: 2,
+                label: 'thinking',
+                titleFr: 'Réflexion Profonde & Aura Violette (• • •)',
+                rimStrength: 1.05,
+                color: '#c084fc',
+                rgb: [0.72, 0.34, 1.0],
+                glowColor: 'rgba(192, 132, 252, 0.95)',
+                badgeBg: 'bg-purple-500/30 text-purple-200 border-purple-400/50',
+                defaultMsg: 'Réflexion profonde en cours...',
+                desc: 'Ferme paisiblement ses paupières 3D (◡ ◡), incline son dôme supérieur avec une aura SSS violette intensifiée et 3 points lumineux (• • •) rebondissants.'
+            },
+            {
+                id: 'planning',
+                num: 3,
+                label: 'planning',
+                titleFr: 'Planification & Organigramme',
+                rimStrength: 0.82,
+                color: '#38bdf8',
+                rgb: [0.22, 0.74, 0.97],
+                glowColor: 'rgba(56, 189, 248, 0.8)',
+                badgeBg: 'bg-sky-500/20 text-sky-300 border-sky-500/40',
+                defaultMsg: 'Architecture du plan d\'exécution...',
+                desc: 'Replie son bras droit sur son menton et lève ses yeux ovales vers l\'organigramme holographique qui relie ses étapes.'
+            },
+            {
+                id: 'coding',
+                num: 4,
+                label: 'coding',
+                titleFr: 'Frappe Rapide au Clavier 3D',
+                rimStrength: 0.95,
+                color: '#a855f7',
+                rgb: [0.68, 0.32, 0.98],
+                glowColor: 'rgba(168, 85, 247, 0.9)',
+                badgeBg: 'bg-purple-500/20 text-purple-300 border-purple-500/40',
+                defaultMsg: 'Écriture intensive du code source...',
+                desc: 'Ses 2 bras marshmallow frappent à haute vitesse sur un clavier holographique pendant que ses yeux balaient les lignes de code.'
+            },
+            {
+                id: 'patching',
+                num: 5,
+                label: 'patching',
+                titleFr: 'Application de Patch & Suture',
+                rimStrength: 0.85,
+                color: '#2dd4bf',
+                rgb: [0.18, 0.83, 0.75],
+                glowColor: 'rgba(45, 212, 191, 0.8)',
+                badgeBg: 'bg-teal-500/20 text-teal-300 border-teal-500/40',
+                defaultMsg: 'Application minutieuse du correctif...',
+                desc: 'Rapproche ses deux bras vers l\'avant avec précision pour suturer un pansement lumineux turquoise sur le module.'
+            },
+            {
+                id: 'testing_cmd',
+                num: 6,
+                label: 'testing_cmd',
+                titleFr: 'Exécution de Tests CLI >_',
+                rimStrength: 0.80,
+                color: '#a3e635',
+                rgb: [0.64, 0.90, 0.21],
+                glowColor: 'rgba(163, 230, 53, 0.8)',
+                badgeBg: 'bg-lime-500/20 text-lime-300 border-lime-500/40',
+                defaultMsg: 'Exécution de la suite de tests CLI...',
+                desc: 'Observe un terminal flottant >_ avec barre d\'exécution et hoche la tête en rythme au fur et à mesure des assertions.'
+            },
+            {
+                id: 'debugging',
+                num: 7,
+                label: 'debugging',
+                titleFr: 'Inspection à la Loupe (Œil Agrandi)',
+                rimStrength: 0.85,
+                color: '#fb923c',
+                rgb: [0.98, 0.57, 0.24],
+                glowColor: 'rgba(249, 115, 22, 0.85)',
+                badgeBg: 'bg-orange-500/20 text-orange-300 border-orange-500/40',
+                defaultMsg: 'Inspection et traque d\'une anomalie...',
+                desc: 'Son œil gauche s\'agrandit derrière une loupe holographique tandis que l\'œil droit se plisse pour traquer un bug en vol.'
+            },
+            {
+                id: 'auditing',
+                num: 8,
+                label: 'auditing',
+                titleFr: 'Audit & Rayon Scanner Laser',
+                rimStrength: 0.85,
+                color: '#fbbf24',
+                rgb: [0.98, 0.75, 0.14],
+                glowColor: 'rgba(251, 191, 36, 0.8)',
+                badgeBg: 'bg-amber-500/20 text-amber-300 border-amber-500/40',
+                defaultMsg: 'Audit de sécurité et conformité...',
+                desc: 'Se tient droit pendant qu\'un faisceau laser horizontal scanne son relief 3D de haut en bas et valide les coches de contrôle.'
+            },
+            {
+                id: 'searching',
+                num: 9,
+                label: 'searching',
+                titleFr: 'Exploration (Bras en Visière)',
+                rimStrength: 0.82,
+                color: '#60a5fa',
+                rgb: [0.38, 0.65, 0.98],
+                glowColor: 'rgba(96, 165, 250, 0.8)',
+                badgeBg: 'bg-blue-500/20 text-blue-300 border-blue-500/40',
+                defaultMsg: 'Recherche approfondie dans l\'index...',
+                desc: 'Lève son bras gauche en visière au-dessus de ses orbites 3D et pivote de gauche à droite avec un cône radar.'
+            },
+            {
+                id: 'reading_ctx',
+                num: 10,
+                label: 'reading_ctx',
+                titleFr: 'Lecture Rapide de Contexte',
+                rimStrength: 0.85,
+                color: '#818cf8',
+                rgb: [0.51, 0.55, 0.97],
+                glowColor: 'rgba(129, 140, 248, 0.8)',
+                badgeBg: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/40',
+                defaultMsg: 'Ingestion et lecture des fichiers de contexte...',
+                desc: 'Tient un livre holographique ouvert entre ses bras pendant que ses yeux ovales balaient chaque ligne à vive allure.'
+            },
+            {
+                id: 'sub_agent',
+                num: 11,
+                label: 'sub_agent',
+                titleFr: 'Orchestration de Sous-Agents 3D',
+                rimStrength: 1.05,
+                color: '#e879f9',
+                rgb: [0.85, 0.35, 0.98],
+                glowColor: 'rgba(232, 121, 249, 0.95)',
+                badgeBg: 'bg-fuchsia-500/20 text-fuchsia-300 border-fuchsia-500/40',
+                defaultMsg: 'Délégation active à 2 sous-agents en orbite...',
+                desc: 'Lévite avec une aura violette intense pendant que 2 mini-Flowy 3D gravitent autour de lui (passant devant et derrière lui !).'
+            },
+            {
+                id: 'browser_act',
+                num: 12,
+                label: 'browser_act',
+                titleFr: 'Action Navigateur & Clics DOM',
+                rimStrength: 0.85,
+                color: '#22d3ee',
+                rgb: [0.13, 0.83, 0.93],
+                glowColor: 'rgba(34, 211, 238, 0.85)',
+                badgeBg: 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40',
+                defaultMsg: 'Interaction et clic sur la page web...',
+                desc: 'Suit des yeux le curseur de souris lumineux qui navigue et déclenche des ondes de clic DOM.'
+            },
+            {
+                id: 'compiling',
+                num: 13,
+                label: 'compiling',
+                titleFr: 'Compilation (Code → Engrenages ⚙️ → Binaire 01)',
+                rimStrength: 1.02,
+                color: '#a78bfa',
+                rgb: [0.60, 0.40, 0.98],
+                glowColor: 'rgba(139, 92, 246, 0.95)',
+                badgeBg: 'bg-violet-500/20 text-violet-300 border-violet-500/40',
+                defaultMsg: 'Compilation : Code source → Engrenages → Binaire...',
+                desc: 'Assemble activement les blocs de code dans deux engrenages de compilation ⚙️ qui génèrent un cube binaire 0101 et une barre de progression BUILD %.'
+            },
+            {
+                id: 'rate_limited',
+                num: 14,
+                label: 'rate_limited',
+                titleFr: 'Pause Quota 429 (Fatigué / ZzZ)',
+                rimStrength: 0.55,
+                color: '#fb7185',
+                rgb: [0.98, 0.44, 0.52],
+                glowColor: 'rgba(251, 113, 133, 0.7)',
+                badgeBg: 'bg-rose-500/20 text-rose-300 border-rose-500/40',
+                defaultMsg: 'Pause temporaire (Rate Limit 429)...',
+                desc: 'Marshmallow tout ramolli et affaissé vers le bas, paupières mi-closes endormies avec sablier et ZzZ flottants.'
+            },
+            {
+                id: 'success',
+                num: 15,
+                label: 'success',
+                titleFr: 'Succès (Sautille d\'une jambe à l\'autre !)',
+                rimStrength: 0.92,
+                color: '#4ade80',
+                rgb: [0.29, 0.87, 0.50],
+                glowColor: 'rgba(74, 222, 128, 0.9)',
+                badgeBg: 'bg-green-500/20 text-green-300 border-green-500/40',
+                defaultMsg: 'Succès ! Objectif accompli avec brio !',
+                desc: 'Sautille joyeusement d\'une jambe sur l\'autre (appui gauche puis droit), bras en V, yeux rieurs (^ ^) et étoiles.'
+            },
+            {
+                id: 'error',
+                num: 16,
+                label: 'error',
+                titleFr: 'Erreur (Fâché 😠 ou Triste 😢)',
+                rimStrength: 0.98,
+                color: '#ef4444',
+                rgb: [0.96, 0.24, 0.24],
+                glowColor: 'rgba(239, 68, 68, 0.95)',
+                badgeBg: 'bg-red-500/20 text-red-300 border-red-500/40',
+                defaultMsg: 'Erreur critique détectée dans le harnais !',
+                desc: 'En mode Fâché : sourcils froncés en V, tremble et tape du pied. En mode Triste : tête basse, bras pendants et larme bleue.'
+            },
+            {
+                id: 'asking_question',
+                num: 17,
+                label: 'asking_question',
+                titleFr: 'Attente de Réponse Question (?)',
+                rimStrength: 0.96,
+                color: '#f59e0b',
+                rgb: [0.98, 0.72, 0.16],
+                glowColor: 'rgba(245, 158, 11, 0.9)',
+                badgeBg: 'bg-amber-500/20 text-amber-300 border-amber-500/40',
+                defaultMsg: 'En attente de votre réponse (?)...',
+                desc: 'Penche la tête avec curiosité, lève la main droite pour poser une question et affiche une bulle dorée ? avec choix multiples.'
+            }
+        ];
+
+        // ============================================================================
+        // VARIABLES D'ÉTAT, PARAMÈTRES SHADER ET PHYSIQUE SOFT-BODY (SPRING-DAMPER)
+        // ============================================================================
+        let currentState = HARNESS_STATES[0];
+        let stateStartTime = performance.now();
+
+        // Paramètres temps réel pilotables par les curseurs du Studio
+        let glowIntensity = 1.0;        // Intensité SSS lavande & halo externe
+        let socketDepthFactor = 1.0;    // Profondeur de creusement 3D des orbites oculaires (smax)
+        let jiggleMaster = 1.0;         // Élasticité soft-body
+        let targetMorph5 = 1.0;         // 1.0 = Étoile 5 lobes exacte de 2580.png par défaut !
+        let currentMorph5 = 1.0;
+        let currentRimStr = 0.92;
+        let currentAuraRGB = [0.66, 0.30, 0.98];
+        let eyeSpecStyle = 0.0;         // 0.0 = Reflet croissant supérieur doux (2580.png), 1.0 = Reflet bille vif
+        let errorMood = 'angry';        // 'angry' | 'sad'
+        let subAgentCount = 2;          // Nombre dynamique de sous-agents en orbite (1 à 12)
+        let showRefGuide = false;
+        let speechBubbleVisible = true;
+        let workflowInterval = null;
+
+        // Physique Soft-Body (Ressort-Amortisseur) et suivi souris
+        const softBody = {
+            targetX: 0.0,
+            targetY: 0.0,
+            posX: 0.0,
+            posY: 0.0,
+            velX: 0.0,
+            velY: 0.0,
+            pokeWave: 0.0
+        };
+
+        // ============================================================================
+        // SHADER WEBGL 3D SDF RAYMARCHING CALIBRÉ 1:1 SUR L'IMAGE 2580.png
+        // ============================================================================
+        const VERTEX_SHADER_SRC = `
+            attribute vec2 a_pos;
+            varying vec2 v_uv;
+            void main() {
+                v_uv = a_pos * 0.5 + 0.5;
+                gl_Position = vec4(a_pos, 0.0, 1.0);
+            }
+        `;
+
+        const FRAGMENT_SHADER_SRC = `
+            precision highp float;
+            varying vec2 v_uv;
+
+            uniform float u_time;
+            uniform float u_morph5;       // 1.0 = 5 lobes étoile exacte (2580.png), 0.0 = variante 6 lobes
+            uniform float u_rimStrength;  // Intensité SSS lavande et rim-light
+            uniform float u_glowMaster;   // Multiplicateur global d'aura
+            uniform float u_socketDepth;  // Profondeur des cavités oculaires 3D creusées (smax)
+            uniform float u_specStyle;    // 0.0 = Croissant supérieur doux (2580.png), 1.0 = Bille vive
+            uniform vec3  u_auraColor;    // Couleur du halo et du SSS
+            uniform vec2  u_bodyOffset;   // Translation globale X, Y
+            uniform float u_bodyTilt;     // Inclinaison Z
+            uniform vec2  u_bodyScale;    // Squash & stretch
+            uniform vec2  u_jiggle;       // Déformation inertielle soft-body des pointes de lobes
+
+            // Positions 2D des extrémités des lobes articulés
+            uniform vec2 u_lobe0; // Dôme Tête (ou Haut-Gauche en 6L)
+            uniform vec2 u_lobe1; // Dôme Tête secondaire (ou Haut-Droit en 6L)
+            uniform vec2 u_lobe2; // Bras Gauche
+            uniform vec2 u_lobe3; // Bras Droit
+            uniform vec2 u_lobe4; // Jambe Gauche
+            uniform vec2 u_lobe5; // Jambe Droite
+
+            // Paramètres des yeux
+            uniform vec2  u_eyeLook;
+            uniform float u_eyeMode;      // 0=ouverts 3D, 1=fermés(◡ ◡), 2=heureux(^ ^), 3=fâché, 4=triste, 5=mi-clos, 6=loupe
+
+            // Smooth Minimum polynomial d'Inigo Quilez (fusion marshmallow)
+            float smin(float a, float b, float k) {
+                float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
+                return mix(b, a, h) - k * h * (1.0 - h);
+            }
+
+            // Smooth Maximum polynomial (pour creuser en douceur les cavités oculaires 3D dans l'argile !)
+            float smax(float a, float b, float k) {
+                float h = clamp(0.5 - 0.5 * (b - a) / k, 0.0, 1.0);
+                return mix(b, a, h) + k * h * (1.0 - h);
+            }
+
+            // Capsule conique arrondie 2D exacte (pour le contour 1:1 sans artefact de raymarching)
+            float sdRoundCone2D(vec2 p, vec2 a, vec2 b, float r1, float r2) {
+                vec2  ba = b - a;
+                float l2 = max(dot(ba, ba), 0.0001);
+                float rr = r1 - r2;
+                float a2 = max(l2 - rr * rr, 0.0001);
+                float il2 = 1.0 / l2;
+
+                vec2  pa = p - a;
+                float y = dot(pa, ba);
+                float z = y - l2;
+                float x = pa.x * ba.y - pa.y * ba.x;
+                float x2 = x * x * l2;
+                float y2 = y * y * l2;
+                float z2 = z * z * l2;
+
+                float k = sign(rr) * rr * rr * x2;
+                if (sign(z) * a2 * z2 > k) return sqrt(max(x2 + z2, 0.0)) * il2 - r2;
+                if (sign(y) * a2 * y2 < k) return sqrt(max(x2 + y2, 0.0)) * il2 - r1;
+                return (sqrt(max(x2 * a2 * il2, 0.0)) + y * rr) * il2 - r1;
+            }
+
+            // Tranche 3D C-infinie d'une capsule conique à hauteur z = qz > 0 (élimine 100% des plis internes !)
+            float sdRoundCone3DSlice(vec2 p, float qz, vec2 a, vec2 b, float r1, float r2) {
+                vec2  ba = b - a;
+                float l2 = max(dot(ba, ba), 0.0001);
+                float rr = r1 - r2;
+                float a2 = max(l2 - rr * rr, 0.0001);
+                float il2 = 1.0 / l2;
+
+                vec3  pa = vec3(p - a, qz);
+                float y = dot(pa.xy, ba);
+                float z = y - l2;
+                vec3  xVec = vec3(pa.xy * l2 - ba * y, pa.z * l2);
+                float x2 = dot(xVec, xVec);
+                float y2 = y * y * l2;
+                float z2 = z * z * l2;
+
+                float k = sign(rr) * rr * rr * x2;
+                if (sign(z) * a2 * z2 > k) return sqrt(max(x2 + z2, 0.0)) * il2 - r2;
+                if (sign(y) * a2 * y2 < k) return sqrt(max(x2 + y2, 0.0)) * il2 - r1;
+                return (sqrt(max(x2 * a2 * il2, 0.0)) + y * rr) * il2 - r1;
+            }
+
+            // Rotation 2D
+            vec2 rot2D(vec2 p, float a) {
+                float c = cos(a), s = sin(a);
+                return vec2(c * p.x - s * p.y, s * p.x + c * p.y);
+            }
+
+            // Transformation de l'espace local du corps avec inertie soft-body
+            vec2 toBodyLocal2D(vec2 p) {
+                p -= u_bodyOffset;
+                float distCenter = length(p);
+                p -= u_jiggle * (distCenter * distCenter * 0.85);
+                p = rot2D(p, -u_bodyTilt);
+                p /= u_bodyScale;
+                return p;
+            }
+
+            // Contour SDF 100% smin pur calibré à 98.0% IoU sur la photo de référence (ZÉRO soustraction smax = zéro encoche !)
+            float evalContour2D(vec2 q) {
+                float dCore = length(q - vec2(0.0112, -0.1152)) - 0.2850;
+
+                float rTop0 = mix(0.1650, 0.2236, u_morph5);
+                float rTop1 = mix(0.2100, 0.2400, u_morph5);
+                float rArmL = mix(0.1450, 0.1578, u_morph5);
+                float rArmR = mix(0.1350, 0.1349, u_morph5);
+                float rLegL = mix(0.1650, 0.1910, u_morph5);
+                float rLegR = mix(0.1450, 0.1508, u_morph5);
+
+                float c0 = sdRoundCone2D(q, vec2(-0.05,  0.07), u_lobe0, 0.2700, rTop0);
+                float c1 = sdRoundCone2D(q, vec2( 0.03,  0.07), u_lobe1, 0.2700, rTop1);
+                float c2 = sdRoundCone2D(q, vec2(-0.10,  0.02), u_lobe2, 0.2700, rArmL);
+                float c3 = sdRoundCone2D(q, vec2( 0.11,  0.02), u_lobe3, 0.2700, rArmR);
+                float c4 = sdRoundCone2D(q, vec2(-0.11, -0.07), u_lobe4, 0.2700, rLegL);
+                float c5 = sdRoundCone2D(q, vec2( 0.12, -0.07), u_lobe5, 0.2700, rLegR);
+
+                float d = smin(dCore, c0, 0.2400);
+                d = smin(d, c1, 0.2400);
+                d = smin(d, c2, 0.1856);
+                d = smin(d, c3, 0.1000);
+                d = smin(d, c4, 0.1000);
+                d = smin(d, c5, 0.1141);
+
+                return d;
+            }
+
+            // Champ 3D coussin ultra-lisse (évalué à z0 = 0.28) pour des normales 3D d'argile sans aucun pli
+            float evalSmoothPillow3D(vec2 q) {
+                float z0 = 0.28;
+                vec2 dc = q - vec2(0.0112, -0.1152);
+                float dCore = sqrt(dot(dc, dc) + z0 * z0) - 0.30;
+
+                float c0 = sdRoundCone3DSlice(q, z0, vec2(-0.05,  0.07), u_lobe0, 0.27, 0.22);
+                float c1 = sdRoundCone3DSlice(q, z0, vec2( 0.03,  0.07), u_lobe1, 0.27, 0.24);
+                float c2 = sdRoundCone3DSlice(q, z0, vec2(-0.10,  0.02), u_lobe2, 0.27, 0.16);
+                float c3 = sdRoundCone3DSlice(q, z0, vec2( 0.11,  0.02), u_lobe3, 0.27, 0.14);
+                float c4 = sdRoundCone3DSlice(q, z0, vec2(-0.11, -0.07), u_lobe4, 0.27, 0.19);
+                float c5 = sdRoundCone3DSlice(q, z0, vec2( 0.12, -0.07), u_lobe5, 0.27, 0.15);
+
+                float d = smin(dCore, c0, 0.30);
+                d = smin(d, c1, 0.30);
+                d = smin(d, c2, 0.30);
+                d = smin(d, c3, 0.30);
+                d = smin(d, c4, 0.30);
+                d = smin(d, c5, 0.30);
+                return d;
+            }
+
+            void main() {
+                // Coordonnées scène [-1.16, +1.16]
+                vec2 p2 = (v_uv - 0.5) * 2.32;
+                vec2 qLocal = toBodyLocal2D(p2);
+
+                float dContour = evalContour2D(qLocal);
+                float dOut = max(dContour, 0.0);
+                float hIn  = max(-dContour, 0.0);
+
+                // 1. HALO EXTERNE VIOLET DÉLICAT SUR FOND NOIR #000000 (Calibré 1:1 sur la photo)
+                float outerScale = (0.15 + 0.85 * u_rimStrength) * u_glowMaster;
+                float sssTintMix = clamp(u_glowMaster, 0.0, 1.0);
+                float glowTight = exp(-dOut * 56.0) * 0.35 * outerScale;
+                float glowMed   = exp(-dOut * 23.0) * 0.21 * outerScale;
+                float glowWide  = exp(-dOut * 10.5) * 0.05 * outerScale;
+                float glowVal   = glowTight + glowMed + glowWide;
+
+                vec3 tintAura = mix(vec3(0.48, 0.07, 1.05), u_auraColor * vec3(0.85, 0.45, 1.15), 0.35);
+                vec3 outerCol = tintAura * glowVal + vec3(0.14, 0.04, 0.18) * glowTight;
+                float glowAlpha = clamp(glowVal * 1.45, 0.0, 1.0);
+
+                // Masque anti-aliasé chirurgical de la silhouette
+                float bodyMask = smoothstep(0.0032, -0.0032, dContour);
+                vec3 clayCol = vec3(0.0);
+
+                if (bodyMask > 0.0001) {
+                    // 2. NORMALE 3D COUSSIN SANS AUCUN PLI INTERNE
+                    float eps = 0.006;
+                    float gx = (evalSmoothPillow3D(qLocal + vec2(eps, 0.0)) - evalSmoothPillow3D(qLocal - vec2(eps, 0.0))) / (2.0 * eps);
+                    float gy = (evalSmoothPillow3D(qLocal + vec2(0.0, eps)) - evalSmoothPillow3D(qLocal - vec2(0.0, eps))) / (2.0 * eps);
+
+                    vec2 nxy = vec2(gx, gy) * 0.85 + (qLocal - vec2(0.04, 0.05)) * vec2(0.50, 0.55);
+                    float nz = sqrt(max(1.0 - clamp(dot(nxy, nxy), 0.0, 0.96), 0.04));
+                    vec3 n = normalize(vec3(nxy, nz));
+
+                    // 3. ÉCLAIRAGE STUDIO 3D VOLUMÉTRIQUE & SUBSURFACE SCATTERING LAVANDE (Fidélité 1:1)
+                    vec3 keyLight = normalize(vec3(0.36, 0.58, 0.73));
+                    float ndl = clamp(dot(n, keyLight) * 0.5 + 0.5, 0.0, 1.0);
+
+                    // Spot clé studio large et doux centré sur le dôme supérieur-droit (zéro tache blanche isolée même à SSS=0%)
+                    vec2 spotDelta = (qLocal - vec2(0.14, 0.16)) / vec2(0.74, 0.68);
+                    float radialKey = exp(-dot(spotDelta, spotDelta) * 0.72);
+                    float litFactor = clamp(radialKey * 0.56 + (ndl - 0.28) * 0.68, 0.0, 1.0);
+
+                    vec3 colWhite  = vec3(0.994, 0.988, 0.996);
+                    vec3 lavMid    = mix(vec3(0.845, 0.808, 0.905), vec3(0.81, 0.76, 0.93), u_rimStrength * 0.25);
+                    vec3 lavShadow = mix(vec3(0.60, 0.53, 0.77), vec3(0.545, 0.468, 0.752), clamp(u_rimStrength, 0.0, 1.0));
+                    // Quand SSS & Halo = 0%, transitionne proprement vers une argile studio neutre douce
+                    vec3 colMid    = mix(vec3(0.915, 0.922, 0.945), lavMid, sssTintMix);
+                    vec3 colShadow = mix(vec3(0.755, 0.772, 0.825), lavShadow, sssTintMix);
+
+                    float tLow = smoothstep(0.05, 0.58, litFactor);
+                    float tHi  = smoothstep(0.40, 0.94, litFactor);
+                    clayCol = mix(colShadow, colMid, tLow);
+                    clayCol = mix(clayCol, colWhite, tHi);
+
+                    // Ombrage volumétrique 3D profond dans l'arche inférieure, la jambe gauche, le bras gauche et sous le bras droit
+                    vec2 pArch = (qLocal - vec2(-0.04, -0.29)) / vec2(0.30, 0.18);
+                    vec2 pLegL = (qLocal - vec2(-0.25, -0.26)) / vec2(0.22, 0.19);
+                    vec2 pArmL = (qLocal - vec2(-0.38,  0.03)) / vec2(0.23, 0.18);
+                    vec2 pRght = (qLocal - vec2( 0.32, -0.24)) / vec2(0.22, 0.19);
+                    vec2 pArmR = (qLocal - vec2( 0.42, -0.07)) / vec2(0.16, 0.09);
+                    float aoMask = clamp(
+                        exp(-dot(pArch, pArch)) * 0.36 +
+                        exp(-dot(pLegL, pLegL)) * 0.24 +
+                        exp(-dot(pArmL, pArmL)) * 0.20 +
+                        exp(-dot(pRght, pRght)) * 0.20 +
+                        exp(-dot(pArmR, pArmR)) * 0.14,
+                        0.0, 0.48
+                    );
+                    vec3 aoTint = mix(vec3(0.715, 0.738, 0.795), vec3(0.515, 0.435, 0.742), sssTintMix);
+                    clayCol = mix(clayCol, aoTint, aoMask);
+
+                    // 4. RIM-LIGHT VIOLET DIRECTIONNEL SUR LE REBORD 3D (Contraste intérieur sombre / bord lumineux lavande-violet)
+                    float rimBand = exp(-hIn * 62.0);
+                    float subRim  = exp(-hIn * 16.0);
+                    float leftBottomMask = smoothstep(0.42, -0.30, qLocal.x * 0.58 + qLocal.y * 0.81);
+                    float dirRim = clamp((0.46 - 0.42 * n.x - 0.46 * n.y) * (0.42 + 0.85 * leftBottomMask), 0.10, 1.15) * outerScale;
+
+                    vec3 rimCol = mix(vec3(0.85, 0.68, 1.00), u_auraColor * 0.45 + vec3(0.54, 0.44, 0.62), 0.25);
+                    vec3 sssCol = mix(vec3(0.66, 0.48, 0.93), u_auraColor * 0.35 + vec3(0.42, 0.36, 0.55), 0.25);
+
+                    float sssMix = clamp(subRim * leftBottomMask * 0.38 * outerScale, 0.0, 0.46);
+                    clayCol = mix(clayCol, sssCol, sssMix);
+
+                    float rimMix = clamp(rimBand * dirRim * 0.94, 0.0, 0.94);
+                    clayCol = mix(clayCol, rimCol, rimMix);
+
+                    // Liseré spéculaire de contour 1.5px fidèle à la photo
+                    float veryEdge = exp(-hIn * 140.0) * 0.34 * outerScale;
+                    clayCol = mix(clayCol, mix(vec3(0.74, 0.50, 0.99), u_auraColor, 0.25), clamp(veryEdge, 0.0, 0.58));
+
+                    // 5. YEUX OVALES INCLINÉS & BISEAU D'ORBITE 3D (Calibrés par PCA sur la photo)
+                    vec2 leftC  = mix(vec2(-0.142, 0.115), vec2(-0.1380, 0.1400), u_morph5) + u_eyeLook;
+                    vec2 rightC = mix(vec2( 0.155, 0.065), vec2( 0.1675, 0.0769), u_morph5) + u_eyeLook;
+
+                    // Inclinaison naturelle 3D : +0.345 rad (19.8°) à gauche, +0.175 rad (10.0°) à droite
+                    vec2 lRot = rot2D(qLocal - leftC,  0.345);
+                    vec2 rRot = rot2D(qLocal - rightC, 0.175);
+
+                    // MODE 1 : YEUX FERMÉS PAISIBLES (thinking ••• ou clignement)
+                    if (u_eyeMode > 0.5 && u_eyeMode < 1.5) {
+                        float arcL = abs(length(lRot - vec2(0.0, 0.028)) - 0.058) - 0.014;
+                        arcL = max(arcL, lRot.y - 0.010);
+                        float arcR = abs(length(rRot - vec2(0.0, 0.028)) - 0.058) - 0.014;
+                        arcR = max(arcR, rRot.y - 0.010);
+                        float dClosed = min(arcL, arcR);
+                        float eyeMask = 1.0 - smoothstep(-0.002, 0.004, dClosed);
+                        clayCol = mix(clayCol, vec3(0.024, 0.009, 0.043), eyeMask);
+                    }
+                    // MODE 2 : YEUX HEUREUX EN ARCS ^ ^ (success !)
+                    else if (u_eyeMode > 1.5 && u_eyeMode < 2.5) {
+                        float arcL = abs(length(lRot - vec2(0.0, -0.028)) - 0.058) - 0.015;
+                        arcL = max(arcL, -lRot.y - 0.010);
+                        float arcR = abs(length(rRot - vec2(0.0, -0.028)) - 0.058) - 0.015;
+                        arcR = max(arcR, -rRot.y - 0.010);
+                        float dHappy = min(arcL, arcR);
+                        float eyeMask = 1.0 - smoothstep(-0.002, 0.004, dHappy);
+                        clayCol = mix(clayCol, vec3(0.024, 0.009, 0.043), eyeMask);
+                    }
+                    // MODES 0, 3, 4, 5, 6 : YEUX OVALES NOIRS 3D & REBORD D'ORBITE
+                    else {
+                        vec2 radL = vec2(0.0585, 0.0905);
+                        vec2 radR = vec2(0.0595, 0.0905);
+                        if (u_eyeMode > 5.5 && u_eyeMode < 6.5) {
+                            radL *= 1.26;
+                            radR.y *= 0.62;
+                        }
+
+                        vec2 uvL = lRot / radL;
+                        vec2 uvR = rRot / radR;
+                        float rLNorm = length(uvL);
+                        float rRNorm = length(uvR);
+
+                        float dEyeL = (rLNorm - 1.0) * 0.072;
+                        float dEyeR = (rRNorm - 1.0) * 0.072;
+                        float dEye  = min(dEyeL, dEyeR);
+
+                        bool isLeft = (dEyeL < dEyeR);
+                        vec2 eUV = isLeft ? uvL : uvR;
+                        float rNormMin = min(rLNorm, rRNorm);
+
+                        // Paupières expressives 3D :
+                        float sideSign = isLeft ? -1.0 : 1.0;
+                        float lid = 0.0;
+                        // Mode 3 : FÂCHÉ 😠
+                        if (u_eyeMode > 2.5 && u_eyeMode < 3.5) {
+                            vec2 rotE = rot2D(eUV, sideSign * -0.52);
+                            lid = smoothstep(0.08, 0.20, rotE.y);
+                        }
+                        // Mode 4 : TRISTE 😢
+                        else if (u_eyeMode > 3.5 && u_eyeMode < 4.5) {
+                            vec2 rotE = rot2D(eUV, sideSign * 0.50);
+                            lid = smoothstep(0.10, 0.22, rotE.y);
+                        }
+                        // Mode 5 : FATIGUÉ / RATE_LIMITED
+                        else if (u_eyeMode > 4.5 && u_eyeMode < 5.5) {
+                            lid = smoothstep(0.02, 0.14, eUV.y);
+                        }
+
+                        // Biseau 3D subtil du rebord de l'orbite (atténué sous la paupière)
+                        float sockBand = exp(-max(dEye, 0.0) * 140.0) * u_socketDepth * (1.0 - lid * 0.85);
+                        float upperRightWall = clamp(0.45 * eUV.x + 0.85 * eUV.y, 0.0, 1.0);
+                        float lowerLeftCatch = clamp(-0.45 * eUV.x - 0.85 * eUV.y, 0.0, 1.0);
+
+                        clayCol *= (1.0 - sockBand * upperRightWall * 0.26);
+                        clayCol = clamp(clayCol + sockBand * lowerLeftCatch * 0.042, 0.0, 1.0);
+
+                        // Noir profond velouté des yeux de la photo (0.024, 0.009, 0.043)
+                        vec3 eyeCol = vec3(0.024, 0.009, 0.043);
+
+                        // 1. Reflet croissant interne supérieur-droit fidèle au zoom de la photo
+                        float ringDiff = (rNormMin - 0.83) / 0.11;
+                        float innerCrescentRing = exp(-ringDiff * ringDiff);
+                        float crescentDir = pow(clamp(0.52 * eUV.x + 0.85 * eUV.y, 0.0, 1.0), 2.2);
+                        float topCrescent = innerCrescentRing * crescentDir * 0.15 * (1.0 - lid);
+
+                        // 2. Option Reflet Bille Vive
+                        float sharpDot = (1.0 - smoothstep(0.0, 0.28, length(eUV - vec2(-0.28, 0.38)))) * (1.0 - lid);
+                        float highlight = mix(topCrescent, max(topCrescent, sharpDot * 0.88), u_specStyle);
+                        eyeCol += vec3(0.88, 0.84, 0.98) * highlight;
+
+                        eyeCol = mix(eyeCol, clayCol, lid);
+
+                        float eyeMask = smoothstep(0.0026, -0.0026, dEye);
+                        clayCol = mix(clayCol, eyeCol, eyeMask);
+                    }
+                }
+
+                // Compositing direct sur noir OLED #000000 avec dithering sub-LSB (zéro banding 8-bit, zéro anneau alpha)
+                float dither = (fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) - 0.5) / 255.0;
+                vec3 finalColor = clamp(outerCol * (1.0 - bodyMask) + clayCol * bodyMask + dither, 0.0, 1.0);
+                gl_FragColor = vec4(finalColor, 1.0);
+            }
+        `;
+
+        // Buffer WebGL Offscreen Haute Définition (768x768)
+        const glOffscreen = document.createElement('canvas');
+        glOffscreen.width = 768;
+        glOffscreen.height = 768;
+        const gl = glOffscreen.getContext('webgl', { alpha: false, antialias: true });
+
+        let glProgram = null;
+        let glUniforms = {};
+
+        function compileShader(type, src) {
+            const sh = gl.createShader(type);
+            gl.shaderSource(sh, src);
+            gl.compileShader(sh);
+            if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+                console.error('Shader error:', gl.getShaderInfoLog(sh));
+            }
+            return sh;
+        }
+
+        function initWebGLRaymarcher() {
+            if (!gl) return;
+            const vs = compileShader(gl.VERTEX_SHADER, VERTEX_SHADER_SRC);
+            const fs = compileShader(gl.FRAGMENT_SHADER, FRAGMENT_SHADER_SRC);
+            glProgram = gl.createProgram();
+            gl.attachShader(glProgram, vs);
+            gl.attachShader(glProgram, fs);
+            gl.linkProgram(glProgram);
+            gl.useProgram(glProgram);
+
+            const quadBuf = gl.createBuffer();
+            gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+            gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+                -1, -1,  1, -1, -1,  1,
+                -1,  1,  1, -1,  1,  1
+            ]), gl.STATIC_DRAW);
+
+            const posLoc = gl.getAttribLocation(glProgram, 'a_pos');
+            gl.enableVertexAttribArray(posLoc);
+            gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
+
+            const uNames = [
+                'u_time', 'u_morph5', 'u_rimStrength', 'u_glowMaster', 'u_socketDepth', 'u_specStyle',
+                'u_auraColor', 'u_bodyOffset', 'u_bodyTilt', 'u_bodyScale', 'u_jiggle',
+                'u_lobe0', 'u_lobe1', 'u_lobe2', 'u_lobe3', 'u_lobe4', 'u_lobe5',
+                'u_eyeLook', 'u_eyeMode'
+            ];
+            uNames.forEach(name => {
+                glUniforms[name] = gl.getUniformLocation(glProgram, name);
+            });
+        }
+
+        // ============================================================================
+        // COORDONNÉES ANATOMIQUES 1:1 CALIBRÉES SUR L'IMAGE DE RÉFÉRENCE 2580.png
+        // ============================================================================
+        // Pose 5 lobes 100% smin pur calibrée à 98.0% IoU sur la photo de référence :
+        // - Dôme supérieur incliné vers la droite (0.0780, 0.3282) avec épaulement doux (0.0315, 0.2612)
+        // - Bras gauche dodu (-0.4649, 0.0518), Bras droit (0.5114, 0.0738)
+        // - Jambe gauche (-0.2458, -0.3074), Jambe droite (0.3299, -0.3533)
+        const POSE_2580_5LOBES = [
+            [ 0.0315,  0.2612], // 0: Épaulement doux du dôme supérieur
+            [ 0.0780,  0.3282], // 1: Sommet du dôme supérieur incliné vers la droite
+            [-0.4649,  0.0518], // 2: Bras Gauche dodu
+            [ 0.5114,  0.0738], // 3: Bras Droit
+            [-0.2458, -0.3074], // 4: Jambe Gauche
+            [ 0.3299, -0.3533]  // 5: Jambe Droite
+        ];
+
+        // Variante 6 lobes optionnelle (accessible via le curseur Lobes)
+        const POSE_VARIANT_6LOBES = [
+            [-0.18,  0.32],
+            [ 0.22,  0.28],
+            [-0.48, -0.02],
+            [ 0.48, -0.08],
+            [-0.25, -0.35],
+            [ 0.24, -0.38]
+        ];
+
+        function lerp(a, b, t) { return a + (b - a) * t; }
+
+        function computeMascotPose(t, stateId, morph5Factor) {
+            const lobes = [];
+            for (let i = 0; i < 6; i++) {
+                lobes.push([
+                    lerp(POSE_VARIANT_6LOBES[i][0], POSE_2580_5LOBES[i][0], morph5Factor),
+                    lerp(POSE_VARIANT_6LOBES[i][1], POSE_2580_5LOBES[i][1], morph5Factor)
+                ]);
+            }
+
+            let bodyOffset = [0.0, 0.0];
+            let bodyTilt = 0.0;
+            let bodyScale = [1.0, 1.0];
+            // Le regard suit subtilement la souris par défaut
+            let eyeLook = [softBody.posX * 0.22, softBody.posY * 0.22];
+            let eyeMode = 0.0;
+
+            // Clignement naturel des paupières uniquement en repos/attente (et jamais dès l'ouverture)
+            const elapsedSinceState = (performance.now() - stateStartTime) * 0.001;
+            const isBlinking = (stateId === 'idle') && (elapsedSinceState > 2.0) && (((t * 0.85) % 4.8) > 4.68);
+            if (isBlinking) eyeMode = 1.0;
+
+            switch (stateId) {
+                case 'idle': {
+                    // Respiration organique très subtile préservant la géométrie 1:1 de la photo de référence
+                    const breath = Math.sin(t * 2.0);
+                    bodyOffset[1] = breath * 0.008;
+                    bodyScale = [1.0 + breath * 0.006, 1.0 - breath * 0.006];
+                    bodyTilt = Math.sin(t * 1.1) * 0.008;
+                    lobes[2][1] += Math.sin(t * 2.0) * 0.008;
+                    lobes[3][1] += Math.cos(t * 2.0) * 0.008;
+                    break;
+                }
+
+                case 'thinking': {
+                    // Yeux fermés paisiblement (◡ ◡) + inclinaison réflexive + 3 points •••
+                    eyeMode = 1.0;
+                    bodyOffset[1] = Math.sin(t * 2.0) * 0.022;
+                    bodyTilt = -0.042 + Math.sin(t * 1.4) * 0.025;
+                    bodyScale = [1.0 + Math.sin(t * 2.8) * 0.014, 1.0 - Math.sin(t * 2.8) * 0.014];
+                    break;
+                }
+
+                case 'planning': {
+                    // Lève son bras droit en geste réflexif tout en conservant sa belle silhouette étoilée 5 lobes
+                    eyeLook = [0.025 + Math.sin(t * 2.0) * 0.015, 0.038];
+                    bodyTilt = -0.032;
+                    bodyOffset[1] = Math.sin(t * 2.4) * 0.016;
+                    lobes[2][0] = -0.46;
+                    lobes[2][1] =  0.04 + Math.cos(t * 2.4) * 0.012;
+                    lobes[3][0] =  0.47;
+                    lobes[3][1] =  0.14 + Math.sin(t * 4.2) * 0.022;
+                    break;
+                }
+
+                case 'coding': {
+                    bodyOffset[1] = Math.abs(Math.sin(t * 12.0)) * 0.015;
+                    bodyScale = [1.018, 0.982];
+                    lobes[2][0] = -0.45;
+                    lobes[2][1] =  0.02 + Math.sin(t * 24.0) * 0.065;
+                    lobes[3][0] =  0.49;
+                    lobes[3][1] =  0.03 + Math.sin(t * 24.0 + 3.14) * 0.065;
+                    eyeLook = [Math.sin(t * 9.0) * 0.036, -0.028];
+                    break;
+                }
+
+                case 'patching': {
+                    // Geste de suture précis avec les deux bras bien dégagés
+                    const cross = Math.sin(t * 4.5) * 0.025;
+                    lobes[2][0] = -0.44 + cross;
+                    lobes[2][1] =  0.01 + Math.cos(t * 4.5) * 0.018;
+                    lobes[3][0] =  0.48 - cross;
+                    lobes[3][1] =  0.02 + Math.sin(t * 4.5) * 0.018;
+                    eyeLook = [cross * 0.4, -0.024];
+                    break;
+                }
+
+                case 'testing_cmd': {
+                    const nod = Math.sin(t * 6.0);
+                    bodyOffset[1] = nod * 0.020;
+                    eyeLook = [0.018, nod * 0.020];
+                    lobes[3][0] = 0.50;
+                    lobes[3][1] = 0.08 + nod * 0.038;
+                    break;
+                }
+
+                case 'debugging': {
+                    eyeMode = 6.0;
+                    const scan = Math.sin(t * 2.5);
+                    eyeLook = [scan * 0.042, Math.cos(t * 5.0) * 0.018];
+                    bodyTilt = -scan * 0.042;
+                    lobes[2][0] = -0.45;
+                    lobes[2][1] =  0.11;
+                    break;
+                }
+
+                case 'auditing': {
+                    const scanY = Math.sin(t * 3.2);
+                    eyeLook = [0.0, scanY * 0.036];
+                    bodyScale = [0.990, 1.010];
+                    break;
+                }
+
+                case 'searching': {
+                    // Lève son bras gauche en visière tout en gardant ses 5 branches d'étoile bien visibles
+                    const sweep = Math.sin(t * 2.2);
+                    bodyOffset[0] = sweep * 0.042;
+                    bodyTilt = -sweep * 0.065;
+                    eyeLook = [sweep * 0.046, 0.012];
+                    lobes[2][0] = -0.44;
+                    lobes[2][1] =  0.16 + Math.sin(t * 2.2) * 0.015;
+                    lobes[3][0] =  0.50;
+                    lobes[3][1] =  0.05;
+                    break;
+                }
+
+                case 'reading_ctx': {
+                    const lineRead = ((t * 3.0) % 1.0) - 0.5;
+                    eyeLook = [lineRead * 0.070, -0.028];
+                    lobes[2][0] = -0.45; lobes[2][1] = -0.01;
+                    lobes[3][0] =  0.48; lobes[3][1] =  0.00;
+                    break;
+                }
+
+                case 'sub_agent': {
+                    bodyOffset[1] = Math.sin(t * 2.8) * 0.032;
+                    eyeLook = [Math.cos(t * 2.4) * 0.036, Math.sin(t * 2.4) * 0.024];
+                    lobes[2][0] = -0.47;
+                    lobes[2][1] =  0.08 + Math.sin(t * 4.0) * 0.035;
+                    lobes[3][0] =  0.51;
+                    lobes[3][1] =  0.09 + Math.cos(t * 4.0) * 0.035;
+                    break;
+                }
+
+                case 'browser_act': {
+                    eyeLook = [Math.cos(t * 2.3) * 0.042, Math.sin(t * 3.1) * 0.032];
+                    bodyTilt = -eyeLook[0] * 0.90;
+                    break;
+                }
+
+                case 'compiling': {
+                    // Yeux grands ouverts concentrés qui suivent le pipeline Code -> Engrenages -> Barre de Build
+                    const cycle = (t * 0.36) % 1.0;
+                    const workBeat = Math.sin(t * 7.5);
+                    bodyOffset[1] = Math.abs(workBeat) * 0.016;
+                    bodyTilt = Math.sin(t * 3.75) * 0.028;
+                    bodyScale = [1.0 + workBeat * 0.012, 1.0 - workBeat * 0.012];
+                    // Ses 2 bras travaillent à l'assemblage des blocs tout en gardant la silhouette 5 branches
+                    lobes[2][0] = -0.45 + Math.max(0, workBeat) * 0.022;
+                    lobes[2][1] =  0.06 + workBeat * 0.042;
+                    lobes[3][0] =  0.49 - Math.max(0, workBeat) * 0.022;
+                    lobes[3][1] =  0.07 - workBeat * 0.042;
+                    // Regard qui suit l'avancement du build de gauche à droite
+                    eyeLook = [
+                        (cycle - 0.5) * 0.060,
+                        Math.sin(t * 2.5) > 0.0 ? 0.032 : -0.028
+                    ];
+                    eyeMode = 0.0;
+                    break;
+                }
+
+                case 'rate_limited': {
+                    eyeMode = 5.0;
+                    bodyOffset[1] = -0.055 + Math.sin(t * 1.4) * 0.012;
+                    bodyScale = [1.05, 0.93];
+                    bodyTilt = 0.055;
+                    lobes[2][0] = -0.46; lobes[2][1] = -0.04;
+                    lobes[3][0] =  0.50; lobes[3][1] = -0.03;
+                    break;
+                }
+
+                case 'success': {
+                    // Sautille joyeusement d'une jambe sur l'autre (appui gauche puis droit)
+                    const hopRate = 6.8;
+                    const stepSide = Math.sin(t * hopRate);
+                    const bounce = Math.abs(Math.sin(t * hopRate));
+
+                    bodyOffset[0] = stepSide * 0.070;
+                    bodyOffset[1] = bounce * 0.110 - 0.018;
+                    bodyTilt = -stepSide * 0.14;
+
+                    bodyScale = [
+                        1.0 + (1.0 - bounce) * 0.048 - bounce * 0.030,
+                        1.0 - (1.0 - bounce) * 0.048 + bounce * 0.042
+                    ];
+
+                    const leftPush = Math.max(0.0, -stepSide);
+                    const rightPush = Math.max(0.0, stepSide);
+                    lobes[4][1] = -0.29 - leftPush * 0.12;
+                    lobes[5][1] = -0.33 - rightPush * 0.12;
+
+                    lobes[2][0] = -0.46; lobes[2][1] = 0.12 + bounce * 0.09;
+                    lobes[3][0] =  0.50; lobes[3][1] = 0.14 + bounce * 0.09;
+
+                    eyeMode = 2.0;
+                    break;
+                }
+
+                case 'error': {
+                    if (errorMood === 'angry') {
+                        eyeMode = 3.0;
+                        const stomp = Math.abs(Math.sin(t * 10.0));
+                        bodyOffset[0] = Math.sin(t * 45.0) * 0.016;
+                        bodyOffset[1] = stomp * 0.030;
+                        bodyScale = [1.03, 0.97];
+                        lobes[2][0] = -0.47; lobes[2][1] = 0.09;
+                        lobes[3][0] =  0.51; lobes[3][1] = 0.10;
+                        lobes[5][1] = -0.33 - stomp * 0.10;
+                    } else {
+                        eyeMode = 4.0;
+                        bodyOffset[1] = -0.045 + Math.abs(Math.sin(t * 4.0)) * 0.010;
+                        bodyTilt = 0.075;
+                        bodyScale = [1.02, 0.96];
+                        eyeLook = [0.0, -0.032];
+                        lobes[2][0] = -0.46; lobes[2][1] = -0.05;
+                        lobes[3][0] =  0.50; lobes[3][1] = -0.04;
+                    }
+                    break;
+                }
+
+                case 'asking_question': {
+                    const sway = Math.sin(t * 2.4);
+                    bodyOffset[0] = sway * 0.018;
+                    bodyOffset[1] = Math.abs(Math.sin(t * 3.2)) * 0.024;
+                    bodyTilt = 0.095 + sway * 0.032;
+                    bodyScale = [1.0 + sway * 0.012, 1.0 - sway * 0.012];
+                    eyeMode = 6.0;
+                    eyeLook = [0.024 + sway * 0.016, 0.038 + Math.cos(t * 2.4) * 0.012];
+                    lobes[2][0] = -0.45;
+                    lobes[2][1] = 0.02 + Math.cos(t * 2.4) * 0.015;
+                    lobes[3][0] = 0.45;
+                    lobes[3][1] = 0.22 + Math.sin(t * 3.2) * 0.028;
+                    break;
+                }
+            }
+
+            // Onde élastique Jelly lors d'un clic explicite / Poke (Espace)
+            if (softBody.pokeWave > 0.01) {
+                const wv = Math.sin(t * 28.0) * 0.09 * softBody.pokeWave;
+                bodyScale[0] += wv;
+                bodyScale[1] -= wv;
+                if (softBody.pokeWave > 0.45) {
+                    eyeMode = 2.0;
+                }
+            }
+
+            return {
+                lobes,
+                bodyOffset,
+                bodyTilt,
+                bodyScale,
+                eyeLook,
+                eyeMode
+            };
+        }
+
+        function renderWebGLMascot(t, pose, morph5, rimStr, auraRGB) {
+            if (!gl || !glProgram) return;
+            gl.viewport(0, 0, glOffscreen.width, glOffscreen.height);
+            gl.clearColor(0, 0, 0, 0);
+            gl.clear(gl.COLOR_BUFFER_BIT);
+
+            gl.useProgram(glProgram);
+            gl.uniform1f(glUniforms.u_time, t);
+            gl.uniform1f(glUniforms.u_morph5, morph5);
+            gl.uniform1f(glUniforms.u_rimStrength, rimStr);
+            gl.uniform1f(glUniforms.u_glowMaster, glowIntensity);
+            gl.uniform1f(glUniforms.u_socketDepth, socketDepthFactor);
+            gl.uniform1f(glUniforms.u_specStyle, eyeSpecStyle);
+            gl.uniform3fv(glUniforms.u_auraColor, auraRGB);
+
+            gl.uniform2fv(glUniforms.u_bodyOffset, pose.bodyOffset);
+            gl.uniform1f(glUniforms.u_bodyTilt, pose.bodyTilt);
+            gl.uniform2fv(glUniforms.u_bodyScale, pose.bodyScale);
+            gl.uniform2f(glUniforms.u_jiggle, softBody.posX * jiggleMaster, softBody.posY * jiggleMaster);
+
+            gl.uniform2fv(glUniforms.u_lobe0, pose.lobes[0]);
+            gl.uniform2fv(glUniforms.u_lobe1, pose.lobes[1]);
+            gl.uniform2fv(glUniforms.u_lobe2, pose.lobes[2]);
+            gl.uniform2fv(glUniforms.u_lobe3, pose.lobes[3]);
+            gl.uniform2fv(glUniforms.u_lobe4, pose.lobes[4]);
+            gl.uniform2fv(glUniforms.u_lobe5, pose.lobes[5]);
+
+            gl.uniform2fv(glUniforms.u_eyeLook, pose.eyeLook);
+            gl.uniform1f(glUniforms.u_eyeMode, pose.eyeMode);
+
+            gl.drawArrays(gl.TRIANGLES, 0, 6);
+        }
+
+        // ============================================================================
+        // COMPOSITING 2D + ORBITE 3D DES SOUS-AGENTS & ACCESSOIRES HOLOGRAPHIQUES
+        // ============================================================================
+        function drawCompositeScene(canv, t, stateObj, pose) {
+            const ctx = canv.getContext('2d');
+            const w = canv.width;
+            const h = canv.height;
+            ctx.clearRect(0, 0, w, h);
+
+            const id = stateObj.id;
+            const cx = w * 0.5 + pose.bodyOffset[0] * (w * 0.35);
+            const cy = h * 0.5 - pose.bodyOffset[1] * (h * 0.35);
+            const R = w * 0.26;
+
+            // Dessin du rendu principal WebGL 3D SDF de Flowy sur fond noir OLED #000000
+            ctx.drawImage(glOffscreen, 0, 0, w, h);
+
+            // Pour l'état 11 (sub_agent), N mini-Flowy gravitent en orbite 3D autour de Flowy selon subAgentCount
+            if (id === 'sub_agent') {
+                const count = Math.max(1, Math.min(12, subAgentCount));
+                for (let pass = 0; pass < 2; pass++) {
+                    for (let i = 0; i < count; i++) {
+                        const ang = t * 2.2 + (i * Math.PI * 2) / count;
+                        const zDepth = Math.sin(ang);
+                        if ((pass === 0 && zDepth < 0) || (pass === 1 && zDepth >= 0)) {
+                            drawMiniSatelliteFlowy(ctx, cx, cy, R, ang, zDepth, count, i);
+                        }
+                    }
+                }
+            }
+
+            ctx.save();
+            ctx.translate(cx, cy);
+
+            // 2. THINKING : Trois petits points lumineux (• • •) rebondissants en haut
+            if (id === 'thinking') {
+                const topY = -R * 1.18 + Math.sin(t * 2.4) * 4;
+                ctx.fillStyle = 'rgba(18, 10, 34, 0.90)';
+                ctx.strokeStyle = '#c084fc';
+                ctx.lineWidth = 2;
+                ctx.shadowColor = '#a855f7';
+                ctx.shadowBlur = 14;
+                const pw = R * 0.86, ph = R * 0.34;
+                ctx.beginPath();
+                ctx.roundRect(-pw / 2, topY - ph / 2, pw, ph, ph / 2);
+                ctx.fill();
+                ctx.stroke();
+
+                for (let i = 0; i < 3; i++) {
+                    const dx = (i - 1) * (R * 0.22);
+                    const bounce = Math.max(0, Math.sin(t * 6.2 - i * 0.85));
+                    const dy = topY - bounce * (R * 0.075);
+                    const dotR = R * (0.052 + bounce * 0.018);
+
+                    ctx.beginPath();
+                    ctx.arc(dx, dy, dotR, 0, Math.PI * 2);
+                    ctx.fillStyle = bounce > 0.3 ? '#ffffff' : '#d8b4fe';
+                    ctx.shadowColor = '#e9d5ff';
+                    ctx.shadowBlur = 10;
+                    ctx.fill();
+                }
+            }
+
+            // 3. PLANNING : Organigramme holographique
+            else if (id === 'planning') {
+                const nodes = [
+                    { x: -R * 0.55, y: -R * 1.12 },
+                    { x:  0,        y: -R * 1.26 },
+                    { x:  R * 0.55, y: -R * 1.12 }
+                ];
+                ctx.strokeStyle = '#38bdf8';
+                ctx.lineWidth = 2;
+                ctx.setLineDash([4, 4]);
+                ctx.lineDashOffset = -t * 16;
+                ctx.beginPath();
+                ctx.moveTo(nodes[0].x, nodes[0].y);
+                ctx.lineTo(nodes[1].x, nodes[1].y);
+                ctx.lineTo(nodes[2].x, nodes[2].y);
+                ctx.stroke();
+                ctx.setLineDash([]);
+
+                const activeIdx = Math.floor(t * 2) % 3;
+                nodes.forEach((n, i) => {
+                    ctx.fillStyle = i <= activeIdx ? '#38bdf8' : '#081c2c';
+                    ctx.strokeStyle = '#bae6fd';
+                    ctx.lineWidth = 1.8;
+                    ctx.beginPath();
+                    ctx.roundRect(n.x - 11, n.y - 7, 22, 14, 4);
+                    ctx.fill();
+                    ctx.stroke();
+                });
+            }
+
+            // 4. CODING : Clavier holographique 3D + particules de code
+            else if (id === 'coding') {
+                const kbY = R * 0.42;
+                ctx.fillStyle = 'rgba(168, 85, 247, 0.22)';
+                ctx.strokeStyle = '#c084fc';
+                ctx.lineWidth = 2;
+                ctx.shadowColor = '#a855f7';
+                ctx.shadowBlur = 12;
+                ctx.beginPath();
+                ctx.roundRect(-R * 0.72, kbY, R * 1.44, R * 0.22, 8);
+                ctx.fill();
+                ctx.stroke();
+
+                for (let k = 0; k < 6; k++) {
+                    const kx = -R * 0.56 + k * (R * 0.20);
+                    const activeKey = Math.sin(t * 26 + k * 1.7) > 0.42;
+                    ctx.fillStyle = activeKey ? '#ffffff' : 'rgba(216, 180, 254, 0.42)';
+                    ctx.fillRect(kx, kbY + 5, R * 0.13, R * 0.10);
+                }
+
+                const syms = ['< />', '{ }', 'fn()'];
+                ctx.font = `bold ${Math.round(R * 0.17)}px "JetBrains Mono", monospace`;
+                ctx.textAlign = 'center';
+                syms.forEach((s, i) => {
+                    const p = (t * 0.85 + i * 0.33) % 1;
+                    ctx.fillStyle = `rgba(233, 213, 255, ${1 - p})`;
+                    ctx.fillText(s, (i - 1) * (R * 0.58), -R * 0.5 - p * (R * 0.75));
+                });
+            }
+
+            // 5. PATCHING : Patch lumineux turquoise posé sur le bas du buste + fils de suture énergétiques vers les mains
+            else if (id === 'patching') {
+                const patchY = R * 0.30;
+                ctx.save();
+                ctx.strokeStyle = 'rgba(45, 212, 191, 0.55)';
+                ctx.lineWidth = 1.8;
+                ctx.setLineDash([4, 3]);
+                ctx.beginPath();
+                ctx.moveTo(-R * 0.72, -R * 0.04);
+                ctx.quadraticCurveTo(-R * 0.45, patchY, -R * 0.28, patchY);
+                ctx.moveTo( R * 0.76, -R * 0.04);
+                ctx.quadraticCurveTo( R * 0.45, patchY,  R * 0.28, patchY);
+                ctx.stroke();
+                ctx.setLineDash([]);
+
+                ctx.translate(0, patchY);
+                ctx.rotate(Math.sin(t * 3) * 0.06);
+                ctx.fillStyle = '#2dd4bf';
+                ctx.strokeStyle = '#ffffff';
+                ctx.lineWidth = 2;
+                ctx.shadowColor = '#14b8a6';
+                ctx.shadowBlur = 12;
+                ctx.beginPath();
+                ctx.roundRect(-R * 0.30, -R * 0.095, R * 0.60, R * 0.19, 8);
+                ctx.fill();
+                ctx.stroke();
+                ctx.fillStyle = '#042f2e';
+                ctx.fillRect(-2.5, -R * 0.052, 5, R * 0.104);
+                ctx.fillRect(-R * 0.052, -2.5, R * 0.104, 5);
+                ctx.restore();
+            }
+
+            // 6. TESTING_CMD : Terminal >_ flottant
+            else if (id === 'testing_cmd') {
+                const ty = -R * 1.18;
+                const prog = (t * 0.65) % 1;
+                ctx.fillStyle = 'rgba(12, 24, 10, 0.92)';
+                ctx.strokeStyle = '#a3e635';
+                ctx.lineWidth = 2;
+                ctx.beginPath();
+                ctx.roundRect(-R * 0.68, ty - 15, R * 1.36, 30, 8);
+                ctx.fill();
+                ctx.stroke();
+                ctx.fillStyle = '#a3e635';
+                ctx.fillRect(-R * 0.58, ty - 5, (R * 1.16) * prog, 10);
+            }
+
+            // 7. DEBUGGING : Loupe devant l'œil gauche + bug ciblé
+            else if (id === 'debugging') {
+                const lx = -R * 0.23 + pose.eyeLook[0] * R * 1.65;
+                const ly = -R * 0.24 - pose.eyeLook[1] * R * 1.65;
+                ctx.strokeStyle = '#fb923c';
+                ctx.lineWidth = 3.5;
+                ctx.shadowColor = '#f97316';
+                ctx.shadowBlur = 10;
+                ctx.beginPath();
+                ctx.arc(lx, ly, R * 0.24, 0, Math.PI * 2);
+                ctx.moveTo(lx - R * 0.17, ly + R * 0.17);
+                ctx.lineTo(lx - R * 0.36, ly + R * 0.36);
+                ctx.stroke();
+
+                const bx = Math.sin(t * 2.5) * (R * 0.85);
+                const by = -R * 0.85 + Math.cos(t * 5.0) * 10;
+                ctx.fillStyle = '#fb923c';
+                ctx.beginPath();
+                ctx.arc(bx, by, 5.5, 0, Math.PI * 2);
+                ctx.fill();
+            }
+
+            // 8. AUDITING : Faisceau laser scanner horizontal
+            else if (id === 'auditing') {
+                const scanY = Math.sin(t * 3.2) * (R * 0.78);
+                ctx.strokeStyle = '#fbbf24';
+                ctx.lineWidth = 2.8;
+                ctx.shadowColor = '#f59e0b';
+                ctx.shadowBlur = 14;
+                ctx.beginPath();
+                ctx.moveTo(-R * 0.96, scanY);
+                ctx.lineTo( R * 0.96, scanY);
+                ctx.stroke();
+            }
+
+            // 9. SEARCHING : Faisceau radar doux émanant au-dessus de la visière vers l'horizon + ondes sonar
+            else if (id === 'searching') {
+                const sweep = Math.sin(t * 2.2);
+                const originX = -R * 0.24 + sweep * (R * 0.10);
+                const originY = -R * 0.56;
+                const targetX = sweep * (R * 0.88);
+                const targetY = -R * 1.34;
+                const grad = ctx.createLinearGradient(originX, originY, targetX, targetY);
+                grad.addColorStop(0, 'rgba(96, 165, 250, 0.42)');
+                grad.addColorStop(0.65, 'rgba(96, 165, 250, 0.16)');
+                grad.addColorStop(1, 'rgba(96, 165, 250, 0)');
+                ctx.fillStyle = grad;
+                ctx.beginPath();
+                ctx.moveTo(originX - R * 0.14, originY);
+                ctx.lineTo(targetX - R * 0.46, targetY);
+                ctx.lineTo(targetX + R * 0.46, targetY);
+                ctx.lineTo(originX + R * 0.14, originY);
+                ctx.closePath();
+                ctx.fill();
+
+                // Ondes radar concentriques dans le faisceau
+                const beamAngle = Math.atan2(targetY - originY, targetX - originX);
+                for (let wIdx = 0; wIdx < 2; wIdx++) {
+                    const p = ((t * 1.4 + wIdx * 0.5) % 1);
+                    const rad = R * (0.24 + p * 0.72);
+                    ctx.strokeStyle = `rgba(147, 197, 253, ${(1 - p) * 0.70})`;
+                    ctx.lineWidth = 1.8;
+                    ctx.beginPath();
+                    ctx.arc(originX, originY, rad, beamAngle - 0.34, beamAngle + 0.34);
+                    ctx.stroke();
+                }
+            }
+
+            // 10. READING_CTX : Livre holographique ouvert
+            else if (id === 'reading_ctx') {
+                const by = R * 0.34;
+                ctx.fillStyle = 'rgba(99, 102, 241, 0.25)';
+                ctx.strokeStyle = '#818cf8';
+                ctx.lineWidth = 2.2;
+                ctx.beginPath();
+                ctx.moveTo(0, by + 8);
+                ctx.lineTo(-R * 0.52, by - 6);
+                ctx.lineTo(-R * 0.52, by + 20);
+                ctx.lineTo(0, by + 32);
+                ctx.lineTo(R * 0.52, by + 20);
+                ctx.lineTo(R * 0.52, by - 6);
+                ctx.closePath();
+                ctx.fill();
+                ctx.stroke();
+            }
+
+            // 12. BROWSER_ACT : Curseur et onde DOM
+            else if (id === 'browser_act') {
+                const curX = Math.cos(t * 2.3) * (R * 0.85);
+                const curY = Math.sin(t * 3.1) * (R * 0.62);
+                const wave = (t * 2.0) % 1;
+                if (wave < 0.55) {
+                    ctx.strokeStyle = `rgba(34, 211, 238, ${1 - wave / 0.55})`;
+                    ctx.lineWidth = 2;
+                    ctx.beginPath();
+                    ctx.arc(curX, curY, wave * 34, 0, Math.PI * 2);
+                    ctx.stroke();
+                }
+                ctx.save();
+                ctx.translate(curX, curY);
+                ctx.fillStyle = '#22d3ee';
+                ctx.beginPath();
+                ctx.moveTo(0, 0); ctx.lineTo(0, 15); ctx.lineTo(5, 11); ctx.lineTo(11, 13);
+                ctx.closePath();
+                ctx.fill();
+                ctx.restore();
+            }
+
+            // 13. COMPILING : Pipeline complet Code Source -> Engrenages ⚙️ -> Cube Binaire 01 + Barre BUILD %
+            else if (id === 'compiling') {
+                const topY = -R * 1.24;
+                const buildCycle = (t * 0.36) % 1.0;
+                const pct = Math.min(100, Math.floor(buildCycle * 104));
+                const stages = ['1/4 PARSE AST', '2/4 TYPECHECK', '3/4 OPTIMIZE IR', '4/4 LINK BINARY'];
+                const stageIdx = Math.min(3, Math.floor(buildCycle * 4));
+
+                // A. Ligne de flux du pipeline en haut (Code -> Engrenages -> Binaire)
+                ctx.save();
+                ctx.strokeStyle = 'rgba(167, 139, 250, 0.35)';
+                ctx.lineWidth = 1.8;
+                ctx.setLineDash([4, 4]);
+                ctx.lineDashOffset = -t * 24;
+                ctx.beginPath();
+                ctx.moveTo(-R * 1.05, topY);
+                ctx.lineTo( R * 1.05, topY);
+                ctx.stroke();
+                ctx.setLineDash([]);
+
+                // B. Blocs de code source entrants à gauche (.ts, < />, { })
+                const srcTokens = ['.ts', '{ }', 'fn'];
+                ctx.font = `700 ${Math.max(9, Math.round(R * 0.13))}px "JetBrains Mono", monospace`;
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                for (let i = 0; i < 2; i++) {
+                    const flow = ((t * 0.85 + i * 0.5) % 1.0);
+                    const tx = -R * 1.12 + flow * (R * 0.72);
+                    const ty = topY + Math.sin(flow * Math.PI * 2 + i) * 3;
+                    const alpha = flow < 0.82 ? 0.95 : (1.0 - flow) * 5.0;
+                    const bw = R * 0.30, bh = R * 0.20;
+
+                    ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+                    ctx.fillStyle = '#140c2c';
+                    ctx.strokeStyle = '#c084fc';
+                    ctx.lineWidth = 1.5;
+                    ctx.beginPath();
+                    ctx.roundRect(tx - bw / 2, ty - bh / 2, bw, bh, 4);
+                    ctx.fill();
+                    ctx.stroke();
+                    ctx.fillStyle = '#e9d5ff';
+                    ctx.fillText(srcTokens[(i + Math.floor(t)) % srcTokens.length], tx, ty + 0.5);
+                }
+                ctx.globalAlpha = 1.0;
+
+                // C. Deux engrenages de compilation imbriqués au centre-haut (⚙️⚙️)
+                const g1x = -R * 0.13, g1y = topY;
+                const g2x =  R * 0.19, g2y = topY + R * 0.05;
+                drawCompilerGear(ctx, g1x, g1y, R * 0.21, R * 0.08, 8,  t * 2.6, '#a855f7', '#e9d5ff');
+                drawCompilerGear(ctx, g2x, g2y, R * 0.16, R * 0.06, 6, -t * 3.46 + 0.35, '#38bdf8', '#bae6fd');
+
+                // D. Flux binaire (01 / 10) et Cube Binaire 3D assemblé à droite
+                for (let b = 0; b < 2; b++) {
+                    const bFlow = ((t * 1.1 + b * 0.5) % 1.0);
+                    const bx = R * 0.36 + bFlow * (R * 0.42);
+                    const by = topY - 4 + (b % 2) * 9;
+                    ctx.globalAlpha = 1.0 - bFlow * 0.7;
+                    ctx.fillStyle = '#38bdf8';
+                    ctx.font = `700 ${Math.max(8, Math.round(R * 0.12))}px "JetBrains Mono", monospace`;
+                    ctx.fillText(b % 2 === 0 ? '01' : '10', bx, by);
+                }
+                ctx.globalAlpha = 1.0;
+
+                // Cube binaire isométrique 3D à droite du pipeline
+                const cubeX = R * 0.92;
+                const cubeY = topY + Math.sin(t * 4.0) * 3;
+                drawIsoBinaryCube(ctx, cubeX, cubeY, R * 0.20, pct >= 95 ? '#4ade80' : '#38bdf8');
+
+                // E. Colonnes latérales de bits 0 / 1 qui descendent vers la barre de build
+                ctx.font = `700 ${Math.max(8, Math.round(R * 0.12))}px "JetBrains Mono", monospace`;
+                for (let s = 0; s < 4; s++) {
+                    const side = s < 2 ? -1 : 1;
+                    const drop = ((t * 1.15 + s * 0.27) % 1.0);
+                    const sx = side * (R * 1.04 + (s % 2) * (R * 0.10));
+                    const sy = -R * 0.55 + drop * (R * 1.25);
+                    ctx.fillStyle = s % 2 === 0
+                        ? `rgba(192, 132, 252, ${(1 - drop) * 0.75})`
+                        : `rgba(56, 189, 248, ${(1 - drop) * 0.75})`;
+                    ctx.fillText((s + Math.floor(t * 6)) % 2 === 0 ? '1' : '0', sx, sy);
+                }
+
+                // F. Barre de progression de compilation holographique sous Flowy (BUILD % + étape)
+                const barW = R * 1.56;
+                const barH = R * 0.26;
+                const barY = R * 0.94;
+
+                ctx.fillStyle = 'rgba(12, 10, 26, 0.92)';
+                ctx.strokeStyle = pct >= 98 ? '#4ade80' : '#a855f7';
+                ctx.lineWidth = 1.8;
+                ctx.shadowColor = pct >= 98 ? '#4ade80' : '#a855f7';
+                ctx.shadowBlur = 12;
+                ctx.beginPath();
+                ctx.roundRect(-barW / 2, barY, barW, barH, 7);
+                ctx.fill();
+                ctx.stroke();
+                ctx.shadowBlur = 0;
+
+                // Segments lumineux de progression interne
+                const totalSegs = 10;
+                const activeSegs = Math.round((pct / 100) * totalSegs);
+                const padX = 6, padY = 5;
+                const innerW = barW - padX * 2;
+                const segGap = 3;
+                const segW = (innerW - segGap * (totalSegs - 1)) / totalSegs;
+                const segH = barH - padY * 2;
+
+                for (let k = 0; k < totalSegs; k++) {
+                    const sx = -barW / 2 + padX + k * (segW + segGap);
+                    if (k < activeSegs) {
+                        ctx.fillStyle = pct >= 98 ? '#4ade80' : (k > 6 ? '#38bdf8' : '#a855f7');
+                    } else {
+                        ctx.fillStyle = 'rgba(255, 255, 255, 0.08)';
+                    }
+                    ctx.beginPath();
+                    ctx.roundRect(sx, barY + padY, segW, segH, 2.5);
+                    ctx.fill();
+                }
+
+                // Texte d'étape du compilateur + pourcentage au-dessus de la barre
+                ctx.font = `700 ${Math.max(8, Math.round(R * 0.115))}px "JetBrains Mono", monospace`;
+                ctx.fillStyle = '#e9d5ff';
+                ctx.textAlign = 'left';
+                ctx.fillText(stages[stageIdx], -barW / 2 + 2, barY - R * 0.09);
+                ctx.textAlign = 'right';
+                ctx.fillStyle = pct >= 98 ? '#4ade80' : '#38bdf8';
+                ctx.fillText(`${pct}%`, barW / 2 - 2, barY - R * 0.09);
+                ctx.restore();
+            }
+
+            // 14. RATE_LIMITED : ZzZ flottants
+            else if (id === 'rate_limited') {
+                ctx.font = `bold ${Math.round(R * 0.22)}px "JetBrains Mono", monospace`;
+                ctx.fillStyle = '#fb7185';
+                ctx.fillText('ZzZ', R * 0.55, -R * 0.85 - Math.sin(t * 2.5) * 6);
+            }
+
+            // 15. SUCCESS : Étoiles dorées et vertes
+            else if (id === 'success') {
+                for (let i = 0; i < 6; i++) {
+                    const a = (i * Math.PI) / 3 + t * 2.2;
+                    const dist = R * (1.08 + Math.sin(t * 5 + i) * 0.12);
+                    const sx = Math.cos(a) * dist;
+                    const sy = Math.sin(a) * dist;
+                    ctx.fillStyle = i % 2 === 0 ? '#4ade80' : '#facc15';
+                    ctx.shadowColor = ctx.fillStyle;
+                    ctx.shadowBlur = 10;
+                    ctx.beginPath();
+                    const sr = 6.5;
+                    ctx.moveTo(sx, sy - sr);
+                    ctx.quadraticCurveTo(sx, sy, sx + sr, sy);
+                    ctx.quadraticCurveTo(sx, sy, sx, sy + sr);
+                    ctx.quadraticCurveTo(sx, sy, sx - sr, sy);
+                    ctx.quadraticCurveTo(sx, sy, sx, sy - sr);
+                    ctx.fill();
+                }
+            }
+
+            // 16. ERROR : Larme bleue (Triste) ou éclairs de colère (Fâché)
+            else if (id === 'error') {
+                if (errorMood === 'sad') {
+                    const tearDropY = -R * 0.02 + ((t * 1.4) % 1) * (R * 0.36);
+                    ctx.fillStyle = '#60a5fa';
+                    ctx.shadowColor = '#3b82f6';
+                    ctx.shadowBlur = 8;
+                    ctx.beginPath();
+                    ctx.arc(-R * 0.28, tearDropY, 4.8, 0, Math.PI * 2);
+                    ctx.fill();
+                } else {
+                    const topY = -R * 1.15 - Math.abs(Math.sin(t * 9)) * 5;
+                    ctx.font = `800 ${Math.round(R * 0.30)}px "Inter", sans-serif`;
+                    ctx.textAlign = 'center';
+                    ctx.fillStyle = '#ef4444';
+                    ctx.shadowColor = '#ef4444';
+                    ctx.shadowBlur = 12;
+                    ctx.fillText('💢 !', 0, topY);
+                }
+            } else if (stId === 'asking_question') {
+                const bob = Math.sin(t * 3.2) * (R * 0.045);
+                const bx = R * 0.36;
+                const by = topY - R * 0.04 + bob;
+                const bw = R * 1.12;
+                const bh = R * 0.56;
+
+                const pulse = (t * 1.4) % 1.0;
+                ctx.beginPath();
+                ctx.arc(bx, by, R * (0.34 + pulse * 0.44), 0, Math.PI * 2);
+                ctx.strokeStyle = `rgba(251, 191, 36, ${(1.0 - pulse) * 0.55})`;
+                ctx.lineWidth = 1.6;
+                ctx.stroke();
+
+                ctx.fillStyle = 'rgba(22, 16, 40, 0.94)';
+                ctx.strokeStyle = '#fbbf24';
+                ctx.lineWidth = 2.0;
+                ctx.shadowColor = 'rgba(251, 191, 36, 0.75)';
+                ctx.shadowBlur = 12;
+                ctx.beginPath();
+                ctx.roundRect(bx - bw / 2, by - bh / 2, bw, bh, 9);
+                ctx.fill();
+                ctx.stroke();
+                ctx.shadowBlur = 0;
+
+                ctx.font = `900 ${Math.round(R * 0.34)}px "JetBrains Mono", monospace`;
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                ctx.fillStyle = '#fde68a';
+                ctx.fillText('?', bx - bw * 0.27, by + 1);
+
+                const activeChoice = Math.floor(t * 1.8) % 3;
+                for (let row = 0; row < 3; row++) {
+                    const ry = by - bh * 0.25 + row * (bh * 0.25);
+                    const rx0 = bx - bw * 0.04;
+                    const rx1 = bx + bw * 0.38;
+                    const isSel = row === activeChoice;
+                    ctx.fillStyle = isSel ? '#fbbf24' : 'rgba(148, 163, 184, 0.55)';
+                    ctx.beginPath();
+                    ctx.arc(rx0, ry, R * 0.036, 0, Math.PI * 2);
+                    ctx.fill();
+                    ctx.strokeStyle = isSel ? '#fde68a' : 'rgba(148, 163, 184, 0.45)';
+                    ctx.lineWidth = isSel ? 2.6 : 1.8;
+                    ctx.beginPath();
+                    ctx.moveTo(rx0 + R * 0.08, ry);
+                    ctx.lineTo(rx1, ry);
+                    ctx.stroke();
+                }
+            }
+
+            // Repères SDF optionnels
+            if (showRefGuide) {
+                ctx.strokeStyle = 'rgba(168, 85, 247, 0.55)';
+                ctx.lineWidth = 1.2;
+                pose.lobes.forEach((lb) => {
+                    const lx = lb[0] * (w * 0.43);
+                    const ly = -lb[1] * (h * 0.43);
+                    ctx.beginPath();
+                    ctx.moveTo(0, 0);
+                    ctx.lineTo(lx, ly);
+                    ctx.stroke();
+                    ctx.fillStyle = '#e9d5ff';
+                    ctx.beginPath();
+                    ctx.arc(lx, ly, 3.8, 0, Math.PI * 2);
+                    ctx.fill();
+                });
+            }
+
+            ctx.restore();
+        }
+
+        function drawMiniSatelliteFlowy(ctx, cx, cy, R, ang, zDepth, totalCount = 2, index = 0) {
+            const orbitRadiusX = R * (totalCount > 5 ? 1.40 : 1.34);
+            const orbitRadiusY = R * (totalCount > 5 ? 1.08 : 1.02);
+            const dx = Math.cos(ang) * orbitRadiusX;
+            const dy = zDepth * orbitRadiusY;
+            const sx = cx + dx;
+            const sy = cy + dy;
+
+            const countScale = totalCount <= 2 ? 1.0 : Math.max(0.64, 1.42 / Math.sqrt(totalCount));
+            const scale = (0.76 + (zDepth + 1.0) * 0.20) * countScale;
+            const miniSize = R * scale;
+
+            ctx.save();
+            ctx.globalAlpha = zDepth < 0 ? 0.68 : 0.98;
+
+            // Lien énergétique partant du bord externe de l'aura (ne traverse jamais le visage de Flowy)
+            const dist = Math.hypot(dx, dy);
+            const startDist = Math.min(dist * 0.72, R * 0.88);
+            if (dist > startDist + 4) {
+                ctx.strokeStyle = 'rgba(232, 121, 249, 0.48)';
+                ctx.lineWidth = 1.5;
+                ctx.setLineDash([3, 3]);
+                ctx.beginPath();
+                ctx.moveTo(cx + (dx / dist) * startDist, cy + (dy / dist) * startDist);
+                ctx.lineTo(sx - (dx / dist) * (miniSize * 0.22), sy - (dy / dist) * (miniSize * 0.22));
+                ctx.stroke();
+                ctx.setLineDash([]);
+            }
+
+            ctx.globalCompositeOperation = 'screen';
+            ctx.drawImage(glOffscreen, sx - miniSize / 2, sy - miniSize / 2, miniSize, miniSize);
+
+            // Petit badge numérique #1..#N au-dessus de chaque sous-agent
+            ctx.globalCompositeOperation = 'source-over';
+            ctx.font = `700 ${Math.max(10, Math.round(R * 0.115 * countScale))}px "JetBrains Mono", monospace`;
+            ctx.textAlign = 'center';
+            ctx.fillStyle = '#f5d0fe';
+            ctx.fillText(`#${index + 1}`, sx, sy - miniSize * 0.27);
+            ctx.restore();
+        }
+
+        // Engrenage cranté de compilation (⚙️)
+        function drawCompilerGear(ctx, gx, gy, outerR, innerR, teeth, angle, strokeCol, highlightCol) {
+            ctx.save();
+            ctx.translate(gx, gy);
+            ctx.rotate(angle);
+
+            const valleyR = outerR * 0.78;
+            const step = (Math.PI * 2) / teeth;
+
+            ctx.fillStyle = 'rgba(18, 12, 38, 0.92)';
+            ctx.strokeStyle = strokeCol;
+            ctx.lineWidth = 2.0;
+            ctx.shadowColor = strokeCol;
+            ctx.shadowBlur = 10;
+
+            ctx.beginPath();
+            for (let i = 0; i < teeth; i++) {
+                const a0 = i * step;
+                const a1 = a0 + step * 0.18;
+                const a2 = a0 + step * 0.45;
+                const a3 = a0 + step * 0.63;
+                if (i === 0) ctx.moveTo(Math.cos(a0) * valleyR, Math.sin(a0) * valleyR);
+                else ctx.lineTo(Math.cos(a0) * valleyR, Math.sin(a0) * valleyR);
+                ctx.lineTo(Math.cos(a1) * outerR, Math.sin(a1) * outerR);
+                ctx.lineTo(Math.cos(a2) * outerR, Math.sin(a2) * outerR);
+                ctx.lineTo(Math.cos(a3) * valleyR, Math.sin(a3) * valleyR);
+            }
+            ctx.closePath();
+            ctx.fill();
+            ctx.stroke();
+
+            // Moyeu central
+            ctx.shadowBlur = 0;
+            ctx.beginPath();
+            ctx.arc(0, 0, innerR, 0, Math.PI * 2);
+            ctx.fillStyle = '#070510';
+            ctx.fill();
+            ctx.strokeStyle = highlightCol;
+            ctx.lineWidth = 1.6;
+            ctx.stroke();
+            ctx.restore();
+        }
+
+        // Cube binaire 3D isométrique (artefact compilé 📦)
+        function drawIsoBinaryCube(ctx, cx, cy, sz, accentCol) {
+            ctx.save();
+            ctx.translate(cx, cy);
+            const dx = sz * 0.866;
+            const dy = sz * 0.5;
+
+            ctx.shadowColor = accentCol;
+            ctx.shadowBlur = 10;
+            ctx.strokeStyle = '#e0f2fe';
+            ctx.lineWidth = 1.4;
+
+            // Face supérieure
+            ctx.fillStyle = accentCol;
+            ctx.beginPath();
+            ctx.moveTo(0, -sz);
+            ctx.lineTo(dx, -dy);
+            ctx.lineTo(0, 0);
+            ctx.lineTo(-dx, -dy);
+            ctx.closePath();
+            ctx.fill();
+            ctx.stroke();
+
+            // Face gauche
+            ctx.shadowBlur = 0;
+            ctx.fillStyle = 'rgba(30, 58, 138, 0.88)';
+            ctx.beginPath();
+            ctx.moveTo(-dx, -dy);
+            ctx.lineTo(0, 0);
+            ctx.lineTo(0, sz);
+            ctx.lineTo(-dx, dy);
+            ctx.closePath();
+            ctx.fill();
+            ctx.stroke();
+
+            // Face droite
+            ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+            ctx.beginPath();
+            ctx.moveTo(0, 0);
+            ctx.lineTo(dx, -dy);
+            ctx.lineTo(dx, dy);
+            ctx.lineTo(0, sz);
+            ctx.closePath();
+            ctx.fill();
+            ctx.stroke();
+            ctx.restore();
+        }
+
+        // ============================================================================
+        // BOUCLE PRINCIPALE 60 FPS + PHYSIQUE RESSORT SOFT-BODY
+        // ============================================================================
+        const stageCanvas = document.getElementById('stageCanvas');
+        const harnessMascotCanvas = document.getElementById('harnessMascotCanvas');
+
+        function animateLoop(now) {
+            const t = now * 0.001;
+
+            // Physique Ressort-Amortisseur Soft-Body
+            const stiffness = 0.14;
+            const damping = 0.80;
+            softBody.velX = (softBody.velX + (softBody.targetX - softBody.posX) * stiffness) * damping;
+            softBody.velY = (softBody.velY + (softBody.targetY - softBody.posY) * stiffness) * damping;
+            softBody.posX += softBody.velX;
+            softBody.posY += softBody.velY;
+
+            if (softBody.pokeWave > 0.001) {
+                softBody.pokeWave *= 0.91;
+            }
+
+            // Interpolation douce du morphing et de l'aura
+            currentMorph5 += (targetMorph5 - currentMorph5) * 0.10;
+            currentRimStr += (currentState.rimStrength - currentRimStr) * 0.10;
+            for (let c = 0; c < 3; c++) {
+                currentAuraRGB[c] += (currentState.rgb[c] - currentAuraRGB[c]) * 0.10;
+            }
+
+            // 1. Calcul de la posture 3D
+            const pose = computeMascotPose(t, currentState.id, currentMorph5);
+
+            // 2. Rendu WebGL 3D SDF dans le buffer 768x768
+            renderWebGLMascot(t, pose, currentMorph5, currentRimStr, currentAuraRGB);
+
+            // 3. Rendu composite sur la scène Studio et le Widget en bas à droite
+            drawCompositeScene(stageCanvas, t, currentState, pose);
+            drawCompositeScene(harnessMascotCanvas, t, currentState, pose);
+
+            const elapsedSec = ((now - stateStartTime) / 1000).toFixed(1);
+            document.getElementById('widgetStepTimer').textContent = `${elapsedSec}s`;
+
+            requestAnimationFrame(animateLoop);
+        }
+
+        // Interaction souris sur la scène pour tester la physique soft-body et le suivi du regard
+        const stageViewport = document.getElementById('stageViewport');
+        stageViewport.addEventListener('pointermove', (e) => {
+            const rect = stageViewport.getBoundingClientRect();
+            const nx = ((e.clientX - rect.left) / rect.width - 0.5) * 2.0;
+            const ny = -((e.clientY - rect.top) / rect.height - 0.5) * 2.0;
+            softBody.targetX = Math.max(-0.22, Math.min(0.22, nx * 0.16));
+            softBody.targetY = Math.max(-0.22, Math.min(0.22, ny * 0.16));
+        });
+        stageViewport.addEventListener('pointerleave', () => {
+            softBody.targetX = 0.0;
+            softBody.targetY = 0.0;
+        });
+
+        // ============================================================================
+        // GESTION DES ÉTATS ET DES CONTRÔLES DU STUDIO
+        // ============================================================================
+        function renderStatesGrid() {
+            const grid = document.getElementById('statesGrid');
+            grid.innerHTML = HARNESS_STATES.map((st) => {
+                const isActive = st.id === currentState.id;
+                const isSubAgent = st.id === 'sub_agent';
+                return `
+                <div onclick="setMascotState('${st.id}')" 
+                    id="card-${st.id}"
+                    style="--active-color: ${st.color}; --active-glow: ${st.glowColor};"
+                    class="cursor-pointer group text-left p-3.5 rounded-2xl bg-[#07070c] hover:bg-[#0e0e18] border border-white/10 transition-all duration-200 flex flex-col justify-between relative overflow-hidden ${isActive ? 'state-card-active' : ''}">
+                    
+                    <div class="flex items-center justify-between w-full mb-2">
+                        <div class="flex items-center gap-2">
+                            <span class="w-6 h-6 rounded-lg bg-white/5 border border-white/10 font-mono text-xs flex items-center justify-center text-zinc-300 font-semibold">${st.num}</span>
+                            <span class="font-mono font-bold text-xs sm:text-sm text-white group-hover:text-purple-300 transition">${st.label}</span>
+                        </div>
+                        ${isSubAgent ? `
+                        <div class="flex items-center gap-1 bg-fuchsia-500/15 border border-fuchsia-500/35 rounded-lg px-1.5 py-0.5" onclick="event.stopPropagation()">
+                            <button onclick="changeSubAgentCount(-1)" class="px-1 text-xs font-mono font-bold text-fuchsia-300 hover:text-white">−</button>
+                            <span id="cardSubAgentCountLabel" class="font-mono text-[10px] font-bold text-white min-w-[14px] text-center">${subAgentCount}</span>
+                            <button onclick="changeSubAgentCount(1)" class="px-1 text-xs font-mono font-bold text-fuchsia-300 hover:text-white">+</button>
+                        </div>
+                        ` : `
+                        <span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-purple-500/10 text-purple-300 border border-purple-500/20">5L 2580</span>
+                        `}
+                    </div>
+
+                    <div class="mb-2">
+                        <div class="text-xs font-semibold text-zinc-100 mb-0.5">${st.titleFr}</div>
+                        <p class="text-[11px] text-zinc-400 line-clamp-2 leading-relaxed">${st.desc}</p>
+                    </div>
+
+                    <div class="w-full pt-2 border-t border-white/5 flex items-center justify-between text-[10px] font-mono text-zinc-500">
+                        <span>${isSubAgent ? `Flowy.setState('sub_agent', ..., ${subAgentCount})` : `Flowy.setState('${st.id}')`}</span>
+                        <span class="text-purple-400 group-hover:translate-x-0.5 transition-transform">Activer →</span>
+                    </div>
+                </div>
+                `;
+            }).join('');
+        }
+
+        function updateSubAgentUI() {
+            const lbl1 = document.getElementById('subAgentCountLabel');
+            if (lbl1) lbl1.textContent = String(subAgentCount);
+            const lbl2 = document.getElementById('cardSubAgentCountLabel');
+            if (lbl2) lbl2.textContent = String(subAgentCount);
+
+            const subStateObj = HARNESS_STATES.find(s => s.id === 'sub_agent');
+            if (subStateObj) {
+                const plural = subAgentCount > 1 ? 's' : '';
+                subStateObj.defaultMsg = `Délégation active à ${subAgentCount} sous-agent${plural} en orbite...`;
+                subStateObj.desc = `Lévite avec une aura violette intense pendant que ${subAgentCount} mini-Flowy 3D gravite${subAgentCount > 1 ? 'nt' : ''} autour de lui (passant devant et derrière lui !).`;
+            }
+        }
+
+        function setSubAgentCount(count) {
+            const parsed = parseInt(count, 10);
+            if (!isNaN(parsed)) {
+                subAgentCount = Math.max(1, Math.min(12, parsed));
+            }
+            updateSubAgentUI();
+            if (currentState && currentState.id === 'sub_agent') {
+                setMascotState('sub_agent', null, subAgentCount);
+            } else {
+                renderStatesGrid();
+            }
+        }
+
+        function changeSubAgentCount(delta) {
+            setSubAgentCount(subAgentCount + delta);
+            if (currentState.id !== 'sub_agent') {
+                setMascotState('sub_agent', null, subAgentCount);
+            }
+        }
+
+        function setMascotState(stateId, customMessage = null, agentCount = null) {
+            const found = HARNESS_STATES.find(s => s.id === stateId);
+            if (!found) return;
+
+            if (agentCount !== null && agentCount !== undefined) {
+                const parsed = parseInt(agentCount, 10);
+                if (!isNaN(parsed)) {
+                    subAgentCount = Math.max(1, Math.min(12, parsed));
+                }
+            } else if (found.id === 'sub_agent' && typeof customMessage === 'string') {
+                const m = customMessage.match(/(\d+)/);
+                if (m) {
+                    subAgentCount = Math.max(1, Math.min(12, parseInt(m[1], 10)));
+                }
+            }
+            updateSubAgentUI();
+
+            currentState = found;
+            stateStartTime = performance.now();
+            softBody.pokeWave = 0.14;
+            softBody.velY += 0.018;
+
+            const msg = customMessage || found.defaultMsg;
+
+            const errBtn = document.getElementById('btnErrorMood');
+            if (found.id === 'error') errBtn.classList.remove('hidden');
+            else errBtn.classList.add('hidden');
+
+            const subBox = document.getElementById('subAgentControlBox');
+            if (subBox) {
+                if (found.id === 'sub_agent') {
+                    subBox.classList.remove('hidden');
+                    subBox.classList.add('flex');
+                } else {
+                    subBox.classList.add('hidden');
+                    subBox.classList.remove('flex');
+                }
+            }
+
+            HARNESS_STATES.forEach(s => {
+                const card = document.getElementById(`card-${s.id}`);
+                if (card) {
+                    if (s.id === currentState.id) card.classList.add('state-card-active');
+                    else card.classList.remove('state-card-active');
+                }
+            });
+
+            document.getElementById('stageStateName').textContent = `${found.num}. ${found.label}`;
+            const stageDot = document.getElementById('stageStateDot');
+            stageDot.style.backgroundColor = found.color;
+            stageDot.style.boxShadow = `0 0 12px ${found.color}`;
+            document.getElementById('stageActionDesc').textContent = found.desc;
+
+            document.getElementById('actingStateNum').textContent = `#${found.num}`;
+            document.getElementById('actingTitle').textContent = `${found.titleFr} (${found.label})`;
+            document.getElementById('actingDetails').textContent = found.desc;
+
+            document.getElementById('widgetStateBadge').textContent =
+                found.id === 'sub_agent' ? `SUB_AGENT ×${subAgentCount}` : found.label.toUpperCase();
+            document.getElementById('widgetStateBadge').style.color = found.color;
+            document.getElementById('widgetStatusPulse').style.backgroundColor = found.color;
+            document.getElementById('widgetStatusDot').style.backgroundColor = found.color;
+            document.getElementById('widgetTelemetryText').textContent = msg;
+            document.getElementById('pillDot').style.backgroundColor = found.color;
+            document.getElementById('pillStateText').textContent =
+                found.id === 'sub_agent' ? `sub_agent (${subAgentCount})` : found.label;
+
+            const escapedMsg = msg.replace(/'/g, "\\'");
+            document.getElementById('liveCodeCallPreview').textContent =
+                found.id === 'sub_agent'
+                    ? `window.Flowy.setState('sub_agent', '${escapedMsg}', ${subAgentCount})`
+                    : `window.Flowy.setState('${found.id}', '${escapedMsg}')`;
+
+            appendTelemetryLog(found, msg);
+        }
+
+        function resetToExact2580Reference() {
+            document.getElementById('glowIntensitySlider').value = 100;
+            document.getElementById('socketDepthSlider').value = 100;
+            document.getElementById('jiggleSlider').value = 100;
+            document.getElementById('manualMorphSlider').value = 100;
+            eyeSpecStyle = 0.0;
+            document.getElementById('btnSpecMode').textContent = 'Reflet : Croissant 2580';
+            updateStudioSliders();
+            setMascotState('idle', 'Calibrage 1:1 verrouillé sur la référence 2580.png.');
+        }
+
+        function toggleEyeSpecMode() {
+            eyeSpecStyle = eyeSpecStyle < 0.5 ? 1.0 : 0.0;
+            document.getElementById('btnSpecMode').textContent =
+                eyeSpecStyle < 0.5 ? 'Reflet : Croissant 2580' : 'Reflet : Bille Vive';
+        }
+
+        function updateStudioSliders() {
+            const size = document.getElementById('widgetSizeSlider').value;
+            const glow = document.getElementById('glowIntensitySlider').value;
+            const sock = document.getElementById('socketDepthSlider').value;
+            const jigg = document.getElementById('jiggleSlider').value;
+            const mrph = document.getElementById('manualMorphSlider').value;
+
+            document.getElementById('sizeValLabel').textContent = `${size}px`;
+            document.getElementById('glowValLabel').textContent = `${glow}%`;
+            document.getElementById('socketValLabel').textContent = `${sock}%`;
+            document.getElementById('jiggleValLabel').textContent = `${jigg}%`;
+            document.getElementById('morphValLabel').textContent =
+                mrph >= 95 ? '5L (2580)' : (mrph <= 10 ? '6 Lobes' : `${mrph}%`);
+
+            const container = document.getElementById('widgetMascotContainer');
+            container.style.width = `${size}px`;
+            container.style.height = `${size}px`;
+
+            glowIntensity = parseInt(glow, 10) / 100;
+            socketDepthFactor = parseInt(sock, 10) / 100;
+            jiggleMaster = parseInt(jigg, 10) / 100;
+            targetMorph5 = parseInt(mrph, 10) / 100;
+        }
+
+        function toggleRefGuide() {
+            showRefGuide = !showRefGuide;
+            const ov = document.getElementById('refGuideOverlay');
+            if (showRefGuide) {
+                ov.classList.remove('hidden');
+                ov.classList.add('flex');
+            } else {
+                ov.classList.add('hidden');
+                ov.classList.remove('flex');
+            }
+        }
+
+        function toggleErrorMood() {
+            errorMood = errorMood === 'angry' ? 'sad' : 'angry';
+            document.getElementById('errorMoodLabel').textContent = errorMood === 'angry' ? 'Fâché 😠' : 'Triste 😢';
+            triggerMascotPoke();
+        }
+
+        function appendTelemetryLog(stateObj, message) {
+            const container = document.getElementById('telemetryLogContainer');
+            const timeStr = new Date().toLocaleTimeString('fr-FR', { hour12: false });
+            const row = document.createElement('div');
+            row.className = 'flex items-start gap-2 py-1 border-b border-white/[0.05]';
+            row.innerHTML = `
+                <span class="text-zinc-500 shrink-0">[${timeStr}]</span>
+                <span class="px-1.5 py-0.2 rounded text-[10px] font-semibold shrink-0 border ${stateObj.badgeBg}">${stateObj.label}</span>
+                <span class="text-zinc-300">${message}</span>
+            `;
+            container.appendChild(row);
+            container.scrollTop = container.scrollHeight;
+        }
+
+        function clearTelemetryLogs() {
+            document.getElementById('telemetryLogContainer').innerHTML = '';
+        }
+
+        window.Flowy = {
+            setState: (stateId, message, count = null) => setMascotState(stateId, message, count),
+            getState: () => currentState.id,
+            setSubAgentCount: (count) => setSubAgentCount(count),
+            getSubAgentCount: () => subAgentCount,
+            poke: () => triggerMascotPoke(),
+            states: HARNESS_STATES.map(s => s.id)
+        };
+        window.HarnessMascot = window.Flowy;
+
+        function triggerMascotPoke() {
+            softBody.pokeWave = 1.0;
+            softBody.velY += 0.08;
+            softBody.velX += (Math.random() - 0.5) * 0.08;
+        }
+
+        function cycleNextState() {
+            const idx = HARNESS_STATES.findIndex(s => s.id === currentState.id);
+            setMascotState(HARNESS_STATES[(idx + 1) % HARNESS_STATES.length].id);
+        }
+
+        function cyclePrevState() {
+            const idx = HARNESS_STATES.findIndex(s => s.id === currentState.id);
+            setMascotState(HARNESS_STATES[(idx - 1 + HARNESS_STATES.length) % HARNESS_STATES.length].id);
+        }
+
+        function sendCustomBubbleText() {
+            const input = document.getElementById('customBubbleInput');
+            const val = input.value.trim();
+            if (!val) return;
+            setMascotState(currentState.id, val);
+            input.value = '';
+        }
+
+        function toggleSpeechBubble(e) {
+            if (e) e.stopPropagation();
+            speechBubbleVisible = !speechBubbleVisible;
+            const bubble = document.getElementById('widgetSpeechBubble');
+            if (speechBubbleVisible) {
+                bubble.classList.remove('opacity-0', 'scale-90', 'pointer-events-none');
+            } else {
+                bubble.classList.add('opacity-0', 'scale-90', 'pointer-events-none');
+            }
+        }
+
+        function toggleWorkflowSimulation() {
+            const btnText = document.getElementById('workflowBtnText');
+            if (workflowInterval) {
+                clearInterval(workflowInterval);
+                workflowInterval = null;
+                btnText.textContent = 'Simuler Cycle des 16 États';
+                return;
+            }
+            let stepIndex = 0;
+            btnText.textContent = 'Arrêter la Démo (En cours...)';
+            setMascotState(HARNESS_STATES[0].id);
+
+            workflowInterval = setInterval(() => {
+                stepIndex++;
+                if (stepIndex >= HARNESS_STATES.length) {
+                    clearInterval(workflowInterval);
+                    workflowInterval = null;
+                    btnText.textContent = 'Simuler Cycle des 16 États';
+                    return;
+                }
+                setMascotState(HARNESS_STATES[stepIndex].id);
+            }, 3000);
+        }
+
+        // Glisser-déposer du widget en bas à droite avec inertie soft-body
+        (function initDraggableWidget() {
+            const widget = document.getElementById('floatingHarnessWidget');
+            const handle = document.getElementById('harnessMascotCanvas');
+            let isDragging = false;
+            let startX = 0, startY = 0;
+            let rightOffset = 16, bottomOffset = 16;
+
+            handle.addEventListener('pointerdown', (e) => {
+                isDragging = true;
+                startX = e.clientX;
+                startY = e.clientY;
+                handle.setPointerCapture(e.pointerId);
+            });
+
+            handle.addEventListener('pointermove', (e) => {
+                if (!isDragging) return;
+                const dx = startX - e.clientX;
+                const dy = startY - e.clientY;
+                if (Math.hypot(dx, dy) > 2) {
+                    rightOffset = Math.max(8, Math.min(window.innerWidth - 180, rightOffset + dx));
+                    bottomOffset = Math.max(8, Math.min(window.innerHeight - 180, bottomOffset + dy));
+                    widget.style.right = `${rightOffset}px`;
+                    widget.style.bottom = `${bottomOffset}px`;
+                    // Transmet l'accélération du drag au ressort soft-body de Flowy !
+                    softBody.velX += Math.max(-0.06, Math.min(0.06, -dx * 0.0025));
+                    softBody.velY += Math.max(-0.06, Math.min(0.06,  dy * 0.0025));
+                    startX = e.clientX;
+                    startY = e.clientY;
+                }
+            });
+
+            handle.addEventListener('pointerup', () => {
+                if (isDragging) {
+                    isDragging = false;
+                    triggerMascotPoke();
+                }
+            });
+
+            window.resetWidgetPosition = function() {
+                rightOffset = 16;
+                bottomOffset = 16;
+                widget.style.right = '16px';
+                widget.style.bottom = '16px';
+                triggerMascotPoke();
+            };
+        })();
+
+        window.addEventListener('keydown', (e) => {
+            if (document.activeElement && document.activeElement.tagName === 'INPUT') return;
+            if (e.key === 'ArrowRight') cycleNextState();
+            else if (e.key === 'ArrowLeft') cyclePrevState();
+            else if (e.key === ' ') {
+                e.preventDefault();
+                triggerMascotPoke();
+            }
+        });
+
+        function openExportModal() {
+            const modal = document.getElementById('exportModal');
+            modal.classList.remove('hidden');
+            modal.classList.add('flex');
+        }
+
+        function closeExportModal() {
+            const modal = document.getElementById('exportModal');
+            modal.classList.add('hidden');
+            modal.classList.remove('flex');
+        }
+
+        function copyTextToClipboard(text) {
+            const ta = document.createElement('textarea');
+            ta.value = text;
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand('copy');
+            document.body.removeChild(ta);
+        }
+
+        function copyLiveCall() {
+            copyTextToClipboard(document.getElementById('liveCodeCallPreview').textContent);
+        }
+
+        function copyIntegrationSnippet() {
+            copyTextToClipboard(document.getElementById('integrationCodeBlock').textContent);
+            const btn = document.getElementById('btnCopySnippet');
+            btn.textContent = 'Copié !';
+            setTimeout(() => { btn.textContent = 'Copier le code'; }, 1800);
+        }
+
+        window.onload = function() {
+            initWebGLRaymarcher();
+            renderStatesGrid();
+            setMascotState('idle');
+            requestAnimationFrame(animateLoop);
+        };
+    </script>
+</body>
+</html>

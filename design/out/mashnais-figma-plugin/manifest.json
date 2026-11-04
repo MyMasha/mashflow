@@ -1,0 +1,14 @@
+{
+  "name": "Mashnais Design System",
+  "id": "mashnais-design-system",
+  "api": "1.0.0",
+  "main": "code.js",
+  "editorType": [
+    "figma"
+  ],
+  "networkAccess": {
+    "allowedDomains": [
+      "none"
+    ]
+  }
+}

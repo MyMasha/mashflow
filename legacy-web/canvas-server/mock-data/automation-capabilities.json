@@ -1,0 +1,52 @@
+{
+  "ready": true,
+  "triggerKinds": [
+    "cron",
+    "event"
+  ],
+  "eventSources": [
+    "github"
+  ],
+  "eventTypes": [
+    "issue_comment.created",
+    "pull_request.opened",
+    "pull_request.labeled",
+    "pull_request_review_comment.created",
+    "push"
+  ],
+  "triggers": {
+    "cron": {
+      "minIntervalSeconds": 300,
+      "timezones": [
+        "UTC",
+        "America/Los_Angeles",
+        "America/New_York",
+        "Asia/Tokyo",
+        "Europe/London"
+      ]
+    },
+    "event": {
+      "filterLanguage": "jmespath",
+      "filterFunctions": [
+        "contains",
+        "ends_with",
+        "glob",
+        "icontains",
+        "lower",
+        "regex",
+        "starts_with",
+        "upper"
+      ]
+    }
+  },
+  "features": [
+    "conversationDispatch",
+    "customTarball",
+    "mcpTools",
+    "presetPlugin",
+    "presetPrompt",
+    "repoClone",
+    "webhookDelivery",
+    "agentProfiles"
+  ]
+}

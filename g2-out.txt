@@ -1,0 +1,73 @@
+
+running 67 tests
+test app::tests::image_tokens_keep_an_unterminated_bracket ... ok
+test app::tests::token_estimate_counts_characters_not_bytes ... ok
+test app::tests::image_tokens_are_lifted_out_of_the_prompt ... ok
+test app::tests::windowed_rate_handles_a_stalled_stream ... ok
+test app::tests::windowed_rate_uses_the_sample_delta_not_the_total ... ok
+test browser::tests::file_and_data_urls_are_not_navigable ... ok
+test engine::image_tests::rejects_non_images ... ok
+test app::tests::windowed_rate_needs_two_samples ... ok
+test browser::tests::blocks_metadata_endpoints ... ok
+test engine::tests::condenser_builds_six_section_session_state ... ok
+test engine::image_tests::detects_png_and_converts_bmp ... ok
+test engine::tests::adaptive_prompt_includes_active_skills_and_mcp ... ok
+test engine::tests::groups_parallel_calls_before_their_tool_results ... ok
+test engine::tests::live_agent_writes_a_file_and_finishes ... ignored, calls the real LLM provider configured in .MashFlow
+test engine::tests::missing_observation_gets_placeholder_output ... ok
+test engine::tests::pascal_cases_tool_names ... ok
+test engine::tests::router_respects_fast_perf_price_balance_preferences ... ok
+test github::tests::change_summary_counts_every_kind ... ok
+test github::tests::commit_message_expands_the_summary ... ok
+test github::tests::publish_is_blocked_without_auto_push ... ok
+test github::tests::redaction_hides_the_token ... ok
+test github::tests::repo_paths_must_be_absolute ... ok
+test github::tests::repo_url_parsing_accepts_the_usual_forms ... ok
+test github::tests::repo_url_parsing_rejects_garbage ... ok
+test github::tests::token_validation_matches_github_prefixes ... ok
+test llm::tests::accumulates_streamed_text_and_tool_arguments ... ok
+test llm::tests::parses_text_and_tool_calls ... ok
+test llm::tests::rejects_response_without_choices ... ok
+test mcp::tests::missing_config_yields_no_servers ... ok
+test mcp::tests::rejects_unsafe_command_names ... ok
+test mcp::tests::talks_to_a_stdio_server ... ignored, spawns a python mock MCP server
+test model::tests::every_observation_is_consumed_without_dropping_events ... ok
+test model::tests::orphan_observation_becomes_a_collapsible_action ... ok
+test model::tests::pairs_by_action_id_before_tool_call_id ... ok
+test model::tests::pairs_observations_with_their_actions_and_keeps_order ... ok
+test providers::tests::context_limit_follows_the_model_name ... ok
+test providers::tests::cost_uses_cached_tokens_rate ... ok
+test model::tests::terminal_output_rendering_is_capped ... ok
+test providers::tests::decrypts_tokens_made_with_the_derived_key ... ok
+test providers::tests::default_config_populates_all_providers ... ok
+test providers::tests::local_models_are_free ... ok
+test providers::tests::model_ids_are_normalized_before_pricing ... ok
+test providers::tests::plain_values_pass_through ... ok
+test providers::tests::selecting_a_model_changes_the_price_row ... ok
+test skills::tests::builtin_skills_are_available ... ok
+test store::tests::prefs_merge_never_overrides_an_explicit_choice ... ok
+test store::tests::prefs_merge_restores_lists_and_user_choices ... ok
+test store::tests::prefs_merge_unions_lists_without_duplicates ... ok
+test store::tests::rejects_path_traversal_ids ... ok
+test store::tests::conversation_dir_falls_back_to_the_legacy_folder ... ok
+test engine::tests::crash_recovery_closes_dangling_action_and_appends_resume_prompt ... ok
+test tools::tests::blocks_protected_app_directory_and_dangerous_commands ... ok
+test tools::tests::protected_path_rejects_verbatim_prefix ... ok
+test tools::tests::edit_requires_a_unique_match ... ok
+test store::tests::merge_keeps_the_newer_conversation_of_the_target ... ok
+test tools::tests::glob_matches_nested_and_flat_patterns ... ok
+test tools::tests::rejects_non_http_urls_and_metadata_endpoints ... ok
+test tools::tests::restrict_to_workspace_blocks_outside_writes ... ok
+test tools::tests::grep_finds_lines_with_numbers ... ok
+test store::tests::merge_copies_missing_files_and_never_overwrites ... ok
+test store::tests::events_can_be_paged_from_the_end ... ok
+test store::tests::conversation_roundtrip_create_append_rename_move_delete ... ok
+test store::tests::lists_existing_conversations_when_data_folder_is_present ... ok
+Jonction cr‚‚e pour C:\Users\rawsq\AppData\Local\Temp\mashflow-ws-junction-8e365867-9709-481c-a211-a6e5e441117a\link <<===>> C:\Users\rawsq\AppData\Local\Temp\mashflow-ws-outside-50854561-cf5f-496a-9de3-e5be2196bf47
+test tools::tests::workspace_restriction_does_not_follow_junctions ... ok
+test store::tests::fork_and_rewind_close_the_history_at_an_event ... ok
+test tools::tests::redacts_custom_secrets_from_terminal_output ... ok
+test tools::tests::terminal_reports_exit_code_and_output ... ok
+
+test result: ok. 65 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.39s
+

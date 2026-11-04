@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>Mashnais — Design System (HTML de travail)</title>
+<link rel="stylesheet" href="out/screens.css">
+<style>
+  body{margin:0;background:#0B0E14;color:#EEF2F7;font-family:"Segoe UI",-apple-system,BlinkMacSystemFont,Roboto,sans-serif;padding:32px}
+  h2{font-size:20px;margin:28px 0 12px;color:#EEF2F7}
+  .swatches{display:flex;flex-wrap:wrap;gap:14px}
+  .sw{width:132px}
+  .sw i{display:block;height:56px;border-radius:8px;border:1px solid rgba(255,255,255,.08)}
+  .sw b{display:block;font-size:11px;margin-top:6px;font-weight:600}
+  .sw span{font-size:10.5px;color:#7E8A9E;font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>Mashnais — palette</h2>
+<div class="swatches" id="palette"></div>
+<script>
+  const palette = [
+    ["BASE","#0B0E14"],["BG_DEEP","#05070A"],["SURFACE","#21252F"],["SURFACE_RAISED","#2C313F"],
+    ["BORDER","#4B5468"],["BORDER_STRONG","#626D82"],["BORDER_SUBTLE","#383F50"],
+    ["TEXT","#EEF2F7"],["TEXT_SOFT","#C3CDDC"],["MUTED","#A3B0C4"],["DIM","#626D82"],
+    ["GOLD","#C9B974"],["GREEN","#A5E75E"],["RED","#E76A5E"],["BLUE","#7FB6FF"],
+    ["TRAFFIC_CLOSE","#FF5F57"],["TRAFFIC_MIN","#FEBC2E"],["TRAFFIC_MAX","#28C840"]
+  ];
+  document.getElementById('palette').innerHTML = palette.map(([n,h]) =>
+    `<div class="sw"><i style="background:${h}"></i><b>${n}</b><span>${h}</span></div>`).join('');
+</script>
+</body>
+</html>

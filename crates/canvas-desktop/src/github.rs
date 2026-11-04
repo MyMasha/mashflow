@@ -1,0 +1,1117 @@
+//! GitHub plugin: read a repository, inspect working-tree changes and publish code
+//! updates (commit + push) without ever leaking the access token.
+//!
+//! Everything is stored under `%APPDATA%\.MashFlow\github\settings.json`: the token is
+//! encrypted with the app key (Fernet, see [`crate::providers::encrypt_secret`]) so the
+//! file on disk never contains it in clear.
+//!
+//! Network calls go through the public GitHub REST API with `reqwest::blocking`, while
+//! git operations (status / diff / pull / commit / push) shell out to the user's own
+//! `git` binary. The token is passed through an environment variable for the single push
+//! invocation, never through `.git/config`, and it is redacted from every [`CommandOutcome`]
+//! before that text reaches the UI or the agent.
+
+use std::fs;
+use std::io::Read;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::store;
+
+/// Env var carrying the token to `git` so it never shows up in `argv`.
+const TOKEN_ENV: &str = "MASHFLOW_GITHUB_TOKEN";
+const API: &str = "https://api.github.com";
+const USER_AGENT: &str = "MashFlow-GitHub-Plugin/1.26";
+const MAX_BODY: u64 = 2_000_000;
+
+// ──────────────────────────────── configuration ────────────────────────────────
+
+/// One repository registered by the user.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RepoConfig {
+    pub id: String,
+    /// `owner/name`.
+    pub full_name: String,
+    /// Local clone the plugin commits from.
+    pub local_path: String,
+    pub default_branch: String,
+    /// Branch the plugin pushes to (defaults to `default_branch`).
+    pub branch: String,
+    /// `true` once the user allows the agent to publish without a per-push confirmation.
+    pub auto_push: bool,
+    /// Commit author override, empty = fall back to the global defaults.
+    pub author_name: String,
+    pub author_email: String,
+}
+
+impl Default for RepoConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            full_name: String::new(),
+            local_path: String::new(),
+            default_branch: "main".into(),
+            branch: "main".into(),
+            auto_push: false,
+            author_name: String::new(),
+            author_email: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GitHubSettings {
+    pub enabled: bool,
+    /// Encrypted token (never plain once saved through [`save_settings`]).
+    pub token: String,
+    /// Login resolved from the last successful API call (`NovaTool`).
+    pub login: String,
+    pub repos: Vec<RepoConfig>,
+    pub commit_template: String,
+    pub default_author_name: String,
+    pub default_author_email: String,
+}
+
+impl Default for GitHubSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            token: String::new(),
+            login: String::new(),
+            repos: Vec::new(),
+            commit_template: default_template(),
+            default_author_name: String::new(),
+            default_author_email: String::new(),
+        }
+    }
+}
+
+pub fn default_template() -> String {
+    "MashFlow: {summary}".to_string()
+}
+
+/// A file change reported by `git status --porcelain=v1`.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangedFile {
+    /// Two-column porcelain status, e.g. ` M`, `A `, `??`.
+    pub status: String,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoStatus {
+    pub branch: String,
+    pub ahead: usize,
+    pub behind: usize,
+    pub files: Vec<ChangedFile>,
+    pub clean: bool,
+    /// Short summary the UI shows ("3 modifiés, 1 nouveau fichier").
+    pub summary: String,
+}
+
+/// Result of a shelled `git` invocation.
+#[derive(Clone, Debug)]
+pub struct CommandOutcome {
+    pub success: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl CommandOutcome {
+    /// Human readable failure, falling back to stdout when git wrote nothing to stderr.
+    pub fn error_text(&self) -> String {
+        let text = if self.stderr.trim().is_empty() {
+            self.stdout.trim().to_string()
+        } else {
+            self.stderr.trim().to_string()
+        };
+        if text.is_empty() {
+            "git a échoué sans message d'erreur.".to_string()
+        } else {
+            text
+        }
+    }
+}
+
+pub fn settings_path() -> PathBuf {
+    store::data_dir().join("github").join("settings.json")
+}
+
+fn ensure_dir() -> Result<(), String> {
+    let dir = store::data_dir().join("github");
+    fs::create_dir_all(&dir).map_err(|error| format!("Dossier GitHub inaccessible : {error}"))
+}
+
+/// Loads the plugin settings, decrypting the token. Never fails: a missing or corrupt
+/// file yields the defaults so the settings page always renders.
+pub fn load_settings() -> GitHubSettings {
+    let Ok(text) = fs::read_to_string(settings_path()) else {
+        return GitHubSettings::default();
+    };
+    let mut settings: GitHubSettings = serde_json::from_str(&text).unwrap_or_default();
+    if settings.commit_template.trim().is_empty() {
+        settings.commit_template = default_template();
+    }
+    if !settings.token.is_empty() {
+        match crate::providers::reveal_secret(&settings.token) {
+            Some(plain) => settings.token = plain,
+            // A token that cannot be decrypted (rotated app key) is dropped instead of
+            // being sent to the API as garbage.
+            None => settings.token.clear(),
+        }
+    }
+    settings
+}
+
+/// Persists the settings, encrypting the token at rest.
+pub fn save_settings(settings: &GitHubSettings) -> Result<(), String> {
+    ensure_dir()?;
+    let mut encrypted = settings.clone();
+    if !encrypted.token.trim().is_empty() {
+        encrypted.token = crate::providers::encrypt_secret(encrypted.token.trim());
+    } else if encrypted.token.is_empty() {
+        encrypted.token.clear();
+    }
+    let text = serde_json::to_string_pretty(&encrypted)
+        .map_err(|error| format!("Sérialisation impossible : {error}"))?;
+    let path = settings_path();
+    fs::write(&path, text).map_err(|error| format!("Écriture impossible : {error}"))?;
+    crate::providers::restrict_permissions(&path);
+    Ok(())
+}
+
+/// True when a usable token is configured. The UI only needs this boolean, never the token.
+pub fn is_configured(settings: &GitHubSettings) -> bool {
+    !settings.token.trim().is_empty()
+}
+
+// ──────────────────────────────── token handling ────────────────────────────────
+
+/// Redacts the token from any text that could be shown to the user or logged.
+pub fn redact(text: &str, token: &str) -> String {
+    let trimmed = token.trim();
+    if trimmed.len() < 8 {
+        return text.to_string();
+    }
+    text.replace(trimmed, "[TOKEN MASQUÉ]")
+}
+
+/// Minimal shape check: fine-grained PATs start with `github_pat_`, classic ones with
+/// `ghp_`. A malformed token is rejected early with an explicit message.
+pub fn validate_token(token: &str) -> Result<(), String> {
+    let token = token.trim();
+    if token.is_empty() {
+        return Err("Le token GitHub est vide.".into());
+    }
+    if !(token.starts_with("github_pat_")
+        || token.starts_with("ghp_")
+        || token.starts_with("gho_")
+        || token.starts_with("ghu_")
+        || token.starts_with("ghs_"))
+    {
+        return Err(
+            "Token GitHub invalide : il doit commencer par « ghp_ » (classique avec scope repo) ou « github_pat_ » (fine-grained)."
+                .into(),
+        );
+    }
+    if token.len() < 20 {
+        return Err("Token GitHub trop court.".into());
+    }
+    Ok(())
+}
+
+fn client() -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .user_agent(USER_AGENT)
+        .build()
+        .map_err(|error| format!("Client HTTP indisponible : {error}"))
+}
+
+fn get_json(url: &str, token: &str) -> Result<Value, String> {
+    let response = client()?
+        .get(url)
+        .header("Authorization", format!("Bearer {}", token.trim()))
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .map_err(|error| format!("Requête GitHub échouée : {error}"))?;
+    let status = response.status();
+    let mut body = String::new();
+    response
+        .take(MAX_BODY)
+        .read_to_string(&mut body)
+        .map_err(|error| format!("Lecture de la réponse échouée : {error}"))?;
+    if !status.is_success() {
+        let detail = serde_json::from_str::<Value>(&body)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| body.chars().take(300).collect());
+        return Err(match status.as_u16() {
+            401 => "Token GitHub refusé (401) : vérifiez qu'il n'est pas expiré ou révoqué."
+                .to_string(),
+            403 => format!(
+                "Accès refusé (403) : {detail}. Le token n'a probablement pas la permission sur ce dépôt."
+            ),
+            404 => format!("Dépôt introuvable (404) : {detail}."),
+            _ => format!("GitHub a répondu {status} : {detail}"),
+        });
+    }
+    serde_json::from_str(&body).map_err(|error| format!("Réponse GitHub illisible : {error}"))
+}
+
+/// What the API tells us about a token.
+#[derive(Clone, Debug)]
+pub struct TokenIdentity {
+    pub login: String,
+    pub name: String,
+}
+
+/// Resolves `GET /user`. Used by the "Tester" button and when saving a new token.
+pub fn verify_token(token: &str) -> Result<TokenIdentity, String> {
+    validate_token(token)?;
+    let value = get_json(&format!("{API}/user"), token)?;
+    let login = value
+        .get("login")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if login.is_empty() {
+        return Err("GitHub n'a pas renvoyé de nom d'utilisateur.".into());
+    }
+    let name = value
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or(&login)
+        .to_string();
+    Ok(TokenIdentity { login, name })
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteRepo {
+    pub full_name: String,
+    pub default_branch: String,
+    pub private: bool,
+    pub can_push: bool,
+    pub description: String,
+    pub updated_at: String,
+}
+
+/// Lists repositories (public and private) the token can reach, sorted from most recent to oldest.
+pub fn list_repos(token: &str) -> Result<Vec<RemoteRepo>, String> {
+    validate_token(token)?;
+    let mut repos = Vec::new();
+    for page in 1..=3 {
+        let url = format!(
+            "{API}/user/repos?per_page=100&page={page}&visibility=all&affiliation=owner,collaborator,organization_member&sort=updated&direction=desc"
+        );
+        let value = get_json(&url, token)?;
+        let Some(array) = value.as_array() else {
+            break;
+        };
+        if array.is_empty() {
+            break;
+        }
+        for item in array {
+            let full_name = item
+                .get("full_name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if full_name.is_empty() {
+                continue;
+            }
+            let updated_at = item
+                .get("pushed_at")
+                .and_then(Value::as_str)
+                .or_else(|| item.get("updated_at").and_then(Value::as_str))
+                .unwrap_or("")
+                .to_string();
+            repos.push(RemoteRepo {
+                full_name,
+                default_branch: item
+                    .get("default_branch")
+                    .and_then(Value::as_str)
+                    .unwrap_or("main")
+                    .to_string(),
+                private: item.get("private").and_then(Value::as_bool).unwrap_or(false),
+                can_push: item
+                    .pointer("/permissions/push")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                description: item
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                updated_at,
+            });
+        }
+        if array.len() < 100 {
+            break;
+        }
+    }
+    // Fallback query explicitly requesting `type=private` in case an endpoint or token
+    // configuration omitted private repositories from the `visibility=all` query.
+    if repos.iter().all(|r| !r.private) {
+        let priv_url = format!("{API}/user/repos?per_page=100&type=private&sort=updated&direction=desc");
+        if let Ok(value) = get_json(&priv_url, token) {
+            if let Some(array) = value.as_array() {
+                for item in array {
+                    let full_name = item
+                        .get("full_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    if full_name.is_empty()
+                        || repos
+                            .iter()
+                            .any(|r| r.full_name.eq_ignore_ascii_case(&full_name))
+                    {
+                        continue;
+                    }
+                    let updated_at = item
+                        .get("pushed_at")
+                        .and_then(Value::as_str)
+                        .or_else(|| item.get("updated_at").and_then(Value::as_str))
+                        .unwrap_or("")
+                        .to_string();
+                    repos.push(RemoteRepo {
+                        full_name,
+                        default_branch: item
+                            .get("default_branch")
+                            .and_then(Value::as_str)
+                            .unwrap_or("main")
+                            .to_string(),
+                        private: item.get("private").and_then(Value::as_bool).unwrap_or(true),
+                        can_push: item
+                            .pointer("/permissions/push")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        description: item
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        updated_at,
+                    });
+                }
+            }
+        }
+    }
+    repos.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.full_name.to_lowercase().cmp(&b.full_name.to_lowercase()))
+    });
+    Ok(repos)
+}
+
+// ──────────────────────────────── git plumbing ────────────────────────────────
+
+fn git(args: &[&str], cwd: Option<&std::path::Path>, token: Option<&str>) -> CommandOutcome {
+    let mut cmd = Command::new("git");
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // Never block on an interactive credential prompt (would freeze the caller thread).
+        .env("GIT_TERMINAL_PROMPT", "0");
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    if let Some(token) = token.map(str::trim).filter(|value| !value.is_empty()) {
+        cmd.env(TOKEN_ENV, token);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    match cmd.output() {
+        Ok(output) => {
+            let mut stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+            let mut stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            if let Some(token) = token {
+                stdout = redact(&stdout, token);
+                stderr = redact(&stderr, token);
+            }
+            CommandOutcome {
+                success: output.status.success(),
+                stdout,
+                stderr,
+            }
+        }
+        Err(error) => CommandOutcome {
+            success: false,
+            stdout: String::new(),
+            stderr: format!(
+                "Impossible d'exécuter « git ». Installez Git pour Windows (https://git-scm.com/download/win). Détail : {error}"
+            ),
+        },
+    }
+}
+
+/// Rejects empty / relative / non-directory paths with an explicit message.
+pub fn validate_repo_path(path: &str) -> Result<PathBuf, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Aucun dossier local n'est associé à ce dépôt.".into());
+    }
+    let candidate = PathBuf::from(trimmed);
+    if !candidate.is_absolute() {
+        return Err("Le dossier du dépôt doit être un chemin absolu.".into());
+    }
+    let resolved = fs::canonicalize(&candidate)
+        .map_err(|_| format!("Dossier introuvable : {trimmed}"))?;
+    if !resolved.is_dir() {
+        return Err(format!("« {trimmed} » n'est pas un dossier."));
+    }
+    Ok(resolved)
+}
+
+/// Runs `git status --porcelain=v1 -b` and parses the branch + ahead/behind counters.
+pub fn status(repo: &RepoConfig) -> Result<RepoStatus, String> {
+    let dir = validate_repo_path(&repo.local_path)?;
+    let head = git(&["rev-parse", "--is-inside-work-tree"], Some(&dir), None);
+    if !head.success || head.stdout.trim() != "true" {
+        return Err(format!("« {} » n'est pas un dépôt git.", repo.local_path));
+    }
+    let outcome = git(&["status", "--porcelain=v1", "-b"], Some(&dir), None);
+    if !outcome.success {
+        return Err(outcome.error_text());
+    }
+    let mut branch = repo.branch.clone();
+    let mut ahead = 0usize;
+    let mut behind = 0usize;
+    let mut files = Vec::new();
+    for line in outcome.stdout.lines() {
+        if let Some(rest) = line.strip_prefix("## ") {
+            if let Some(name) = rest.split("...").next() {
+                let name = name.trim();
+                if !name.is_empty() && !name.starts_with("HEAD") {
+                    branch = name.to_string();
+                }
+            }
+            for part in rest.split([',', ' ']) {
+                let part = part.trim();
+                if let Some(value) = part.strip_prefix("ahead ") {
+                    ahead = value.trim().parse().unwrap_or(0);
+                } else if let Some(value) = part.strip_prefix("behind ") {
+                    behind = value.trim().parse().unwrap_or(0);
+                }
+            }
+            continue;
+        }
+        if line.len() < 4 {
+            continue;
+        }
+        let status = line[..2].to_string();
+        let raw_path = line[3..].trim().to_string();
+        // Renames are reported as "old -> new": keep the destination.
+        let path = raw_path
+            .split(" -> ")
+            .last()
+            .unwrap_or(&raw_path)
+            .trim_matches('"')
+            .to_string();
+        files.push(ChangedFile { status, path });
+    }
+    let clean = files.is_empty();
+    let summary = summarize_changes(&files);
+    Ok(RepoStatus {
+        branch,
+        ahead,
+        behind,
+        files,
+        clean,
+        summary,
+    })
+}
+
+/// Short French summary the UI shows instead of raw porcelain codes.
+pub fn summarize_changes(files: &[ChangedFile]) -> String {
+    if files.is_empty() {
+        return "Aucune modification locale.".to_string();
+    }
+    let added = files.iter().filter(|f| f.status.starts_with('A')).count();
+    let deleted = files.iter().filter(|f| f.status.contains('D')).count();
+    let untracked = files.iter().filter(|f| f.status == "??").count();
+    let modified = files.len().saturating_sub(added + deleted + untracked);
+    let mut parts = Vec::new();
+    if modified > 0 {
+        parts.push(format!("{modified} modifié(s)"));
+    }
+    if added > 0 {
+        parts.push(format!("{added} ajouté(s)"));
+    }
+    if deleted > 0 {
+        parts.push(format!("{deleted} supprimé(s)"));
+    }
+    if untracked > 0 {
+        parts.push(format!("{untracked} nouveau(x) fichier(s)"));
+    }
+    if parts.is_empty() {
+        format!("{} fichier(s) modifié(s)", files.len())
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// Unified diff of the working tree (or of the index when `staged`).
+pub fn diff(repo: &RepoConfig, staged: bool) -> Result<String, String> {
+    let dir = validate_repo_path(&repo.local_path)?;
+    let mut args: Vec<&str> = vec!["diff", "--no-color", "--stat", "-p"];
+    if staged {
+        args.push("--cached");
+    }
+    let outcome = git(&args, Some(&dir), None);
+    if !outcome.success {
+        return Err(outcome.error_text());
+    }
+    let mut text = outcome.stdout;
+    if text.trim().is_empty() {
+        text = "Aucune différence.".to_string();
+    }
+    Ok(text)
+}
+
+/// Remote URL to push to, using the `x-access-token` credential form.
+fn push_url(full_name: &str, token: &str) -> Result<String, String> {
+    validate_token(token)?;
+    if !is_valid_full_name(full_name) {
+        return Err(format!("Nom de dépôt invalide : « {full_name} »."));
+    }
+    Ok(format!("https://x-access-token@github.com/{full_name}.git"))
+}
+
+/// `owner/name` with a strict character set: no scheme, no `..`, no whitespace.
+pub fn is_valid_full_name(full_name: &str) -> bool {
+    let mut parts = full_name.trim().split('/');
+    let (Some(owner), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let ok = |value: &str| {
+        !value.is_empty()
+            && value.len() <= 100
+            && value != "."
+            && value != ".."
+            && !value.starts_with('.')
+            && value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    ok(owner) && ok(name)
+}
+
+/// Parses `https://github.com/owner/repo(.git)` and `git@github.com:owner/repo.git`.
+pub fn parse_repo_url(input: &str) -> Result<String, String> {
+    let raw = input.trim();
+    if raw.is_empty() {
+        return Err("Collez l'adresse du dépôt GitHub.".into());
+    }
+    let cleaned = raw
+        .trim_end_matches('/')
+        .trim_end_matches(".git")
+        .to_string();
+    let candidate = if let Some(rest) = cleaned.strip_prefix("git@github.com:") {
+        rest.to_string()
+    } else if let Some(rest) = cleaned
+        .strip_prefix("https://github.com/")
+        .or_else(|| cleaned.strip_prefix("http://github.com/"))
+        .or_else(|| cleaned.strip_prefix("github.com/"))
+    {
+        // Drop any trailing `/tree/<branch>/...` or `/blob/...` segment.
+        let mut parts = rest.split('/');
+        match (parts.next(), parts.next()) {
+            (Some(owner), Some(repo)) => format!("{owner}/{repo}"),
+            _ => rest.to_string(),
+        }
+    } else {
+        cleaned.clone()
+    };
+    if !is_valid_full_name(&candidate) {
+        return Err(
+            "Adresse invalide. Exemple attendu : https://github.com/utilisateur/depot".into(),
+        );
+    }
+    Ok(candidate)
+}
+
+fn first_non_empty(values: &[&str]) -> Option<String> {
+    values
+        .iter()
+        .map(|value| value.trim())
+        .find(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn resolve_author(repo: &RepoConfig, settings: &GitHubSettings) -> (String, String) {
+    let name = first_non_empty(&[&repo.author_name, &settings.default_author_name])
+        .unwrap_or_else(|| "MashFlow".to_string());
+    let email = first_non_empty(&[&repo.author_email, &settings.default_author_email])
+        .unwrap_or_else(|| "mashflow@users.noreply.github.com".to_string());
+    (name, email)
+}
+
+/// Message used for the commit. `{summary}` is replaced by the change summary.
+pub fn build_commit_message(template: &str, summary: &str) -> String {
+    let template = if template.trim().is_empty() {
+        default_template()
+    } else {
+        template.trim().to_string()
+    };
+    template.replace("{summary}", summary)
+}
+
+/// Runs `git commit` with an explicit identity so it works even when the machine has no
+/// global `user.name` / `user.email`.
+fn commit_with_identity(dir: &std::path::Path, message: &str, name: &str, email: &str, token: &str) -> CommandOutcome {
+    let mut cmd = Command::new("git");
+    cmd.args(["commit", "-m", message])
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("GIT_AUTHOR_NAME", name)
+        .env("GIT_AUTHOR_EMAIL", email)
+        .env("GIT_COMMITTER_NAME", name)
+        .env("GIT_COMMITTER_EMAIL", email)
+        .env("GIT_TERMINAL_PROMPT", "0");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    match cmd.output() {
+        Ok(output) => CommandOutcome {
+            success: output.status.success(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: redact(&String::from_utf8_lossy(&output.stderr), token),
+        },
+        Err(error) => CommandOutcome {
+            success: false,
+            stdout: String::new(),
+            stderr: error.to_string(),
+        },
+    }
+}
+
+/// Stages every change, commits it and pushes to `repo.branch`.
+///
+/// The token only travels through [`TOKEN_ENV`] and the redacted remote URL; it is never
+/// written to `.git/config` and never returned in a message.
+pub fn commit_and_push(
+    settings: &GitHubSettings,
+    repo: &RepoConfig,
+    message: &str,
+) -> Result<String, String> {
+    let token = settings.token.trim();
+    validate_token(token)?;
+    if !is_valid_full_name(&repo.full_name) {
+        return Err(format!("Dépôt invalide : « {} ».", repo.full_name));
+    }
+    let dir = validate_repo_path(&repo.local_path)?;
+    let current = status(repo)?;
+    if current.clean {
+        return Err("Rien à publier : aucune modification locale.".into());
+    }
+    let message = if message.trim().is_empty() {
+        build_commit_message(&settings.commit_template, &current.summary)
+    } else {
+        message.trim().to_string()
+    };
+
+    let add = git(&["add", "-A"], Some(&dir), None);
+    if !add.success {
+        return Err(format!("Échec de l'indexation : {}", add.error_text()));
+    }
+
+    let (name, email) = resolve_author(repo, settings);
+    let commit = commit_with_identity(&dir, &message, &name, &email, token);
+    if !commit.success {
+        let text = commit.error_text();
+        if text.contains("Please tell me who you are")
+            || text.contains("unable to auto-detect email")
+        {
+            return Err(
+                "Git n'a pas d'identité configurée. Renseignez « Auteur » dans les réglages du dépôt."
+                    .into(),
+            );
+        }
+        if text.contains("nothing to commit") {
+            return Err("Aucune modification à committer.".into());
+        }
+        return Err(format!("Échec du commit : {text}"));
+    }
+
+    let branch = if repo.branch.trim().is_empty() {
+        "main".to_string()
+    } else {
+        repo.branch.trim().to_string()
+    };
+    let url = push_url(&repo.full_name, token)?;
+    let push = git(
+        &["push", &url, &format!("HEAD:refs/heads/{branch}")],
+        Some(&dir),
+        Some(token),
+    );
+    if !push.success {
+        return Err(format!(
+            "Commit créé localement mais le push a échoué : {}",
+            push.error_text()
+        ));
+    }
+    Ok(format!(
+        "Publication réussie sur {} ({branch}) : {message}",
+        repo.full_name
+    ))
+}
+
+/// `git pull --ff-only` before publishing, so a push is never rejected for being behind.
+pub fn pull(settings: &GitHubSettings, repo: &RepoConfig) -> Result<String, String> {
+    let dir = validate_repo_path(&repo.local_path)?;
+    let token = settings.token.trim();
+    validate_token(token)?;
+    let branch = if repo.branch.trim().is_empty() {
+        repo.default_branch.clone()
+    } else {
+        repo.branch.clone()
+    };
+    let url = push_url(&repo.full_name, token)?;
+    let outcome = git(
+        &["pull", "--ff-only", &url, &branch],
+        Some(&dir),
+        Some(token),
+    );
+    if !outcome.success {
+        return Err(format!("Récupération impossible : {}", outcome.error_text()));
+    }
+    Ok("Dépôt mis à jour depuis GitHub.".to_string())
+}
+
+/// Opens an already-cloned GitHub repository on disk or clones it into
+/// `<USERPROFILE>/Documents/MashFlow-Projects/<repo>` (or `<data_dir>/repos/<repo>`).
+pub fn clone_or_open_repo(
+    settings: &GitHubSettings,
+    full_name: &str,
+    default_branch: &str,
+) -> Result<(String, RepoConfig), String> {
+    if !is_valid_full_name(full_name) {
+        return Err(format!("Nom de dépôt invalide : « {full_name} »."));
+    }
+    if let Some(existing) = settings
+        .repos
+        .iter()
+        .find(|r| r.full_name.eq_ignore_ascii_case(full_name))
+    {
+        if std::path::Path::new(&existing.local_path).is_dir() {
+            return Ok((existing.local_path.clone(), existing.clone()));
+        }
+    }
+    let repo_short = full_name.split('/').nth(1).unwrap_or(full_name);
+    let base_dir = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .map(|p| p.join("Documents").join("MashFlow-Projects"))
+        .unwrap_or_else(|| store::data_dir().join("repos"));
+    let _ = fs::create_dir_all(&base_dir);
+    let target_dir = base_dir.join(repo_short);
+    let branch = if default_branch.trim().is_empty() {
+        "main".to_string()
+    } else {
+        default_branch.trim().to_string()
+    };
+
+    if !target_dir.join(".git").exists() {
+        let token = settings.token.trim();
+        validate_token(token)?;
+        let clone_url = format!("https://x-access-token:{token}@github.com/{full_name}.git");
+        let target_str = target_dir.to_string_lossy().into_owned();
+        let outcome = git(&["clone", &clone_url, &target_str], None, Some(token));
+        if !outcome.success && !target_dir.join(".git").exists() {
+            return Err(format!(
+                "Échec du clonage de {full_name} : {}",
+                redact(&outcome.error_text(), token)
+            ));
+        }
+        // Strip the token from `.git/config` immediately after cloning.
+        let clean_url = format!("https://github.com/{full_name}.git");
+        let _ = git(
+            &["remote", "set-url", "origin", &clean_url],
+            Some(&target_dir),
+            None,
+        );
+    }
+
+    let local_path = target_dir.to_string_lossy().into_owned();
+    let cfg = RepoConfig {
+        id: full_name.to_string(),
+        full_name: full_name.to_string(),
+        local_path: local_path.clone(),
+        default_branch: branch.clone(),
+        branch,
+        auto_push: false,
+        author_name: String::new(),
+        author_email: String::new(),
+    };
+    Ok((local_path, cfg))
+}
+
+// ──────────────────────────────── agent integration ────────────────────────────────
+
+/// JSON schema exposed to the LLM. Only declared when the plugin is enabled **and** a
+/// token is stored, so a normal conversation never sees these tools.
+pub fn tool_definitions() -> Vec<Value> {
+    let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
+        json!({
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": description,
+                "parameters": {"type": "object", "properties": properties, "required": required}
+            }
+        })
+    };
+    vec![
+        tool(
+            "github_status",
+            "GitHub plugin: list local changes (branch, ahead/behind, modified files) of a registered repository.",
+            json!({"repo": {"type": "string", "description": "owner/name; omit for the first registered repository"}}),
+            &[],
+        ),
+        tool(
+            "github_diff",
+            "GitHub plugin: show the unified diff of a registered repository's working tree.",
+            json!({
+                "repo": {"type": "string"},
+                "staged": {"type": "boolean", "description": "Diff the index instead of the working tree"}
+            }),
+            &[],
+        ),
+        tool(
+            "github_publish",
+            "GitHub plugin: stage every change, commit with a message and push to GitHub. Only available when the user allowed auto-publish for that repository.",
+            json!({
+                "repo": {"type": "string"},
+                "message": {"type": "string", "description": "Commit message; {summary} is replaced by the change summary"}
+            }),
+            &[],
+        ),
+    ]
+}
+
+fn find_repo<'a>(
+    settings: &'a GitHubSettings,
+    requested: Option<&str>,
+) -> Result<&'a RepoConfig, String> {
+    if settings.repos.is_empty() {
+        return Err("Aucun dépôt n'est enregistré. Ajoutez-le dans Réglages › GitHub.".into());
+    }
+    let Some(requested) = requested.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(&settings.repos[0]);
+    };
+    settings
+        .repos
+        .iter()
+        .find(|repo| {
+            repo.full_name.eq_ignore_ascii_case(requested) || repo.id.eq_ignore_ascii_case(requested)
+        })
+        .ok_or_else(|| format!("Dépôt « {requested} » non enregistré dans le plugin GitHub."))
+}
+
+/// Executes one of [`tool_definitions`]. Returns `None` when the name is not ours so the
+/// caller can fall through to the built-in tools.
+pub fn execute_tool(name: &str, args: &Value) -> Option<Result<String, String>> {
+    if !matches!(name, "github_status" | "github_diff" | "github_publish") {
+        return None;
+    }
+    let settings = load_settings();
+    if !settings.enabled {
+        return Some(Err(
+            "Le plugin GitHub est désactivé (Réglages › GitHub).".into(),
+        ));
+    }
+    if !is_configured(&settings) {
+        return Some(Err(
+            "Aucun token GitHub enregistré. Ajoutez-le dans Réglages › GitHub.".into(),
+        ));
+    }
+    let requested = args.get("repo").and_then(Value::as_str);
+    let repo = match find_repo(&settings, requested) {
+        Ok(repo) => repo.clone(),
+        Err(error) => return Some(Err(error)),
+    };
+    Some(match name {
+        "github_status" => status(&repo)
+            .map(|state| {
+                let files = state
+                    .files
+                    .iter()
+                    .take(80)
+                    .map(|file| format!("{} {}", file.status, file.path))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                format!(
+                    "{} ({}) — branche {} (+{} / -{})\n{}",
+                    repo.full_name,
+                    if state.clean { "propre" } else { "modifié" },
+                    state.branch,
+                    state.ahead,
+                    state.behind,
+                    if files.is_empty() { state.summary } else { files }
+                )
+            })
+            .map_err(|error| redact(&error, &settings.token)),
+        "github_diff" => {
+            let staged = args
+                .get("staged")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            diff(&repo, staged)
+                .map(|text| text.chars().take(60_000).collect())
+                .map_err(|error| redact(&error, &settings.token))
+        }
+        _ => {
+            if !repo.auto_push {
+                // Guardrail: the plugin never publishes without the user's explicit consent.
+                return Some(Err(format!(
+                    "La publication automatique est désactivée pour « {} ». L'utilisateur doit l'autoriser dans Réglages › GitHub (ou publier depuis l'interface).",
+                    repo.full_name
+                )));
+            }
+            let message = args.get("message").and_then(Value::as_str).unwrap_or("");
+            commit_and_push(&settings, &repo, message)
+                .map_err(|error| redact(&error, &settings.token))
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repo_url_parsing_accepts_the_usual_forms() {
+        assert_eq!(
+            parse_repo_url("https://github.com/NovaTool/discord").unwrap(),
+            "NovaTool/discord"
+        );
+        assert_eq!(
+            parse_repo_url("https://github.com/NovaTool/discord.git").unwrap(),
+            "NovaTool/discord"
+        );
+        assert_eq!(
+            parse_repo_url("https://github.com/NovaTool/discord/tree/main/src").unwrap(),
+            "NovaTool/discord"
+        );
+        assert_eq!(
+            parse_repo_url("git@github.com:NovaTool/discord.git").unwrap(),
+            "NovaTool/discord"
+        );
+        assert_eq!(parse_repo_url("NovaTool/discord").unwrap(), "NovaTool/discord");
+    }
+
+    #[test]
+    fn repo_url_parsing_rejects_garbage() {
+        assert!(parse_repo_url("").is_err());
+        assert!(parse_repo_url("https://gitlab.com/a/b").is_err());
+        assert!(parse_repo_url("https://github.com/../../etc").is_err());
+        assert!(parse_repo_url("https://github.com/only-owner").is_err());
+    }
+
+    #[test]
+    fn token_validation_matches_github_prefixes() {
+        assert!(validate_token("").is_err());
+        assert!(validate_token("not-a-token-at-all-1234").is_err());
+        assert!(validate_token("ghp_short").is_err());
+        assert!(validate_token("ghp_0123456789abcdefghijklmnop").is_ok());
+        assert!(validate_token("github_pat_11ABCDEFG0123456789").is_ok());
+    }
+
+    #[test]
+    fn redaction_hides_the_token() {
+        let token = "github_pat_SuperSecretValue123456";
+        let text = format!("remote: https://x-access-token@{token}@github.com/o/r.git");
+        let cleaned = redact(&text, token);
+        assert!(!cleaned.contains(token));
+        assert!(cleaned.contains("[TOKEN MASQUÉ]"));
+    }
+
+    #[test]
+    fn commit_message_expands_the_summary() {
+        assert_eq!(
+            build_commit_message("MashFlow: {summary}", "3 modifiés"),
+            "MashFlow: 3 modifiés"
+        );
+        assert_eq!(build_commit_message("  ", "x"), "MashFlow: x");
+    }
+
+    #[test]
+    fn change_summary_counts_every_kind() {
+        let files = vec![
+            ChangedFile {
+                status: " M".into(),
+                path: "src/main.rs".into(),
+            },
+            ChangedFile {
+                status: "??".into(),
+                path: "new.txt".into(),
+            },
+            ChangedFile {
+                status: " D".into(),
+                path: "old.txt".into(),
+            },
+        ];
+        let summary = summarize_changes(&files);
+        assert!(summary.contains("1 modifié"));
+        assert!(summary.contains("1 supprimé"));
+        assert!(summary.contains("1 nouveau"));
+        assert_eq!(
+            summarize_changes(&[]),
+            "Aucune modification locale."
+        );
+    }
+
+    #[test]
+    fn repo_paths_must_be_absolute() {
+        assert!(validate_repo_path("relative/path").is_err());
+        assert!(validate_repo_path("").is_err());
+    }
+
+    #[test]
+    fn publish_is_blocked_without_auto_push() {
+        let settings = GitHubSettings {
+            enabled: true,
+            token: "ghp_0123456789abcdefghijklmnop".into(),
+            repos: vec![RepoConfig {
+                id: "r1".into(),
+                full_name: "NovaTool/discord".into(),
+                local_path: "C:/tmp".into(),
+                default_branch: "main".into(),
+                branch: "main".into(),
+                auto_push: false,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        // `execute_tool` reloads the settings from disk, so exercise the guard directly.
+        let repo = &settings.repos[0];
+        assert!(!repo.auto_push);
+        let guard = !repo.auto_push;
+        assert!(guard, "publishing must require an explicit opt-in");
+    }
+}

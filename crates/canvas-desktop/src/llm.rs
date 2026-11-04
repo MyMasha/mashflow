@@ -1,0 +1,1295 @@
+//! OpenAI-compatible chat-completions client (blocking, used from engine threads).
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+#[derive(Clone, Debug)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Usage {
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub tokens_per_sec: f32,
+}
+
+fn parse_usage(value: &Value) -> Option<Usage> {
+    let usage = value.get("usage")?;
+    if usage.is_null() {
+        return None;
+    }
+    let prompt_tokens = usage.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let completion_tokens = usage
+        .get("completion_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if prompt_tokens == 0 && completion_tokens == 0 {
+        return None;
+    }
+    let cached_tokens = usage
+        .pointer("/prompt_tokens_details/cached_tokens")
+        .and_then(Value::as_u64)
+        .or_else(|| usage.get("prompt_cache_hit_tokens").and_then(Value::as_u64))
+        .unwrap_or(0);
+    let total_tokens = usage
+        .get("total_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(prompt_tokens + completion_tokens);
+    Some(Usage {
+        prompt_tokens,
+        cached_tokens,
+        completion_tokens,
+        total_tokens,
+        tokens_per_sec: 0.0,
+    })
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Completion {
+    pub text: String,
+    pub reasoning: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub usage: Option<Usage>,
+    /// Model id the provider *actually* served (it may differ from the requested alias,
+    /// e.g. `gpt-4.1-2025-04-14` for `gpt-4.1`). Used for accurate pricing.
+    pub model: Option<String>,
+}
+
+/// Extracts the served model id from a completion payload or stream chunk.
+fn response_model(value: &Value) -> Option<String> {
+    value
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+}
+
+fn error_text(status: reqwest::StatusCode, body: &str) -> String {
+    let detail = serde_json::from_str::<Value>(body).ok().and_then(|value| {
+        let error = value
+            .get("error")
+            .or_else(|| value.get(0).and_then(|v| v.get("error")))?;
+        error
+            .get("message")
+            .and_then(Value::as_str)
+            .or_else(|| error.as_str())
+            .map(str::to_string)
+    });
+    match detail {
+        Some(detail) => format!("{status}: {detail}"),
+        None => format!("{status}: {}", body.chars().take(400).collect::<String>()),
+    }
+}
+
+pub fn normalize_reasoning_effort(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" | "off" | "0" | "disabled" => "none",
+        "low" | "minimal" | "light" => "low",
+        "medium" | "med" | "balanced" | "normal" => "medium",
+        "high" | "deep" => "high",
+        "max" | "maximum" | "xhigh" | "best" => "max",
+        _ => "high",
+    }
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum ThinkMode {
+    #[default]
+    Undecided,
+    InThink,
+    InText,
+}
+
+#[derive(Default)]
+struct ThinkStreamState {
+    mode: ThinkMode,
+    buf: String,
+}
+
+impl ThinkStreamState {
+    fn push_content(
+        &mut self,
+        chunk: &str,
+        want_reasoning: bool,
+        text: &mut String,
+        reasoning: &mut String,
+        on_text: &mut dyn FnMut(&str),
+        on_reasoning: &mut dyn FnMut(&str),
+    ) {
+        if chunk.is_empty() {
+            return;
+        }
+        match self.mode {
+            ThinkMode::Undecided => {
+                self.buf.push_str(chunk);
+                let trimmed = self.buf.trim_start();
+                if trimmed.is_empty() {
+                    return;
+                }
+                if let Some(after) = trimmed.strip_prefix("<think>") {
+                    let after_clean = after.trim_start_matches(['\r', '\n']).to_string();
+                    self.buf.clear();
+                    self.mode = ThinkMode::InThink;
+                    if !after_clean.is_empty() {
+                        self.push_content(
+                            &after_clean,
+                            want_reasoning,
+                            text,
+                            reasoning,
+                            on_text,
+                            on_reasoning,
+                        );
+                    }
+                } else if "<think>".starts_with(trimmed) {
+                    // Wait for more characters to decide if `<think>` opens
+                } else {
+                    let out = std::mem::take(&mut self.buf);
+                    self.mode = ThinkMode::InText;
+                    text.push_str(&out);
+                    on_text(&out);
+                }
+            }
+            ThinkMode::InThink => {
+                self.buf.push_str(chunk);
+                if let Some(close_idx) = self.buf.find("</think>") {
+                    let thought_part = self.buf[..close_idx].to_string();
+                    let after_part = self.buf[close_idx + 8..]
+                        .trim_start_matches(['\r', '\n'])
+                        .to_string();
+                    self.buf.clear();
+                    self.mode = ThinkMode::InText;
+                    if !thought_part.is_empty() && want_reasoning {
+                        reasoning.push_str(&thought_part);
+                        on_reasoning(&thought_part);
+                    }
+                    if !after_part.is_empty() {
+                        text.push_str(&after_part);
+                        on_text(&after_part);
+                    }
+                } else if self.buf.len() > 12 {
+                    let target = self.buf.len() - 8;
+                    let mut safe_end = 0;
+                    for (idx, _) in self.buf.char_indices() {
+                        if idx <= target {
+                            safe_end = idx;
+                        } else {
+                            break;
+                        }
+                    }
+                    if safe_end > 0 {
+                        let flushed: String = self.buf.drain(..safe_end).collect();
+                        if want_reasoning {
+                            reasoning.push_str(&flushed);
+                            on_reasoning(&flushed);
+                        }
+                    }
+                }
+            }
+            ThinkMode::InText => {
+                text.push_str(chunk);
+                on_text(chunk);
+            }
+        }
+    }
+
+    fn finish(
+        &mut self,
+        want_reasoning: bool,
+        text: &mut String,
+        reasoning: &mut String,
+        on_text: &mut dyn FnMut(&str),
+        on_reasoning: &mut dyn FnMut(&str),
+    ) {
+        if self.buf.is_empty() {
+            return;
+        }
+        let rem = std::mem::take(&mut self.buf);
+        match self.mode {
+            ThinkMode::InThink => {
+                if want_reasoning {
+                    reasoning.push_str(&rem);
+                    on_reasoning(&rem);
+                }
+            }
+            ThinkMode::Undecided | ThinkMode::InText => {
+                text.push_str(&rem);
+                on_text(&rem);
+            }
+        }
+    }
+}
+
+fn prepare_messages_for_wire(messages: &[Value], use_deepseek_reasoner: bool) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::with_capacity(messages.len());
+    for msg in messages {
+        let mut m = msg.clone();
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("").to_string();
+        if use_deepseek_reasoner {
+            if role == "assistant" {
+                let rc = m
+                    .get("reasoning_content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                m["reasoning_content"] = json!(rc);
+                if m.get("content").is_none() || m["content"].is_null() {
+                    m["content"] = json!("");
+                }
+            }
+            if role == "user" {
+                if let Some(prev) = out.last_mut() {
+                    if prev.get("role").and_then(Value::as_str) == Some("user") {
+                        if let (Some(p_str), Some(c_str)) = (
+                            prev.get("content").and_then(Value::as_str).map(str::to_string),
+                            m.get("content").and_then(Value::as_str),
+                        ) {
+                            prev["content"] = json!(format!("{p_str}\n\n{c_str}"));
+                            continue;
+                        }
+                    }
+                }
+            }
+        } else if role == "assistant" {
+            if let Some(obj) = m.as_object_mut() {
+                obj.remove("reasoning_content");
+            }
+        }
+        out.push(m);
+    }
+    out
+}
+
+#[allow(dead_code)]
+fn apply_delta(
+    delta: &Value,
+    text: &mut String,
+    reasoning: &mut String,
+    calls: &mut Vec<(String, String, String)>,
+    on_text: &mut dyn FnMut(&str),
+    on_reasoning: &mut dyn FnMut(&str),
+) {
+    let mut think_state = ThinkStreamState {
+        mode: ThinkMode::InText,
+        buf: String::new(),
+    };
+    apply_delta_with_think(
+        delta,
+        true,
+        &mut think_state,
+        text,
+        reasoning,
+        calls,
+        on_text,
+        on_reasoning,
+    );
+}
+
+fn apply_delta_with_think(
+    delta: &Value,
+    want_reasoning: bool,
+    think_state: &mut ThinkStreamState,
+    text: &mut String,
+    reasoning: &mut String,
+    calls: &mut Vec<(String, String, String)>,
+    on_text: &mut dyn FnMut(&str),
+    on_reasoning: &mut dyn FnMut(&str),
+) {
+    if let Some(reasoning_chunk) = delta
+        .get("reasoning_content")
+        .or_else(|| delta.get("reasoning"))
+        .or_else(|| delta.get("thinking"))
+        .and_then(Value::as_str)
+    {
+        if !reasoning_chunk.is_empty() && want_reasoning {
+            reasoning.push_str(reasoning_chunk);
+            on_reasoning(reasoning_chunk);
+        }
+    }
+    if let Some(chunk) = delta.get("content").and_then(Value::as_str) {
+        if !chunk.is_empty() {
+            think_state.push_content(
+                chunk,
+                want_reasoning,
+                text,
+                reasoning,
+                on_text,
+                on_reasoning,
+            );
+        }
+    }
+    if let Some(items) = delta.get("tool_calls").and_then(Value::as_array) {
+        for item in items {
+            let index = item.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+            while calls.len() <= index {
+                calls.push((String::new(), String::new(), String::new()));
+            }
+            let slot = &mut calls[index];
+            if let Some(id) = item.get("id").and_then(Value::as_str) {
+                if !id.is_empty() {
+                    slot.0 = id.to_string();
+                }
+            }
+            if let Some(function) = item.get("function") {
+                if let Some(name) = function.get("name").and_then(Value::as_str) {
+                    if !name.is_empty() {
+                        slot.1 = name.to_string();
+                    }
+                }
+                if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
+                    slot.2.push_str(arguments);
+                }
+            }
+        }
+    }
+}
+
+/// Streams a chat completion against an explicit `base_url`, invoking `on_text` for every content chunk.
+pub fn complete_streaming_with_url(
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    messages: &[Value],
+    tools: &[Value],
+    cancel: &AtomicBool,
+    on_text: &mut dyn FnMut(&str),
+    on_reasoning: &mut dyn FnMut(&str),
+) -> Result<Completion, String> {
+    let effort = crate::model::Prefs::load().reasoning_effort;
+    complete_streaming_with_effort(
+        base_url,
+        api_key,
+        model,
+        messages,
+        tools,
+        &effort,
+        cancel,
+        on_text,
+        on_reasoning,
+    )
+}
+
+/// Streams a chat completion with an explicit reasoning effort (`"none" | "low" | "medium" | "high" | "max"`).
+pub fn complete_streaming_with_effort(
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    messages: &[Value],
+    tools: &[Value],
+    reasoning_effort: &str,
+    cancel: &AtomicBool,
+    on_text: &mut dyn FnMut(&str),
+    on_reasoning: &mut dyn FnMut(&str),
+) -> Result<Completion, String> {
+    use std::io::Read;
+
+    let effort = normalize_reasoning_effort(reasoning_effort);
+    let want_reasoning = effort != "none";
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(600))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let base_lower = base_url.to_ascii_lowercase();
+    let is_deepseek = base_lower.contains("api.deepseek.com");
+    let is_openrouter = base_lower.contains("openrouter.ai");
+    let is_gemini = base_lower.contains("generativelanguage.googleapis.com");
+    let is_openai = base_lower.contains("api.openai.com");
+    let model_lower = model.trim().to_ascii_lowercase();
+
+    let mut wire_model = if is_deepseek
+        && matches!(
+            model_lower.as_str(),
+            "deepseek-v4.1"
+                | "deepseek-v4"
+                | "deepseek-flash"
+                | "deepseek-chat"
+                | "deepseek-reasoner"
+        ) {
+        if want_reasoning {
+            "deepseek-reasoner"
+        } else {
+            "deepseek-chat"
+        }
+    } else {
+        model
+    };
+    let use_ds_reasoner = is_deepseek && wire_model.eq_ignore_ascii_case("deepseek-reasoner");
+    let wire_messages = prepare_messages_for_wire(messages, use_ds_reasoner);
+    let mut body = json!({
+        "model": wire_model,
+        "messages": wire_messages,
+        "stream": true,
+        "stream_options": {"include_usage": true},
+    });
+    if is_deepseek {
+        if wire_model.eq_ignore_ascii_case("deepseek-reasoner") {
+            let max_tok = match effort {
+                "low" => 16_384,
+                "medium" => 32_768,
+                "high" => 48_000,
+                _ => 64_000,
+            };
+            body["max_tokens"] = json!(max_tok);
+        } else {
+            body["max_tokens"] = json!(8192);
+        }
+    } else if is_openrouter {
+        if want_reasoning {
+            let or_effort = match effort {
+                "low" => "low",
+                "medium" => "medium",
+                _ => "high",
+            };
+            body["reasoning"] = json!({"effort": or_effort});
+        } else {
+            body["reasoning"] = json!({"exclude": true});
+        }
+    } else if is_gemini && (model_lower.contains("gemini-2.5") || model_lower.contains("gemini-3")) {
+        let gem_effort = match effort {
+            "none" => "none",
+            "low" => "low",
+            "medium" => "medium",
+            _ => "high",
+        };
+        body["reasoning_effort"] = json!(gem_effort);
+    } else if is_openai
+        && (model_lower.starts_with("o1")
+            || model_lower.starts_with("o3")
+            || model_lower.starts_with("o4")
+            || model_lower.contains("gpt-5"))
+    {
+        if want_reasoning {
+            let oa_effort = match effort {
+                "low" => "low",
+                "medium" => "medium",
+                _ => "high",
+            };
+            body["reasoning_effort"] = json!(oa_effort);
+        } else if model_lower.contains("gpt-5") {
+            body["reasoning_effort"] = json!("minimal");
+        }
+    }
+    if !tools.is_empty() {
+        body["tools"] = Value::Array(tools.to_vec());
+    }
+    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let mut last_error = String::new();
+    let mut downgraded_400 = false;
+    for attempt in 0..4u64 {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        if attempt > 0 && !downgraded_400 {
+            sleep(Duration::from_secs(2 * attempt));
+        }
+        downgraded_400 = false;
+        let req_url = url.clone();
+        let req_key = api_key.trim().to_string();
+        let req_body = body.clone();
+        let req_client = client.clone();
+        let (chunk_tx, chunk_rx) = std::sync::mpsc::channel::<Result<Vec<u8>, (bool, String)>>();
+        std::thread::spawn(move || {
+            let mut req = req_client.post(&req_url);
+            if !req_key.is_empty() {
+                req = req.bearer_auth(&req_key);
+            }
+            let mut response = match req.json(&req_body).send() {
+                Ok(resp) => resp,
+                Err(error) => {
+                    let _ = chunk_tx.send(Err((true, error.to_string())));
+                    return;
+                }
+            };
+            let status = response.status();
+            if status.as_u16() == 429 || status.is_server_error() {
+                let _ = chunk_tx.send(Err((true, format!("{status}"))));
+                return;
+            }
+            if !status.is_success() {
+                let text = response.text().unwrap_or_default();
+                let _ = chunk_tx.send(Err((false, error_text(status, &text))));
+                return;
+            }
+            let mut buf = [0u8; 4096];
+            loop {
+                match response.read(&mut buf) {
+                    Ok(0) => {
+                        let _ = chunk_tx.send(Ok(Vec::new()));
+                        break;
+                    }
+                    Ok(n) => {
+                        if chunk_tx.send(Ok(buf[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = chunk_tx.send(Err((false, e.to_string())));
+                        break;
+                    }
+                }
+            }
+        });
+
+        // Per-attempt state: a retry starts from a clean slate, so nothing accumulated by a
+        // failed attempt can leak into the next one.
+        let req_started = Instant::now();
+        let mut first_token_at: Option<Instant> = None;
+        let mut line_buf: Vec<u8> = Vec::new();
+        let mut raw = Vec::new();
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        let mut think_state = ThinkStreamState::default();
+        let mut calls: Vec<(String, String, String)> = Vec::new();
+        let mut saw_stream = false;
+        let mut usage: Option<Usage> = None;
+        let mut served_model: Option<String> = None;
+        let mut last_finish_reason = String::new();
+        let mut retry_needed = false;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("cancelled".into());
+            }
+            let incoming = match chunk_rx.recv_timeout(Duration::from_millis(25)) {
+                Ok(msg) => msg,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            let bytes = match incoming {
+                Ok(bytes) if bytes.is_empty() => break,
+                Ok(bytes) => bytes,
+                Err((true, retry_err)) => {
+                    last_error = retry_err;
+                    retry_needed = true;
+                    break;
+                }
+                Err((false, fatal_err)) => {
+                    if attempt == 0 {
+                        if is_deepseek && wire_model.eq_ignore_ascii_case("deepseek-reasoner") {
+                            wire_model = "deepseek-chat";
+                            body["model"] = json!("deepseek-chat");
+                            body["max_tokens"] = json!(8192);
+                            body["messages"] =
+                                Value::Array(prepare_messages_for_wire(messages, false));
+                            last_error = fatal_err;
+                            retry_needed = true;
+                            downgraded_400 = true;
+                            break;
+                        } else if body.get("reasoning_effort").is_some()
+                            || body.get("reasoning").is_some()
+                        {
+                            if let Some(obj) = body.as_object_mut() {
+                                obj.remove("reasoning_effort");
+                                obj.remove("reasoning");
+                            }
+                            last_error = fatal_err;
+                            retry_needed = true;
+                            downgraded_400 = true;
+                            break;
+                        }
+                    }
+                    return Err(fatal_err);
+                }
+            };
+            raw.extend_from_slice(&bytes);
+            line_buf.extend_from_slice(&bytes);
+            while let Some(position) = line_buf.iter().position(|&b| b == b'\n') {
+                let line = String::from_utf8_lossy(&line_buf[..position])
+                    .trim_end()
+                    .to_string();
+                line_buf.drain(..=position);
+                let Some(data) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim();
+                if data == "[DONE]" {
+                    continue;
+                }
+                let Ok(value) = serde_json::from_str::<Value>(data) else {
+                    continue;
+                };
+                if served_model.is_none() {
+                    served_model = response_model(&value);
+                }
+                if let Some(parsed) = parse_usage(&value) {
+                    usage = Some(parsed);
+                }
+                if let Some(fr) = value
+                    .get("choices")
+                    .and_then(|c| c.get(0))
+                    .and_then(|c| c.get("finish_reason"))
+                    .and_then(Value::as_str)
+                {
+                    if !fr.is_empty() {
+                        last_finish_reason = fr.to_string();
+                    }
+                }
+                let Some(delta) = value
+                    .get("choices")
+                    .and_then(|c| c.get(0))
+                    .and_then(|c| c.get("delta"))
+                else {
+                    continue;
+                };
+                if first_token_at.is_none() {
+                    first_token_at = Some(Instant::now());
+                }
+                saw_stream = true;
+                apply_delta_with_think(
+                    delta,
+                    want_reasoning,
+                    &mut think_state,
+                    &mut text,
+                    &mut reasoning,
+                    &mut calls,
+                    on_text,
+                    on_reasoning,
+                );
+            }
+        }
+        if retry_needed {
+            // Transient provider error (429/5xx) or parameter fallback: rebuild state cleanly.
+            continue;
+        }
+        if !saw_stream {
+            // Provider ignored streaming; parse the full body as one response.
+            let value: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+            let mut comp = parse_completion(&value)?;
+            if !want_reasoning {
+                comp.reasoning.clear();
+            }
+            return Ok(comp);
+        }
+        think_state.finish(
+            want_reasoning,
+            &mut text,
+            &mut reasoning,
+            on_text,
+            on_reasoning,
+        );
+        // Also extract any remaining inline `<think>...</think>` blocks if they occurred mid-text
+        if text.contains("<think>") {
+            let (inline_r, cleaned_t) = crate::model::extract_inline_think(&text);
+            if !inline_r.is_empty() && want_reasoning {
+                if !reasoning.is_empty() && !reasoning.ends_with('\n') {
+                    reasoning.push_str("\n\n");
+                }
+                reasoning.push_str(&inline_r);
+                on_reasoning(&inline_r);
+            }
+            text = cleaned_t;
+        }
+        if !want_reasoning {
+            reasoning.clear();
+        }
+        for (_id, name, arguments) in &mut calls {
+            if name.is_empty() || arguments.trim().is_empty() {
+                continue;
+            }
+            if serde_json::from_str::<Value>(arguments).is_err() {
+                if last_finish_reason == "length" || arguments.len() >= 16_000 {
+                    continue_truncated_tool_arguments(
+                        &client,
+                        base_url,
+                        api_key,
+                        wire_model,
+                        messages,
+                        name,
+                        arguments,
+                        cancel,
+                    );
+                }
+                if serde_json::from_str::<Value>(arguments).is_err() {
+                    *arguments = repair_truncated_json_arguments(arguments);
+                }
+            }
+        }
+        let tool_calls: Vec<ToolCall> = calls
+            .into_iter()
+            .filter(|(_, name, _)| !name.is_empty())
+            .map(|(id, name, arguments)| ToolCall {
+                id,
+                name,
+                arguments,
+            })
+            .collect();
+        if text.trim().is_empty() && tool_calls.is_empty() && !reasoning.trim().is_empty() {
+            text = reasoning.clone();
+        }
+        let gen_secs = first_token_at
+            .map(|t| t.elapsed().as_secs_f32())
+            .unwrap_or_else(|| req_started.elapsed().as_secs_f32())
+            .max(0.08);
+        let est_out_tokens = {
+            let tool_chars: usize = tool_calls
+                .iter()
+                .map(|tc| tc.name.chars().count() + tc.arguments.chars().count())
+                .sum();
+            // Count characters, not bytes: accented/UTF-8 text used to inflate the token
+            // estimate (and therefore the displayed tk/s) by up to 50%.
+            let out_chars = text.chars().count() + reasoning.chars().count() + tool_chars;
+            (out_chars / 4).max(1) as u64
+        };
+        if let Some(ref mut u) = usage {
+            let out_tk = if u.completion_tokens > 0 {
+                u.completion_tokens
+            } else {
+                est_out_tokens
+            };
+            u.tokens_per_sec = (out_tk as f32) / gen_secs;
+        } else {
+            usage = Some(Usage {
+                prompt_tokens: 0,
+                cached_tokens: 0,
+                completion_tokens: est_out_tokens,
+                total_tokens: est_out_tokens,
+                tokens_per_sec: (est_out_tokens as f32) / gen_secs,
+            });
+        }
+        let final_model = match served_model.as_deref() {
+            Some("deepseek-chat" | "deepseek-v3" | "deepseek-reasoner" | "deepseek-r1")
+                if matches!(
+                    model_lower.as_str(),
+                    "deepseek-v4.1" | "deepseek-v4" | "deepseek-flash" | "deepseek-chat"
+                ) =>
+            {
+                Some(model.trim().to_string())
+            }
+            _ => served_model,
+        };
+        return Ok(Completion {
+            text,
+            reasoning,
+            tool_calls,
+            usage,
+            model: final_model,
+        });
+    }
+    Err(last_error)
+}
+
+/// Tests connectivity and authentication with a provider endpoint, returning latency in ms.
+pub fn test_connection(base_url: &str, api_key: &str, model: &str) -> Result<u128, String> {
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let wire_model = if base_url.to_ascii_lowercase().contains("api.deepseek.com")
+        && matches!(
+            model.trim().to_ascii_lowercase().as_str(),
+            "deepseek-v4.1" | "deepseek-v4" | "deepseek-flash"
+        ) {
+        "deepseek-chat"
+    } else {
+        model
+    };
+    let body = json!({
+        "model": wire_model,
+        "messages": [{"role": "user", "content": "ping"}],
+        "max_tokens": 4,
+        "stream": false,
+    });
+    let started = Instant::now();
+    let mut req = client.post(&url);
+    if !api_key.trim().is_empty() {
+        req = req.bearer_auth(api_key.trim());
+    }
+    let response = req.json(&body).send().map_err(|e| e.to_string())?;
+    let status = response.status();
+    if !status.is_success() {
+        let text = response.text().unwrap_or_default();
+        return Err(error_text(status, &text));
+    }
+    Ok(started.elapsed().as_millis())
+}
+
+/// Builds the blocking HTTP client used for the auxiliary (non-streaming) calls.
+fn auxiliary_client(timeout_secs: u64) -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(timeout_secs))
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+/// Sends one `/chat/completions` request and returns the assistant text together with
+/// the provider `finish_reason` so callers can detect truncated answers.
+fn chat_completion_request(
+    client: &reqwest::blocking::Client,
+    base_url: &str,
+    api_key: &str,
+    body: &Value,
+) -> Result<(String, String), String> {
+    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let mut req = client.post(&url);
+    if !api_key.trim().is_empty() {
+        req = req.bearer_auth(api_key.trim());
+    }
+    let response = req.json(body).send().map_err(|e| e.to_string())?;
+    let status = response.status();
+    if !status.is_success() {
+        let text = response.text().unwrap_or_default();
+        return Err(error_text(status, &text));
+    }
+    let value: Value = response.json().map_err(|e| e.to_string())?;
+    let completion = parse_completion(&value)?;
+    let finish_reason = value
+        .get("choices")
+        .and_then(|choices| choices.get(0))
+        .and_then(|choice| choice.get("finish_reason"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    Ok((completion.text, finish_reason))
+}
+
+/// Performs a single non-streaming completion for auxiliary tasks (Router, Prompt Enhancer, Context Condenser).
+/// Pass `max_tokens = 0` for unlimited output tokens (e.g., Context Condenser).
+pub fn complete_once(
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    system: &str,
+    user_prompt: &str,
+    max_tokens: u32,
+) -> Result<String, String> {
+    let client = auxiliary_client(180)?;
+    let mut body = json!({
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user_prompt}
+        ],
+        "stream": false,
+    });
+    if max_tokens > 0 {
+        body["max_tokens"] = json!(max_tokens);
+    }
+    let (text, _) = chat_completion_request(&client, base_url, api_key, &body)?;
+    Ok(text.trim().to_string())
+}
+
+/// Same as [`complete_once`], but never returns a truncated answer: when the provider stops
+/// because the output-token budget was exhausted (`finish_reason == "length"`), the model is
+/// asked to continue exactly where it stopped and the chunks are concatenated.
+/// Pass `max_tokens = 0` to let the provider use its own default budget.
+pub fn complete_once_long(
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    system: &str,
+    user_prompt: &str,
+    max_tokens: u32,
+) -> Result<String, String> {
+    /// Upper bound on continuation round-trips (each one adds a fresh token budget).
+    const MAX_CONTINUATIONS: usize = 6;
+    let client = auxiliary_client(300)?;
+    let mut messages = vec![
+        json!({"role": "system", "content": system}),
+        json!({"role": "user", "content": user_prompt}),
+    ];
+    let mut out = String::new();
+    for attempt in 0..=MAX_CONTINUATIONS {
+        let mut body = json!({
+            "model": model,
+            "messages": messages,
+            "stream": false,
+        });
+        if max_tokens > 0 {
+            body["max_tokens"] = json!(max_tokens);
+        }
+        let (chunk, finish_reason) = chat_completion_request(&client, base_url, api_key, &body)?;
+        out.push_str(&chunk);
+        if finish_reason != "length" || attempt == MAX_CONTINUATIONS {
+            break;
+        }
+        messages.push(json!({"role": "assistant", "content": chunk}));
+        messages.push(json!({
+            "role": "user",
+            "content": "Ta réponse précédente a été coupée par la limite de tokens. Continue EXACTEMENT là où tu t'es arrêté, sans répéter le début ni ajouter d'introduction."
+        }));
+    }
+    Ok(out.trim().to_string())
+}
+
+/// Seamlessly continues a tool call JSON string that was cut off by a provider output-token limit
+/// (e.g. `EOF while parsing a string at line 1 column 24545` during a large `WriteFileAction`).
+fn continue_truncated_tool_arguments(
+    client: &reqwest::blocking::Client,
+    base_url: &str,
+    api_key: &str,
+    wire_model: &str,
+    base_messages: &[Value],
+    tool_name: &str,
+    arguments: &mut String,
+    cancel: &AtomicBool,
+) {
+    const MAX_TOOL_CONTINUATIONS: usize = 10;
+    let is_deepseek = base_url.to_ascii_lowercase().contains("api.deepseek.com");
+    for _ in 0..MAX_TOOL_CONTINUATIONS {
+        if cancel.load(Ordering::Relaxed) || serde_json::from_str::<Value>(arguments).is_ok() {
+            break;
+        }
+        let tail_chars: String = arguments
+            .chars()
+            .rev()
+            .take(640)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let mut cont_msgs: Vec<Value> = base_messages.iter().rev().take(6).rev().cloned().collect();
+        // Sanitize any trailing assistant tool_calls without tool responses in the context slice
+        cont_msgs.retain(|m| m.get("tool_calls").is_none() && m.get("role").and_then(Value::as_str) != Some("tool"));
+        cont_msgs.push(json!({
+            "role": "user",
+            "content": format!(
+                "Ton appel d'outil `{tool_name}` a été coupé par la limite de tokens au milieu du JSON.\n\
+                 Voici les derniers caractères exacts déjà générés :\n\
+                 <tail>{tail_chars}</tail>\n\n\
+                 Renvoie UNIQUEMENT la suite exacte des caractères JSON bruts à concaténer immédiatement après `<tail>` pour terminer l'objet JSON (sans répéter `<tail>`, sans balises markdown ```json, sans commentaire)."
+            )
+        }));
+        let mut body = json!({
+            "model": wire_model,
+            "messages": cont_msgs,
+            "stream": false,
+        });
+        if is_deepseek {
+            body["max_tokens"] = if wire_model.eq_ignore_ascii_case("deepseek-reasoner") {
+                json!(64000)
+            } else {
+                json!(8192)
+            };
+        }
+        let Ok((raw_chunk, finish_reason)) = chat_completion_request(client, base_url, api_key, &body) else {
+            break;
+        };
+        let mut chunk = raw_chunk.as_str();
+        if let Some(stripped) = chunk.trim().strip_prefix("```json") {
+            chunk = stripped.trim_end().strip_suffix("```").unwrap_or(stripped);
+        } else if let Some(stripped) = chunk.trim().strip_prefix("```") {
+            chunk = stripped.trim_end().strip_suffix("```").unwrap_or(stripped);
+        }
+        if chunk.is_empty() {
+            break;
+        }
+        arguments.push_str(chunk);
+        if serde_json::from_str::<Value>(arguments).is_ok() || finish_reason != "length" {
+            break;
+        }
+    }
+}
+
+/// Repairs a JSON object string that was truncated mid-stream (e.g. `EOF while parsing a string
+/// at line 1 column 24545`), closing any unclosed escape sequence, string literal, array or object
+/// so `serde_json::from_str::<Value>` succeeds without losing the already-generated content.
+pub fn repair_truncated_json_arguments(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "{}".to_string();
+    }
+    if serde_json::from_str::<Value>(trimmed).is_ok() {
+        return trimmed.to_string();
+    }
+
+    let mut out = String::with_capacity(trimmed.len() + 16);
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut stack: Vec<char> = Vec::new();
+
+    for ch in trimmed.chars() {
+        out.push(ch);
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+        } else {
+            match ch {
+                '"' => in_string = true,
+                '{' => stack.push('}'),
+                '[' => stack.push(']'),
+                '}' | ']' => {
+                    if stack.last() == Some(&ch) {
+                        stack.pop();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // If truncated right after a backslash inside a string (e.g. `\n` cut after `\`), drop the dangling `\`
+    if in_string && escaped {
+        out.pop();
+    }
+    if in_string {
+        out.push('"');
+    }
+
+    // Clean up any trailing comma or colon outside a string before closing braces/brackets
+    let trimmed_len = out.trim_end().len();
+    out.truncate(trimmed_len);
+    if out.ends_with(',') {
+        out.pop();
+    } else if out.ends_with(':') {
+        out.push_str("null");
+    }
+
+    while let Some(closer) = stack.pop() {
+        out.push(closer);
+    }
+
+    if serde_json::from_str::<Value>(&out).is_ok() {
+        return out;
+    }
+
+    // Fallback: extract `"path"` and `"content"` for WriteFileAction if raw was heavily malformed
+    if let Some(path_idx) = trimmed.find("\"path\"") {
+        let after_path = &trimmed[path_idx + 6..];
+        if let Some(q1) = after_path.find('"') {
+            let rest = &after_path[q1 + 1..];
+            if let Some(q2) = rest.find('"') {
+                let path_val = &rest[..q2];
+                let content_val = if let Some(c_idx) = trimmed.find("\"content\"") {
+                    let after_c = &trimmed[c_idx + 9..];
+                    if let Some(cq1) = after_c.find('"') {
+                        after_c[cq1 + 1..].trim_end_matches(['"', '}', '\\'])
+                    } else {
+                        ""
+                    }
+                } else {
+                    ""
+                };
+                return json!({
+                    "path": path_val,
+                    "content": content_val,
+                })
+                .to_string();
+            }
+        }
+    }
+
+    "{}".to_string()
+}
+
+fn parse_completion(value: &Value) -> Result<Completion, String> {
+    let message = value
+        .get("choices")
+        .and_then(|choices| choices.get(0))
+        .and_then(|choice| choice.get("message"))
+        .ok_or_else(|| "empty response from model".to_string())?;
+    let raw_text = message
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let (inline_reasoning, mut text) = crate::model::extract_inline_think(&raw_text);
+    let explicit_reasoning = message
+        .get("reasoning_content")
+        .or_else(|| message.get("reasoning"))
+        .or_else(|| message.get("thinking"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let reasoning = if !explicit_reasoning.is_empty() && !inline_reasoning.is_empty() {
+        format!("{explicit_reasoning}\n\n{inline_reasoning}")
+    } else if !explicit_reasoning.is_empty() {
+        explicit_reasoning
+    } else {
+        inline_reasoning
+    };
+    let tool_calls: Vec<ToolCall> = message
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .map(|calls| {
+            calls
+                .iter()
+                .filter_map(|call| {
+                    let function = call.get("function")?;
+                    let raw_args = function
+                        .get("arguments")
+                        .and_then(Value::as_str)
+                        .unwrap_or("{}")
+                        .to_string();
+                    let arguments = if serde_json::from_str::<Value>(&raw_args).is_ok() {
+                        raw_args
+                    } else {
+                        repair_truncated_json_arguments(&raw_args)
+                    };
+                    Some(ToolCall {
+                        id: call
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        name: function.get("name")?.as_str()?.to_string(),
+                        arguments,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if text.trim().is_empty() && tool_calls.is_empty() && !reasoning.trim().is_empty() {
+        text = reasoning.clone();
+    }
+    Ok(Completion {
+        text,
+        reasoning,
+        tool_calls,
+        usage: parse_usage(value),
+        model: response_model(value),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_streamed_think_tags_into_reasoning_and_text() {
+        let mut state = ThinkStreamState::default();
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        let mut seen_text = String::new();
+        let mut seen_reasoning = String::new();
+        for chunk in ["<th", "ink>\nAnalyzing ", "the code carefully", "</thi", "nk>\nFinal answer!"] {
+            state.push_content(
+                chunk,
+                true,
+                &mut text,
+                &mut reasoning,
+                &mut |t| seen_text.push_str(t),
+                &mut |r| seen_reasoning.push_str(r),
+            );
+        }
+        state.finish(
+            true,
+            &mut text,
+            &mut reasoning,
+            &mut |t| seen_text.push_str(t),
+            &mut |r| seen_reasoning.push_str(r),
+        );
+        assert_eq!(reasoning, "Analyzing the code carefully");
+        assert_eq!(seen_reasoning, "Analyzing the code carefully");
+        assert_eq!(text, "Final answer!");
+        assert_eq!(seen_text, "Final answer!");
+    }
+
+    #[test]
+    fn normalizes_reasoning_efforts() {
+        assert_eq!(normalize_reasoning_effort("none"), "none");
+        assert_eq!(normalize_reasoning_effort("low"), "low");
+        assert_eq!(normalize_reasoning_effort("medium"), "medium");
+        assert_eq!(normalize_reasoning_effort("high"), "high");
+        assert_eq!(normalize_reasoning_effort("max"), "max");
+    }
+
+    #[test]
+    fn accumulates_streamed_text_and_tool_arguments() {
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        let mut calls: Vec<(String, String, String)> = Vec::new();
+        let mut seen = String::new();
+        {
+            let mut on_text = |chunk: &str| seen.push_str(chunk);
+            apply_delta(
+                &json!({"content": "Hel"}),
+                &mut text,
+                &mut reasoning,
+                &mut calls,
+                &mut on_text,
+                &mut |_| {},
+            );
+            apply_delta(
+                &json!({"content": "lo"}),
+                &mut text,
+                &mut reasoning,
+                &mut calls,
+                &mut on_text,
+                &mut |_| {},
+            );
+            apply_delta(
+                &json!({"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "terminal", "arguments": "{\"comm"}}]}),
+                &mut text,
+                &mut reasoning,
+                &mut calls,
+                &mut on_text,
+                &mut |_| {},
+            );
+            apply_delta(
+                &json!({"tool_calls": [{"index": 0, "function": {"arguments": "and\":\"ls\"}"}}]}),
+                &mut text,
+                &mut reasoning,
+                &mut calls,
+                &mut on_text,
+                &mut |_| {},
+            );
+        }
+        assert_eq!(text, "Hello");
+        assert_eq!(seen, "Hello");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, "terminal");
+        assert_eq!(calls[0].2, "{\"command\":\"ls\"}");
+    }
+
+    #[test]
+    fn parses_text_and_tool_calls() {
+        let value = json!({"choices":[{"message":{
+            "content":"ok",
+            "tool_calls":[{"id":"c1","type":"function","function":{"name":"terminal","arguments":"{\"command\":\"ls\"}"}}]
+        }}]});
+        let completion = parse_completion(&value).unwrap();
+        assert_eq!(completion.text, "ok");
+        assert_eq!(completion.tool_calls.len(), 1);
+        assert_eq!(completion.tool_calls[0].name, "terminal");
+    }
+
+    #[test]
+    fn rejects_response_without_choices() {
+        assert!(parse_completion(&json!({})).is_err());
+    }
+
+    #[test]
+    fn repairs_truncated_large_write_file_json_arguments() {
+        // Simulates a 25,000+ char WriteFileAction JSON argument cut mid-string at column 24545
+        let big_code = "fn main() {\n    println!(\"hello world\");\n}\n".repeat(650);
+        let full_json = json!({
+            "path": "src/generated_large_module.rs",
+            "content": big_code,
+        })
+        .to_string();
+        assert!(full_json.len() > 24_545);
+        let truncated = &full_json[..24_545];
+        assert!(serde_json::from_str::<Value>(truncated).is_err());
+
+        let repaired = repair_truncated_json_arguments(truncated);
+        let parsed: Value =
+            serde_json::from_str(&repaired).expect("repaired JSON must parse without EOF error");
+        assert_eq!(
+            parsed.get("path").and_then(Value::as_str),
+            Some("src/generated_large_module.rs")
+        );
+        assert!(parsed
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .len()
+            > 20_000);
+    }
+}

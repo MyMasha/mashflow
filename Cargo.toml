@@ -1,0 +1,39 @@
+﻿[workspace]
+resolver = "2"
+members = [
+  "crates/openhands-types",
+  "crates/canvas-desktop",
+]
+default-members = ["crates/canvas-desktop"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/OpenHands/OpenHands"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+openhands-types = { path = "crates/openhands-types" }
+
+[profile.release]
+opt-level = 1
+lto = false
+codegen-units = 256
+incremental = true
+strip = true
+
+[profile.release.package."*"]
+opt-level = 3
+codegen-units = 1
+
+# The wasm bundle is size-sensitive; the server is not.
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"
+

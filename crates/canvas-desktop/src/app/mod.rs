@@ -1,0 +1,4382 @@
+//! Native desktop shell (egui) for OpenHands Agent Canvas.
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
+use serde_json::json;
+
+use crate::i18n::I18n;
+use crate::engine::{self, EngineMsg};
+use crate::providers::{self, LlmConfig};
+use crate::store;
+use crate::model::{
+    parse_chat_events,
+    relative_time, ChatEvent, ChatKind, Conversation, DotStatus, Prefs, Workspace,
+};
+use crate::theme::{self, *};
+
+const SIDEBAR_W: f32 = 262.0;
+const SIDEBAR_COLLAPSED_W: f32 = 56.0;
+const NAV_ROW_H: f32 = 36.0;
+const CARD_H: f32 = 38.0;
+const TITLEBAR_H: f32 = 34.0;
+
+#[derive(Clone, Copy, Debug)]
+struct TitleDragAnchor {
+    press_local: egui::Pos2,
+    screen_cursor: egui::Pos2,
+    start_pos: egui::Pos2,
+    last_sent_pos: egui::Pos2,
+    ratio_x: f32,
+    grab_y: f32,
+    monitor_min: egui::Pos2,
+    monitor_size: egui::Vec2,
+    is_moving: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WindowResizeAnchor {
+    cursor: egui::CursorIcon,
+}
+
+/// A choice made in the composer "+" menu. Executed on the following frame so a native
+/// dialog never opens in the middle of a paint pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ComposerMenuAction {
+    AttachFiles,
+    AddFolder,
+}
+
+/// Draft-map key holding the prompt typed on the Home screen (no conversation yet).
+const HOME_DRAFT_KEY: &str = "home";
+
+/// Conversation composer metrics: the text area grows with the prompt between
+/// `INPUT_MIN_LINES` and `INPUT_MAX_LINES` rows (beyond that it scrolls).
+const INPUT_FONT_SIZE: f32 = 15.0;
+const INPUT_LINE_H: f32 = 20.0;
+const INPUT_MIN_LINES: f32 = 2.0;
+const INPUT_MAX_LINES: f32 = 9.0;
+/// Fixed part of the conversation composer: workspace chip row (34) + frame margins (28)
+/// + gap above the action row (6) + action row (30).
+const COMPOSER_CHROME_H: f32 = 98.0;
+/// Home composer metrics (16px text, no workspace chip).
+const HOME_INPUT_FONT_SIZE: f32 = 16.0;
+const HOME_INPUT_LINE_H: f32 = 22.0;
+const HOME_INPUT_MAX_LINES: f32 = 10.0;
+
+#[derive(Clone, Copy)]
+enum HomePillIcon {
+    Plugin,
+    Tools,
+}
+
+#[derive(Clone, Copy)]
+struct SuggestedAutomation {
+    name: &'static str,
+    description: &'static str,
+    icon: AutomationIcon,
+    prompt: &'static str,
+}
+
+#[derive(Clone, Copy)]
+enum AutomationIcon {
+    Github,
+    Sparkle,
+    Branch,
+    Slack,
+}
+
+const SUGGESTED_AUTOMATIONS: &[SuggestedAutomation] = &[
+    SuggestedAutomation {
+        name: "GitHub code review",
+        description: "Review requested pull-request heads and post a concise code review.",
+        icon: AutomationIcon::Github,
+        prompt: "Review my open pull requests and post a concise code review.",
+    },
+    SuggestedAutomation {
+        name: "Custom automation",
+        description:
+            "Create a custom automation from a prompt, plugin-powered prompt, or schedule.",
+        icon: AutomationIcon::Sparkle,
+        prompt: "Create a custom automation for my workflow.",
+    },
+    SuggestedAutomation {
+        name: "GitHub Issue to PR",
+        description: "Implement ready GitHub issues, address feedback, and open a pull request.",
+        icon: AutomationIcon::Branch,
+        prompt: "Implement the next open GitHub issue and open a pull request.",
+    },
+    SuggestedAutomation {
+        name: "Slack channel monitor",
+        description: "Watch Slack channels and summarize important messages for your team.",
+        icon: AutomationIcon::Slack,
+        prompt: "Monitor a Slack channel and summarize important messages for my team.",
+    },
+];
+
+/// Short, human readable rendering of a stored RFC 3339 timestamp.
+///
+/// Task dates are stored with seconds and the local offset; the panel only has room for
+/// "14:32" (today) or "12/03 14:32" (older). Unparseable values are shown truncated instead
+/// of being dropped, so a corrupted date never hides the row.
+fn short_time(raw: &str) -> String {
+    match chrono::DateTime::parse_from_rfc3339(raw) {
+        Ok(dt) => {
+            let when = dt.with_timezone(&chrono::Local);
+            if when.date_naive() == chrono::Local::now().date_naive() {
+                when.format("%H:%M").to_string()
+            } else {
+                when.format("%d/%m %H:%M").to_string()
+            }
+        }
+        Err(_) => raw.chars().take(5).collect(),
+    }
+}
+
+/// Size of the monitor the window lives on.
+///
+/// `egui::Context` has no `screen_rect()` in this version, and in fullscreen the content rect
+/// *is* the monitor rect, so that is the most reliable source for re-placing the window.
+fn monitor_size(ctx: &egui::Context) -> egui::Vec2 {
+    ctx.input(|i| {
+        i.viewport()
+            .monitor_size
+            .or(i.viewport().inner_rect.map(|rect| rect.size()))
+            .unwrap_or_else(|| i.content_rect().size())
+    })
+}
+
+/// Cursor position in logical screen points (`GetCursorPos` divided by `pixels_per_point`).
+///
+/// Reading the OS cursor position directly avoids coordinate feedback loops when moving or
+/// resizing the borderless window and never blocks the Win32 message pump.
+fn os_cursor_points(ctx: &egui::Context) -> Option<egui::Pos2> {
+    #[cfg(windows)]
+    {
+        let mut pt = windows::Win32::Foundation::POINT { x: 0, y: 0 };
+        if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt).is_ok() } {
+            let ppp = ctx.pixels_per_point().max(0.5);
+            return Some(egui::pos2(pt.x as f32 / ppp, pt.y as f32 / ppp));
+        }
+    }
+    let origin = ctx
+        .input(|i| {
+            i.viewport()
+                .outer_rect
+                .or(i.viewport().inner_rect)
+                .map(|r| r.min)
+        })
+        .unwrap_or(egui::Pos2::ZERO);
+    ctx.input(|i| i.pointer.latest_pos().or_else(|| i.pointer.interact_pos()))
+        .map(|p| egui::pos2(origin.x + p.x, origin.y + p.y))
+}
+
+/// Queries the OS hardware mouse button state directly (`GetAsyncKeyState`), so releasing the
+/// mouse button outside the window client area is detected immediately with zero delay.
+fn os_primary_mouse_down(ctx: &egui::Context) -> bool {
+    #[cfg(windows)]
+    {
+        let _ = ctx;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+        let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) != 0 };
+        let vk = if swapped { VK_RBUTTON.0 } else { VK_LBUTTON.0 };
+        let state = unsafe { GetAsyncKeyState(vk as i32) };
+        (state as u16 & 0x8000) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        ctx.input(|i| i.pointer.primary_down())
+    }
+}
+
+fn format_number(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::new();
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            out.push(' ');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn deliver(tx: &Sender<Msg>, ctx: &egui::Context, msg: Msg) {
+    let _ = tx.send(msg);
+    ctx.request_repaint();
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Screen {
+    Home,
+    Conversation(String),
+    History,
+    Customize,
+    Automations,
+    Settings,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum EnhanceTarget {
+    Home,
+    Conversation(String),
+}
+
+#[derive(Clone, Debug)]
+enum Backend {
+    Connecting,
+    Local,
+}
+
+#[derive(Clone)]
+#[allow(dead_code)]
+enum ConfirmKind {
+    Rewind { id: String, event_id: String },
+    Delete { id: String, title: String },
+    Archive { id: String, title: String },
+    Stop { id: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RightPanelTab {
+    Browser,
+    Overview,
+    Subagents,
+    Review,
+    Files,
+    Terminal,
+}
+
+
+mod composer;
+mod conversation;
+mod home;
+mod modals;
+mod panels;
+mod screens;
+mod sidebar;
+
+pub(crate) use panels::*;
+
+#[derive(Clone)]
+enum Popup {
+    Filter(egui::Pos2),
+    NewThread(egui::Pos2),
+    Context { id: String, pos: egui::Pos2 },
+    Inspector(egui::Pos2),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProjectSubmenu {
+    ThisComputer,
+    GitHub,
+}
+
+struct Toast {
+    text: String,
+    created: Instant,
+    error: bool,
+}
+
+
+enum Msg {
+    Engine(EngineMsg),
+    Speech(crate::speech::SpeechUpdate),
+    Git(Vec<(String, String)>),
+    GitDiff(String, String),
+    ConnectionTest(Result<u128, String>),
+    PromptEnhanced(EnhanceTarget, Result<String, String>),
+    ContextCondensed(String, Result<(usize, bool), String>),
+    SkillImported(Result<Vec<String>, String>),
+    BtwAnswer(Result<String, String>),
+    /// GitHub plugin: token verification result (`login`, display name).
+    GitHubVerified(Result<(String, String), String>),
+    /// GitHub plugin: repositories available to the stored token.
+    GitHubRepos(Result<Vec<crate::github::RemoteRepo>, String>),
+    /// GitHub plugin: result of a publish / pull action.
+    GitHubAction(Result<String, String>),
+    /// GitHub plugin: repository cloned or opened locally from the project selector.
+    GitHubRepoCloned(Result<(String, crate::github::RepoConfig), String>),
+    /// Background file picker result for the chat composer.
+    FilesPickedForComposer(Vec<std::path::PathBuf>),
+    /// Background file picker result for the File Explorer upload button.
+    FilesPickedForExplorer {
+        root_path: std::path::PathBuf,
+        cur_dir: String,
+        files: Vec<std::path::PathBuf>,
+    },
+}
+
+pub struct DesktopApp {
+    prefs: Prefs,
+    ctx: egui::Context,
+    i18n: I18n,
+    screen: Screen,
+    nav_back: Vec<Screen>,
+    nav_forward: Vec<Screen>,
+    backend: Backend,
+    conversations: Vec<Conversation>,
+    workspaces: Vec<Workspace>,
+    loading: bool,
+    composer: String,
+    is_creating: bool,
+    selected_workspace: Option<Workspace>,
+
+    workspace_dialog: bool,
+    onboarding_open: bool,
+    welcome_modal_open: bool,
+    settings_provider: String,
+    settings_model: String,
+    settings_base_url: String,
+    settings_show_key: bool,
+    settings_draft: LlmConfig,
+    connection_status: Option<(bool, String)>,
+    testing_connection: bool,
+    /// Which composer currently has an in-flight "Enhance" request (Home or a conversation),
+    /// so the result lands in the right field even if the user navigated away meanwhile.
+    enhancing_target: Option<EnhanceTarget>,
+    condensing_context: bool,
+    confirm: Option<ConfirmKind>,
+    rename: Option<(String, String)>,
+    rename_text: String,
+
+    popup: Option<Popup>,
+    popup_rect: Option<egui::Rect>,
+    popup_just_opened: bool,
+    toast: Option<Toast>,
+    command_menu_open: bool,
+    command_query: String,
+    command_focus: bool,
+    history_query: String,
+    history_project_filter: String,
+    history_status_filter: String,
+    events: Vec<ChatEvent>,
+    markdown_cache: CommonMarkCache,
+    events_for: Option<String>,
+    /// Number of observations currently folded into `events`. This is the only thing that
+    /// makes [`crate::model::pair_action_observations`] change its result, so it lets us skip
+    /// the (O(n) with allocations) re-pairing pass on every streamed frame of a big chat.
+    events_obs_count: usize,
+    events_error: Option<String>,
+    chat_input: String,
+    /// Unsent prompt drafts, keyed by conversation id. `None` key is the Home composer
+    /// (stored under `HOME_DRAFT_KEY`). Keeps a never-sent prompt alive when the user
+    /// navigates to Settings / History / another conversation and comes back.
+    chat_drafts: std::collections::HashMap<String, String>,
+    sending: bool,
+    llm: LlmConfig,
+    engines: std::collections::HashMap<String, Arc<AtomicBool>>,
+    raw_loaded: usize,
+    stream_text: String,
+    stream_reasoning: String,
+    stream_texts: std::collections::HashMap<String, String>,
+    stream_reasonings: std::collections::HashMap<String, String>,
+    scroll_at_bottom: bool,
+    scroll_to_bottom_request: bool,
+    image_cache: std::collections::HashMap<String, egui::TextureHandle>,
+    image_order: std::collections::VecDeque<String>,
+    /// Attached images, keyed like [`Self::chat_drafts`] (`HOME_DRAFT_KEY` = Home composer),
+    /// so images attached in one conversation never leak into another screen.
+    composer_images: std::collections::HashMap<String, Vec<String>>,
+    /// Last time we pulled an image/file list from the OS clipboard by ourselves,
+    /// used to ignore duplicated paste events sent by the platform.
+    last_clipboard_paste: Option<Instant>,
+    hovered_image_path: Option<String>,
+    selected_image_path: Option<String>,
+    speech_help_open: bool,
+    git_open: bool,
+    git_files: Vec<(String, String)>,
+    git_diff: Option<(String, String)>,
+    automations: Vec<store::Automation>,
+    automation_dialog: bool,
+    automation_name: String,
+    automation_prompt: String,
+    about_open: bool,
+    settings_section: usize,
+    plugins_dialog: bool,
+    tools_dialog: bool,
+    plugin_query: String,
+    plugin_selection: Vec<String>,
+    listening: bool,
+    listening_home: bool,
+    speech_cancel: Arc<AtomicBool>,
+    speech_base_text: String,
+    context_open: bool,
+    right_panel_tab: RightPanelTab,
+    left_sidebar_width: f32,
+    right_panel_width: f32,
+    /// Set when a drag on the title bar first restores a maximized/fullscreen window;
+    /// the OS move loop is started on the next frame.
+    pending_title_drag: bool,
+    /// Saved screen-space anchor when grabbing the title bar,
+    /// so moving and restoring the window tracks the OS cursor without blocking.
+    title_drag_anchor: Option<TitleDragAnchor>,
+    /// Active non-blocking window border/corner resize state.
+    active_resize: Option<WindowResizeAnchor>,
+    /// Last known unmaximized window width (in logical points), used to position the restored
+    /// window accurately under the pointer before entering the OS move loop.
+    last_unmaximized_width: f32,
+    browser_url_input: String,
+    browser_url_synced: String,
+    browser_type_input: String,
+    browser_tex_version: u64,
+    browser_more_tools_open: bool,
+    slash_selected_idx: usize,
+    btw_open: bool,
+    btw_loading: bool,
+    btw_question: String,
+    btw_answer: Option<Result<String, String>>,
+    stream_started_at: std::collections::HashMap<String, Instant>,
+    stream_char_counts: std::collections::HashMap<String, usize>,
+    /// Sliding-window samples `(captured_at, output_chars)` used to display a *live*
+    /// generation speed instead of a cumulative average over the whole stream.
+    stream_rate_samples: std::collections::HashMap<String, std::collections::VecDeque<(Instant, usize)>>,
+    /// Last live speed measured while streaming (`None` = no measurement yet).
+    live_tokens_per_sec: Option<f32>,
+    last_tokens_per_sec: f32,
+    usage: store::UsageTotals,
+    /// Memoized result of [`Self::context_tokens`] (recomputed only when the event list changes).
+    /// Memoized context estimate, tagged with the model it was computed for.
+    context_tokens_cache: Option<(String, u64)>,
+    pending_messages: std::collections::HashMap<String, String>,
+    queued_prompts: std::collections::HashMap<String, Vec<String>>,
+    chat_search_open: bool,
+    tasks: Vec<store::TaskItem>,
+    tasks_collapsed: bool,
+    /// Active question asked by the AI or Director AI (2..=5 AI options + 1 free-form user prompt).
+    pending_question: Option<store::UserQuestion>,
+    /// Free-form user input for the last proposition of `pending_question`.
+    question_custom_input: String,
+    /// Remembers whether the To-Do list was collapsed (`true`) or visible (`false`) before
+    /// `pending_question` retracted it, so it can be restored when the user answers.
+    tasks_collapsed_before_question: Option<bool>,
+    /// Timestamp when the current `pending_question` pop-up appeared (for entrance animation).
+    question_anim_start: Instant,
+    /// Folders the agent asked for and that await the user's decision.
+    folder_requests: Vec<store::FolderRequest>,
+    /// Folders already granted to the open conversation (outside the main workspace).
+    extra_folders: Vec<String>,
+    /// Last time the task list was re-read from disk while an agent was running.
+    tasks_refreshed_at: Instant,
+    events_offset: usize,
+    load_older_request: bool,
+    scroll_anchor: Option<String>,
+    scroll_anchor_active: bool,
+    chat_search_query: String,
+    chat_search_filter_only: bool,
+    mode_menu_open: Option<egui::Pos2>,
+    /// Anchor of the composer "+" menu (attachments / folder grants).
+    composer_menu_open: Option<egui::Pos2>,
+    /// Action chosen in the composer "+" menu. It is stored for the *next* frame because the
+    /// dialog must not open inside the menu's paint closure: the popup steals the focus, the
+    /// menu is rebuilt right after and the picked result used to be thrown away.
+    composer_menu_action: Option<ComposerMenuAction>,
+    /// In-app fallback dialog for adding a folder to the agent (used when the native
+    /// picker is unavailable), holding the path being typed.
+    folder_path_dialog: Option<String>,
+    /// Native folder picker currently open in the background (see `folder_picker`).
+    folder_pick: Option<crate::folder_picker::FolderPicker>,
+    /// Whether the folder being picked should be shared with the agent (the composer's
+    /// "Add a folder for the agent"), as opposed to a plain project folder.
+    folder_pick_for_agent: bool,
+    expanded_events: std::collections::HashSet<String>,
+    workspace_pick: Option<String>,
+    workspace_menu_open: bool,
+    settings_api_key: String,
+    new_profile_name: String,
+    new_secret_key: String,
+    new_secret_value: String,
+    new_mcp_name: String,
+    new_mcp_command: String,
+    new_mcp_args: String,
+    new_skill_name: String,
+    new_skill_desc: String,
+    new_skill_body: String,
+    skill_github_url: String,
+    importing_skill: bool,
+    /// GitHub plugin settings loaded from `%APPDATA%\.MashFlow\github\settings.json`.
+    github: crate::github::GitHubSettings,
+    /// Token being typed (never stored in a visible field once saved).
+    github_token_input: String,
+    github_busy: bool,
+    /// `owner/name` chosen in the remote repository picker.
+    github_pick_repo: String,
+    github_remotes: Vec<crate::github::RemoteRepo>,
+    /// Folder typed for the new repository entry.
+    github_local_path: String,
+    github_new_repo: String,
+    skill_dialog_open: bool,
+    debug_open_conversation: Option<String>,
+    screenshot_path: Option<String>,
+    screenshot_frames: u32,
+    screenshot_requested: bool,
+
+    collapsed_folders: HashSet<String>,
+    expanded_folders: HashSet<String>,
+    /// Cached project-folder mtimes (10s TTL): the sidebar used to stat every project
+    /// directory on every single frame, which stutters with many projects.
+    dir_mtime_cache: std::collections::HashMap<String, (Instant, String)>,
+
+    /// File Explorer (`RightPanelTab::Files`) state:
+    explorer_current_dir: String,
+    expanded_explorer_dirs: HashSet<String>,
+    explorer_filter: String,
+    explorer_preview: Option<ExplorerPreview>,
+    explorer_drag_source: Option<String>,
+    explorer_new_item_mode: Option<(bool, String)>,
+    explorer_error: Option<String>,
+    explorer_last_workspace: Option<String>,
+    last_composer_rect: Option<egui::Rect>,
+    model_menu_open: Option<egui::Pos2>,
+    effort_menu_open: Option<egui::Pos2>,
+    project_menu_open: Option<egui::Pos2>,
+    project_menu_just_opened: bool,
+    project_menu_search: String,
+    project_submenu: Option<ProjectSubmenu>,
+    project_submenu_search: String,
+    github_connect_modal_open: bool,
+    github_repos_fetched_once: bool,
+    live_reasoning_expanded: bool,
+    collapsed_reasoning: std::collections::HashSet<String>,
+    /// Smoothly morphs the composer card from the middle of `Screen::Home` down to the bottom of `Screen::Conversation`.
+    composer_morph_from: Option<(egui::Rect, Instant)>,
+    /// Smoothly morphs the composer card from the bottom of `Screen::Conversation` up to the center of `Screen::Home`.
+    home_enter_from: Option<(egui::Rect, Instant)>,
+    /// Timestamp of the last screen transition (`Home`, `Conversation`, `Customize`, `Automations`, `Settings`, `History`).
+    screen_anim_start: Instant,
+    /// Timestamp of the last right panel tab transition (`Browser`, `Overview`, `Review`, `Files`, `Terminal`).
+    right_tab_anim_start: Instant,
+    /// Entrance timestamps for newly arrived conversation events (`User`, `Assistant`, `Action`, `Reasoning`).
+    event_spawn_times: std::collections::HashMap<String, Instant>,
+    /// Currently selected sub-agent id in the sidebar chat inspector.
+    selected_subagent_id: Option<String>,
+    /// Filter query for searching across 100+ sub-agents in the sidebar.
+    subagents_filter: String,
+    /// Conversation id currently being dragged in the left sidebar to move it to a project folder.
+    dragging_conversation_id: Option<String>,
+    /// Target project workspace hovered during sidebar drag-and-drop (`Some(Some(path))` = project, `Some(None)` = unassigned).
+    drag_hovered_project: Option<Option<String>>,
+    /// 3D SDF Flowy mascot widget anchored in the bottom-right corner.
+    flowy: crate::flowy::FlowyWidget,
+
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+}
+
+impl DesktopApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        store::ensure_initialized();
+        theme::install(&cc.egui_ctx);
+        let ctx = cc.egui_ctx.clone();
+        let prefs = Prefs::load();
+        let i18n = I18n::with_preference(&prefs.language);
+        let llm = LlmConfig::load();
+        // Remembered user choice (false on a fresh install): the side panel only opens
+        // because the user opened it, never "by default".
+        let right_panel_open = prefs.right_panel_open;
+        let (tx, rx) = mpsc::channel();
+        let mut app = Self {
+            prefs,
+            ctx: ctx.clone(),
+            i18n,
+            screen: Screen::Home,
+            nav_back: Vec::new(),
+            nav_forward: Vec::new(),
+            backend: Backend::Connecting,
+            conversations: Vec::new(),
+            workspaces: Vec::new(),
+            loading: false,
+            composer: String::new(),
+            is_creating: false,
+            selected_workspace: None,
+            workspace_dialog: false,
+            onboarding_open: false,
+            welcome_modal_open: false,
+            confirm: None,
+            rename: None,
+            rename_text: String::new(),
+            popup: None,
+            popup_rect: None,
+            popup_just_opened: false,
+            toast: None,
+            command_menu_open: false,
+            command_query: String::new(),
+            command_focus: false,
+            history_query: String::new(),
+            history_project_filter: String::new(),
+            history_status_filter: "all".into(),
+            events: Vec::new(),
+            markdown_cache: CommonMarkCache::default(),
+            events_for: None,
+            events_obs_count: 0,
+            events_error: None,
+            chat_input: String::new(),
+            chat_drafts: store::load_chat_drafts(),
+            sending: false,
+            llm,
+            engines: std::collections::HashMap::new(),
+            raw_loaded: 0,
+            stream_text: String::new(),
+            stream_reasoning: String::new(),
+            stream_texts: std::collections::HashMap::new(),
+            stream_reasonings: std::collections::HashMap::new(),
+            scroll_at_bottom: true,
+            scroll_to_bottom_request: false,
+            image_cache: std::collections::HashMap::new(),
+            image_order: std::collections::VecDeque::new(),
+            composer_images: std::collections::HashMap::new(),
+            last_clipboard_paste: None,
+            hovered_image_path: None,
+            selected_image_path: None,
+            speech_help_open: false,
+            git_open: false,
+            git_files: Vec::new(),
+            git_diff: None,
+            automations: Vec::new(),
+            automation_dialog: false,
+            automation_name: String::new(),
+            automation_prompt: String::new(),
+            about_open: false,
+            settings_section: 0,
+            plugins_dialog: false,
+            tools_dialog: false,
+            plugin_query: String::new(),
+            plugin_selection: Vec::new(),
+            listening: false,
+            listening_home: false,
+            speech_cancel: Arc::new(AtomicBool::new(false)),
+            speech_base_text: String::new(),
+            // Closed by default: the side panel is opened by the user, or automatically
+            // when the AI really uses the browser (see `take_auto_focus_request`).
+            context_open: right_panel_open,
+            right_panel_tab: RightPanelTab::Overview,
+            left_sidebar_width: SIDEBAR_W,
+            right_panel_width: 620.0,
+            pending_title_drag: false,
+            title_drag_anchor: None,
+            active_resize: None,
+            last_unmaximized_width: 0.0,
+            browser_url_input: String::new(),
+            browser_url_synced: String::new(),
+            browser_type_input: String::new(),
+            browser_tex_version: 0,
+            browser_more_tools_open: false,
+            slash_selected_idx: 0,
+            btw_open: false,
+            btw_loading: false,
+            btw_question: String::new(),
+            btw_answer: None,
+            stream_started_at: std::collections::HashMap::new(),
+            stream_char_counts: std::collections::HashMap::new(),
+            stream_rate_samples: std::collections::HashMap::new(),
+            live_tokens_per_sec: None,
+            last_tokens_per_sec: 0.0,
+            usage: store::UsageTotals::default(),
+            context_tokens_cache: None,
+            pending_messages: std::collections::HashMap::new(),
+            expanded_events: std::collections::HashSet::new(),
+            workspace_pick: None,
+            workspace_menu_open: false,
+            settings_api_key: String::new(),
+            settings_provider: String::new(),
+            settings_model: String::new(),
+            settings_base_url: String::new(),
+            settings_show_key: false,
+            settings_draft: LlmConfig::default(),
+            connection_status: None,
+            testing_connection: false,
+            enhancing_target: None,
+            condensing_context: false,
+            new_profile_name: String::new(),
+            new_secret_key: String::new(),
+            new_secret_value: String::new(),
+            new_mcp_name: String::new(),
+            new_mcp_command: String::new(),
+            new_mcp_args: String::new(),
+            new_skill_name: String::new(),
+            new_skill_desc: String::new(),
+            new_skill_body: String::new(),
+            skill_github_url: String::new(),
+            importing_skill: false,
+            github: crate::github::load_settings(),
+            github_token_input: String::new(),
+            github_busy: false,
+            github_pick_repo: String::new(),
+            github_remotes: Vec::new(),
+            github_local_path: String::new(),
+            github_new_repo: String::new(),
+            skill_dialog_open: false,
+            debug_open_conversation: std::env::var("AGENT_CANVAS_OPEN_CONVERSATION").ok(),
+            screenshot_path: std::env::var("AGENT_CANVAS_SCREENSHOT").ok(),
+            screenshot_frames: 0,
+            screenshot_requested: false,
+            collapsed_folders: HashSet::new(),
+            expanded_folders: HashSet::new(),
+            dir_mtime_cache: std::collections::HashMap::new(),
+            explorer_current_dir: String::new(),
+            expanded_explorer_dirs: HashSet::new(),
+            explorer_filter: String::new(),
+            explorer_preview: None,
+            explorer_drag_source: None,
+            explorer_new_item_mode: None,
+            explorer_error: None,
+            explorer_last_workspace: None,
+            last_composer_rect: None,
+            model_menu_open: None,
+            effort_menu_open: None,
+            project_menu_open: None,
+            project_menu_just_opened: false,
+            project_menu_search: String::new(),
+            project_submenu: None,
+            project_submenu_search: String::new(),
+            github_connect_modal_open: false,
+            github_repos_fetched_once: false,
+            live_reasoning_expanded: false,
+            collapsed_reasoning: std::collections::HashSet::new(),
+            composer_morph_from: None,
+            home_enter_from: None,
+            screen_anim_start: Instant::now(),
+            right_tab_anim_start: Instant::now(),
+            event_spawn_times: std::collections::HashMap::new(),
+            selected_subagent_id: None,
+            subagents_filter: String::new(),
+            dragging_conversation_id: None,
+            drag_hovered_project: None,
+            queued_prompts: std::collections::HashMap::new(),
+            chat_search_open: false,
+            tasks: Vec::new(),
+            tasks_collapsed: false,
+            pending_question: None,
+            question_custom_input: String::new(),
+            tasks_collapsed_before_question: None,
+            question_anim_start: Instant::now(),
+            folder_requests: Vec::new(),
+            extra_folders: Vec::new(),
+            tasks_refreshed_at: Instant::now(),
+            events_offset: 0,
+            load_older_request: false,
+            scroll_anchor: None,
+            scroll_anchor_active: false,
+            chat_search_query: String::new(),
+            chat_search_filter_only: false,
+            mode_menu_open: None,
+            composer_menu_open: None,
+            composer_menu_action: None,
+            folder_path_dialog: None,
+            folder_pick: None,
+            folder_pick_for_agent: true,
+            flowy: crate::flowy::FlowyWidget::new(),
+            tx,
+            rx,
+        };
+        app.start_initial();
+        // Restore the Home prompt that was typed but never sent before the last close.
+        app.composer = app.chat_drafts.remove(HOME_DRAFT_KEY).unwrap_or_default();
+        match std::env::var("AGENT_CANVAS_OPEN_SCREEN").as_deref() {
+            Ok("customize") => app.screen = Screen::Customize,
+            Ok("history") => app.screen = Screen::History,
+            Ok("automations") => {
+                app.screen = Screen::Automations;
+                app.refresh_automations();
+            }
+            Ok("settings") => {
+                app.open_settings();
+            }
+            Ok("mcp") => {
+                app.open_settings();
+                app.settings_section = 8;
+            }
+            Ok("plugins") => app.plugins_dialog = true,
+            Ok("tools") => app.tools_dialog = true,
+            Ok("workspace") => app.workspace_dialog = true,
+            _ => {}
+        }
+        if std::env::var("AGENT_CANVAS_OPEN_COMMAND_MENU")
+            .ok()
+            .as_deref()
+            == Some("1")
+        {
+            app.open_command_menu();
+        }
+        if std::env::var("AGENT_CANVAS_OPEN_ONBOARDING")
+            .ok()
+            .as_deref()
+            == Some("1")
+        {
+            app.onboarding_open = true;
+        }
+        app
+    }
+
+    fn t(&self, key: &str) -> String {
+        self.i18n.t(key)
+    }
+
+    fn tr(&self, en: &str, fr: &str) -> String {
+        if self.i18n.lang() == "fr" {
+            fr.to_string()
+        } else {
+            en.to_string()
+        }
+    }
+
+    fn toast(&mut self, text: impl Into<String>, error: bool) {
+        self.toast = Some(Toast {
+            text: text.into(),
+            created: Instant::now(),
+            error,
+        });
+    }
+
+    /// Updates the live generation speed with a sliding window (≈1.5 s) over the characters
+    /// produced by the stream. A cumulative average since stream start was displayed before,
+    /// which made the tk/s value drift far away from the real speed.
+    fn update_stream_rate(&mut self, id: &str, total_chars: usize) {
+        const WINDOW: Duration = Duration::from_millis(1500);
+        let now = Instant::now();
+        let samples = self.stream_rate_samples.entry(id.to_string()).or_default();
+        samples.push_back((now, total_chars));
+        while samples.len() > 2
+            && now.duration_since(samples.front().map(|s| s.0).unwrap_or(now)) > WINDOW
+        {
+            samples.pop_front();
+        }
+        let rate = windowed_token_rate(samples, self.last_tokens_per_sec);
+        // Ignore absurd spikes coming from bursty/chunked delivery.
+        if rate.is_finite() && rate <= 5000.0 {
+            self.last_tokens_per_sec = rate.max(0.0);
+        }
+        // While streaming, the sampled rate is authoritative.
+        self.live_tokens_per_sec = Some(self.last_tokens_per_sec);
+    }
+
+    /// Speed to display: the live one while streaming, otherwise the last value reported
+    /// by the provider (`usage`), and `None` when nothing is known yet.
+    fn display_tokens_per_sec(&self) -> Option<f32> {
+        let streaming = !self.engines.is_empty() || !self.stream_text.is_empty();
+        if streaming {
+            return match self.live_tokens_per_sec {
+                Some(rate) if rate > 0.1 => Some(rate),
+                _ => None,
+            };
+        }
+        if self.usage.last_tokens_per_sec > 0.1 {
+            return Some(self.usage.last_tokens_per_sec);
+        }
+        if self.last_tokens_per_sec > 0.1 {
+            return Some(self.last_tokens_per_sec);
+        }
+        None
+    }
+
+    /// `"42.3 tk/s"` or `"—"` when no measurement is available.
+    fn tokens_per_sec_label(&self) -> String {
+        match self.display_tokens_per_sec() {
+            Some(rate) => format!("{rate:.1} tk/s"),
+            None => "—".to_string(),
+        }
+    }
+
+    /// Re-reads the task list of the open conversation while the agent runs, so the
+    /// to-do panel follows the `update_tasks` tool live instead of every few steps.
+    fn refresh_tasks_if_running(&mut self) {
+        let Screen::Conversation(id) = self.screen.clone() else {
+            return;
+        };
+        if !self.engines.contains_key(&id) {
+            return;
+        }
+        if self.tasks_refreshed_at.elapsed() < Duration::from_millis(300) {
+            return;
+        }
+        self.tasks_refreshed_at = Instant::now();
+        let fresh = store::read_tasks(&id);
+        if fresh != self.tasks {
+            self.tasks = fresh;
+        }
+        self.sync_pending_question(&id);
+    }
+
+    /// Synchronises the pending AI question state from disk and manages the automatic
+    /// retraction and restoration of the To-Do list (`self.tasks_collapsed`).
+    fn sync_pending_question(&mut self, id: &str) {
+        let fresh = store::read_pending_question(id);
+        match (&self.pending_question, &fresh) {
+            (None, Some(_)) => {
+                // Save whether the To-Do list was visible (!collapsed) or hidden (collapsed)
+                // before the question pop-up arrived, then retract the To-Do list so the
+                // question pop-up takes its place.
+                self.tasks_collapsed_before_question = Some(self.tasks_collapsed);
+                self.tasks_collapsed = true;
+                self.question_custom_input.clear();
+                self.question_anim_start = Instant::now();
+            }
+            (Some(old), Some(new)) if old.id != new.id || old.question != new.question => {
+                if self.tasks_collapsed_before_question.is_none() {
+                    self.tasks_collapsed_before_question = Some(self.tasks_collapsed);
+                }
+                self.tasks_collapsed = true;
+                self.question_custom_input.clear();
+                self.question_anim_start = Instant::now();
+            }
+            (Some(_), None) => {
+                // Question was answered/cleared: restore the To-Do list to its exact prior state
+                // (re-display if it was displayed, leave hidden if it was hidden).
+                if let Some(was_collapsed) = self.tasks_collapsed_before_question.take() {
+                    self.tasks_collapsed = was_collapsed;
+                }
+                self.question_custom_input.clear();
+            }
+            _ => {}
+        }
+        self.pending_question = fresh;
+    }
+
+    /// Submits the user's answer to the active `UserQuestion` (either an AI-proposed option
+    /// or the free-form user prompt), dismisses the question pop-up, restores the To-Do list
+    /// state, and resumes the agent loop.
+    fn submit_question_answer(&mut self, id: &str, answer: String) {
+        let trimmed = answer.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let _ = store::answer_pending_question(id, &trimmed);
+        self.pending_question = None;
+        self.question_custom_input.clear();
+        if let Some(was_collapsed) = self.tasks_collapsed_before_question.take() {
+            self.tasks_collapsed = was_collapsed;
+        }
+        if !self.engines.contains_key(id) {
+            self.send_message(id.to_string(), trimmed);
+        }
+    }
+
+    fn save_prefs(&self) {
+        self.prefs.save();
+    }
+
+    /// Opens/closes the right side panel (Browser & Tools).
+    ///
+    /// `persist` records an explicit user choice so the panel reopens the way the user left
+    /// it. Automatic openings (the AI using the browser) pass `false`: they show the panel
+    /// for that moment without turning it into the new default.
+    fn set_right_panel_open(&mut self, open: bool, persist: bool) {
+        let was_open = self.context_open;
+        self.context_open = open;
+        if open && !was_open {
+            self.right_panel_tab = RightPanelTab::Overview;
+            self.right_tab_anim_start = Instant::now();
+        }
+        if persist && self.prefs.right_panel_open != open {
+            self.prefs.right_panel_open = open;
+            self.save_prefs();
+        }
+    }
+
+    /// Draft-map key of the screen currently displayed (only screens owning a composer).
+    fn current_draft_key(&self) -> Option<String> {
+        match &self.screen {
+            Screen::Conversation(id) => Some(id.clone()),
+            Screen::Home => Some(HOME_DRAFT_KEY.to_string()),
+            _ => None,
+        }
+    }
+
+    /// Stores (or drops) one draft and flushes the map to disk.
+    fn set_draft(&mut self, key: &str, text: String) {
+        let changed = if text.trim().is_empty() {
+            self.chat_drafts.remove(key).is_some()
+        } else if self.chat_drafts.get(key) != Some(&text) {
+            self.chat_drafts.insert(key.to_string(), text);
+            true
+        } else {
+            false
+        };
+        if changed {
+            store::save_chat_drafts(&self.chat_drafts);
+        }
+    }
+
+    /// Saves the prompt currently typed on the active screen before leaving it, so an
+    /// unsent prompt is never lost when opening Settings, History or another conversation.
+    fn stash_current_draft(&mut self) {
+        let Some(key) = self.current_draft_key() else {
+            return;
+        };
+        let text = match &self.screen {
+            Screen::Conversation(_) => self.chat_input.clone(),
+            _ => self.composer.clone(),
+        };
+        self.set_draft(&key, text);
+    }
+
+    fn navigate_to(&mut self, next: Screen) {
+        if self.screen != next {
+            if next == Screen::Home && matches!(self.screen, Screen::Conversation(_)) {
+                self.home_enter_from = self.last_composer_rect.map(|r| (r, Instant::now()));
+            }
+            self.screen_anim_start = Instant::now();
+            self.stash_current_draft();
+            self.nav_back.push(self.screen.clone());
+            if self.nav_back.len() > 40 {
+                self.nav_back.remove(0);
+            }
+            self.nav_forward.clear();
+            self.screen = next;
+        }
+    }
+
+    fn go_back(&mut self) {
+        if let Some(prev) = self.nav_back.pop() {
+            if prev == Screen::Home && matches!(self.screen, Screen::Conversation(_)) {
+                self.home_enter_from = self.last_composer_rect.map(|r| (r, Instant::now()));
+            }
+            self.screen_anim_start = Instant::now();
+            self.stash_current_draft();
+            self.nav_forward.push(self.screen.clone());
+            match prev {
+                Screen::Conversation(id) => self.load_conversation_view(id),
+                other => self.screen = other,
+            }
+        }
+    }
+
+    fn go_forward(&mut self) {
+        if let Some(next) = self.nav_forward.pop() {
+            if next == Screen::Home && matches!(self.screen, Screen::Conversation(_)) {
+                self.home_enter_from = self.last_composer_rect.map(|r| (r, Instant::now()));
+            }
+            self.screen_anim_start = Instant::now();
+            self.stash_current_draft();
+            self.nav_back.push(self.screen.clone());
+            match next {
+                Screen::Conversation(id) => self.load_conversation_view(id),
+                other => self.screen = other,
+            }
+        }
+    }
+
+    fn sync_workspaces(&mut self) {
+        let mut seen = HashSet::new();
+        let mut list = Vec::new();
+        for path in &self.prefs.workspace_paths {
+            let norm = crate::model::normalize_workspace_path(path);
+            if norm.is_empty()
+                || crate::model::is_internal_sandbox_workspace(&norm)
+                || !seen.insert(norm.to_lowercase())
+            {
+                continue;
+            }
+            list.push(Workspace {
+                id: norm.clone(),
+                name: crate::model::workspace_label(&norm),
+                path: norm,
+                parent_path: None,
+            });
+        }
+        for conv in &self.conversations {
+            if let Some(norm) = conv.normalized_workspace() {
+                if seen.insert(norm.to_lowercase()) {
+                    list.push(Workspace {
+                        id: norm.clone(),
+                        name: crate::model::workspace_label(&norm),
+                        path: norm,
+                        parent_path: None,
+                    });
+                }
+            }
+        }
+        list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        self.workspaces = list;
+    }
+
+    fn add_project_folder(&mut self, raw_path: &str) {
+        let norm = crate::model::normalize_workspace_path(raw_path);
+        if norm.is_empty() {
+            return;
+        }
+        self.prefs
+            .workspace_paths
+            .retain(|p| !crate::model::normalize_workspace_path(p).eq_ignore_ascii_case(&norm));
+        self.prefs.workspace_paths.insert(0, norm);
+        self.save_prefs();
+        self.sync_workspaces();
+    }
+
+    /// Returns all local projects ordered from most recent to oldest:
+    /// 1) `prefs.workspace_paths` in MRU order (with pinned projects prioritized if any),
+    /// 2) followed by any additional conversation workspaces sorted by `updated_at` desc.
+    fn ordered_local_projects(&self) -> Vec<Workspace> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for p in &self.prefs.pinned_projects {
+            let norm = crate::model::normalize_workspace_path(p);
+            if norm.is_empty()
+                || crate::model::is_internal_sandbox_workspace(&norm)
+                || !seen.insert(norm.to_lowercase())
+            {
+                continue;
+            }
+            out.push(Workspace {
+                id: norm.clone(),
+                name: crate::model::workspace_label(&norm),
+                path: norm,
+                parent_path: None,
+            });
+        }
+        for p in &self.prefs.workspace_paths {
+            let norm = crate::model::normalize_workspace_path(p);
+            if norm.is_empty()
+                || crate::model::is_internal_sandbox_workspace(&norm)
+                || !seen.insert(norm.to_lowercase())
+            {
+                continue;
+            }
+            out.push(Workspace {
+                id: norm.clone(),
+                name: crate::model::workspace_label(&norm),
+                path: norm,
+                parent_path: None,
+            });
+        }
+        let mut conv_list = self.visible_conversations();
+        conv_list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        for conv in conv_list {
+            if let Some(norm) = conv.normalized_workspace() {
+                if !crate::model::is_internal_sandbox_workspace(&norm)
+                    && seen.insert(norm.to_lowercase())
+                {
+                    out.push(Workspace {
+                        id: norm.clone(),
+                        name: crate::model::workspace_label(&norm),
+                        path: norm,
+                        parent_path: None,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    fn open_project_menu(&mut self, pos: egui::Pos2, initial_submenu: Option<ProjectSubmenu>) {
+        if self.project_menu_open.is_some() && initial_submenu.is_none() {
+            self.project_menu_open = None;
+            self.project_submenu = None;
+            return;
+        }
+        self.project_menu_open = Some(pos);
+        self.project_menu_just_opened = true;
+        self.project_menu_search.clear();
+        self.project_submenu = initial_submenu;
+        self.project_submenu_search.clear();
+        if crate::github::is_configured(&self.github) {
+            self.ensure_github_repos_loaded(false);
+        }
+    }
+
+    fn ensure_github_repos_loaded(&mut self, force: bool) {
+        if !crate::github::is_configured(&self.github) || self.github_busy {
+            return;
+        }
+        if !force && (self.github_repos_fetched_once || !self.github_remotes.is_empty()) {
+            return;
+        }
+        self.github_repos_fetched_once = true;
+        self.github_busy = true;
+        let token = self.github.token.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let result = crate::github::list_repos(&token);
+            deliver(&tx, &ctx, Msg::GitHubRepos(result));
+        });
+    }
+
+    fn select_project_workspace(&mut self, path: Option<String>) {
+        match path {
+            Some(raw) => {
+                let norm = crate::model::normalize_workspace_path(&raw);
+                if norm.is_empty() {
+                    return;
+                }
+                self.add_project_folder(&norm);
+                self.collapsed_folders.remove(&norm.to_lowercase());
+                self.workspace_pick = Some(norm.clone());
+                self.selected_workspace = Some(Workspace {
+                    id: norm.clone(),
+                    name: crate::model::workspace_label(&norm),
+                    path: norm,
+                    parent_path: None,
+                });
+            }
+            None => {
+                self.workspace_pick = None;
+                self.selected_workspace = None;
+            }
+        }
+    }
+
+    fn select_or_clone_github_repo(&mut self, repo: crate::github::RemoteRepo) {
+        // 1. Check if already registered in `self.github.repos` with an existing local path
+        if let Some(existing) = self
+            .github
+            .repos
+            .iter()
+            .find(|r| r.full_name.eq_ignore_ascii_case(&repo.full_name))
+        {
+            if std::path::Path::new(&existing.local_path).is_dir() {
+                let path = existing.local_path.clone();
+                self.select_project_workspace(Some(path));
+                return;
+            }
+        }
+        // 2. Check if a folder in `ordered_local_projects` matches the repo short name
+        let short_name = repo
+            .full_name
+            .split('/')
+            .nth(1)
+            .unwrap_or(&repo.full_name);
+        if let Some(ws) = self
+            .ordered_local_projects()
+            .into_iter()
+            .find(|w| w.name.eq_ignore_ascii_case(short_name) && std::path::Path::new(&w.path).is_dir())
+        {
+            self.select_project_workspace(Some(ws.path));
+            return;
+        }
+        // 3. Otherwise clone or open in background thread
+        if self.github_busy {
+            return;
+        }
+        self.github_busy = true;
+        self.toast(
+            self.tr(
+                &format!("Opening GitHub project {}…", repo.full_name),
+                &format!("Ouverture / clonage du projet GitHub {}…", repo.full_name),
+            ),
+            false,
+        );
+        let settings = self.github.clone();
+        let full_name = repo.full_name.clone();
+        let default_branch = repo.default_branch.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let res = crate::github::clone_or_open_repo(&settings, &full_name, &default_branch);
+            deliver(&tx, &ctx, Msg::GitHubRepoCloned(res));
+        });
+    }
+
+    fn start_initial(&mut self) {
+        self.conversations = crate::store::list_conversations();
+        self.sync_workspaces();
+        if self.selected_workspace.is_none() {
+            self.selected_workspace = self
+                .ordered_local_projects()
+                .into_iter()
+                .find(|w| std::path::Path::new(&w.path).is_dir());
+        }
+        if crate::github::is_configured(&self.github) {
+            self.ensure_github_repos_loaded(false);
+        }
+        self.backend = Backend::Local;
+        self.loading = false;
+        // The rename `.MashNey` -> `.MashFlow` merges the old folder on every launch. Tell the
+        // user how many conversations were recovered instead of silently showing a new list.
+        let recovered = crate::store::take_migrated_conversations();
+        if recovered > 0 {
+            self.toast(
+                self.tr(
+                    &format!("{recovered} conversation(s) restored from the previous version."),
+                    &format!("{recovered} conversation(s) restaurée(s) depuis l'ancienne version."),
+                ),
+                false,
+            );
+        }
+        if self.llm.api_key().is_none()
+            && self.llm.active != "ollama"
+            && !self.prefs.onboarding_dismissed
+            && self.screenshot_path.is_none()
+        {
+            self.welcome_modal_open = true;
+            self.settings_draft = self.llm.clone();
+            self.settings_provider = self.llm.active.clone();
+            let entry = self.settings_draft.entry_mut(&self.llm.active.clone()).clone();
+            self.settings_api_key = entry.api_key;
+            self.settings_model = entry.model;
+            self.settings_base_url = entry.base_url;
+        }
+        if let Some(id) = self.debug_open_conversation.take() {
+            if self.conversations.iter().any(|c| c.id == id) {
+                self.show_conversation(id);
+            }
+        }
+        if self.screenshot_path.is_none() {
+            self.resume_interrupted_conversations();
+        }
+    }
+
+    /// Automatically resumes conversations that were still running when the app closed or crashed.
+    fn resume_interrupted_conversations(&mut self) {
+        if !self.prefs.auto_resume_interrupted {
+            return;
+        }
+        if self.llm.api_key().is_none() && self.llm.active != "ollama" {
+            return;
+        }
+        let mut interrupted: Vec<(String, String, Option<String>, String)> = self
+            .conversations
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c.execution_status.as_deref(),
+                    Some("running" | "interrupted")
+                ) && !self.engines.contains_key(&c.id)
+            })
+            .map(|c| {
+                (
+                    c.id.clone(),
+                    c.title.clone(),
+                    c.normalized_workspace(),
+                    c.updated_at.clone(),
+                )
+            })
+            .collect();
+        if interrupted.is_empty() {
+            return;
+        }
+        interrupted.sort_by(|a, b| b.3.cmp(&a.3));
+
+        let mut first_resumed: Option<(String, String)> = None;
+        for (id, title, ws_opt, _) in interrupted {
+            if engine::prepare_crash_recovery(&id, &self.prefs).unwrap_or(false) {
+                let workspace = ws_opt
+                    .map(std::path::PathBuf::from)
+                    .filter(|path| path.is_dir())
+                    .unwrap_or_else(|| store::vm_sandbox_dir(&id));
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.engines.insert(id.clone(), cancel.clone());
+                if let Some(conversation) = self.conversations.iter_mut().find(|c| c.id == id) {
+                    conversation.execution_status = Some("running".into());
+                }
+                let tx = self.tx.clone();
+                let ctx = self.ctx.clone();
+                engine::spawn_with_prefs(
+                    id.clone(),
+                    workspace,
+                    self.llm.clone(),
+                    self.prefs.clone(),
+                    cancel,
+                    move |msg| {
+                        deliver(&tx, &ctx, Msg::Engine(msg));
+                    },
+                );
+                if first_resumed.is_none() {
+                    first_resumed = Some((id, title));
+                }
+            }
+        }
+        if let Some((id, title)) = first_resumed {
+            if matches!(self.screen, Screen::Home) {
+                self.show_conversation(id);
+            }
+            let msg = self.tr(
+                &format!("Auto-resumed after close/crash: {title}"),
+                &format!("Reprise auto après fermeture/crash : {title}"),
+            );
+            self.toast(msg, false);
+        }
+    }
+
+    fn current_conversation(&self) -> Option<&Conversation> {
+        match &self.screen {
+            Screen::Conversation(id) => self.conversations.iter().find(|c| &c.id == id),
+            _ => None,
+        }
+    }
+
+    fn model_name(&self) -> Option<String> {
+        Some(self.llm.model())
+    }
+
+    fn create_conversation(&mut self, query: Option<String>, working_dir: Option<String>) {
+        if self.is_creating {
+            return;
+        }
+        let working_dir = working_dir
+            .map(|w| crate::model::normalize_workspace_path(&w))
+            .filter(|w| !w.is_empty());
+        if let Some(ref dir) = working_dir {
+            self.add_project_folder(dir);
+        }
+        let text = query.unwrap_or_default();
+        let clean_title: String = text
+            .lines()
+            .find(|l| !l.trim().is_empty() && !l.trim().starts_with("[Image:"))
+            .map(|l| l.trim().chars().take(60).collect())
+            .unwrap_or_default();
+        let title: String = if clean_title.is_empty() {
+            if text.contains("[Image:") {
+                "Image".into()
+            } else {
+                "New Conversation".into()
+            }
+        } else {
+            clean_title
+        };
+        match store::create_conversation(&title, working_dir.as_deref()) {
+            Ok(mut conversation) => {
+                conversation.llm_model = Some(self.llm.model());
+                let id = conversation.id.clone();
+                self.conversations.insert(0, conversation);
+                self.sync_workspaces();
+                self.composer.clear();
+                self.show_conversation(id.clone());
+                if !text.trim().is_empty() {
+                    self.send_message(id, text);
+                }
+            }
+            Err(error) => self.toast(error.to_string(), true),
+        }
+    }
+
+    /// Runs a composer "+" menu choice outside of the menu's paint closure.
+    ///
+    /// Native dialogs (`rfd`/COM) pump their own message loop: triggering them while the menu
+    /// is being painted made the popup swallow the pending press, so "Add folder for the agent"
+    /// looked completely dead. The choice is now stored for the next frame and executed here.
+    fn run_composer_menu_action(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.composer_menu_action.take() else {
+            return;
+        };
+        match action {
+            ComposerMenuAction::AttachFiles => self.attach_file(),
+            ComposerMenuAction::AddFolder => {
+                // The Explorer window is opened on a worker thread: calling the blocking
+                // dialog from inside `update()` deadlocked the winit message loop, so the
+                // picker never showed up and the button looked dead.
+                self.open_folder_picker(ctx, true);
+            }
+        }
+    }
+
+    /// Opens the native "select a folder" window without blocking the UI.
+    ///
+    /// The result is collected by `poll_folder_picker` on a later frame.
+    fn open_folder_picker(&mut self, ctx: &egui::Context, for_agent: bool) {
+        if self.folder_pick.is_some() {
+            return;
+        }
+        let title = if for_agent {
+            self.tr(
+                "Choose a folder to share with the agent",
+                "Choisir un dossier à partager avec l'agent",
+            )
+        } else {
+            self.tr("Choose a folder", "Choisir un dossier")
+        };
+        // Hand the focus back to the app first so the picker opens above it instead of
+        // being hidden behind a window the OS still considers "modal".
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        self.folder_pick_for_agent = for_agent;
+        self.folder_pick = Some(crate::folder_picker::FolderPicker::spawn(title));
+        ctx.request_repaint();
+    }
+
+    /// Collects the result of a background folder picker.
+    fn poll_folder_picker(&mut self, ctx: &egui::Context) {
+        let Some(picker) = self.folder_pick.as_ref() else {
+            return;
+        };
+        let Some(result) = picker.poll() else {
+            // Still open: keep repainting so the click is handled as soon as the user is done.
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            return;
+        };
+        self.folder_pick = None;
+        let for_agent = self.folder_pick_for_agent;
+        match result {
+            Some(path) if std::path::Path::new(&path).is_dir() => {
+                let path = std::path::PathBuf::from(path);
+                if for_agent {
+                    self.add_folder_to_conversation(path);
+                } else {
+                    let norm = crate::model::normalize_workspace_path(&path.to_string_lossy());
+                    self.add_project_folder(&norm);
+                    self.workspace_pick = Some(norm.clone());
+                    self.selected_workspace = Some(Workspace {
+                        id: norm.clone(),
+                        name: crate::model::workspace_label(&norm),
+                        path: norm.clone(),
+                        parent_path: None,
+                    });
+                    if matches!(self.screen, Screen::Settings)
+                        && self.github_local_path.trim().is_empty()
+                    {
+                        self.github_local_path = norm;
+                    }
+                }
+            }
+            Some(other) => {
+                // The picker returned something unusable: keep it as a pre-filled suggestion.
+                self.folder_path_dialog = Some(other);
+                self.toast(
+                    self.tr(
+                        "That path is not a folder. Pick another one.",
+                        "Ce chemin n'est pas un dossier. Choisissez-en un autre.",
+                    ),
+                    true,
+                );
+            }
+            // Cancelled, or the native dialog is unavailable: always offer the manual entry
+            // so the feature can never be a dead end.
+            None => {
+                if for_agent {
+                    self.folder_path_dialog = Some(String::new());
+                }
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn move_conversation_to_project(&mut self, id: String, workspace: Option<String>) {
+        let norm = workspace
+            .map(|w| crate::model::normalize_workspace_path(&w))
+            .filter(|w| !w.is_empty());
+        if let Some(ref dir) = norm {
+            self.add_project_folder(dir);
+            self.collapsed_folders.remove(&dir.to_lowercase());
+        }
+        match store::set_conversation_workspace(&id, norm.as_deref()) {
+            Ok(()) => {
+                let now_ts = store::now_utc();
+                for conv in &mut self.conversations {
+                    if conv.id == id || conv.parent_id.as_deref() == Some(id.as_str()) {
+                        conv.selected_workspace = norm.clone();
+                        conv.workspace_working_dir = norm.clone();
+                        if conv.id == id {
+                            conv.updated_at = now_ts.clone();
+                        }
+                    }
+                }
+                self.sync_workspaces();
+
+                let updated_extra = store::read_extra_folders(&id);
+                let updated_reqs = store::read_folder_requests(&id);
+                let is_active = match &self.screen {
+                    Screen::Conversation(cur) => {
+                        cur == &id
+                            || self.conversations.iter().any(|c| {
+                                &c.id == cur && c.parent_id.as_deref() == Some(id.as_str())
+                            })
+                    }
+                    _ => false,
+                };
+                if is_active {
+                    self.selected_workspace = norm.as_ref().and_then(|p| {
+                        self.workspaces
+                            .iter()
+                            .find(|w| w.path.eq_ignore_ascii_case(p))
+                            .cloned()
+                    });
+                    self.extra_folders = updated_extra.clone();
+                    self.folder_requests = updated_reqs;
+                    self.explorer_last_workspace = None;
+                    self.explorer_current_dir.clear();
+                    self.expanded_explorer_dirs.clear();
+                    self.explorer_preview = None;
+                    self.explorer_error = None;
+                    self.refresh_git();
+                    self.invalidate_context_tokens();
+                }
+
+                let ws_path_buf = norm.as_ref().map(std::path::PathBuf::from);
+                let skill_count = crate::skills::load_dynamic(
+                    ws_path_buf.as_deref(),
+                    &updated_extra,
+                    &self.prefs.disabled_skills,
+                    &self.prefs.disabled_plugins,
+                )
+                .len();
+                let mcp_count = crate::mcp::McpConfig::load_with_workspace(
+                    &self.prefs.disabled_plugins,
+                    ws_path_buf.as_deref(),
+                )
+                .enabled_servers()
+                .count();
+
+                if let Some(ref dir) = norm {
+                    let label = crate::model::workspace_label(dir);
+                    self.toast(
+                        self.tr(
+                            &format!(
+                                "Moved to \"{label}\" · Permissions, {skill_count} skills & {mcp_count} MCP synced."
+                            ),
+                            &format!(
+                                "Déplacée vers « {label} » · Autorisations, {skill_count} skills & {mcp_count} MCP mis à jour."
+                            ),
+                        ),
+                        false,
+                    );
+                } else {
+                    self.toast(
+                        self.tr(
+                            "Removed from project · Permissions & skills updated.",
+                            "Retirée du projet · Autorisations & skills mis à jour.",
+                        ),
+                        false,
+                    );
+                }
+            }
+            Err(error) => self.toast(error.to_string(), true),
+        }
+    }
+
+    fn delete(&mut self, id: String) {
+        if let Some(cancel) = self.engines.remove(&id) {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.pending_messages.remove(&id);
+        self.stream_texts.remove(&id);
+        self.stream_reasonings.remove(&id);
+        self.chat_drafts.remove(&id);
+        store::save_chat_drafts(&self.chat_drafts);
+        match store::delete_conversation(&id) {
+            Ok(()) => {
+                self.conversations.retain(|c| c.id != id);
+                self.sync_workspaces();
+                if matches!(&self.screen, Screen::Conversation(current) if current == &id) {
+                    self.navigate_to(Screen::Home);
+                }
+            }
+            Err(error) => self.toast(error.to_string(), true),
+        }
+    }
+
+    fn rename(&mut self, id: String, title: String) {
+        if title.trim().is_empty() {
+            return;
+        }
+        match store::rename_conversation(&id, title.trim()) {
+            Ok(()) => {
+                if let Some(conversation) = self.conversations.iter_mut().find(|c| c.id == id) {
+                    conversation.title = title.trim().to_string();
+                }
+            }
+            Err(error) => self.toast(error.to_string(), true),
+        }
+    }
+
+    fn pause(&mut self, id: String) {
+        if let Some(cancel) = self.engines.remove(&id) {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(partial) = self.stream_texts.remove(&id) {
+            if !partial.trim().is_empty() {
+                let _ = store::append_event(
+                    &id,
+                    json!({
+                        "kind": "MessageEvent",
+                        "source": "agent",
+                        "llm_message": {"role": "assistant", "content": [{"type": "text", "text": partial}]},
+                    }),
+                );
+            }
+        }
+        self.stream_reasonings.remove(&id);
+        self.stream_started_at.remove(&id);
+        self.stream_char_counts.remove(&id);
+        if matches!(&self.screen, Screen::Conversation(curr) if curr == &id) {
+            self.stream_text.clear();
+            self.stream_reasoning.clear();
+        }
+        store::set_status(&id, "paused");
+        if let Some(conversation) = self.conversations.iter_mut().find(|c| c.id == id) {
+            conversation.execution_status = Some("paused".into());
+        }
+        self.pull_new_events(&id);
+    }
+
+    fn load_older_events(&mut self, id: &str) {
+        const PAGE: usize = 150;
+        if self.events_offset == 0 {
+            return;
+        }
+        let start = self.events_offset.saturating_sub(PAGE);
+        let raw = store::load_events_range(id, start, self.events_offset);
+        self.events_offset = start;
+        let mut older = parse_chat_events(raw);
+        older.extend(std::mem::take(&mut self.events));
+        self.events = older;
+        self.events_obs_count = self
+            .events
+            .iter()
+            .filter(|event| event.kind == ChatKind::Observation)
+            .count();
+        self.invalidate_context_tokens();
+    }
+    fn load_conversation_view(&mut self, id: String) {
+        let previous = self.screen.clone();
+        let same_conversation = matches!(&previous, Screen::Conversation(prev) if prev == &id);
+        if !same_conversation {
+            self.screen_anim_start = Instant::now();
+            if previous == Screen::Home {
+                self.composer_morph_from = self.last_composer_rect.map(|r| (r, Instant::now()));
+            } else {
+                self.composer_morph_from = None;
+            }
+            // Preserve the prompt typed on the screen we are leaving before switching.
+            match &previous {
+                Screen::Conversation(prev) => {
+                    let draft = self.chat_input.clone();
+                    self.set_draft(prev, draft);
+                }
+                Screen::Home => {
+                    let draft = self.composer.clone();
+                    self.set_draft(HOME_DRAFT_KEY, draft);
+                }
+                _ => {}
+            }
+        }
+        self.screen = Screen::Conversation(id.clone());
+        const PAGE: usize = 150;
+        let total = store::count_events(&id);
+        let start = total.saturating_sub(PAGE);
+        let raw = store::load_events_range(&id, start, total);
+        self.raw_loaded = total;
+        self.events_offset = start;
+        self.scroll_anchor = None;
+        self.scroll_anchor_active = false;
+        self.events = parse_chat_events(raw);
+        if previous == Screen::Home && self.events.len() <= 2 {
+            let now = Instant::now();
+            for ev in &self.events {
+                self.event_spawn_times.entry(ev.id.clone()).or_insert(now);
+            }
+        }
+        self.events_obs_count = self
+            .events
+            .iter()
+            .filter(|event| event.kind == ChatKind::Observation)
+            .count();
+        self.usage = store::read_usage(&id);
+        self.tasks = store::read_tasks(&id);
+        if !same_conversation {
+            self.pending_question = None;
+            self.tasks_collapsed_before_question = None;
+            self.question_custom_input.clear();
+        }
+        self.sync_pending_question(&id);
+        self.folder_requests = store::read_folder_requests(&id);
+        self.extra_folders = store::read_extra_folders(&id);
+        self.events_for = Some(id.clone());
+        self.events_error = None;
+        self.stream_text = self.stream_texts.get(&id).cloned().unwrap_or_default();
+        self.stream_reasoning = self.stream_reasonings.get(&id).cloned().unwrap_or_default();
+        if !same_conversation {
+            // Restore the unsent prompt of this conversation instead of wiping it.
+            self.chat_input = self.chat_drafts.get(&id).cloned().unwrap_or_default();
+        }
+        self.invalidate_context_tokens();
+        self.sending = false;
+        if std::env::var("AGENT_CANVAS_OPEN_CONTEXT").as_deref() == Ok("1") {
+            self.set_right_panel_open(true, false);
+        }
+        if std::env::var("AGENT_CANVAS_OPEN_GIT").as_deref() == Ok("1") {
+            self.git_open = true;
+            self.refresh_git();
+        }
+    }
+
+    fn show_conversation(&mut self, id: String) {
+        let next = Screen::Conversation(id.clone());
+        if self.screen != next {
+            self.nav_back.push(self.screen.clone());
+            if self.nav_back.len() > 40 {
+                self.nav_back.remove(0);
+            }
+            self.nav_forward.clear();
+        }
+        self.load_conversation_view(id);
+    }
+
+    /// Appends events written since the last read and refreshes list metadata.
+    fn pull_new_events(&mut self, id: &str) {
+        if matches!(&self.screen, Screen::Conversation(current) if current == id) {
+            // `raw_loaded` is a *file index*, and it desynchronises for good as soon as an event
+            // file is removed or a partially written one is skipped — after a Stop the counter
+            // could sit above the real file count, so every later event was skipped and the new
+            // prompt/reply stayed invisible until the app was restarted.
+            let total = store::count_events(id);
+            if total < self.raw_loaded {
+                self.raw_loaded = 0;
+                self.events.clear();
+                self.events_offset = 0;
+            }
+            let new = store::load_events_from(id, self.raw_loaded);
+            // Always resync the index on the real file count, even when nothing could be read
+            // (a partially written file must not freeze the tail of the conversation).
+            self.raw_loaded = total;
+            if !new.is_empty() {
+                let parsed = crate::model::parse_chat_events_raw(new);
+                let now = Instant::now();
+                for ev in &parsed {
+                    self.event_spawn_times.entry(ev.id.clone()).or_insert(now);
+                }
+                self.events.extend(parsed);
+
+                // Re-pairing rebuilds and re-indexes the whole event list. Only the presence of
+                // new observations can change the result, so skip it while the agent is only
+                // streaming text: large conversations used to lag on every frame.
+                let obs_count = self
+                    .events
+                    .iter()
+                    .filter(|event| event.kind == ChatKind::Observation)
+                    .count();
+                if obs_count != self.events_obs_count {
+                    crate::model::pair_action_observations(&mut self.events);
+                    self.events_obs_count = obs_count;
+                }
+                self.invalidate_context_tokens();
+            }
+            self.usage = store::read_usage(id);
+            self.tasks = store::read_tasks(id);
+            self.sync_pending_question(id);
+            self.folder_requests = store::read_folder_requests(id);
+            self.extra_folders = store::read_extra_folders(id);
+        }
+        if let Some(fresh) = store::read_conversation(id) {
+            if let Some(conversation) = self.conversations.iter_mut().find(|c| c.id == id) {
+                conversation.execution_status = fresh.execution_status;
+                conversation.updated_at = fresh.updated_at;
+                conversation.title = fresh.title;
+                conversation.parent_id = fresh.parent_id;
+            } else {
+                self.conversations.insert(0, fresh);
+            }
+        }
+    }
+
+    fn toggle_speech(&mut self, is_home: bool) {
+        if self.listening {
+            self.speech_cancel.store(true, Ordering::Relaxed);
+            return;
+        }
+        self.listening = true;
+        self.listening_home = is_home;
+        self.speech_base_text = if is_home {
+            self.composer.clone()
+        } else {
+            self.chat_input.clone()
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.speech_cancel = cancel.clone();
+        let lang = self.tr("en", "fr");
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.toast(
+            self.tr(
+                "Listening... Speak now (click Mic again to stop).",
+                "Écoute en cours... Parlez maintenant (cliquez sur le micro pour arrêter).",
+            ),
+            false,
+        );
+        std::thread::spawn(move || {
+            crate::speech::listen_streaming(cancel, &lang, move |update| {
+                deliver(&tx, &ctx, Msg::Speech(update));
+            });
+        });
+    }
+
+    /// Appends the text of a picked file to the composer.
+    fn cache_texture(&mut self, key: String, texture: egui::TextureHandle) {
+        self.image_cache.insert(key.clone(), texture);
+        self.image_order.retain(|existing| existing != &key);
+        self.image_order.push_back(key);
+        const MAX_TEXTURES: usize = 12;
+        while self.image_order.len() > MAX_TEXTURES {
+            if let Some(oldest) = self.image_order.pop_front() {
+                self.image_cache.remove(&oldest);
+            }
+        }
+    }
+
+    fn touch_texture(&mut self, key: &str) {
+        if self.image_cache.contains_key(key) {
+            self.image_order.retain(|existing| existing != key);
+            self.image_order.push_back(key.to_string());
+        }
+    }
+    fn texture_for(&mut self, ctx: &egui::Context, path: &str) -> Option<egui::TextureHandle> {
+        if let Some(texture) = self.image_cache.get(path) {
+            let texture = texture.clone();
+            self.touch_texture(path);
+            return Some(texture);
+        }
+        let image = image::open(path).ok()?;
+        let rgba = image.to_rgba8();
+        let size = [rgba.width() as usize, rgba.height() as usize];
+        let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+        let texture = ctx.load_texture(path, color, egui::TextureOptions::LINEAR);
+        self.cache_texture(path.to_string(), texture.clone());
+        Some(texture)
+    }
+    fn copy_image_to_clipboard(&mut self, path: &str) {
+        let Ok(dyn_img) = image::open(path) else {
+            self.toast(
+                self.tr(
+                    "Could not read the image file.",
+                    "Impossible de lire le fichier image.",
+                ),
+                true,
+            );
+            return;
+        };
+        let rgba = dyn_img.to_rgba8();
+        let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+        let raw_bytes = rgba.into_raw();
+        let mut copied = false;
+        if let Ok(mut clipboard) = arboard::Clipboard::new() {
+            let img_data = arboard::ImageData {
+                width: w,
+                height: h,
+                bytes: std::borrow::Cow::Borrowed(&raw_bytes),
+            };
+            if clipboard.set_image(img_data).is_ok() {
+                copied = true;
+            }
+        }
+        let color_img = egui::ColorImage::from_rgba_unmultiplied([w, h], &raw_bytes);
+        self.ctx.copy_image(color_img);
+        self.selected_image_path = Some(path.to_string());
+        if copied {
+            self.toast(
+                self.tr(
+                    "Image copied to clipboard (Ctrl+C).",
+                    "Image copiée dans le presse-papiers (Ctrl+C).",
+                ),
+                false,
+            );
+        } else {
+            self.toast(
+                self.tr("Image copied.", "Image copiée."),
+                false,
+            );
+        }
+    }
+
+    /// True when the clipboard was already exploited for the current Ctrl+V gesture,
+    /// so the same paste cannot be applied twice by two different code paths.
+    fn clipboard_paste_is_recent(&self) -> bool {
+        self.last_clipboard_paste
+            .map(|at| at.elapsed() < Duration::from_millis(400))
+            .unwrap_or(false)
+    }
+
+    fn attach_image_path(&mut self, path: impl Into<String>) {
+        let trimmed = path.into().trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let key = self.composer_key();
+        let list = self.composer_images.entry(key).or_default();
+        if !list.contains(&trimmed) {
+            list.push(trimmed);
+        }
+    }
+
+    /// Key of the composer currently displayed (used for drafts and attached images).
+    fn composer_key(&self) -> String {
+        match &self.screen {
+            Screen::Conversation(id) => id.clone(),
+            _ => HOME_DRAFT_KEY.to_string(),
+        }
+    }
+
+    /// Images attached to the composer currently displayed.
+    fn current_images(&self) -> &[String] {
+        self.composer_images
+            .get(&self.composer_key())
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    fn sync_composer_images_from_text(&mut self) {
+        // `[Image: <path>]` tokens typed or pasted in a composer are lifted out of the text
+        // and attached to *that* composer only (Home draft vs. the open conversation).
+        let mut extracted: Vec<(String, String)> = Vec::new();
+        let home_key = HOME_DRAFT_KEY.to_string();
+        extract_image_tokens(&mut self.composer, &home_key, &mut extracted);
+        if let Screen::Conversation(id) = &self.screen {
+            let key = id.clone();
+            extract_image_tokens(&mut self.chat_input, &key, &mut extracted);
+        }
+        for (key, path) in extracted {
+            let list = self.composer_images.entry(key).or_default();
+            if !list.contains(&path) {
+                list.push(path);
+            }
+        }
+    }
+
+    fn take_composed_payload(&mut self, raw_text: &str) -> String {
+        let key = self.composer_key();
+        let images = self.composer_images.remove(&key).unwrap_or_default();
+        let trimmed = raw_text.trim();
+        if images.is_empty() {
+            return trimmed.to_string();
+        }
+        let mut out = String::new();
+        for img in images {
+            out.push_str(&format!("[Image: {img}]\n"));
+        }
+        if !trimmed.is_empty() {
+            out.push('\n');
+            out.push_str(trimmed);
+        }
+        out.trim().to_string()
+    }
+
+    fn save_and_attach_color_image(&mut self, color_image: &egui::ColorImage) -> bool {
+        let [w, h] = color_image.size;
+        if w == 0 || h == 0 {
+            return false;
+        }
+        let mut raw = Vec::with_capacity(w * h * 4);
+        for px in &color_image.pixels {
+            raw.extend_from_slice(&px.to_array());
+        }
+        let Some(buffer) = image::RgbaImage::from_raw(w as u32, h as u32, raw) else {
+            return false;
+        };
+        let dir = self.attachments_dir();
+        if std::fs::create_dir_all(&dir).is_err() {
+            return false;
+        }
+        let name = format!(
+            "clipboard-{}.png",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        );
+        let path = dir.join(name);
+        if buffer.save(&path).is_ok() {
+            self.attach_image_path(path.display().to_string());
+            self.toast(
+                self.tr(
+                    "Image pasted from clipboard (Ctrl+V).",
+                    "Image collée depuis le presse-papiers (Ctrl+V).",
+                ),
+                false,
+            );
+            true
+        } else {
+            self.toast(
+                self.tr(
+                    "Could not save the pasted image.",
+                    "Impossible d'enregistrer l'image collée.",
+                ),
+                true,
+            );
+            false
+        }
+    }
+
+    fn paste_clipboard_image(&mut self) -> bool {
+        let Ok(mut clipboard) = arboard::Clipboard::new() else {
+            return false;
+        };
+        if let Ok(image) = clipboard.get_image() {
+            if let Some(buffer) = image::RgbaImage::from_raw(
+                image.width as u32,
+                image.height as u32,
+                image.bytes.into_owned(),
+            ) {
+                let dir = self.attachments_dir();
+                if std::fs::create_dir_all(&dir).is_ok() {
+                    let name = format!(
+                        "clipboard-{}.png",
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis())
+                            .unwrap_or(0)
+                    );
+                    let path = dir.join(name);
+                    if buffer.save(&path).is_ok() {
+                        self.attach_image_path(path.display().to_string());
+                        self.toast(
+                            self.tr(
+                                "Image pasted from clipboard (Ctrl+V).",
+                                "Image collée depuis le presse-papiers (Ctrl+V).",
+                            ),
+                            false,
+                        );
+                        return true;
+                    }
+                }
+            }
+        }
+        if let Ok(files) = clipboard.get().file_list() {
+            if !files.is_empty() {
+                self.attach_paths(files);
+                self.toast(
+                    self.tr(
+                        "File(s) pasted from clipboard (Ctrl+V).",
+                        "Fichier(s) collé(s) depuis le presse-papiers (Ctrl+V).",
+                    ),
+                    false,
+                );
+                return true;
+            }
+        }
+        false
+    }
+
+    fn try_paste_arboard_image_or_files_on_paste(&mut self, paste_texts: &[String]) -> bool {
+        // 1. Check if pasted text is directly a local image file path (e.g. "C:\...\img.png")
+        for raw in paste_texts {
+            let trimmed = raw.trim().trim_matches('"');
+            let lower = trimmed.to_ascii_lowercase();
+            let is_img_ext = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"]
+                .iter()
+                .any(|ext| lower.ends_with(ext));
+            let path = std::path::Path::new(trimmed);
+            if is_img_ext && path.is_file() {
+                self.attach_paths(vec![path.to_path_buf()]);
+                self.toast(
+                    self.tr(
+                        "Image attached from pasted path.",
+                        "Image jointe depuis le chemin collé.",
+                    ),
+                    false,
+                );
+                return true;
+            }
+        }
+        // 2. Check if the OS clipboard holds an image alongside the text (e.g. browser "Copy image")
+        if let Ok(mut clipboard) = arboard::Clipboard::new() {
+            if clipboard.get_image().is_ok() {
+                // Only hijack text paste if the clipboard image is accompanied by a URL/empty string or data URI
+                let looks_like_image_copy = paste_texts.iter().all(|t| {
+                    let s = t.trim();
+                    s.is_empty()
+                        || s.starts_with("http://")
+                        || s.starts_with("https://")
+                        || s.starts_with("data:image/")
+                        || s.ends_with(".png")
+                        || s.ends_with(".jpg")
+                        || s.ends_with(".jpeg")
+                        || s.ends_with(".webp")
+                        || s.ends_with(".gif")
+                });
+                if looks_like_image_copy {
+                    return self.paste_clipboard_image();
+                }
+            }
+            if let Ok(files) = clipboard.get().file_list() {
+                if !files.is_empty() {
+                    self.attach_paths(files);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn draw_composer_image_strip(&mut self, ui: &mut egui::Ui, is_home: bool) {
+        self.sync_composer_images_from_text();
+        if self.current_images().is_empty() {
+            return;
+        }
+        let images: Vec<String> = self.current_images().to_vec();
+        let mut remove_path: Option<String> = None;
+        let mut copy_path: Option<String> = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+            for path in &images {
+                let is_selected = self.selected_image_path.as_deref() == Some(path.as_str());
+                let (card_rect, card_resp) =
+                    ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::click());
+                let card_resp = card_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                if card_resp.hovered() {
+                    self.hovered_image_path = Some(path.clone());
+                }
+
+                // Remove (×) button at top-right corner
+                let rm_rect = egui::Rect::from_center_size(
+                    egui::pos2(card_rect.right() - 7.0, card_rect.top() + 7.0),
+                    egui::vec2(16.0, 16.0),
+                );
+                let rm_resp = ui
+                    .interact(
+                        rm_rect,
+                        egui::Id::new(("rm-composer-img", path)),
+                        egui::Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(self.tr("Remove image", "Retirer l'image"));
+
+                let is_hov = card_resp.hovered() || rm_resp.hovered();
+                ui.painter().rect_filled(card_rect, 7.0, SURFACE_RAISED);
+                if let Some(tex) = self.texture_for(ui.ctx(), path) {
+                    egui::Image::new(&tex)
+                        .corner_radius(7.0)
+                        .paint_at(ui, card_rect);
+                } else {
+                    ui.painter().text(
+                        card_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "🖼",
+                        egui::FontId::proportional(18.0),
+                        MUTED,
+                    );
+                }
+                if is_hov || is_selected {
+                    ui.painter().rect_stroke(
+                        card_rect,
+                        7.0,
+                        egui::Stroke::new(1.5, GOLD),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if is_hov {
+                    ui.painter().circle_filled(
+                        rm_rect.center(),
+                        8.0,
+                        if rm_resp.hovered() {
+                            RED
+                        } else {
+                            egui::Color32::from_rgba_unmultiplied(0x14, 0x14, 0x14, 225)
+                        },
+                    );
+                    theme::x(ui.painter(), rm_rect.center(), 6.0, egui::Color32::WHITE);
+                }
+                if rm_resp.clicked() {
+                    remove_path = Some(path.clone());
+                } else if card_resp.clicked() || card_resp.secondary_clicked() {
+                    copy_path = Some(path.clone());
+                }
+                card_resp.on_hover_text(self.tr(
+                    "Click or press Ctrl+C to copy image",
+                    "Cliquer ou Ctrl+C pour copier l'image",
+                ));
+            }
+        });
+        ui.add_space(10.0);
+        let margin_x = if is_home { 16.0 } else { 14.0 };
+        let line_y = ui.cursor().top();
+        let rect = ui.max_rect();
+        ui.painter().hline(
+            (rect.left() - margin_x + 1.0)..=(rect.right() + margin_x - 1.0),
+            line_y,
+            egui::Stroke::new(1.0, BORDER),
+        );
+        ui.add_space(10.0);
+
+        if let Some(cp) = copy_path {
+            self.copy_image_to_clipboard(&cp);
+        }
+        if let Some(rm) = remove_path {
+            let key = self.composer_key();
+            if let Some(list) = self.composer_images.get_mut(&key) {
+                list.retain(|p| p != &rm);
+            }
+        }
+    }
+    fn attach_file(&mut self) {
+        let title = self.tr("Select files to attach", "Sélectionner des fichiers à joindre");
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let paths = crate::folder_picker::pick_files_blocking(title);
+            if !paths.is_empty() {
+                deliver(&tx, &ctx, Msg::FilesPickedForComposer(paths));
+            }
+        });
+    }
+
+    /// Grants an extra folder to the current conversation (multi-root workspace), so the
+    /// agent can read/write files located outside the main project directory.
+    fn add_folder_to_conversation(&mut self, folder: std::path::PathBuf) {
+        let path = crate::model::normalize_workspace_path(&folder.to_string_lossy());
+        if path.is_empty() {
+            return;
+        }
+        let Screen::Conversation(id) = self.screen.clone() else {
+            // On Home there is no conversation yet: keep it as a project folder so the
+            // next conversation starts with it.
+            self.add_project_folder(&path);
+            self.toast(
+                self.tr(
+                    &format!("Project folder added: {path}"),
+                    &format!("Dossier de projet ajouté : {path}"),
+                ),
+                false,
+            );
+            return;
+        };
+        match store::add_extra_folder(&id, &path) {
+            Ok(()) => {
+                // Refresh the cached list, otherwise the folder is granted on disk but never
+                // shows up in the "+" menu until the conversation is reopened.
+                self.extra_folders = store::read_extra_folders(&id);
+                self.toast(
+                    self.tr(
+                        &format!("Folder shared with the agent: {path}"),
+                        &format!("Dossier partagé avec l'agent : {path}"),
+                    ),
+                    false,
+                );
+            }
+            Err(error) => self.toast(error.to_string(), true),
+        }
+    }
+
+    /// Grants a folder the agent asked for: it becomes readable/writable for this
+    /// conversation and the pending request disappears.
+    fn accept_folder_request(&mut self, id: &str, path: &str) {
+        let norm_path = crate::model::normalize_workspace_path(path);
+        match store::add_extra_folder(id, &norm_path) {
+            Ok(()) => {
+                let _ = store::clear_folder_request(id, &norm_path);
+                self.extra_folders = store::read_extra_folders(id);
+                self.folder_requests = store::read_folder_requests(id);
+                self.toast(
+                    self.tr(
+                        &format!("Folder granted to the agent: {norm_path}"),
+                        &format!("Dossier accordé à l'agent : {norm_path}"),
+                    ),
+                    false,
+                );
+                // If the agent had already finished/paused waiting for the user's approval,
+                // automatically resume it so it can immediately use the granted folder.
+                if !self.engines.contains_key(id) {
+                    let resume_msg = self.tr(
+                        &format!("Access to folder `{norm_path}` (and all its subdirectories) is now granted. Continue the task."),
+                        &format!("L'accès au dossier `{norm_path}` (et à tous ses sous-dossiers) est maintenant accordé. Continue la tâche."),
+                    );
+                    self.send_message(id.to_string(), resume_msg);
+                }
+            }
+            Err(error) => self.toast(error.to_string(), true),
+        }
+    }
+
+    /// "+" menu of the composer: attach files, or hand a new folder to the agent.
+    fn draw_composer_plus_menu(&mut self, ctx: &egui::Context, anchor: egui::Rect) {
+        let open_t = ctx.animate_bool_with_time(
+            egui::Id::new("composer-plus-open-anim"),
+            self.composer_menu_open.is_some(),
+            0.15,
+        );
+        if self.composer_menu_open.is_none() {
+            return;
+        }
+        let mut close = false;
+        let mut pick_files = false;
+        let mut pick_folder = false;
+        let mut revoke: Option<String> = None;
+        let granted = self.extra_folders.clone();
+        let slide_y = (1.0 - theme::ease_out_cubic(open_t)) * 8.0;
+        let area = egui::Area::new(egui::Id::new("composer-plus-menu"))
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .fixed_pos(egui::pos2(anchor.left(), anchor.top() - 6.0 + slide_y))
+            .order(egui::Order::Foreground)
+            // Clicks inside the popup must be delivered to the popup, never to the composer
+            // underneath, and the popup must be able to be dismissed by Escape.
+            .interactable(true)
+            .constrain(true)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(0x16, 0x16, 0x18))
+                    .stroke(egui::Stroke::new(1.0, BORDER_STRONG))
+                    .corner_radius(10.0)
+                    .inner_margin(6.0)
+                    .show(ui, |ui| {
+                        ui.set_width(240.0);
+                        if menu_row(
+                            ui,
+                            &self.tr("Attach files…", "Joindre des fichiers…"),
+                            false,
+                        ) {
+                            pick_files = true;
+                        }
+                        if menu_row(
+                            ui,
+                            &self.tr("Add folder for the agent…", "Ajouter un dossier pour l'agent…"),
+                            false,
+                        ) {
+                            pick_folder = true;
+                        }
+                        if !granted.is_empty() {
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new(self.tr(
+                                    "Folders shared with the agent",
+                                    "Dossiers partagés avec l'agent",
+                                ))
+                                .size(10.5)
+                                .color(DIM),
+                            );
+                            for folder in &granted {
+                                ui.horizontal(|ui| {
+                                    let name = std::path::Path::new(folder)
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| folder.clone());
+                                    ui.label(
+                                        egui::RichText::new(format!("📁 {}", ellipsize(&name, 22)))
+                                            .size(11.5)
+                                            .color(TEXT_SOFT),
+                                    )
+                                    .on_hover_text(folder);
+                                    if ui
+                                        .small_button("✕")
+                                        .on_hover_text(self.tr(
+                                            "Remove this folder from the agent",
+                                            "Retirer ce dossier à l'agent",
+                                        ))
+                                        .clicked()
+                                    {
+                                        revoke = Some(folder.clone());
+                                    }
+                                });
+                            }
+                        }
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(self.tr(
+                                "The agent can also ask for a folder itself.",
+                                "L'agent peut aussi demander un dossier lui-même.",
+                            ))
+                            .size(10.5)
+                            .color(DIM),
+                        );
+                    });
+            });
+        let menu_rect = area.response.rect;
+        // A click inside the popup is a *choice*: it must never be treated as an outside click.
+        let click_in_menu = ctx.input(|i| {
+            i.pointer
+                .interact_pos()
+                .is_some_and(|pos| menu_rect.expand(2.0).contains(pos))
+        });
+        // Clicking anywhere else closes the menu. The press that opened it is ignored because
+        // it landed on the "+" button itself.
+        if !close
+            && !click_in_menu
+            && ctx.input(|i| {
+                i.pointer.primary_pressed()
+                    && i.pointer
+                        .interact_pos()
+                        .is_some_and(|pos| !anchor.expand(4.0).contains(pos))
+            })
+        {
+            close = true;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            close = true;
+        }
+        // Deferred on purpose: opening a native dialog here would run inside the menu's paint
+        // pass and the picker would be dismissed by the very next frame.
+        if pick_files || pick_folder {
+            self.composer_menu_action = Some(if pick_folder {
+                ComposerMenuAction::AddFolder
+            } else {
+                ComposerMenuAction::AttachFiles
+            });
+            close = true;
+            ctx.request_repaint();
+        }
+        if close {
+            self.composer_menu_open = None;
+        }
+        if let Some(path) = revoke {
+            if let Screen::Conversation(id) = self.screen.clone() {
+                match store::remove_extra_folder(&id, &path) {
+                    Ok(()) => {
+                        self.extra_folders = store::read_extra_folders(&id);
+                        self.toast(
+                            self.tr(
+                                &format!("Folder removed from the agent: {path}"),
+                                &format!("Dossier retiré à l'agent : {path}"),
+                            ),
+                            false,
+                        );
+                    }
+                    Err(error) => self.toast(error.to_string(), true),
+                }
+            }
+            self.composer_menu_open = None;
+        }
+    }
+
+    fn attachments_dir(&self) -> std::path::PathBuf {
+        let sub = match &self.screen {
+            Screen::Conversation(id) => id.clone(),
+            _ => "drafts".to_string(),
+        };
+        store::data_dir().join("attachments").join(sub)
+    }
+
+    fn append_attachment_text(&mut self, text: &str) {
+        let target = if matches!(self.screen, Screen::Conversation(_)) {
+            &mut self.chat_input
+        } else {
+            &mut self.composer
+        };
+        if !target.trim().is_empty() {
+            target.push_str("\n\n");
+        }
+        target.push_str(text);
+    }
+
+    fn active_explorer_workspace_root(&self) -> Option<std::path::PathBuf> {
+        if let Some(conv) = self.current_conversation() {
+            if let Some(ws) = conv.normalized_workspace() {
+                let p = std::path::PathBuf::from(ws);
+                if p.is_dir() {
+                    return Some(p);
+                }
+            }
+            let vm = store::vm_sandbox_dir(&conv.id);
+            let _ = std::fs::create_dir_all(&vm);
+            if vm.is_dir() {
+                return Some(vm);
+            }
+        }
+        if let Some(ws) = &self.selected_workspace {
+            let p = std::path::PathBuf::from(&ws.path);
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    fn open_explorer_preview(&mut self, workspace_root: &std::path::Path, rel_path: &str) {
+        match load_explorer_preview(workspace_root, rel_path) {
+            Ok(preview) => {
+                self.explorer_error = None;
+                self.explorer_preview = Some(preview);
+            }
+            Err(err) => {
+                self.explorer_error = Some(err.clone());
+                self.explorer_preview = Some(ExplorerPreview {
+                    rel_path: rel_path.to_string(),
+                    name: rel_path.rsplit('/').next().unwrap_or(rel_path).to_string(),
+                    kind: ExplorerFileKind::Binary,
+                    size_bytes: 0,
+                    modified_label: "—".to_string(),
+                    raw_markdown: false,
+                    content: ExplorerPreviewContent::Error(err),
+                });
+            }
+        }
+    }
+
+    fn attach_paths(&mut self, paths: Vec<std::path::PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let ws_root = self.active_explorer_workspace_root();
+        let target_rel_dir = if let Some(ref root) = ws_root {
+            if self.context_open && self.right_panel_tab == RightPanelTab::Files {
+                self.explorer_current_dir.clone()
+            } else if root.join("uploads").is_dir() {
+                "uploads".to_string()
+            } else {
+                self.explorer_current_dir.clone()
+            }
+        } else {
+            String::new()
+        };
+
+        let mut imported_count = 0usize;
+        let mut last_imported_rel: Option<String> = None;
+
+        for path in paths {
+            if path.is_dir() {
+                let folder_name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "folder".to_string());
+                self.append_attachment_text(&format!("[Folder: {folder_name}]"));
+                continue;
+            }
+            let mut workspace_rel_label: Option<String> = None;
+            if let Some(ref root) = ws_root {
+                match import_files_to_workspace_dir(
+                    root,
+                    &target_rel_dir,
+                    std::slice::from_ref(&path),
+                    EXPLORER_MAX_UPLOAD_BYTES,
+                ) {
+                    Ok(rels) => {
+                        if let Some(first) = rels.into_iter().next() {
+                            imported_count += 1;
+                            last_imported_rel = Some(first.clone());
+                            workspace_rel_label = Some(first);
+                        }
+                    }
+                    Err(err) => {
+                        self.explorer_error = Some(err.clone());
+                        self.toast(err, true);
+                    }
+                }
+            }
+
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "file".to_string());
+            let display_rel = workspace_rel_label.clone().unwrap_or_else(|| name.clone());
+            let lower = name.to_ascii_lowercase();
+            let is_image = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"]
+                .iter()
+                .any(|ext| lower.ends_with(ext));
+            if is_image {
+                let dir = self.attachments_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                let destination = resolve_collision_free_destination(&dir, &name);
+                if std::fs::copy(&path, &destination).is_ok() {
+                    self.attach_image_path(destination.display().to_string());
+                } else {
+                    self.toast(
+                        self.tr("Could not copy the image.", "Impossible de copier l'image."),
+                        true,
+                    );
+                }
+                continue;
+            }
+            let too_large = std::fs::metadata(&path)
+                .map(|m| m.len() > 300_000)
+                .unwrap_or(true);
+            if too_large {
+                self.append_attachment_text(&format!("[File: @{display_rel}]"));
+                continue;
+            }
+            match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    self.append_attachment_text(&format!(
+                        "[Attached: {display_rel}]\n```\n{text}\n```"
+                    ));
+                }
+                Err(_) => self.append_attachment_text(&format!("[File: @{display_rel}]")),
+            }
+        }
+
+        if imported_count > 0 {
+            if let (Some(ref root), Some(ref rel)) = (&ws_root, &last_imported_rel) {
+                if self.context_open && self.right_panel_tab == RightPanelTab::Files {
+                    self.open_explorer_preview(root, rel);
+                }
+            }
+            self.toast(
+                self.tr(
+                    &format!("{imported_count} file(s) imported into workspace."),
+                    &format!("{imported_count} fichier(s) importé(s) dans l'explorateur et la session."),
+                ),
+                false,
+            );
+        }
+    }
+
+    fn send_mode(&self) -> &str {
+        if self.prefs.send_mode.is_empty() {
+            "queue"
+        } else {
+            &self.prefs.send_mode
+        }
+    }
+
+    fn send_chat(&mut self) {
+        self.sync_composer_images_from_text();
+        let raw_text = self.chat_input.trim().to_string();
+        if raw_text.is_empty() && self.current_images().is_empty() {
+            return;
+        }
+        if self.current_images().is_empty() && self.try_execute_slash_command(&raw_text, false) {
+            return;
+        }
+        let Screen::Conversation(id) = self.screen.clone() else {
+            return;
+        };
+        if self.pending_question.is_some() && self.current_images().is_empty() {
+            let payload = self.take_composed_payload(&raw_text);
+            self.chat_input.clear();
+            self.set_draft(&id, String::new());
+            self.submit_question_answer(&id, payload);
+            return;
+        }
+        if self.engines.contains_key(&id) {
+            // Immediately force-stop the active run and take the new prompt directly without any popup
+            self.pause(id.clone());
+        }
+        let payload = self.take_composed_payload(&raw_text);
+        self.chat_input.clear();
+        self.set_draft(&id, String::new());
+        self.send_message(id, payload);
+    }
+
+    /// Adds the current `chat_input` to the visible prompt queue (`queued_prompts`) for the active conversation (#2).
+    fn queue_chat_prompt(&mut self) {
+        self.sync_composer_images_from_text();
+        let raw_text = self.chat_input.trim().to_string();
+        if raw_text.is_empty() && self.current_images().is_empty() {
+            return;
+        }
+        let Screen::Conversation(id) = self.screen.clone() else {
+            return;
+        };
+        let payload = self.take_composed_payload(&raw_text);
+        self.chat_input.clear();
+        self.set_draft(&id, String::new());
+        if self.pending_question.is_some() {
+            self.submit_question_answer(&id, payload);
+            return;
+        }
+        if !self.engines.contains_key(&id) {
+            self.send_message(id, payload);
+            return;
+        }
+        let queue = self.queued_prompts.entry(id).or_default();
+        queue.push(payload);
+        let n = queue.len();
+        self.toast(
+            self.tr(
+                &format!("Added to queue (#{n} — will run automatically when current step finishes)"),
+                &format!("Ajouté à la file d'attente (#{n} — sera envoyé dès la fin de la tâche)"),
+            ),
+            false,
+        );
+    }
+
+    /// Plays a subtle Windows completion sound and triggers a non-blocking Windows notification (#5).
+    fn trigger_completion_notification(&self, conv_title: &str, is_error: bool) {
+        if !self.prefs.sound_notifications || self.screenshot_path.is_some() {
+            return;
+        }
+        let title = if is_error {
+            "MashFlow — Erreur d'exécution".to_string()
+        } else {
+            "MashFlow — Tâche terminée ✓".to_string()
+        };
+        let body = if conv_title.trim().is_empty() {
+            "L'agent a terminé son exécution.".to_string()
+        } else {
+            conv_title.trim().replace('\'', " ").chars().take(90).collect()
+        };
+        std::thread::spawn(move || {
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                let sound_call = if is_error {
+                    "[System.Media.SystemSounds]::Hand.Play();"
+                } else {
+                    "[System.Media.SystemSounds]::Asterisk.Play();"
+                };
+                let ps_script = format!(
+                    "{sound_call} \
+try {{ \
+  [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
+  $t = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); \
+  $n = $t.GetElementsByTagName('text'); \
+  $n.Item(0).AppendChild($t.CreateTextNode('{title}')) > $null; \
+  $n.Item(1).AppendChild($t.CreateTextNode('{body}')) > $null; \
+  $toast = [Windows.UI.Notifications.ToastNotification]::new($t); \
+  [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Windows PowerShell').Show($toast); \
+}} catch {{}}"
+                );
+                let _ = std::process::Command::new("powershell")
+                    .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps_script])
+                    .creation_flags(0x0800_0000)
+                    .spawn();
+            }
+        });
+    }
+
+    /// Persists a user message and starts the agent loop for it.
+    fn send_message(&mut self, id: String, text: String) {
+        // A new user prompt starts a new to-do cycle: a fully completed list belongs to the
+        // previous request, so it is cleared instead of being shown as the current state.
+        let previous_tasks = store::read_tasks(&id);
+        if !previous_tasks.is_empty()
+            && previous_tasks.iter().all(|task| task.status == "done")
+        {
+            let _ = store::set_tasks(&id, &[]);
+            if matches!(&self.screen, Screen::Conversation(current) if current == &id) {
+                self.tasks.clear();
+            }
+        }
+        if self.prefs.auto_title {
+            let needs_title = self
+                .conversations
+                .iter()
+                .find(|c| c.id == id)
+                .map(|c| {
+                    let t = c.title.trim();
+                    t.is_empty() || t == "New Conversation" || t == "Nouvelle conversation"
+                })
+                .unwrap_or(false);
+            if needs_title {
+                let first_line = text
+                    .lines()
+                    .find(|l| !l.trim().is_empty() && !l.trim().starts_with("[Image:") && !l.trim().starts_with("[File:"))
+                    .unwrap_or(text.trim());
+                let auto: String = first_line.trim().chars().take(56).collect();
+                if !auto.is_empty() {
+                    self.rename(id.clone(), auto);
+                }
+            }
+        }
+        let saved = store::append_event(
+            &id,
+            json!({
+                "kind": "MessageEvent",
+                "source": "user",
+                "llm_message": {"role": "user", "content": [{"type": "text", "text": text}]},
+            }),
+        );
+        if let Err(error) = saved {
+            self.toast(error.to_string(), true);
+            return;
+        }
+        self.pull_new_events(&id);
+        if self.llm.api_key().is_none() && self.llm.active != "ollama" {
+            self.toast(
+                self.tr(
+                    "Add an API key in Settings to chat.",
+                    "Ajoutez une cle API dans les parametres.",
+                ),
+                true,
+            );
+            self.settings_section = 1;
+            self.open_settings();
+            return;
+        }
+        let workspace = self
+            .conversations
+            .iter()
+            .find(|c| c.id == id)
+            .and_then(|c| c.normalized_workspace())
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.is_dir())
+            .unwrap_or_else(|| store::vm_sandbox_dir(&id));
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.engines.insert(id.clone(), cancel.clone());
+        if let Some(conversation) = self.conversations.iter_mut().find(|c| c.id == id) {
+            conversation.execution_status = Some("running".into());
+        }
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        engine::spawn_with_prefs(
+            id,
+            workspace,
+            self.llm.clone(),
+            self.prefs.clone(),
+            cancel,
+            move |msg| {
+                deliver(&tx, &ctx, Msg::Engine(msg));
+            },
+        );
+    }
+
+    fn archive(&mut self, id: String) {
+        if !self.prefs.archived.iter().any(|a| a == &id) {
+            self.prefs.archived.push(id.clone());
+        }
+        self.prefs.pinned.retain(|p| p != &id);
+        self.save_prefs();
+        if matches!(&self.screen, Screen::Conversation(current) if current == &id) {
+            self.navigate_to(Screen::Home);
+        }
+    }
+
+    fn toggle_pin(&mut self, id: String) {
+        if let Some(index) = self.prefs.pinned.iter().position(|p| p == &id) {
+            self.prefs.pinned.remove(index);
+            self.toast(
+                self.tr("Removed from favorites.", "Retirée des favoris."),
+                false,
+            );
+        } else {
+            self.prefs.pinned.insert(0, id);
+            self.toast(
+                self.tr("Added to favorites ★", "Ajoutée aux favoris ★"),
+                false,
+            );
+        }
+        self.save_prefs();
+    }
+
+    fn is_project_pinned(&self, workspace_path: &str) -> bool {
+        let norm = crate::model::normalize_workspace_path(workspace_path);
+        !norm.is_empty()
+            && self.prefs.pinned_projects.iter().any(|p| {
+                crate::model::normalize_workspace_path(p).eq_ignore_ascii_case(&norm)
+            })
+    }
+
+    fn toggle_pin_project(&mut self, workspace_path: Option<String>) {
+        let Some(raw) = workspace_path else {
+            self.toast(
+                self.tr(
+                    "Drag the conversation into a project folder first.",
+                    "Glissez d'abord la conversation vers un dossier de projet.",
+                ),
+                true,
+            );
+            return;
+        };
+        let norm = crate::model::normalize_workspace_path(&raw);
+        if norm.is_empty() {
+            return;
+        }
+        let label = crate::model::workspace_label(&norm);
+        if let Some(idx) = self.prefs.pinned_projects.iter().position(|p| {
+            crate::model::normalize_workspace_path(p).eq_ignore_ascii_case(&norm)
+        }) {
+            self.prefs.pinned_projects.remove(idx);
+            self.toast(
+                self.tr(
+                    &format!("Project \"{label}\" unpinned."),
+                    &format!("Projet « {label} » désépinglé."),
+                ),
+                false,
+            );
+        } else {
+            self.prefs.pinned_projects.insert(0, norm);
+            self.toast(
+                self.tr(
+                    &format!("Project \"{label}\" pinned to top 📌"),
+                    &format!("Projet « {label} » épinglé en haut 📌"),
+                ),
+                false,
+            );
+        }
+        self.save_prefs();
+    }
+
+    fn poll(&mut self) {
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                Msg::Engine(EngineMsg::Changed(id)) => {
+                    self.pull_new_events(&id);
+                    if matches!(&self.screen, Screen::Conversation(curr) if curr == &id)
+                        && self.scroll_at_bottom
+                    {
+                        self.scroll_to_bottom_request = true;
+                    }
+                }
+                Msg::Engine(EngineMsg::Stream(id, chunk)) => {
+                    if !self.engines.contains_key(&id) && !crate::engine::is_subagent_id(&id) {
+                        continue;
+                    }
+                    if chunk.is_empty() {
+                        self.stream_texts.remove(&id);
+                        self.stream_started_at.remove(&id);
+                        self.stream_char_counts.remove(&id);
+                        if matches!(&self.screen, Screen::Conversation(curr) if curr == &id) {
+                            self.stream_text.clear();
+                        }
+                        continue;
+                    }
+                    self.stream_texts
+                        .entry(id.clone())
+                        .or_default()
+                        .push_str(&chunk);
+                    let text_len = self.stream_texts.get(&id).map(|s| s.chars().count()).unwrap_or(0);
+                    let reason_len = self
+                        .stream_reasonings
+                        .get(&id)
+                        .map(|s| s.chars().count())
+                        .unwrap_or(0);
+                    let total_chars = text_len + reason_len;
+                    self.stream_char_counts.insert(id.clone(), total_chars);
+                    self.update_stream_rate(&id, total_chars);
+                    if matches!(&self.screen, Screen::Conversation(curr) if curr == &id) {
+                        self.stream_text.push_str(&chunk);
+                        // Reasoning is finished as soon as final answer text begins streaming:
+                        // collapse the live reasoning card and scroll to the bottom.
+                        self.live_reasoning_expanded = false;
+                        if self.scroll_at_bottom {
+                            self.scroll_to_bottom_request = true;
+                        }
+                    }
+                }
+                Msg::Engine(EngineMsg::Reasoning(id, chunk)) => {
+                    if !self.engines.contains_key(&id) && !crate::engine::is_subagent_id(&id) {
+                        continue;
+                    }
+                    if chunk.is_empty() {
+                        self.stream_reasonings.remove(&id);
+                        if matches!(&self.screen, Screen::Conversation(curr) if curr == &id) {
+                            self.stream_reasoning.clear();
+                            self.live_reasoning_expanded = false;
+                            if self.scroll_at_bottom {
+                                self.scroll_to_bottom_request = true;
+                            }
+                        }
+                        continue;
+                    }
+                    self.stream_reasonings
+                        .entry(id.clone())
+                        .or_default()
+                        .push_str(&chunk);
+                    let stream_len = self.stream_texts.get(&id).map(|s| s.chars().count()).unwrap_or(0);
+                    let reason_len = self
+                        .stream_reasonings
+                        .get(&id)
+                        .map(|s| s.chars().count())
+                        .unwrap_or(0);
+                    let total_chars = stream_len + reason_len;
+                    self.stream_char_counts.insert(id.clone(), total_chars);
+                    self.update_stream_rate(&id, total_chars);
+                    if matches!(&self.screen, Screen::Conversation(curr) if curr == &id) {
+                        self.stream_reasoning.push_str(&chunk);
+                        if self.scroll_at_bottom {
+                            self.scroll_to_bottom_request = true;
+                        }
+                    }
+                }
+                Msg::Speech(update) => match update {
+                    crate::speech::SpeechUpdate::Partial(partial) => {
+                        let combined = if self.speech_base_text.trim().is_empty() {
+                            partial
+                        } else if self.speech_base_text.ends_with(' ')
+                            || self.speech_base_text.ends_with('\n')
+                        {
+                            format!("{}{}", self.speech_base_text, partial)
+                        } else {
+                            format!("{} {}", self.speech_base_text, partial)
+                        };
+                        if self.listening_home {
+                            self.composer = combined;
+                        } else {
+                            self.chat_input = combined;
+                        }
+                    }
+                    crate::speech::SpeechUpdate::Finished(result) => {
+                        self.listening = false;
+                        match result {
+                            Ok(text) => {
+                                let combined = if self.speech_base_text.trim().is_empty() {
+                                    text
+                                } else if self.speech_base_text.ends_with(' ')
+                                    || self.speech_base_text.ends_with('\n')
+                                {
+                                    format!("{}{}", self.speech_base_text, text)
+                                } else {
+                                    format!("{} {}", self.speech_base_text, text)
+                                };
+                                if self.listening_home {
+                                    self.composer = combined;
+                                } else {
+                                    self.chat_input = combined;
+                                }
+                            }
+                            Err(error) => {
+                                if error.contains("privacy policy")
+                                    || error.contains("0x80045509")
+                                {
+                                    self.speech_help_open = true;
+                                } else if error == "nothing was recognized" {
+                                    self.toast(
+                                        self.tr(
+                                            "No speech detected. Check your microphone.",
+                                            "Aucune voix détectée. Vérifiez votre microphone.",
+                                        ),
+                                        false,
+                                    );
+                                } else if error != "speech cancelled" {
+                                    self.toast(error, true);
+                                }
+                            }
+                        }
+                    }
+                },
+                Msg::Git(files) => {
+                    self.git_files = files;
+                }
+                Msg::GitDiff(path, diff) => {
+                    self.git_diff = Some((path, diff));
+                }
+                Msg::ConnectionTest(result) => {
+                    self.testing_connection = false;
+                    match result {
+                        Ok(ms) => {
+                            let msg = self.tr(
+                                &format!("Connection successful ({ms} ms)"),
+                                &format!("Connexion reussie ({ms} ms)"),
+                            );
+                            self.connection_status = Some((true, msg.clone()));
+                            self.toast(msg, false);
+                        }
+                        Err(err) => {
+                            let msg = self.tr(
+                                &format!("Connection failed: {err}"),
+                                &format!("Echec de connexion : {err}"),
+                            );
+                            self.connection_status = Some((false, msg.clone()));
+                            self.toast(msg, true);
+                        }
+                    }
+                }
+                Msg::GitHubVerified(result) => {
+                    self.github_busy = false;
+                    match result {
+                        Ok((login, _scope)) => {
+                            self.github.enabled = true;
+                            self.github.login = login.clone();
+                            let _ = crate::github::save_settings(&self.github);
+                            self.github_connect_modal_open = false;
+                            self.toast(
+                                self.tr(
+                                    &format!("GitHub connected as {login}."),
+                                    &format!("GitHub connecté en tant que {login}."),
+                                ),
+                                false,
+                            );
+                            self.ensure_github_repos_loaded(true);
+                        }
+                        Err(err) => {
+                            // A rejected token must not keep pretending to be stored.
+                            self.github_token_input.clear();
+                            self.toast(
+                                self.tr(
+                                    &format!("GitHub token rejected: {err}"),
+                                    &format!("Jeton GitHub refusé : {err}"),
+                                ),
+                                true,
+                            );
+                        }
+                    }
+                }
+                Msg::GitHubRepos(result) => {
+                    self.github_busy = false;
+                    match result {
+                        Ok(repos) => {
+                            self.github_remotes = repos;
+                            self.github_pick_repo = self
+                                .github_remotes
+                                .first()
+                                .map(|repo| repo.full_name.clone())
+                                .unwrap_or_default();
+                            let count = self.github_remotes.len();
+                            self.toast(
+                                self.tr(
+                                    &format!("{count} GitHub repository(ies) available."),
+                                    &format!("{count} dépôt(s) GitHub disponible(s)."),
+                                ),
+                                false,
+                            );
+                        }
+                        Err(err) => self.toast(err, true),
+                    }
+                }
+                Msg::GitHubAction(result) => {
+                    self.github_busy = false;
+                    match result {
+                        Ok(message) => self.toast(message, false),
+                        Err(err) => self.toast(err, true),
+                    }
+                }
+                Msg::GitHubRepoCloned(result) => {
+                    self.github_busy = false;
+                    match result {
+                        Ok((local_path, cfg)) => {
+                            let full_name = cfg.full_name.clone();
+                            if !self
+                                .github
+                                .repos
+                                .iter()
+                                .any(|r| r.full_name.eq_ignore_ascii_case(&full_name))
+                            {
+                                self.github.repos.push(cfg);
+                                let _ = crate::github::save_settings(&self.github);
+                            }
+                            self.select_project_workspace(Some(local_path));
+                            self.toast(
+                                self.tr(
+                                    &format!("GitHub project {full_name} ready."),
+                                    &format!("Projet GitHub {full_name} prêt."),
+                                ),
+                                false,
+                            );
+                        }
+                        Err(err) => self.toast(err, true),
+                    }
+                }
+                Msg::PromptEnhanced(target, result) => {
+                    self.enhancing_target = None;
+                    match result {
+                        Ok(enhanced) => {
+                            match target {
+                                EnhanceTarget::Home => self.composer = enhanced,
+                                EnhanceTarget::Conversation(id) => {
+                                    if matches!(&self.screen, Screen::Conversation(cur) if cur == &id) {
+                                        self.chat_input = enhanced;
+                                    } else {
+                                        // User navigated away: keep the improved prompt as a draft
+                                        // of that conversation instead of dropping it.
+                                        self.set_draft(&id, enhanced);
+                                    }
+                                }
+                            }
+                            self.toast(
+                                self.tr("Prompt enhanced with AI.", "Prompt amélioré par l'IA."),
+                                false,
+                            );
+                        }
+                        Err(err) => self.toast(err, true),
+                    }
+                }
+                Msg::ContextCondensed(conv_id, result) => {
+                    self.condensing_context = false;
+                    match result {
+                        Ok((removed, used_llm)) if removed > 0 => {
+                            if matches!(&self.screen, Screen::Conversation(curr) if curr == &conv_id) {
+                                self.load_conversation_view(conv_id);
+                            }
+                            let msg = if used_llm {
+                                self.tr(
+                                    &format!("Context condensed via AI ({removed} events compressed)"),
+                                    &format!("Contexte condensé par l'IA ({removed} événements compressés)"),
+                                )
+                            } else {
+                                self.tr(
+                                    &format!("Context compacted ({removed} events)"),
+                                    &format!("Contexte compacté ({removed} événements)"),
+                                )
+                            };
+                            self.toast(msg, false);
+                        }
+                        Ok(_) => {
+                            self.toast(
+                                self.tr(
+                                    "Context is already compact.",
+                                    "Le contexte est déjà compact.",
+                                ),
+                                false,
+                            );
+                        }
+                        Err(err) => self.toast(err, true),
+                    }
+                }
+                Msg::SkillImported(result) => {
+                    self.importing_skill = false;
+                    match result {
+                        Ok(names) => {
+                            self.skill_github_url.clear();
+                            let joined = names.join(", ");
+                            self.toast(
+                                self.tr(
+                                    &format!("Imported {} skill(s): {joined}", names.len()),
+                                    &format!("{} compétence(s) importée(s) : {joined}", names.len()),
+                                ),
+                                false,
+                            );
+                        }
+                        Err(err) => self.toast(err, true),
+                    }
+                }
+                Msg::BtwAnswer(result) => {
+                    self.btw_loading = false;
+                    self.btw_open = true;
+                    self.btw_answer = Some(result);
+                }
+                Msg::FilesPickedForComposer(paths) => {
+                    if !paths.is_empty() {
+                        self.attach_paths(paths);
+                    }
+                }
+                Msg::FilesPickedForExplorer {
+                    root_path,
+                    cur_dir,
+                    files,
+                } => {
+                    if !files.is_empty() {
+                        match import_files_to_workspace_dir(
+                            &root_path,
+                            &cur_dir,
+                            &files,
+                            EXPLORER_MAX_UPLOAD_BYTES,
+                        ) {
+                            Ok(rels) => {
+                                self.explorer_error = None;
+                                if let Some(last) = rels.last() {
+                                    self.open_explorer_preview(&root_path, last);
+                                }
+                                for r in &rels {
+                                    self.append_attachment_text(&format!("[File: @{r}]"));
+                                }
+                                self.toast(
+                                    self.tr(
+                                        &format!("{} file(s) uploaded.", rels.len()),
+                                        &format!(
+                                            "{} fichier(s) importé(s) sans collision.",
+                                            rels.len()
+                                        ),
+                                    ),
+                                    false,
+                                );
+                            }
+                            Err(err) => {
+                                self.explorer_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                Msg::Engine(EngineMsg::Done(id)) => {
+                    self.engines.remove(&id);
+                    self.stream_texts.remove(&id);
+                    self.stream_reasonings.remove(&id);
+                    self.stream_started_at.remove(&id);
+                    self.stream_char_counts.remove(&id);
+                    self.stream_rate_samples.remove(&id);
+                    self.live_tokens_per_sec = None;
+                    if matches!(&self.screen, Screen::Conversation(curr) if curr == &id) {
+                        self.stream_text.clear();
+                        self.stream_reasoning.clear();
+                        self.live_reasoning_expanded = false;
+                        if self.scroll_at_bottom {
+                            self.scroll_to_bottom_request = true;
+                        }
+                    }
+                    self.pull_new_events(&id);
+                    // Freeze the speed on the value actually reported by the provider.
+                    self.last_tokens_per_sec = if self.usage.last_tokens_per_sec > 0.1 {
+                        self.usage.last_tokens_per_sec
+                    } else {
+                        0.0
+                    };
+                    if self.right_panel_tab == RightPanelTab::Review {
+                        self.refresh_git();
+                    }
+                    let next_queued = self
+                        .queued_prompts
+                        .get_mut(&id)
+                        .and_then(|q| if q.is_empty() { None } else { Some(q.remove(0)) });
+                    if let Some(next_text) = next_queued {
+                        self.send_message(id.clone(), next_text);
+                    } else if let Some(text) = self.pending_messages.remove(&id) {
+                        self.send_message(id.clone(), text);
+                    } else {
+                        let (conv_title, is_err) = self
+                            .conversations
+                            .iter()
+                            .find(|c| c.id == id)
+                            .map(|c| {
+                                (
+                                    c.title.clone(),
+                                    c.execution_status.as_deref() == Some("error"),
+                                )
+                            })
+                            .unwrap_or_default();
+                        self.trigger_completion_notification(&conv_title, is_err);
+                    }
+                }
+            }
+        }
+    }
+
+    fn visible_conversations(&self) -> Vec<Conversation> {
+        self.conversations
+            .iter()
+            .filter(|c| c.parent_id.is_none())
+            .filter(|c| self.prefs.show_archived || !self.prefs.archived.iter().any(|a| a == &c.id))
+            .cloned()
+            .collect()
+    }
+
+    /// Modification time of a project folder, memoized for 10s so the sidebar does not
+    /// hit the filesystem on every frame.
+    fn dir_mtime(&mut self, path: &str) -> String {
+        if let Some((computed_at, ts)) = self.dir_mtime_cache.get(path) {
+            if computed_at.elapsed() < Duration::from_secs(10) {
+                return ts.clone();
+            }
+        }
+        let ts = std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .map(|mtime| chrono::DateTime::<chrono::Utc>::from(mtime).to_rfc3339())
+            .unwrap_or_default();
+        self.dir_mtime_cache
+            .insert(path.to_string(), (Instant::now(), ts.clone()));
+        ts
+    }
+
+    /// Returns `(group_key, project_name, conversations, project_path)` for all projects,
+    /// sorted with the most recently modified/active projects at the top.
+    fn project_groups(&mut self) -> Vec<(String, String, Vec<Conversation>, String)> {
+        let mut map: BTreeMap<String, (String, Vec<Conversation>, String)> = BTreeMap::new();
+        for ws in &self.workspaces {
+            let norm = crate::model::normalize_workspace_path(&ws.path);
+            if norm.is_empty() {
+                continue;
+            }
+            let key = norm.to_lowercase();
+            let label = crate::model::workspace_label(&norm);
+            map.entry(key).or_insert_with(|| (label, Vec::new(), norm));
+        }
+        for conversation in self.visible_conversations() {
+            if let Some(norm) = conversation.normalized_workspace() {
+                let key = norm.to_lowercase();
+                let label = crate::model::workspace_label(&norm);
+                let entry = map
+                    .entry(key)
+                    .or_insert_with(|| (label, Vec::new(), norm.clone()));
+                entry.1.push(conversation);
+            }
+        }
+        let mut decorated: Vec<(
+            String,
+            String,
+            Vec<Conversation>,
+            String,
+            String,
+            usize,
+            usize,
+        )> = map
+            .into_iter()
+            .map(|(key, (label, mut list, path))| {
+                list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+                let chat_ts = list
+                    .first()
+                    .map(|c| c.updated_at.clone())
+                    .unwrap_or_default();
+                let fs_ts = self.dir_mtime(&path);
+                let recency_ts = if chat_ts >= fs_ts { chat_ts } else { fs_ts };
+                let pin_idx = self
+                    .prefs
+                    .pinned_projects
+                    .iter()
+                    .position(|p| {
+                        crate::model::normalize_workspace_path(p).eq_ignore_ascii_case(&path)
+                    })
+                    .unwrap_or(usize::MAX);
+                let order_idx = self
+                    .prefs
+                    .workspace_paths
+                    .iter()
+                    .position(|p| {
+                        crate::model::normalize_workspace_path(p).eq_ignore_ascii_case(&path)
+                    })
+                    .unwrap_or(usize::MAX);
+                (key, label, list, path, recency_ts, order_idx, pin_idx)
+            })
+            .collect();
+        decorated.sort_by(|a, b| {
+            a.6.cmp(&b.6)
+                .then_with(|| b.4.cmp(&a.4))
+                .then_with(|| a.5.cmp(&b.5))
+                .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+        });
+        decorated
+            .into_iter()
+            .map(|(key, label, list, path, _, _, _)| (key, label, list, path))
+            .collect()
+    }
+
+    /// Returns visible conversations that are not assigned to any project folder.
+    fn unassigned_conversations(&self) -> Vec<Conversation> {
+        let mut list: Vec<Conversation> = self
+            .visible_conversations()
+            .into_iter()
+            .filter(|c| c.normalized_workspace().is_none())
+            .collect();
+        list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        list
+    }
+
+    fn conversations_by_recent(&self) -> Vec<Conversation> {
+        let mut list = self.visible_conversations();
+        list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        list
+    }
+
+    fn pinned(&self) -> Vec<Conversation> {
+        self.prefs
+            .pinned
+            .iter()
+            .filter_map(|id| self.conversations.iter().find(|c| &c.id == id).cloned())
+            .filter(|c| self.prefs.show_archived || !self.prefs.archived.iter().any(|a| a == &c.id))
+            .collect()
+    }
+
+}
+
+enum CommandAction {
+    NewChat,
+    History,
+    Conversation(String),
+    Settings,
+    Customize,
+    Automate,
+    ToggleSidebar,
+}
+
+enum Action {
+    Grouped(bool),
+    ShowArchived(bool),
+    NewThread(Option<String>),
+    AddProjectFolder,
+    Rename(String),
+    TogglePin(String),
+    TogglePinProject(Option<String>),
+    Delete(String, String),
+    OpenPanelTab(RightPanelTab),
+    OpenCustomize,
+    OpenAutomations,
+}
+
+fn palette_row(ui: &mut egui::Ui, label: &str) -> bool {
+    palette_row_with_detail(ui, label, "")
+}
+
+fn palette_row_with_detail(ui: &mut egui::Ui, label: &str, detail: &str) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response.hovered() {
+        ui.painter().rect_filled(rect, 5.0, SURFACE_RAISED);
+    }
+    ui.painter().with_clip_rect(rect).text(
+        egui::pos2(rect.left() + 8.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(14.0),
+        if response.hovered() { TEXT } else { TEXT_SOFT },
+    );
+    if !detail.is_empty() {
+        ui.painter().text(
+            egui::pos2(rect.right() - 8.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            detail,
+            egui::FontId::proportional(11.0),
+            DIM,
+        );
+    }
+    response.clicked()
+}
+fn draw_status_dot(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    status: DotStatus,
+    sandbox_status: Option<&str>,
+) {
+    if sandbox_status == Some("MISSING") {
+        painter.circle_filled(center, 3.0, MUTED);
+        return;
+    }
+    match status {
+        DotStatus::Finished => theme::check(painter, center, 11.0, GREEN),
+        DotStatus::Working | DotStatus::Idle => {
+            painter.circle_filled(center, 3.0, GREEN);
+        }
+        DotStatus::Paused => {
+            painter.circle_filled(center, 3.0, MUTED);
+        }
+        DotStatus::Error => {
+            painter.circle_filled(center, 3.0, RED);
+        }
+    }
+}
+
+/// Height (in points) needed to render `text` wrapped at `wrap_width` with `font`.
+/// Used to grow the prompt composer instead of clipping long prompts.
+/// Characters → output tokens estimate (≈4 chars per token).
+fn estimate_tokens(chars: usize) -> f32 {
+    chars as f32 / 4.0
+}
+
+/// Removes every `[Image: <path>]` token from `text` and records it under `key` so the
+/// path becomes a real attachment of the composer that contained it.
+fn extract_image_tokens(text: &mut String, key: &str, out: &mut Vec<(String, String)>) {
+    const TOKEN: &str = "[Image: ";
+    if !text.contains(TOKEN) {
+        return;
+    }
+    let mut cur = text.as_str();
+    let mut rebuilt = String::with_capacity(cur.len());
+    while let Some(start) = cur.find(TOKEN) {
+        rebuilt.push_str(&cur[..start]);
+        let after_start = &cur[start + TOKEN.len()..];
+        match after_start.find(']') {
+            Some(end) => {
+                let path = after_start[..end].trim().to_string();
+                if !path.is_empty() {
+                    out.push((key.to_string(), path));
+                }
+                cur = &after_start[end + 1..];
+            }
+            None => {
+                rebuilt.push_str(&cur[start..]);
+                cur = "";
+                break;
+            }
+        }
+    }
+    rebuilt.push_str(cur);
+    *text = rebuilt.trim_matches('\n').trim().to_string();
+}
+
+/// Speed in tokens/second computed from a sliding window of `(captured_at, total_chars)`
+/// samples. Returns `fallback` while the window holds a single sample.
+fn windowed_token_rate(
+    samples: &std::collections::VecDeque<(Instant, usize)>,
+    fallback: f32,
+) -> f32 {
+    if samples.len() < 2 {
+        return fallback;
+    }
+    let (Some(first), Some(last)) = (samples.front(), samples.back()) else {
+        return fallback;
+    };
+    let dt = last.0.saturating_duration_since(first.0).as_secs_f32();
+    if dt <= 0.05 {
+        return fallback;
+    }
+    let chars = last.1.saturating_sub(first.1);
+    estimate_tokens(chars) / dt
+}
+
+fn wrapped_text_height(
+    ui: &egui::Ui,
+    text: &str,
+    font: egui::FontId,
+    wrap_width: f32,
+) -> f32 {
+    if text.is_empty() || wrap_width <= 1.0 {
+        return 0.0;
+    }
+    ui.painter()
+        .layout(
+            text.to_string(),
+            font,
+            egui::Color32::PLACEHOLDER,
+            wrap_width,
+        )
+        .size()
+        .y
+}
+
+fn truncate_text_to_px(
+    painter: &egui::Painter,
+    text: &str,
+    font: egui::FontId,
+    color: egui::Color32,
+    max_width: f32,
+) -> Arc<egui::Galley> {
+    let available = max_width.max(0.0);
+    let clean: String = text.lines().next().unwrap_or(text).to_string();
+    let full_galley = painter.layout_no_wrap(clean.clone(), font.clone(), color);
+    if full_galley.size().x <= available {
+        return full_galley;
+    }
+    let chars: Vec<char> = clean.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    let mut best = painter.layout_no_wrap("…".to_string(), font.clone(), color);
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let candidate = if mid == 0 {
+            "…".to_string()
+        } else {
+            let prefix: String = chars[..mid].iter().collect();
+            format!("{}…", prefix.trim_end())
+        };
+        let gal = painter.layout_no_wrap(candidate, font.clone(), color);
+        if gal.size().x <= available {
+            best = gal;
+            lo = mid + 1;
+        } else {
+            if mid == 0 {
+                break;
+            }
+            hi = mid - 1;
+        }
+    }
+    best
+}
+
+fn ellipsize(text: &str, max: usize) -> String {
+
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        format!("{}…", text.chars().take(max).collect::<String>())
+    }
+}
+fn menu_row(ui: &mut egui::Ui, label: &str, selected: bool) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response.hovered() {
+        ui.painter().rect_filled(rect, 5.0, SURFACE_RAISED);
+    }
+    ui.painter().text(
+        egui::pos2(rect.left() + 8.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(13.0),
+        if response.hovered() { TEXT } else { TEXT_SOFT },
+    );
+    if selected {
+        ui.painter().text(
+            egui::pos2(rect.right() - 10.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            "✓",
+            egui::FontId::proportional(12.0),
+            TEXT,
+        );
+    }
+    response.clicked()
+}
+
+impl eframe::App for DesktopApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
+    fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = root.ctx().clone();
+        let prev_hovered_image = self.hovered_image_path.take();
+
+        self.draw_resize_zones(&ctx);
+        self.draw_titlebar(root);
+        let dropped: Vec<std::path::PathBuf> = ctx
+            .input(|i| i.raw.dropped_files.iter().map(|file| file.path().to_path_buf())
+            .filter(|path| !path.as_os_str().is_empty()).collect());
+        if !dropped.is_empty() {
+            self.attach_paths(dropped);
+        }
+
+        // Handle Ctrl+V for images & files (egui-winit intercepts Ctrl+V into PasteImage/Paste,
+        // or emits Key::V release if only CF_HDROP file list is on clipboard)
+        let pasted_images: Vec<std::sync::Arc<egui::ColorImage>> = ctx.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|ev| match ev {
+                    egui::Event::PasteImage(img) => Some(img.clone()),
+                    _ => None,
+                })
+                .collect()
+        });
+        // Ctrl+V must attach the image exactly once. egui-winit emits `PasteImage` for the
+        // clipboard bitmap, and on several platforms it *also* emits `Paste("")` in the very
+        // same frame; `paste_clipboard_image()` then read the bitmap a second time. One paste
+        // gesture = one attempt, and this frame no longer falls back to the OS clipboard.
+        let mut handled_paste = false;
+        if !pasted_images.is_empty() {
+            self.last_clipboard_paste = Some(Instant::now());
+            for color_img in &pasted_images {
+                if self.save_and_attach_color_image(color_img) {
+                    handled_paste = true;
+                    break;
+                }
+            }
+            ctx.input_mut(|i| {
+                i.events
+                    .retain(|ev| !matches!(ev, egui::Event::PasteImage(_)));
+            });
+        }
+        let paste_texts: Vec<String> = ctx.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|ev| match ev {
+                    egui::Event::Paste(text) => Some(text.clone()),
+                    _ => None,
+                })
+                .collect()
+        });
+        if !paste_texts.is_empty() {
+            if self.try_paste_arboard_image_or_files_on_paste(&paste_texts) {
+                ctx.input_mut(|i| {
+                    i.events.retain(|ev| !matches!(ev, egui::Event::Paste(_)));
+                });
+            }
+        } else if !handled_paste {            // Some platforms only expose a clipboard *file list* (CF_HDROP) without emitting
+            // any Paste/PasteImage event: fall back to reading the clipboard ourselves.
+            // Only the key *press* may trigger this — the key *release* arrives one frame
+            // later and used to attach the very same image/file list a second time.
+            let ctrl_v_pressed = ctx.input(|i| {
+                (i.modifiers.command || i.modifiers.ctrl) && i.key_pressed(egui::Key::V)
+            });
+            if ctrl_v_pressed && !self.clipboard_paste_is_recent() {
+                self.last_clipboard_paste = Some(Instant::now());
+                self.paste_clipboard_image();
+            }
+        }
+
+        // Handle Ctrl+C for hovered or selected images
+        let ctrl_c_triggered = ctx.input(|i| {
+            i.events.iter().any(|ev| matches!(ev, egui::Event::Copy))
+                || (i.modifiers.command && i.key_pressed(egui::Key::C))
+        });
+        if ctrl_c_triggered {
+            if let Some(img_path) = prev_hovered_image.clone().or_else(|| {
+                let any_focused = ctx.memory(|m| m.focused().is_some());
+                if !any_focused {
+                    self.selected_image_path.clone()
+                } else {
+                    None
+                }
+            }) {
+                self.copy_image_to_clipboard(&img_path);
+            }
+        }
+
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::K)) {
+            self.open_command_menu();
+        }
+        self.poll();
+        self.refresh_tasks_if_running();
+        self.popup_just_opened = false;
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if let Screen::Conversation(id) = self.screen.clone() {
+                if self.engines.contains_key(&id) {
+                    self.pause(id);
+                    self.toast(
+                        self.tr("Stopping conversation.", "Arrêt de la conversation."),
+                        false,
+                    );
+                    return;
+                }
+            }
+            if self.project_menu_open.is_some() {
+                self.project_menu_open = None;
+                self.project_submenu = None;
+            } else if self.github_connect_modal_open {
+                self.github_connect_modal_open = false;
+            } else if self.popup.is_some() {
+                self.popup = None;
+            } else if self.workspace_dialog {
+                self.workspace_dialog = false;
+            } else if self.confirm.is_some() {
+                self.confirm = None;
+            } else if let Screen::Conversation(id) = self.screen.clone() {
+                if self.engines.contains_key(&id) {
+                    self.pause(id);
+                }
+            }
+        }
+        let target_left_w = if self.prefs.collapsed {
+            SIDEBAR_COLLAPSED_W
+        } else {
+            self.left_sidebar_width.clamp(170.0, 440.0)
+        };
+        let left_w = ctx.animate_value_with_time(
+            egui::Id::new("left-sidebar-anim-w"),
+            target_left_w,
+            0.18,
+        );
+        egui::Panel::left("sidebar")
+            .resizable(false)
+            .exact_size(left_w)
+            .frame(egui::Frame::NONE.fill(BASE))
+            .show(root, |ui| {
+                self.draw_sidebar(ui);
+                let full = ui.max_rect();
+                let handle_rect = egui::Rect::from_min_max(
+                    egui::pos2(full.right() - 4.0, full.top()),
+                    egui::pos2(full.right() + 3.0, full.bottom()),
+                );
+                let handle_resp = ui
+                    .interact(
+                        handle_rect,
+                        egui::Id::new("left-sidebar-resize-handle"),
+                        egui::Sense::drag(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+                if handle_resp.hovered() || handle_resp.dragged() {
+                    ui.painter().vline(
+                        full.right() - 1.0,
+                        full.y_range(),
+                        egui::Stroke::new(2.0, GOLD),
+                    );
+                }
+                if handle_resp.dragged() {
+                    let dx = handle_resp.drag_delta().x;
+                    if self.prefs.collapsed {
+                        if dx > 12.0 {
+                            self.prefs.collapsed = false;
+                            self.left_sidebar_width = 200.0;
+                            self.save_prefs();
+                        }
+                    } else {
+                        let next = self.left_sidebar_width + dx;
+                        if next < 115.0 {
+                            self.prefs.collapsed = true;
+                            self.save_prefs();
+                        } else {
+                            self.left_sidebar_width = next.clamp(170.0, 440.0);
+                        }
+                    }
+                }
+            });
+        if crate::browser::take_auto_focus_request() {
+            // The AI is really driving the browser: show the panel for this moment only.
+            self.set_right_panel_open(true, false);
+            self.right_panel_tab = RightPanelTab::Browser;
+        }
+        let right_applicable = matches!(self.screen, Screen::Home | Screen::Conversation(_));
+        let target_right_w = if self.context_open && right_applicable {
+            self.right_panel_width.clamp(250.0, 720.0)
+        } else {
+            0.0
+        };
+        let right_anim_w = ctx.animate_value_with_time(
+            egui::Id::new("right-panel-anim-w"),
+            target_right_w,
+            0.20,
+        );
+        if right_applicable && (self.context_open || right_anim_w > 2.0) {
+            self.draw_context_panel(root);
+        }
+        if self.git_open && matches!(self.screen, Screen::Conversation(_)) {
+            self.draw_git_panel(root);
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(BASE))
+            .show(root, |ui| {
+                let is_secondary_screen = matches!(
+                    self.screen,
+                    Screen::History | Screen::Customize | Screen::Automations | Screen::Settings
+                );
+                if is_secondary_screen {
+                    let raw_t =
+                        (self.screen_anim_start.elapsed().as_secs_f32() / 0.20).clamp(0.0, 1.0);
+                    if raw_t < 1.0 {
+                        ui.ctx().request_repaint();
+                    }
+                    let slide_y = (1.0 - theme::ease_out_cubic(raw_t)) * 12.0;
+                    if slide_y > 0.1 {
+                        ui.add_space(slide_y);
+                    }
+                }
+                match self.screen.clone() {
+                    Screen::Home => self.draw_home(ui),
+                    Screen::History => self.draw_history(ui),
+                    Screen::Conversation(_) => self.draw_conversation(ui),
+                    Screen::Customize => self.draw_customize(ui),
+                    Screen::Automations => self.draw_automations(ui),
+                    Screen::Settings => self.draw_settings(ui),
+                }
+            });
+        self.draw_popups(&ctx);
+        self.draw_project_selector_menu(&ctx);
+        self.draw_github_connect_modal(&ctx);
+        self.draw_dialogs(&ctx);
+        self.draw_folder_path_dialog(&ctx);
+        // Collects the background Explorer picker (never blocks the frame).
+        self.poll_folder_picker(&ctx);
+        // Executed once the frame is fully painted: a native dialog opened earlier would
+        // freeze the in-progress paint and swallow the selection.
+        self.run_composer_menu_action(&ctx);
+        self.draw_welcome_modal(&ctx);
+        self.draw_onboarding_dialog(&ctx);
+        self.draw_command_menu(&ctx);
+        self.draw_toast(&ctx);
+        {
+            let active_conv_id = match &self.screen {
+                Screen::Conversation(id) => Some(id.clone()),
+                _ => self.engines.keys().next().cloned(),
+            };
+            let is_running = active_conv_id
+                .as_ref()
+                .map(|id| self.engines.contains_key(id))
+                .unwrap_or(!self.engines.is_empty());
+            let conv_status = active_conv_id
+                .as_ref()
+                .and_then(|id| self.conversations.iter().find(|c| &c.id == id))
+                .and_then(|c| c.execution_status.clone());
+            let running_subagents = active_conv_id
+                .as_ref()
+                .map(|id| {
+                    crate::engine::list_subagents(id)
+                        .iter()
+                        .filter(|s| s.status == "running")
+                        .count()
+                })
+                .unwrap_or(0);
+            self.flowy.sync_from_harness(
+                is_running,
+                conv_status.as_deref(),
+                active_conv_id.as_deref(),
+                &self.stream_reasoning,
+                &self.stream_text,
+                &self.events,
+                running_subagents,
+                self.enhancing_target.is_some() || self.condensing_context,
+                self.pending_question.is_some()
+                    || active_conv_id
+                        .as_deref()
+                        .and_then(store::read_pending_question)
+                        .is_some(),
+            );
+            self.flowy.show(&ctx);
+        }
+        let hovered_files_count = ctx.input(|i| i.raw.hovered_files.len());
+        let dragging_into_chat = hovered_files_count > 0 || self.explorer_drag_source.is_some();
+        if dragging_into_chat {
+            ctx.request_repaint();
+            let screen_rect = ctx.content_rect();
+            let drop_rect = self.last_composer_rect.unwrap_or_else(|| {
+                egui::Rect::from_center_size(screen_rect.center(), egui::vec2(560.0, 118.0))
+            });
+            let pointer_inside = ctx
+                .input(|i| i.pointer.hover_pos())
+                .is_some_and(|pos| drop_rect.expand(16.0).contains(pos));
+            let inside_t = theme::animate_hover(
+                &ctx,
+                egui::Id::new("drag-drop-pointer-inside"),
+                pointer_inside,
+            );
+            let bob_y = (ctx.input(|i| i.time) * 5.0).sin() as f32 * 3.0;
+            egui::Area::new(egui::Id::new("os-drag-drop-overlay"))
+                .fixed_pos(drop_rect.min)
+                .order(egui::Order::Foreground)
+                .interactable(false)
+                .show(&ctx, |ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(drop_rect.size(), egui::Sense::hover());
+                    ui.painter().rect_filled(
+                        rect,
+                        14.0,
+                        egui::Color32::from_rgba_unmultiplied(0x26, 0x26, 0x26, 246),
+                    );
+                    ui.painter().rect_stroke(
+                        rect,
+                        14.0,
+                        egui::Stroke::new(
+                            1.5,
+                            theme::lerp_color(BORDER_STRONG, TEXT_SOFT, inside_t),
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                    let arrow_center =
+                        egui::pos2(rect.center().x, rect.center().y - 10.0 + bob_y);
+                    ui.painter().circle_filled(
+                        arrow_center,
+                        18.0 + 1.5 * inside_t,
+                        egui::Color32::from_rgba_unmultiplied(0x36, 0x36, 0x36, 240),
+                    );
+                    theme::arrow_down(
+                        ui.painter(),
+                        arrow_center,
+                        9.0,
+                        TEXT,
+                    );
+                    let msg = if hovered_files_count > 1 {
+                        self.tr(
+                            &format!("Drop {} files into chat", hovered_files_count),
+                            &format!("Déposer {} fichiers dans le chat", hovered_files_count),
+                        )
+                    } else {
+                        self.tr(
+                            "Drop file into chat",
+                            "Déposer le fichier dans le chat",
+                        )
+                    };
+                    ui.painter().text(
+                        egui::pos2(rect.center().x, rect.center().y + 20.0),
+                        egui::Align2::CENTER_CENTER,
+                        msg,
+                        theme::semibold(12.5),
+                        TEXT_SOFT,
+                    );
+                });
+        }
+        if self.loading || self.is_creating || matches!(self.backend, Backend::Connecting) {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if self.is_creating {
+            ctx.request_repaint_after(Duration::from_millis(30));
+        }
+        if !self.engines.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if self.listening {
+            ctx.request_repaint_after(Duration::from_millis(40));
+        }
+        self.apply_resize_cursor(&ctx);
+        if let Some(path) = self.screenshot_path.clone() {
+            self.screenshot_frames += 1;
+            if self.screenshot_frames == 60 && !self.screenshot_requested {
+                self.screenshot_requested = true;
+                let close_ctx = ctx.clone();
+                ctx.request_screenshot(move |image| {
+                    let (w, h) = (image.size[0] as u32, image.size[1] as u32);
+                    let mut bytes = Vec::with_capacity((w * h * 4) as usize);
+                    for pixel in &image.pixels {
+                        bytes.extend_from_slice(&pixel.to_array());
+                    }
+                    if let Some(buffer) = image::RgbaImage::from_raw(w, h, bytes) {
+                        let _ = buffer.save(&path);
+                    }
+                    close_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                });
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+            ctx.request_repaint_after(Duration::from_millis(30));
+        }
+    }
+}
+
+impl Drop for DesktopApp {
+    fn drop(&mut self) {
+        // Keep the prompt being typed (never sent) across restarts.
+        self.stash_current_draft();
+        store::save_chat_drafts(&self.chat_drafts);
+        crate::browser::shutdown();
+        for (id, cancel) in &self.engines {
+            if self.prefs.auto_resume_interrupted {
+                store::set_status(id, "interrupted");
+            }
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    #[test]
+    fn windowed_rate_needs_two_samples() {
+        let mut samples = VecDeque::new();
+        samples.push_back((Instant::now(), 400usize));
+        assert_eq!(windowed_token_rate(&samples, 7.0), 7.0);
+    }
+
+    #[test]
+    fn windowed_rate_uses_the_sample_delta_not_the_total() {
+        // 400 new characters in 1 second => 100 tokens / 1s = 100 tk/s.
+        let start = Instant::now();
+        let mut samples = VecDeque::new();
+        samples.push_back((start, 1_000usize));
+        samples.push_back((start + Duration::from_secs(1), 1_400usize));
+        let rate = windowed_token_rate(&samples, 0.0);
+        assert!((rate - 100.0).abs() < 1.0, "unexpected rate: {rate}");
+    }
+
+    #[test]
+    fn windowed_rate_handles_a_stalled_stream() {
+        let start = Instant::now();
+        let mut samples = VecDeque::new();
+        samples.push_back((start, 800usize));
+        samples.push_back((start + Duration::from_secs(2), 800usize));
+        assert_eq!(windowed_token_rate(&samples, 42.0), 0.0);
+    }
+
+    #[test]
+    fn token_estimate_counts_characters_not_bytes() {
+        // Four accented characters are four tokens-worth of input, not eight bytes.
+        let accented = "\u{e9}\u{e9}\u{e9}\u{e9}";
+        assert_eq!(estimate_tokens(accented.chars().count()), 1.0);
+        assert_eq!(estimate_tokens(accented.len()), 2.0);
+    }
+
+    #[test]
+    fn image_tokens_are_lifted_out_of_the_prompt() {
+        let mut text = String::from("look [Image: C:\\tmp\\a.png] at this");
+        let mut out = Vec::new();
+
+        extract_image_tokens(&mut text, "conv-1", &mut out);
+
+        assert_eq!(text, "look  at this");
+        assert_eq!(
+            out,
+            vec![("conv-1".to_string(), "C:\\tmp\\a.png".to_string())]
+        );
+    }
+
+    #[test]
+    fn image_tokens_keep_an_unterminated_bracket() {
+        let mut text = String::from("see [Image: broken");
+        let mut out = Vec::new();
+
+        extract_image_tokens(&mut text, "home", &mut out);
+
+        assert_eq!(text, "see [Image: broken");
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn explorer_rejects_directory_traversal_and_absolute_paths() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mashflow-explorer-sec-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(tmp.join("core")).unwrap();
+        std::fs::write(tmp.join("core/main.py"), "print('ok')\n").unwrap();
+
+        // Valid relative paths succeed
+        assert!(validate_explorer_path(&tmp, "").is_ok());
+        assert!(validate_explorer_path(&tmp, "core/main.py").is_ok());
+
+        // Traversal attempts must be rejected with 403 Forbidden
+        for bad in [
+            "../",
+            "..",
+            "../secret.txt",
+            "core/../../secret.txt",
+            "..\\secret.txt",
+            "/etc/passwd",
+            "C:\\Windows\\System32\\cmd.exe",
+        ] {
+            let err = validate_explorer_path(&tmp, bad).unwrap_err();
+            assert!(
+                err.starts_with("403 Forbidden"),
+                "expected 403 for {bad}, got: {err}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn explorer_uploads_one_then_three_files_without_collision_and_previews_all_types() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let ws = std::env::temp_dir().join(format!("mashflow-explorer-ws-{stamp}"));
+        let ext_src = std::env::temp_dir().join(format!("mashflow-explorer-src-{stamp}"));
+        std::fs::create_dir_all(ws.join("uploads")).unwrap();
+        std::fs::create_dir_all(&ext_src).unwrap();
+
+        let src_py = ext_src.join("rapport été.py");
+        let src_md = ext_src.join("guide.md");
+        let src_pdf = ext_src.join("spec.pdf");
+        std::fs::write(&src_py, "def hello():\n    return 42\n").unwrap();
+        std::fs::write(&src_md, "# Titre\n\nContenu **markdown**.\n").unwrap();
+        std::fs::write(&src_pdf, b"%PDF-1.7\n1 0 obj\n<< /Type /Page >>\nendobj\n").unwrap();
+
+        // 1. Upload 1 file
+        let one = import_files_to_workspace_dir(
+            &ws,
+            "uploads",
+            std::slice::from_ref(&src_py),
+            EXPLORER_MAX_UPLOAD_BYTES,
+        )
+        .unwrap();
+        assert_eq!(one, vec!["uploads/rapport été.py".to_string()]);
+
+        // 2. Upload 3 files simultaneously (including duplicate name to test collision-free naming)
+        let three = import_files_to_workspace_dir(
+            &ws,
+            "uploads",
+            &[src_py.clone(), src_md.clone(), src_pdf.clone()],
+            EXPLORER_MAX_UPLOAD_BYTES,
+        )
+        .unwrap();
+        assert_eq!(
+            three,
+            vec![
+                "uploads/rapport été-1.py".to_string(),
+                "uploads/guide.md".to_string(),
+                "uploads/spec.pdf".to_string(),
+            ]
+        );
+
+        // 3. Tree listing & navigation
+        let mut expanded = std::collections::HashSet::new();
+        expanded.insert("uploads".to_string());
+        let tree = list_explorer_tree(&ws, "", &expanded, "").unwrap();
+        assert!(tree.iter().any(|e| e.is_dir && e.rel_path == "uploads"));
+        assert!(tree.iter().any(|e| e.rel_path == "uploads/rapport été.py"));
+        assert!(tree.iter().any(|e| e.rel_path == "uploads/rapport été-1.py"));
+        assert!(tree.iter().any(|e| e.rel_path == "uploads/guide.md"));
+        assert!(tree.iter().any(|e| e.rel_path == "uploads/spec.pdf"));
+
+        // 4. Preview each supported file type (code, markdown, pdf, binary)
+        let prev_code = load_explorer_preview(&ws, "uploads/rapport été.py").unwrap();
+        assert_eq!(prev_code.kind, ExplorerFileKind::Code("python".into()));
+        assert!(matches!(
+            prev_code.content,
+            ExplorerPreviewContent::Text { line_count: 2, .. }
+        ));
+
+        let prev_md = load_explorer_preview(&ws, "uploads/guide.md").unwrap();
+        assert_eq!(prev_md.kind, ExplorerFileKind::Markdown);
+
+        let prev_pdf = load_explorer_preview(&ws, "uploads/spec.pdf").unwrap();
+        assert_eq!(prev_pdf.kind, ExplorerFileKind::Pdf);
+        assert!(matches!(
+            prev_pdf.content,
+            ExplorerPreviewContent::Pdf {
+                page_estimate: 1,
+                ..
+            }
+        ));
+
+        // 5. Internal drag & drop move between folders
+        std::fs::create_dir_all(ws.join("archive")).unwrap();
+        let moved_rel = move_explorer_entry(&ws, "uploads/guide.md", "archive").unwrap();
+        assert_eq!(moved_rel, "archive/guide.md");
+        assert!(ws.join("archive/guide.md").is_file());
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&ext_src);
+    }
+
+    #[test]
+    fn resize_zone_hit_test_and_sandbox_workspace_filter_work() {
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(1280.0, 720.0),
+        ));
+        ctx.begin_pass(raw);
+        assert_eq!(
+            DesktopApp::hit_test_resize_zone(&ctx, egui::pos2(2.0, 2.0)).map(|(d, _)| d),
+            Some(egui::viewport::ResizeDirection::NorthWest)
+        );
+        assert_eq!(
+            DesktopApp::hit_test_resize_zone(&ctx, egui::pos2(640.0, 3.0)).map(|(d, _)| d),
+            Some(egui::viewport::ResizeDirection::North)
+        );
+        assert_eq!(
+            DesktopApp::hit_test_resize_zone(&ctx, egui::pos2(1277.0, 360.0)).map(|(d, _)| d),
+            Some(egui::viewport::ResizeDirection::East)
+        );
+        assert_eq!(
+            DesktopApp::hit_test_resize_zone(&ctx, egui::pos2(1277.0, 717.0)).map(|(d, _)| d),
+            Some(egui::viewport::ResizeDirection::SouthEast)
+        );
+        // Inside the titlebar away from the 7px resize border => None (so titlebar drag only happens here)
+        assert_eq!(
+            DesktopApp::hit_test_resize_zone(&ctx, egui::pos2(500.0, 20.0)),
+            None
+        );
+        let mut out = ctx.end_pass();
+        out.textures_delta.clear();
+
+        // Internal VM sandbox paths are filtered out from user project workspace names
+        assert!(crate::model::is_internal_sandbox_workspace(
+            "C:\\Users\\rawsq\\.MashFlow\\workspaces\\0b546aaa5830424ab9b36cb360e819ad"
+        ));
+        assert!(!crate::model::is_internal_sandbox_workspace(
+            "C:\\Users\\rawsq\\Documents\\OpenHands-main"
+        ));
+    }
+}
+

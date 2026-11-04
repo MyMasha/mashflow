@@ -1,0 +1,2087 @@
+use super::*;
+
+impl DesktopApp {
+    /// True when an "Enhance" request is in flight for the given composer.
+    pub(super) fn is_enhancing(&self, target_home: bool) -> bool {
+        match (&self.enhancing_target, target_home) {
+            (Some(EnhanceTarget::Home), true) => true,
+            (Some(EnhanceTarget::Conversation(id)), false) => {
+                matches!(&self.screen, Screen::Conversation(cur) if cur == id)
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn trigger_enhance_prompt(&mut self, target_home: bool) {
+        if self.enhancing_target.is_some() {
+            return;
+        }
+        let raw = if target_home {
+            self.composer.trim().to_string()
+        } else {
+            self.chat_input.trim().to_string()
+        };
+        if raw.is_empty() {
+            self.toast(
+                self.tr(
+                    "Type a prompt first before enhancing.",
+                    "Écrivez d'abord un prompt avant de l'améliorer.",
+                ),
+                true,
+            );
+            return;
+        }
+        let ws_path = if target_home {
+            self.selected_workspace
+                .as_ref()
+                .map(|w| std::path::PathBuf::from(&w.path))
+        } else {
+            self.current_conversation()
+                .and_then(|c| c.normalized_workspace())
+                .map(std::path::PathBuf::from)
+        };
+        let target = if target_home {
+            EnhanceTarget::Home
+        } else {
+            match &self.screen {
+                Screen::Conversation(id) => EnhanceTarget::Conversation(id.clone()),
+                _ => return,
+            }
+        };
+        self.enhancing_target = Some(target.clone());
+        let llm = self.llm.clone();
+        let prefs = self.prefs.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let res = crate::engine::enhance_user_prompt(&llm, &prefs, &raw, ws_path.as_deref());
+            deliver(&tx, &ctx, Msg::PromptEnhanced(target, res));
+        });
+    }
+
+    pub(super) fn submit(&mut self) {
+        self.sync_composer_images_from_text();
+        let raw_text = self.composer.trim().to_string();
+        if (raw_text.is_empty() && self.current_images().is_empty()) || self.is_creating {
+            return;
+        }
+        if self.current_images().is_empty() && self.try_execute_slash_command(&raw_text, true) {
+            return;
+        }
+        let payload = self.take_composed_payload(&raw_text);
+        self.composer.clear();
+        self.set_draft(HOME_DRAFT_KEY, String::new());
+        let working_dir = self.selected_workspace.as_ref().map(|w| w.path.clone());
+        self.create_conversation(Some(payload), working_dir);
+    }
+
+    /// Returns `(cmd_to_insert, badge, description, fill_only)` for matching `/` slash commands.
+    pub(super) fn matching_slash_items(&self, raw_input: &str) -> Vec<(String, String, String, bool)> {
+        let trimmed = raw_input.trim_start();
+        if !trimmed.starts_with('/') || trimmed.contains('\n') {
+            return Vec::new();
+        }
+        let lower = trimmed.to_ascii_lowercase();
+
+        // Special case: when typing `/model` or `/model <filter>`, list models to switch to!
+        if lower == "/model" || lower.starts_with("/model ") {
+            let filter = lower.strip_prefix("/model").unwrap_or("").trim();
+            let active_provider = self.llm.active.clone();
+            let active_model = self.llm.model();
+            let mut items = Vec::new();
+            for p in providers::PROVIDERS {
+                let has_key = self
+                    .llm
+                    .providers
+                    .get(p.id)
+                    .is_some_and(|e| !e.api_key.trim().is_empty())
+                    || p.id == "ollama";
+                for &m in providers::popular_models(p.id) {
+                    let full_spec = format!("{}:{}", p.id, m);
+                    if !filter.is_empty()
+                        && !m.to_ascii_lowercase().contains(filter)
+                        && !p.id.to_ascii_lowercase().contains(filter)
+                        && !p.label.to_ascii_lowercase().contains(filter)
+                    {
+                        continue;
+                    }
+                    let is_current = p.id == active_provider && m == active_model;
+                    let badge = if is_current {
+                        self.tr("Active ✓", "Actif ✓")
+                    } else if has_key {
+                        format!("{} · Prêt", p.label)
+                    } else {
+                        p.label.to_string()
+                    };
+                    let cmd_str = if p.id == active_provider {
+                        format!("/model {m}")
+                    } else {
+                        format!("/model {full_spec}")
+                    };
+                    let desc = format!("Basculer sur {} ({})", m, p.label);
+                    items.push((cmd_str, badge, desc, false));
+                }
+            }
+            if items.is_empty() && !filter.is_empty() {
+                items.push((
+                    format!("/model {filter}"),
+                    self.llm.info().label.to_string(),
+                    format!("Définir le modèle personnalisé '{filter}'"),
+                    false,
+                ));
+            }
+            return items;
+        }
+
+        // Special case: when typing `/mode` or `/mode <filter>`, list agent modes with dedicated system prompts!
+        if lower == "/mode" || lower.starts_with("/mode ") {
+            let filter = lower.strip_prefix("/mode").unwrap_or("").trim();
+            let active_mode = self.prefs.agent_mode.trim().to_ascii_lowercase();
+            let mut items = Vec::new();
+            for &(id, badge, desc) in crate::engine::AGENT_MODES {
+                if !filter.is_empty()
+                    && !id.to_ascii_lowercase().contains(filter)
+                    && !badge.to_ascii_lowercase().contains(filter)
+                    && !desc.to_ascii_lowercase().contains(filter)
+                {
+                    continue;
+                }
+                let is_current = id == active_mode || (active_mode.is_empty() && id == "code");
+                let b = if is_current {
+                    format!("{badge} · Actif ✓")
+                } else {
+                    badge.to_string()
+                };
+                items.push((
+                    format!("/mode {id}"),
+                    b,
+                    format!("{desc} (System Prompt dédié)"),
+                    false,
+                ));
+            }
+            return items;
+        }
+
+        if lower == "/effort"
+            || lower == "/thinking"
+            || lower.starts_with("/effort ")
+            || lower.starts_with("/thinking ")
+        {
+            let filter = raw_input
+                .trim_start()
+                .find(char::is_whitespace)
+                .map(|i| raw_input.trim_start()[i..].trim())
+                .unwrap_or("");
+            let active_effort =
+                crate::llm::normalize_reasoning_effort(&self.prefs.reasoning_effort);
+            let mut items = Vec::new();
+            for &(id, _short, badge, desc) in crate::engine::REASONING_EFFORTS {
+                if !filter.is_empty()
+                    && !id.to_ascii_lowercase().contains(filter)
+                    && !badge.to_ascii_lowercase().contains(filter)
+                    && !desc.to_ascii_lowercase().contains(filter)
+                {
+                    continue;
+                }
+                let is_current = id == active_effort;
+                let b = if is_current {
+                    format!("{badge} · Actif ✓")
+                } else {
+                    badge.to_string()
+                };
+                items.push((
+                    format!("/effort {id}"),
+                    b,
+                    desc.to_string(),
+                    false,
+                ));
+            }
+            return items;
+        }
+
+        let current_model = self.llm.model();
+        let active_effort = crate::llm::normalize_reasoning_effort(&self.prefs.reasoning_effort);
+        let active_mode_badge = crate::engine::AGENT_MODES
+            .iter()
+            .find(|(id, _, _)| *id == self.prefs.agent_mode.as_str())
+            .map(|(_, b, _)| *b)
+            .unwrap_or("💻 Code");
+        let catalog: Vec<(&str, &str, &str, bool)> = vec![
+            (
+                "/effort",
+                active_effort,
+                "Régler l'effort de réflexion du modèle de 'none' (pas de réflexion) à 'max' (meilleure réflexion)",
+                true,
+            ),
+            (
+                "/mode",
+                active_mode_badge,
+                "Changer le mode de l'agent et son System Prompt dédié (code, architect, debug, autonomous, fast)",
+                true,
+            ),
+            (
+                "/btw",
+                "Question rapide",
+                "Poser une question rapide en parallèle sans interrompre ni polluer la tâche en cours (/btw <question>)",
+                true,
+            ),
+            (
+                "/model",
+                &current_model,
+                "Changer instantanément de modèle IA ou de fournisseur (/model <nom>)",
+                true,
+            ),
+            (
+                "/queue",
+                "File d'attente",
+                "Ajouter un message dans la file d'attente pendant que l'agent travaille (/queue <message>)",
+                true,
+            ),
+            (
+                "/init",
+                "MASHFLOW.md",
+                "Initialiser la mémoire persistante du projet (MASHFLOW.md) à la racine du workspace",
+                false,
+            ),
+            (
+                "/learn",
+                "Mémoire +",
+                "Mémoriser une règle ou préférence permanente dans MASHFLOW.md (/learn <règle>)",
+                true,
+            ),
+            (
+                "/browser",
+                "Codex Browser",
+                "Ouvrir le navigateur intégré avec souris virtuelle ou visiter une URL (/browser [url])",
+                false,
+            ),
+            (
+                "/compact",
+                "Condenseur 90%",
+                "Compresser le contexte de la conversation via l'IA sans limite de sortie",
+                false,
+            ),
+            (
+                "/goal",
+                "Autonome",
+                "Lancer un objectif autonome approfondi avec auto-vérification (/goal <objectif>)",
+                true,
+            ),
+            (
+                "/review",
+                "Git Diff",
+                "Ouvrir les modifications Git ou demander une revue complète du code (/review)",
+                false,
+            ),
+            (
+                "/cost",
+                "Tokens & Prix",
+                "Afficher le détail des tokens (entrée/sortie, tk/s) et le coût en $ de la session",
+                false,
+            ),
+            (
+                "/clear",
+                "Nouveau chat",
+                "Démarrer une nouvelle conversation propre dans le projet actuel",
+                false,
+            ),
+            (
+                "/forge",
+                "Créer Skill/MCP/Plugin",
+                "Demander à l'IA de créer et activer dynamiquement un Skill, MCP ou Plugin (/forge <description>)",
+                true,
+            ),
+            (
+                "/create-skill",
+                "Skill dynamique",
+                "Créer et charger à chaud un nouveau Skill IA sans relancer l'application",
+                true,
+            ),
+            (
+                "/create-mcp",
+                "Serveur MCP dynamique",
+                "Créer et connecter à chaud un serveur MCP (stdio ou HTTP/SSE) sans relancer l'app",
+                true,
+            ),
+            (
+                "/create-plugin",
+                "Plugin complet dynamique",
+                "Créer et activer à chaud un Plugin complet (Skill + MCP + script) sans relancer l'app",
+                true,
+            ),
+            (
+                "/skills",
+                "Claude/Codex/Gemini",
+                "Ouvrir les skills ou importer un skill depuis un lien GitHub (/skills [url])",
+                false,
+            ),
+            (
+                "/stop",
+                "Arrêt forcé",
+                "Arrêter immédiatement l'agent en cours d'exécution",
+                false,
+            ),
+            (
+                "/help",
+                "Aide /",
+                "Afficher la liste complète des commandes slash disponibles",
+                false,
+            ),
+        ];
+
+        // If user already typed `/cmd something`, don't block normal Enter submission with the generic menu
+        if trimmed.contains(' ') {
+            return Vec::new();
+        }
+
+        catalog
+            .into_iter()
+            .filter(|(cmd, _, _, _)| cmd.starts_with(&lower) || lower == "/")
+            .map(|(cmd, badge, desc, fill_only)| {
+                (
+                    cmd.to_string(),
+                    badge.to_string(),
+                    desc.to_string(),
+                    fill_only,
+                )
+            })
+            .collect()
+    }
+
+    pub(super) fn try_execute_slash_command(&mut self, raw_input: &str, is_home: bool) -> bool {
+        let trimmed = raw_input.trim();
+        if !trimmed.starts_with('/') {
+            return false;
+        }
+        let (cmd_part, rest_part) = match trimmed.find(char::is_whitespace) {
+            Some(pos) => (&trimmed[..pos], trimmed[pos..].trim()),
+            None => (trimmed, ""),
+        };
+        let cmd = cmd_part.to_ascii_lowercase();
+
+        let clear_input = |app: &mut Self| {
+            if is_home {
+                app.composer.clear();
+            } else {
+                app.chat_input.clear();
+            }
+        };
+
+        match cmd.as_str() {
+            "/effort" | "/thinking" => {
+                if rest_part.is_empty() {
+                    let target = if is_home {
+                        &mut self.composer
+                    } else {
+                        &mut self.chat_input
+                    };
+                    *target = "/effort ".to_string();
+                    self.slash_selected_idx = 0;
+                    return true;
+                }
+                let resolved = crate::llm::normalize_reasoning_effort(rest_part);
+                self.prefs.reasoning_effort = resolved.to_string();
+                self.prefs.save();
+                clear_input(self);
+                let desc = crate::engine::REASONING_EFFORTS
+                    .iter()
+                    .find(|(id, _, _, _)| *id == resolved)
+                    .map(|(_, _, badge, d)| format!("{badge} — {d}"))
+                    .unwrap_or_else(|| resolved.to_string());
+                self.toast(format!("Effort de réflexion : {desc}"), false);
+                true
+            }
+            "/mode" | "/modes" => {
+                if rest_part.is_empty() {
+                    let target = if is_home {
+                        &mut self.composer
+                    } else {
+                        &mut self.chat_input
+                    };
+                    *target = "/mode ".to_string();
+                    self.slash_selected_idx = 0;
+                    return true;
+                }
+                let raw_mode = rest_part.trim().to_ascii_lowercase();
+                let resolved = match raw_mode.as_str() {
+                    "architect" | "architecte" | "plan" => "architect",
+                    "debug" | "debugger" | "fix" => "debug",
+                    "autonomous" | "autonome" | "auto" | "goal" => "autonomous",
+                    "fast" | "rapide" | "quick" => "fast",
+                    _ => "code",
+                };
+                self.prefs.agent_mode = resolved.to_string();
+                self.prefs.save();
+                clear_input(self);
+                let badge = crate::engine::AGENT_MODES
+                    .iter()
+                    .find(|(id, _, _)| *id == resolved)
+                    .map(|(_, b, desc)| format!("{b} — {desc}"))
+                    .unwrap_or_else(|| resolved.to_string());
+                self.toast(
+                    format!("Mode Agent activé (System Prompt dédié) : {badge}"),
+                    false,
+                );
+                true
+            }
+            "/queue" | "/q" => {
+                if rest_part.is_empty() {
+                    let target = if is_home {
+                        &mut self.composer
+                    } else {
+                        &mut self.chat_input
+                    };
+                    *target = "/queue ".to_string();
+                    return true;
+                }
+                let msg = rest_part.to_string();
+                clear_input(self);
+                if let Screen::Conversation(id) = self.screen.clone() {
+                    let q_non_empty = self
+                        .queued_prompts
+                        .get(&id)
+                        .is_some_and(|v| !v.is_empty());
+                    if self.engines.contains_key(&id) || q_non_empty {
+                        let q = self.queued_prompts.entry(id).or_default();
+                        q.push(msg);
+                        let count = q.len();
+                        self.toast(
+                            format!("Message ajouté à la file d'attente (#{count})."),
+                            false,
+                        );
+                    } else {
+                        self.send_message(id, msg);
+                    }
+                } else {
+                    self.toast(
+                        "Ouvrez une conversation pour mettre un message en file d'attente.",
+                        false,
+                    );
+                }
+                true
+            }
+            "/init" => {
+                clear_input(self);
+                let ws = self
+                    .current_conversation()
+                    .and_then(|c| c.normalized_workspace())
+                    .or_else(|| self.selected_workspace.as_ref().map(|w| w.path.clone()))
+                    .or_else(|| {
+                        if let Screen::Conversation(ref id) = self.screen {
+                            Some(store::vm_sandbox_dir(id).to_string_lossy().to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| {
+                        store::vm_sandbox_dir("default").to_string_lossy().to_string()
+                    });
+                match crate::engine::init_project_memory(std::path::Path::new(&ws)) {
+                    Ok(path) => self.toast(
+                        format!("Mémoire projet initialisée : {}", path.display()),
+                        false,
+                    ),
+                    Err(err) => self.toast(err, true),
+                }
+                true
+            }
+            "/learn" | "/remember" | "/memory" => {
+                if rest_part.is_empty() {
+                    let target = if is_home {
+                        &mut self.composer
+                    } else {
+                        &mut self.chat_input
+                    };
+                    *target = "/learn ".to_string();
+                    self.toast(
+                        "Écrivez la règle à mémoriser après /learn puis appuyez sur Entrée.",
+                        false,
+                    );
+                    return true;
+                }
+                let rule = rest_part.to_string();
+                clear_input(self);
+                let ws = self
+                    .current_conversation()
+                    .and_then(|c| c.normalized_workspace())
+                    .or_else(|| self.selected_workspace.as_ref().map(|w| w.path.clone()))
+                    .or_else(|| {
+                        if let Screen::Conversation(ref id) = self.screen {
+                            Some(store::vm_sandbox_dir(id).to_string_lossy().to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| {
+                        store::vm_sandbox_dir("default").to_string_lossy().to_string()
+                    });
+                match crate::engine::append_project_memory(std::path::Path::new(&ws), &rule) {
+                    Ok(path) => self.toast(
+                        format!("Règle enregistrée dans {} ✓", path.display()),
+                        false,
+                    ),
+                    Err(err) => self.toast(err, true),
+                }
+                true
+            }
+            "/btw" => {
+                if rest_part.is_empty() {
+                    let target = if is_home {
+                        &mut self.composer
+                    } else {
+                        &mut self.chat_input
+                    };
+                    *target = "/btw ".to_string();
+                    self.toast(
+                        self.tr(
+                            "Type your side question after /btw and press Enter.",
+                            "Écrivez votre question rapide après /btw puis appuyez sur Entrée.",
+                        ),
+                        false,
+                    );
+                    return true;
+                }
+                let q = rest_part.to_string();
+                clear_input(self);
+                self.run_btw_query(q);
+                true
+            }
+            "/model" | "/models" => {
+                if rest_part.is_empty() {
+                    let target = if is_home {
+                        &mut self.composer
+                    } else {
+                        &mut self.chat_input
+                    };
+                    *target = "/model ".to_string();
+                    self.slash_selected_idx = 0;
+                    return true;
+                }
+                let arg = rest_part.to_string();
+                clear_input(self);
+                self.switch_model_from_slash(&arg);
+                true
+            }
+            "/browser" | "/web" => {
+                let arg = rest_part.to_string();
+                clear_input(self);
+                self.set_right_panel_open(true, true);
+                self.right_panel_tab = RightPanelTab::Browser;
+                if !arg.is_empty() {
+                    let normalized = crate::browser::normalize_url_or_search(&arg);
+                    self.browser_url_input = normalized.clone();
+                    self.browser_url_synced = normalized.clone();
+                    crate::browser::spawn_ui_action(
+                        serde_json::json!({"action": "open", "url": normalized}),
+                        self.ctx.clone(),
+                    );
+                }
+                true
+            }
+            "/compact" | "/condense" => {
+                clear_input(self);
+                if let Screen::Conversation(conv_id) = self.screen.clone() {
+                    if !self.condensing_context {
+                        self.condensing_context = true;
+                        let llm = self.llm.clone();
+                        let prefs = self.prefs.clone();
+                        let tx = self.tx.clone();
+                        let ctx = self.ctx.clone();
+                        self.toast(
+                            self.tr(
+                                "Condensing conversation context...",
+                                "Compression du contexte en cours...",
+                            ),
+                            false,
+                        );
+                        std::thread::spawn(move || {
+                            let res =
+                                crate::engine::condense_conversation(&conv_id, &llm, &prefs);
+                            deliver(&tx, &ctx, Msg::ContextCondensed(conv_id, res));
+                        });
+                    }
+                } else {
+                    self.toast(
+                        self.tr(
+                            "Open a conversation first to compact its context.",
+                            "Ouvrez une conversation pour compacter son contexte.",
+                        ),
+                        false,
+                    );
+                }
+                true
+            }
+            "/clear" | "/new" | "/reset" => {
+                clear_input(self);
+                let ws = self
+                    .current_conversation()
+                    .and_then(|c| c.normalized_workspace())
+                    .or_else(|| self.selected_workspace.as_ref().map(|w| w.path.clone()));
+                self.create_conversation(None, ws);
+                self.toast(
+                    self.tr("Started a new conversation.", "Nouvelle conversation créée."),
+                    false,
+                );
+                true
+            }
+            "/review" | "/diff" | "/git" => {
+                clear_input(self);
+                self.refresh_git();
+                self.set_right_panel_open(true, true);
+                self.right_panel_tab = RightPanelTab::Review;
+                if !rest_part.is_empty() {
+                    let review_prompt = format!(
+                        "Effectue une revue de code approfondie des modifications Git actuelles (`git status` et `git diff`) : {rest_part}"
+                    );
+                    if is_home {
+                        let ws = self.selected_workspace.as_ref().map(|w| w.path.clone());
+                        self.create_conversation(Some(review_prompt), ws);
+                    } else if let Screen::Conversation(id) = self.screen.clone() {
+                        self.send_message(id, review_prompt);
+                    }
+                }
+                true
+            }
+            "/cost" | "/usage" | "/tokens" | "/status" | "/context" => {
+                clear_input(self);
+                self.set_right_panel_open(true, true);
+                self.right_panel_tab = RightPanelTab::Overview;
+                // Real cost: every call is priced with the model the provider actually served.
+                let active_m = self.llm.model();
+                let billed_model = if !active_m.trim().is_empty() {
+                    if active_m == "deepseek-chat" || active_m == "deepseek-v3" {
+                        "deepseek-v4.1".to_string()
+                    } else {
+                        active_m
+                    }
+                } else {
+                    self.usage.last_model.clone()
+                };
+                let total_cost = self.usage.cost_usd();
+                self.toast(
+                    format!(
+                        "Modèle: {} | Total: {} tk (In: {}, Out: {}) | {} | Coût: {:.4} $US",
+                        billed_model,
+                        format_number(self.usage.total_tokens),
+                        format_number(self.usage.prompt_tokens),
+                        format_number(self.usage.completion_tokens),
+                        self.tokens_per_sec_label(),
+                        total_cost
+                    ),
+                    false,
+                );
+                true
+            }
+            "/goal" | "/plan" => {
+                if rest_part.is_empty() {
+                    let target = if is_home {
+                        &mut self.composer
+                    } else {
+                        &mut self.chat_input
+                    };
+                    *target = format!("{cmd} ");
+                    return true;
+                }
+                let goal_prompt = format!(
+                    "[MODE GOAL AUTONOME & PLANIFICATION]\nObjectif : {rest_part}\n\nPlanifie chaque étape avec rigueur, exécute toutes les actions et vérifications nécessaires jusqu'à ce que l'objectif soit 100% atteint."
+                );
+                clear_input(self);
+                self.prefs.critic_enabled = true;
+                if is_home {
+                    let ws = self.selected_workspace.as_ref().map(|w| w.path.clone());
+                    self.create_conversation(Some(goal_prompt), ws);
+                } else if let Screen::Conversation(id) = self.screen.clone() {
+                    if self.engines.contains_key(&id) {
+                        self.pause(id.clone());
+                    }
+                    self.send_message(id, goal_prompt);
+                }
+                true
+            }
+            "/forge" | "/create-skill" | "/create-mcp" | "/create-plugin" => {
+                if rest_part.is_empty() {
+                    let target = if is_home {
+                        &mut self.composer
+                    } else {
+                        &mut self.chat_input
+                    };
+                    *target = format!("{cmd} ");
+                    self.toast(
+                        "Décrivez le Skill, Serveur MCP ou Plugin à créer après la commande puis appuyez sur Entrée.",
+                        false,
+                    );
+                    return true;
+                }
+                let target_kind = match cmd.as_str() {
+                    "/create-skill" => "skill",
+                    "/create-mcp" => "mcp",
+                    "/create-plugin" => "plugin",
+                    _ => "auto",
+                };
+                let forge_prompt =
+                    crate::engine::build_extension_creation_prompt(target_kind, rest_part);
+                clear_input(self);
+                if is_home {
+                    let ws = self.selected_workspace.as_ref().map(|w| w.path.clone());
+                    self.create_conversation(Some(forge_prompt), ws);
+                } else if let Screen::Conversation(id) = self.screen.clone() {
+                    if self.engines.contains_key(&id) {
+                        self.pause(id.clone());
+                    }
+                    self.send_message(id, forge_prompt);
+                }
+                true
+            }
+            "/skills" | "/skill" => {
+                let arg = rest_part.to_string();
+                clear_input(self);
+                if arg.starts_with("http://") || arg.starts_with("https://") || arg.contains("github.com") {
+                    self.importing_skill = true;
+                    let tx = self.tx.clone();
+                    let ctx = self.ctx.clone();
+                    std::thread::spawn(move || {
+                        let res = crate::skills::import_from_github(&arg);
+                        deliver(&tx, &ctx, Msg::SkillImported(res));
+                    });
+                } else {
+                    self.navigate_to(Screen::Customize);
+                }
+                true
+            }
+            "/stop" => {
+                clear_input(self);
+                if let Screen::Conversation(id) = self.screen.clone() {
+                    if self.engines.contains_key(&id) {
+                        self.pause(id);
+                        self.toast(
+                            self.tr("Agent stopped.", "Agent arrêté."),
+                            false,
+                        );
+                    }
+                }
+                true
+            }
+            "/help" | "/?" => {
+                clear_input(self);
+                self.btw_question = "/help — Commandes Slash disponibles".to_string();
+                self.btw_loading = false;
+                self.btw_open = true;
+                self.btw_answer = Some(Ok(
+                    "• **/forge <description>** : Créer et activer à chaud un Skill, Serveur MCP ou Plugin sans relancer l'app\n\
+                     • **/create-skill <description>** : Créer et charger immédiatement un nouveau Skill (`SKILL.md`)\n\
+                     • **/create-mcp <description>** : Créer et connecter à chaud un serveur MCP (stdio ou HTTP/SSE)\n\
+                     • **/create-plugin <description>** : Créer et activer à chaud un Plugin complet (Skill + MCP + script)\n\
+                     • **/mode <code|architect|debug|autonomous|fast>** : Changer le mode de l'agent avec son System Prompt dédié\n\
+                     • **/btw <question>** : Poser une question rapide en parallèle sans interrompre la tâche en cours\n\
+                     • **/model [fournisseur:modèle]** : Changer instantanément de modèle IA (ex: `/model gpt-4.1`, `/model deepseek-reasoner`)\n\
+                     • **/queue <message>** : Ajouter un message dans la file d'attente pendant que l'agent travaille\n\
+                     • **/init** : Initialiser la mémoire persistante du projet (`MASHFLOW.md`)\n\
+                     • **/learn <règle>** : Mémoriser une règle permanente dans `MASHFLOW.md`\n\
+                     • **/browser [url ou recherche]** : Ouvrir le navigateur Codex avec souris virtuelle\n\
+                     • **/compact** : Compresser le contexte de la conversation via l'IA\n\
+                     • **/goal <objectif>** : Lancer un objectif autonome complet avec auto-vérification\n\
+                     • **/review [note]** : Ouvrir la revue Git (Diff) ou demander une revue de code\n\
+                     • **/cost** : Afficher les tokens, la vitesse `tk/s` et le coût en `$`\n\
+                     • **/skills [url_github]** : Gérer ou importer des skills Claude / Codex / Gemini\n\
+                     • **/clear** : Créer une nouvelle conversation\n\
+                     • **/stop** : Arrêter immédiatement l'agent en cours"
+                        .to_string(),
+                ));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn draw_model_selector_pill(
+        &mut self,
+        ui: &mut egui::Ui,
+        id_salt: &str,
+        left_x: f32,
+        center_y: f32,
+    ) -> egui::Rect {
+        let raw_model = self
+            .model_name()
+            .unwrap_or_else(|| self.tr("Model", "Modèle"));
+        let display_model = ellipsize(&raw_model, 26);
+        let font = egui::FontId::proportional(12.5);
+        let is_open = self.model_menu_open.is_some();
+        let gal = ui.painter().layout_no_wrap(display_model, font, MUTED);
+        let pill_rect = egui::Rect::from_min_size(
+            egui::pos2(left_x, center_y - 13.0),
+            egui::vec2(gal.size().x + 26.0, 26.0),
+        );
+        let pill_id = egui::Id::new(id_salt);
+        let resp = ui
+            .interact(pill_rect, pill_id, egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(self.tr(
+                "Click to switch AI model",
+                "Cliquer pour changer de modèle IA",
+            ));
+        let hover_t = theme::animate_hover(ui.ctx(), pill_id, resp.hovered() || is_open);
+        if hover_t > 0.01 {
+            ui.painter().rect_filled(
+                pill_rect,
+                6.0,
+                SURFACE_RAISED.gamma_multiply(hover_t),
+            );
+        }
+        let fg = theme::lerp_color(MUTED, TEXT, hover_t);
+        ui.painter().galley(
+            egui::pos2(
+                pill_rect.left() + 7.0,
+                pill_rect.center().y - gal.size().y / 2.0,
+            ),
+            gal,
+            fg,
+        );
+        theme::chevron(
+            ui.painter(),
+            egui::pos2(
+                pill_rect.right() - 9.0,
+                pill_rect.center().y + 0.5 - hover_t * 0.8,
+            ),
+            7.0,
+            theme::lerp_color(DIM, TEXT_SOFT, hover_t),
+            if is_open {
+                theme::Chevron::Down
+            } else {
+                theme::Chevron::Up
+            },
+        );
+        if resp.clicked() {
+            if self.model_menu_open.is_some() {
+                self.model_menu_open = None;
+            } else {
+                self.mode_menu_open = None;
+                self.effort_menu_open = None;
+                self.model_menu_open = Some(pill_rect.left_top());
+            }
+        }
+        let open_t = ui.ctx().animate_bool_with_time(
+            egui::Id::new(("model-popup-open", id_salt)),
+            self.model_menu_open.is_some(),
+            0.16,
+        );
+        if self.model_menu_open.is_some() {
+            let slide_y = (1.0 - theme::ease_out_cubic(open_t)) * 8.0;
+            let popup_pos = egui::pos2(pill_rect.left(), pill_rect.top() - 8.0 + slide_y);
+            let mut close_popup = false;
+            let mut open_full_settings = false;
+            let mut chosen_model: Option<(String, String)> = None;
+            let active_prov = self.llm.active.clone();
+            let active_model = self.llm.model();
+
+            let area = egui::Area::new(egui::Id::new(("model-selector-popup", id_salt)))
+                .pivot(egui::Align2::LEFT_BOTTOM)
+                .fixed_pos(popup_pos)
+                .order(egui::Order::Foreground)
+                .interactable(true)
+                .constrain(true)
+                .show(ui.ctx(), |pui| {
+                    egui::Frame::NONE
+                        .fill(SURFACE)
+                        .stroke(egui::Stroke::new(1.0, BORDER_STRONG))
+                        .corner_radius(10.0)
+                        .inner_margin(8.0)
+                        .show(pui, |pui| {
+                            pui.set_width(290.0);
+                            pui.label(
+                                egui::RichText::new(self.tr("Select Model", "Sélectionner le modèle IA"))
+                                    .font(theme::semibold(11.5))
+                                    .color(MUTED),
+                            );
+                            pui.add_space(4.0);
+                            let mut models: Vec<(String, String, String)> = Vec::new();
+                            for &m in providers::popular_models(&active_prov) {
+                                models.push((
+                                    active_prov.clone(),
+                                    m.to_string(),
+                                    self.llm.info().label.to_string(),
+                                ));
+                            }
+                            for p in providers::PROVIDERS {
+                                if p.id == active_prov {
+                                    continue;
+                                }
+                                let has_key = self
+                                    .llm
+                                    .providers
+                                    .get(p.id)
+                                    .is_some_and(|e| !e.api_key.trim().is_empty())
+                                    || p.id == "ollama";
+                                if has_key {
+                                    for &m in providers::popular_models(p.id).iter().take(3) {
+                                        models.push((
+                                            p.id.to_string(),
+                                            m.to_string(),
+                                            p.label.to_string(),
+                                        ));
+                                    }
+                                }
+                            }
+                            for (p_id, m_name, p_label) in models {
+                                let is_sel = p_id == active_prov && m_name == active_model;
+                                let (r, r_resp) = pui.allocate_exact_size(
+                                    egui::vec2(274.0, 28.0),
+                                    egui::Sense::click(),
+                                );
+                                let r_resp = r_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                let row_t = theme::animate_hover(
+                                    pui.ctx(),
+                                    egui::Id::new(("model-row", &p_id, &m_name)),
+                                    r_resp.hovered() || is_sel,
+                                );
+                                if row_t > 0.01 {
+                                    pui.painter().rect_filled(
+                                        r,
+                                        6.0,
+                                        SURFACE_RAISED.gamma_multiply(row_t),
+                                    );
+                                }
+                                pui.painter().text(
+                                    egui::pos2(r.left() + 8.0 + row_t * 1.5, r.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    ellipsize(&m_name, 26),
+                                    egui::FontId::proportional(12.0),
+                                    if is_sel { GOLD } else { TEXT },
+                                );
+                                pui.painter().text(
+                                    egui::pos2(r.right() - 8.0, r.center().y),
+                                    egui::Align2::RIGHT_CENTER,
+                                    if is_sel { "✓" } else { &p_label },
+                                    egui::FontId::proportional(10.5),
+                                    if is_sel { GOLD } else { MUTED },
+                                );
+                                if r_resp.clicked() {
+                                    chosen_model = Some((p_id, m_name));
+                                    close_popup = true;
+                                }
+                            }
+                            pui.add_space(4.0);
+                            pui.separator();
+                            pui.add_space(2.0);
+                            if menu_row(
+                                pui,
+                                &self.tr(
+                                    "⚙ Configure providers & API keys…",
+                                    "⚙ Configurer les fournisseurs & clés API…",
+                                ),
+                                false,
+                            ) {
+                                open_full_settings = true;
+                                close_popup = true;
+                            }
+                        });
+                });
+            let menu_rect = area.response.rect;
+            let click_outside = ui.ctx().input(|i| {
+                i.pointer.primary_pressed()
+                    && i.pointer.interact_pos().is_some_and(|pos| {
+                        !menu_rect.expand(2.0).contains(pos)
+                            && !pill_rect.expand(4.0).contains(pos)
+                    })
+            });
+            if click_outside || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+                close_popup = true;
+            }
+            if let Some((p_id, m_name)) = chosen_model {
+                self.llm.active = p_id.clone();
+                self.llm.entry_mut(&p_id).model = m_name.clone();
+                self.llm.save();
+                self.record_model_on_open_conversation(&m_name);
+                self.invalidate_context_tokens();
+                self.toast(format!("Modèle actif : {m_name}"), false);
+            }
+            if open_full_settings {
+                self.settings_section = 1;
+                self.open_settings();
+            }
+            if close_popup {
+                self.model_menu_open = None;
+            }
+        }
+        pill_rect
+    }
+
+    pub(super) fn draw_effort_selector_pill(
+        &mut self,
+        ui: &mut egui::Ui,
+        id_salt: &str,
+        left_x: f32,
+        center_y: f32,
+    ) -> egui::Rect {
+        let current_effort =
+            crate::llm::normalize_reasoning_effort(&self.prefs.reasoning_effort);
+        let (effort_id, short_label, badge, desc) = crate::engine::REASONING_EFFORTS
+            .iter()
+            .copied()
+            .find(|(id, _, _, _)| *id == current_effort)
+            .unwrap_or(crate::engine::REASONING_EFFORTS[3]);
+        let is_open = self.effort_menu_open.is_some();
+        let font = egui::FontId::proportional(12.5);
+        let gal = ui
+            .painter()
+            .layout_no_wrap(short_label.to_string(), font, MUTED);
+        let pill_rect = egui::Rect::from_min_size(
+            egui::pos2(left_x, center_y - 13.0),
+            egui::vec2(gal.size().x + 26.0, 26.0),
+        );
+        let pill_id = egui::Id::new(id_salt);
+        let resp = ui
+            .interact(pill_rect, pill_id, egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(format!(
+                "Effort de réflexion : {badge} ({desc})\nCliquez pour régler de 'none' (pas de réflexion) à 'max' (meilleure réflexion)"
+            ));
+        let hover_t = theme::animate_hover(ui.ctx(), pill_id, resp.hovered() || is_open);
+        if hover_t > 0.01 {
+            ui.painter().rect_filled(
+                pill_rect,
+                6.0,
+                SURFACE_RAISED.gamma_multiply(hover_t),
+            );
+        }
+        let base_fg = if effort_id == "none" { DIM } else { MUTED };
+        let fg = theme::lerp_color(base_fg, TEXT, hover_t);
+        ui.painter().galley(
+            egui::pos2(
+                pill_rect.left() + 7.0,
+                pill_rect.center().y - gal.size().y / 2.0,
+            ),
+            gal,
+            fg,
+        );
+        theme::chevron(
+            ui.painter(),
+            egui::pos2(
+                pill_rect.right() - 9.0,
+                pill_rect.center().y + 0.5 - hover_t * 0.8,
+            ),
+            7.0,
+            theme::lerp_color(DIM, TEXT_SOFT, hover_t),
+            if is_open {
+                theme::Chevron::Down
+            } else {
+                theme::Chevron::Up
+            },
+        );
+        if resp.clicked() {
+            if self.effort_menu_open.is_some() {
+                self.effort_menu_open = None;
+            } else {
+                self.model_menu_open = None;
+                self.mode_menu_open = None;
+                self.effort_menu_open = Some(pill_rect.left_top());
+            }
+        }
+        let open_t = ui.ctx().animate_bool_with_time(
+            egui::Id::new(("effort-popup-open", id_salt)),
+            self.effort_menu_open.is_some(),
+            0.16,
+        );
+        if self.effort_menu_open.is_some() {
+            let slide_y = (1.0 - theme::ease_out_cubic(open_t)) * 8.0;
+            let popup_pos = egui::pos2(pill_rect.left(), pill_rect.top() - 8.0 + slide_y);
+            let mut close_popup = false;
+            let mut chosen_effort: Option<(&'static str, &'static str)> = None;
+            let area = egui::Area::new(egui::Id::new(("effort-selector-popup", id_salt)))
+                .pivot(egui::Align2::LEFT_BOTTOM)
+                .fixed_pos(popup_pos)
+                .order(egui::Order::Foreground)
+                .interactable(true)
+                .constrain(true)
+                .show(ui.ctx(), |pui| {
+                    egui::Frame::NONE
+                        .fill(SURFACE)
+                        .stroke(egui::Stroke::new(1.0, BORDER_STRONG))
+                        .corner_radius(10.0)
+                        .inner_margin(8.0)
+                        .show(pui, |pui| {
+                            pui.set_width(276.0);
+                            pui.label(
+                                egui::RichText::new("Effort de réflexion du modèle")
+                                    .font(theme::semibold(11.5))
+                                    .color(MUTED),
+                            );
+                            pui.add_space(4.0);
+                            for &(e_id, _e_short, e_badge, e_desc) in
+                                crate::engine::REASONING_EFFORTS
+                            {
+                                let is_sel = e_id == effort_id;
+                                let (r, r_resp) = pui.allocate_exact_size(
+                                    egui::vec2(260.0, 34.0),
+                                    egui::Sense::click(),
+                                );
+                                let r_resp =
+                                    r_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                let row_t = theme::animate_hover(
+                                    pui.ctx(),
+                                    egui::Id::new(("effort-row", e_id)),
+                                    r_resp.hovered() || is_sel,
+                                );
+                                if row_t > 0.01 {
+                                    pui.painter().rect_filled(
+                                        r,
+                                        6.0,
+                                        SURFACE_RAISED.gamma_multiply(row_t),
+                                    );
+                                }
+                                pui.painter().text(
+                                    egui::pos2(r.left() + 8.0 + row_t * 1.5, r.top() + 10.5),
+                                    egui::Align2::LEFT_CENTER,
+                                    if is_sel {
+                                        format!("{e_badge}  ✓")
+                                    } else {
+                                        e_badge.to_string()
+                                    },
+                                    theme::semibold(12.0),
+                                    if is_sel { GOLD } else { TEXT },
+                                );
+                                pui.painter().text(
+                                    egui::pos2(r.left() + 8.0 + row_t * 1.5, r.bottom() - 8.5),
+                                    egui::Align2::LEFT_CENTER,
+                                    e_desc,
+                                    egui::FontId::proportional(10.5),
+                                    MUTED,
+                                );
+                                if r_resp.clicked() {
+                                    chosen_effort = Some((e_id, e_desc));
+                                    close_popup = true;
+                                }
+                            }
+                        });
+                });
+            let menu_rect = area.response.rect;
+            let click_outside = ui.ctx().input(|i| {
+                i.pointer.primary_pressed()
+                    && i.pointer.interact_pos().is_some_and(|pos| {
+                        !menu_rect.expand(2.0).contains(pos)
+                            && !pill_rect.expand(4.0).contains(pos)
+                    })
+            });
+            if click_outside || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+                close_popup = true;
+            }
+            if let Some((e_id, e_desc)) = chosen_effort {
+                self.prefs.reasoning_effort = e_id.to_string();
+                self.prefs.save();
+                self.toast(
+                    format!("Effort de réflexion : {e_id} ({e_desc})"),
+                    false,
+                );
+            }
+            if close_popup {
+                self.effort_menu_open = None;
+            }
+        }
+        pill_rect
+    }
+
+    pub(super) fn draw_mode_selector_pill(
+        &mut self,
+        ui: &mut egui::Ui,
+        id_salt: &str,
+        right_x: f32,
+        center_y: f32,
+    ) -> egui::Rect {
+        let current_mode = self.prefs.agent_mode.trim();
+        let (mode_id, badge, desc) = crate::engine::AGENT_MODES
+            .iter()
+            .copied()
+            .find(|(id, _, _)| *id == current_mode)
+            .unwrap_or(crate::engine::AGENT_MODES[0]);
+        let short_name = match mode_id {
+            "fast" => "Turbo",
+            "autonomous" => "Auto",
+            "architect" => "Plan",
+            "debug" => "Debug",
+            _ => "Code",
+        };
+        let is_open = self.mode_menu_open.is_some();
+        let gal = ui.painter().layout_no_wrap(
+            short_name.to_string(),
+            egui::FontId::proportional(12.5),
+            MUTED,
+        );
+        let pill_w = gal.size().x + 38.0;
+        let pill_rect = egui::Rect::from_min_size(
+            egui::pos2(right_x - pill_w, center_y - 13.0),
+            egui::vec2(pill_w, 26.0),
+        );
+        let pill_id = egui::Id::new(id_salt);
+        let resp = ui
+            .interact(pill_rect, pill_id, egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(format!(
+                "Mode Agent actif : {badge} ({desc})\nCliquez pour changer de mode (/mode)"
+            ));
+        let hover_t = theme::animate_hover(ui.ctx(), pill_id, resp.hovered() || is_open);
+        if hover_t > 0.01 {
+            ui.painter().rect_filled(
+                pill_rect,
+                6.0,
+                SURFACE_RAISED.gamma_multiply(hover_t),
+            );
+        }
+        let fg = theme::lerp_color(MUTED, TEXT, hover_t);
+        theme::shield_icon(
+            ui.painter(),
+            egui::pos2(pill_rect.left() + 11.0, pill_rect.center().y),
+            13.0,
+            fg,
+        );
+        ui.painter().galley(
+            egui::pos2(
+                pill_rect.left() + 21.0,
+                pill_rect.center().y - gal.size().y / 2.0,
+            ),
+            gal,
+            fg,
+        );
+        theme::chevron(
+            ui.painter(),
+            egui::pos2(
+                pill_rect.right() - 9.0,
+                pill_rect.center().y + 0.5 - hover_t * 0.8,
+            ),
+            7.0,
+            theme::lerp_color(DIM, TEXT_SOFT, hover_t),
+            if is_open {
+                theme::Chevron::Down
+            } else {
+                theme::Chevron::Up
+            },
+        );
+        if resp.clicked() {
+            if self.mode_menu_open.is_some() {
+                self.mode_menu_open = None;
+            } else {
+                self.model_menu_open = None;
+                self.effort_menu_open = None;
+                self.mode_menu_open = Some(pill_rect.left_top());
+            }
+        }
+        let open_t = ui.ctx().animate_bool_with_time(
+            egui::Id::new(("mode-popup-open", id_salt)),
+            self.mode_menu_open.is_some(),
+            0.16,
+        );
+        if self.mode_menu_open.is_some() {
+            let slide_y = (1.0 - theme::ease_out_cubic(open_t)) * 8.0;
+            let popup_pos = egui::pos2(pill_rect.right(), pill_rect.top() - 8.0 + slide_y);
+            let mut close_popup = false;
+            let area = egui::Area::new(egui::Id::new(("mode-selector-popup", id_salt)))
+                .pivot(egui::Align2::RIGHT_BOTTOM)
+                .fixed_pos(popup_pos)
+                .order(egui::Order::Foreground)
+                .interactable(true)
+                .constrain(true)
+                .show(ui.ctx(), |pui| {
+                    egui::Frame::NONE
+                        .fill(SURFACE)
+                        .stroke(egui::Stroke::new(1.0, BORDER_STRONG))
+                        .corner_radius(10.0)
+                        .inner_margin(8.0)
+                        .show(pui, |pui| {
+                            pui.set_width(340.0);
+                            pui.label(
+                                egui::RichText::new("Mode d'exécution de l'agent")
+                                    .font(theme::semibold(11.5))
+                                    .color(MUTED),
+                            );
+                            pui.add_space(4.0);
+                            for &(m_id, m_badge, m_desc) in crate::engine::AGENT_MODES {
+                                let is_sel = self.prefs.agent_mode == m_id
+                                    || (self.prefs.agent_mode.is_empty() && m_id == "code");
+                                let (r, r_resp) = pui.allocate_exact_size(
+                                    egui::vec2(324.0, 36.0),
+                                    egui::Sense::click(),
+                                );
+                                let r_resp = r_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                let row_t = theme::animate_hover(
+                                    pui.ctx(),
+                                    egui::Id::new(("mode-row", m_id)),
+                                    r_resp.hovered() || is_sel,
+                                );
+                                if row_t > 0.01 {
+                                    pui.painter().rect_filled(
+                                        r,
+                                        6.0,
+                                        SURFACE_RAISED.gamma_multiply(row_t),
+                                    );
+                                }
+                                pui.painter().text(
+                                    egui::pos2(r.left() + 8.0 + row_t * 1.5, r.top() + 11.0),
+                                    egui::Align2::LEFT_CENTER,
+                                    if is_sel {
+                                        format!("{m_badge}  ✓")
+                                    } else {
+                                        m_badge.to_string()
+                                    },
+                                    theme::semibold(12.0),
+                                    if is_sel { GOLD } else { TEXT },
+                                );
+                                pui.painter().text(
+                                    egui::pos2(r.left() + 8.0 + row_t * 1.5, r.bottom() - 9.0),
+                                    egui::Align2::LEFT_CENTER,
+                                    m_desc,
+                                    egui::FontId::proportional(10.5),
+                                    MUTED,
+                                );
+                                if r_resp.clicked() {
+                                    self.prefs.agent_mode = m_id.to_string();
+                                    self.prefs.save();
+                                    close_popup = true;
+                                    self.toast(
+                                        format!("Mode Agent activé : {m_badge}"),
+                                        false,
+                                    );
+                                }
+                            }
+                        });
+                });
+            let menu_rect = area.response.rect;
+            let click_outside = ui.ctx().input(|i| {
+                i.pointer.primary_pressed()
+                    && i.pointer.interact_pos().is_some_and(|pos| {
+                        !menu_rect.expand(2.0).contains(pos)
+                            && !pill_rect.expand(4.0).contains(pos)
+                    })
+            });
+            if click_outside || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+                close_popup = true;
+            }
+            if close_popup {
+                self.mode_menu_open = None;
+            }
+        }
+        pill_rect
+    }
+
+    pub(super) fn switch_model_from_slash(&mut self, raw_arg: &str) {
+        let arg = raw_arg.trim();
+        if let Some((prov, model)) = arg.split_once(':') {
+            let prov_id = prov.trim().to_ascii_lowercase();
+            let model_str = model.trim();
+            if providers::PROVIDERS.iter().any(|p| p.id == prov_id) && !model_str.is_empty() {
+                self.llm.active = prov_id.clone();
+                self.llm.entry_mut(&prov_id).model = model_str.to_string();
+                self.llm.save();
+                self.record_model_on_open_conversation(model_str);
+                self.invalidate_context_tokens();
+                self.toast(
+                    format!("Modèle actif changé : {} ({})", model_str, self.llm.info().label),
+                    false,
+                );
+                return;
+            }
+        }
+        // Check if arg matches a known provider's popular model
+        for p in providers::PROVIDERS {
+            if providers::popular_models(p.id)
+                .iter()
+                .any(|&m| m.eq_ignore_ascii_case(arg))
+            {
+                let has_key = self
+                    .llm
+                    .providers
+                    .get(p.id)
+                    .is_some_and(|e| !e.api_key.trim().is_empty())
+                    || p.id == "ollama"
+                    || p.id == self.llm.active;
+                if has_key {
+                    self.llm.active = p.id.to_string();
+                    self.llm.entry_mut(p.id).model = arg.to_string();
+                    self.llm.save();
+                    self.record_model_on_open_conversation(arg);
+                    self.invalidate_context_tokens();
+                    self.toast(
+                        format!("Modèle actif changé : {} ({})", arg, p.label),
+                        false,
+                    );
+                    return;
+                }
+            }
+        }
+        // Otherwise set on current active provider
+        let active = self.llm.active.clone();
+        self.llm.entry_mut(&active).model = arg.to_string();
+        self.llm.save();
+        self.record_model_on_open_conversation(arg);
+        self.invalidate_context_tokens();
+        self.toast(
+            format!("Modèle actif changé : {} ({})", arg, self.llm.info().label),
+            false,
+        );
+    }
+
+    /// Records the currently selected model on the open conversation.
+    ///
+    /// `context_limit()` and the price estimate read `conversation.llm_model`, so without this
+    /// a conversation kept displaying the context window of whichever model it was created
+    /// with — the "context is not correct depending on the model" bug.
+    pub(super) fn sync_active_model_to_conversation(&mut self) {
+        let model = self.llm.model();
+        self.record_model_on_open_conversation(&model);
+    }
+
+    /// Records `model` as the model of the conversation currently on screen.
+    ///
+    /// Every model switch (composer dropdown, `/model` slash command, profile activation) must
+    /// go through this: `context_limit()` reads `conversation.llm_model`, so a switch that only
+    /// updated `llm.entry.model` kept showing the previous model's window — that is why a 1M
+    /// context model was still reported as 128k until the app was restarted.
+    pub(super) fn record_model_on_open_conversation(&mut self, model: &str) {
+        let model = model.trim();
+        if model.is_empty() {
+            return;
+        }
+        let Screen::Conversation(id) = self.screen.clone() else {
+            return;
+        };
+        if let Some(conversation) = self.conversations.iter_mut().find(|c| c.id == id) {
+            if conversation.llm_model.as_deref() == Some(model) {
+                return;
+            }
+            conversation.llm_model = Some(model.to_string());
+        } else {
+            return;
+        }
+        let _ = store::set_conversation_model(&id, model);
+        self.invalidate_context_tokens();
+    }
+
+    pub(super) fn run_btw_query(&mut self, question: String) {
+        self.btw_question = question.clone();
+        self.btw_loading = true;
+        self.btw_answer = None;
+        self.btw_open = true;
+
+        let llm = self.llm.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+
+        // Gather lightweight read-only context from current conversation
+        let mut context_snippet = String::new();
+        for ev in self.events.iter().rev().take(8).rev() {
+            let role = match ev.kind {
+                ChatKind::User => "User",
+                ChatKind::Assistant => "Assistant",
+                ChatKind::Action | ChatKind::Observation => "Tool",
+                _ => continue,
+            };
+            let snippet: String = ev.text.chars().take(500).collect();
+            context_snippet.push_str(&format!("[{role}]: {snippet}\n"));
+        }
+
+        std::thread::spawn(move || {
+            let key = match llm.api_key() {
+                Some(k) => k,
+                None if llm.active == "ollama" => String::new(),
+                None => {
+                    deliver(
+                        &tx,
+                        &ctx,
+                        Msg::BtwAnswer(Err("Clé API manquante dans Paramètres -> Modèle.".into())),
+                    );
+                    return;
+                }
+            };
+            let base_url = llm.base_url();
+            let model = llm.model();
+            let sys = "You are answering a quick `/btw` (by the way) side-question from the user inside MashFlow. Answer directly, concisely, and accurately in the same language as the user, without modifying ongoing tasks.";
+            let user_msg = if context_snippet.is_empty() {
+                question
+            } else {
+                format!(
+                    "Recent conversation context (read-only):\n{context_snippet}\n\nSide question (/btw):\n{question}"
+                )
+            };
+            let messages = vec![
+                serde_json::json!({"role": "system", "content": sys}),
+                serde_json::json!({"role": "user", "content": user_msg}),
+            ];
+            let cancel_flag = AtomicBool::new(false);
+            let res = crate::llm::complete_streaming_with_url(
+                &base_url,
+                &key,
+                &model,
+                &messages,
+                &[],
+                &cancel_flag,
+                &mut |_| {},
+                &mut |_| {},
+            )
+            .map(|r| r.text)
+            .map_err(|e| e);
+            deliver(&tx, &ctx, Msg::BtwAnswer(res));
+        });
+    }
+
+    pub(super) fn draw_slash_popup_and_btw(&mut self, ui: &mut egui::Ui, is_home: bool, width: f32) {
+        // 1. Draw floating `/btw` side-question card if open
+        if self.btw_open {
+            egui::Frame::NONE
+                .fill(egui::Color32::from_rgb(0x16, 0x16, 0x16))
+                .stroke(egui::Stroke::new(1.0, GOLD))
+                .corner_radius(10.0)
+                .inner_margin(12.0)
+                .show(ui, |ui| {
+                    ui.set_width((width - 32.0).max(200.0));
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("💬 /btw · {}", ellipsize(&self.btw_question, 64)))
+                                .font(theme::semibold(12.0))
+                                .color(GOLD),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("✕").clicked() {
+                                self.btw_open = false;
+                            }
+                            if let Some(Ok(ref ans)) = self.btw_answer {
+                                if ui
+                                    .small_button(self.tr("Copy", "Copier"))
+                                    .clicked()
+                                {
+                                    ui.ctx().copy_text(ans.clone());
+                                }
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    if self.btw_loading {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Spinner::new().size(12.0).color(GOLD));
+                            ui.label(
+                                egui::RichText::new(self.tr(
+                                    "Answering side question...",
+                                    "Réponse rapide en cours...",
+                                ))
+                                .size(12.0)
+                                .color(MUTED),
+                            );
+                        });
+                        self.ctx.request_repaint_after(Duration::from_millis(80));
+                    } else if let Some(ref res) = self.btw_answer {
+                        match res {
+                            Ok(ans) => {
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("btw-ans-scroll", is_home))
+                                    .max_height(180.0)
+                                    .show(ui, |ui| {
+                                        CommonMarkViewer::new().show(
+                                            ui,
+                                            &mut self.markdown_cache,
+                                            ans,
+                                        );
+                                    });
+                            }
+                            Err(err) => {
+                                ui.label(egui::RichText::new(err).size(12.0).color(RED));
+                            }
+                        }
+                    }
+                });
+            ui.add_space(8.0);
+        }
+
+        // 2. Draw `/` Slash Command Autocomplete Menu if input starts with `/`
+        let current_input = if is_home {
+            self.composer.clone()
+        } else {
+            self.chat_input.clone()
+        };
+        let items = self.matching_slash_items(&current_input);
+        if items.is_empty() {
+            return;
+        }
+        if self.slash_selected_idx >= items.len() {
+            self.slash_selected_idx = 0;
+        }
+
+        // Handle Up/Down/Tab keys for slash menu navigation
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
+            self.slash_selected_idx = (self.slash_selected_idx + 1) % items.len();
+        }
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
+            self.slash_selected_idx = if self.slash_selected_idx == 0 {
+                items.len() - 1
+            } else {
+                self.slash_selected_idx - 1
+            };
+        }
+        let tab_pressed = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab));
+
+        let mut chosen_idx: Option<(usize, bool)> = None;
+        if tab_pressed {
+            chosen_idx = Some((self.slash_selected_idx, true));
+        }
+
+        egui::Frame::NONE
+            .fill(egui::Color32::from_rgb(0x14, 0x14, 0x14))
+            .stroke(egui::Stroke::new(1.0, BORDER_STRONG))
+            .corner_radius(10.0)
+            .inner_margin(8.0)
+            .show(ui, |ui| {
+                ui.set_width((width - 32.0).max(220.0));
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(self.tr(
+                            "⚡ Slash Commands  (↑↓ navigate · Tab complete · Enter run)",
+                            "⚡ Commandes /  (↑↓ naviguer · Tab compléter · Entrée exécuter)",
+                        ))
+                        .size(11.0)
+                        .color(MUTED),
+                    );
+                });
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt(("slash-cmd-scroll", is_home))
+                    .max_height(210.0)
+                    .show(ui, |ui| {
+                        for (idx, (cmd, badge, desc, _fill_only)) in items.iter().enumerate() {
+                            let is_sel = idx == self.slash_selected_idx;
+                            let row_w = ui.available_width();
+                            let (r_rect, r_resp) = ui.allocate_exact_size(
+                                egui::vec2(row_w, 30.0),
+                                egui::Sense::click(),
+                            );
+                            let r_resp = r_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if r_resp.hovered() {
+                                self.slash_selected_idx = idx;
+                            }
+                            if is_sel || r_resp.hovered() {
+                                ui.painter().rect_filled(
+                                    r_rect,
+                                    6.0,
+                                    egui::Color32::from_rgb(0x20, 0x20, 0x20),
+                                );
+                            }
+                            ui.painter().text(
+                                egui::pos2(r_rect.left() + 10.0, r_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                cmd,
+                                theme::semibold(12.0),
+                                if is_sel { GOLD } else { TEXT },
+                            );
+                            ui.painter().text(
+                                egui::pos2(r_rect.left() + 170.0, r_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                ellipsize(desc, 58),
+                                egui::FontId::proportional(11.5),
+                                TEXT_SOFT,
+                            );
+                            let b_gal = ui.painter().layout_no_wrap(
+                                badge.clone(),
+                                egui::FontId::proportional(10.5),
+                                GOLD,
+                            );
+                            let b_rect = egui::Rect::from_min_size(
+                                egui::pos2(
+                                    r_rect.right() - b_gal.size().x - 18.0,
+                                    r_rect.center().y - 9.5,
+                                ),
+                                egui::vec2(b_gal.size().x + 12.0, 19.0),
+                            );
+                            ui.painter().rect_filled(
+                                b_rect,
+                                5.0,
+                                egui::Color32::from_rgb(0x1B, 0x1B, 0x1B),
+                            );
+                            ui.painter().galley(
+                                egui::pos2(
+                                    b_rect.left() + 6.0,
+                                    b_rect.center().y - b_gal.size().y * 0.5,
+                                ),
+                                b_gal,
+                                GOLD,
+                            );
+                            if r_resp.clicked() {
+                                chosen_idx = Some((idx, false));
+                            }
+                        }
+                    });
+            });
+        ui.add_space(6.0);
+
+        if let Some((idx, force_fill)) = chosen_idx {
+            if let Some((cmd, _, _, fill_only)) = items.get(idx) {
+                if force_fill || *fill_only {
+                    let next = format!("{cmd} ");
+                    if is_home {
+                        self.composer = next;
+                    } else {
+                        self.chat_input = next;
+                    }
+                } else {
+                    self.try_execute_slash_command(cmd, is_home);
+                }
+            }
+        }
+    }
+
+    /// Captures the exact screen-space cursor and title-bar grab ratios when pressing on the
+    /// title bar, supporting non-blocking window movement and restore-from-maximized/fullscreen.
+    pub(super) fn capture_title_drag_anchor(
+        &self,
+        ctx: &egui::Context,
+        pos: egui::Pos2,
+        bar_width: f32,
+    ) -> TitleDragAnchor {
+        let monitor = monitor_size(ctx);
+        let start_pos = ctx
+            .input(|i| {
+                i.viewport()
+                    .outer_rect
+                    .or(i.viewport().inner_rect)
+                    .map(|r| r.min)
+            })
+            .unwrap_or(egui::Pos2::ZERO);
+        let screen_cursor = os_cursor_points(ctx)
+            .unwrap_or_else(|| egui::pos2(start_pos.x + pos.x, start_pos.y + pos.y));
+        let ratio_x = (pos.x / bar_width.max(1.0)).clamp(0.08, 0.92);
+        let grab_y = pos.y.clamp(4.0, TITLEBAR_H - 4.0);
+        TitleDragAnchor {
+            press_local: pos,
+            screen_cursor,
+            start_pos,
+            last_sent_pos: start_pos,
+            ratio_x,
+            grab_y,
+            monitor_min: start_pos,
+            monitor_size: monitor,
+            is_moving: false,
+        }
+    }
+
+    pub(super) fn draw_titlebar(&mut self, root: &mut egui::Ui) {
+        let ctx = root.ctx().clone();
+        egui::Panel::top("titlebar")
+            .exact_size(TITLEBAR_H)
+            .resizable(false)
+            .frame(egui::Frame::NONE.fill(BASE))
+            .show(root, |ui| {
+                let rect = ui.max_rect();
+                ui.painter().hline(
+                    rect.x_range(),
+                    rect.bottom() - 0.5,
+                    egui::Stroke::new(1.0, BORDER),
+                );
+                ui.painter().text(
+                    egui::pos2(rect.left() + 14.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    "MashFlow",
+                    egui::FontId::proportional(12.5),
+                    MUTED,
+                );
+
+                let (maxed, fullscreen) = ctx.input(|i| {
+                    (
+                        i.viewport().maximized.unwrap_or(false),
+                        i.viewport().fullscreen.unwrap_or(false),
+                    )
+                });
+                if !maxed
+                    && !fullscreen
+                    && !self.pending_title_drag
+                    && self.active_resize.is_none()
+                    && self.title_drag_anchor.is_none()
+                {
+                    let cur_w = ctx.input(|i| {
+                        i.viewport()
+                            .outer_rect
+                            .or(i.viewport().inner_rect)
+                            .map(|r| r.width())
+                    });
+                    if let Some(w) = cur_w.filter(|&w| w > 200.0) {
+                        self.last_unmaximized_width = w;
+                    }
+                }
+                let d = 12.0;
+                let gap = 9.0;
+                let y = rect.center().y;
+                let close = egui::Rect::from_center_size(
+                    egui::pos2(rect.right() - 18.0 - 2.0 * (d + gap), y),
+                    egui::vec2(d, d),
+                );
+                let minimize = egui::Rect::from_center_size(
+                    egui::pos2(close.right() + gap + d / 2.0, y),
+                    egui::vec2(d, d),
+                );
+                let maximize = egui::Rect::from_center_size(
+                    egui::pos2(minimize.right() + gap + d / 2.0, y),
+                    egui::vec2(d, d),
+                );
+                let mut command: Option<egui::ViewportCommand> = None;
+                let lights = [
+                    (close, egui::Color32::from_rgb(0xFF, 0x5F, 0x57)),
+                    (minimize, egui::Color32::from_rgb(0xFE, 0xBC, 0x2E)),
+                    (maximize, egui::Color32::from_rgb(0x28, 0xC8, 0x40)),
+                ];
+                for (index, (light_rect, color)) in lights.iter().enumerate() {
+                    // Slightly larger hit area than the visible dot so the buttons stay
+                    // clickable in fullscreen and on high-DPI screens.
+                    let hit = light_rect.expand(4.0);
+                    let resp = ui.interact(
+                        hit,
+                        egui::Id::new(("traffic", index)),
+                        egui::Sense::click(),
+                    );
+                    let fill = if resp.hovered() { color.gamma_multiply(1.15) } else { *color };
+                    ui.painter().circle_filled(light_rect.center(), d / 2.0, fill);
+                    if resp.hovered() {
+                        let glyph = match index {
+                            0 => "×",
+                            1 => "−",
+                            _ => "＋",
+                        };
+                        ui.painter().text(
+                            light_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            glyph,
+                            egui::FontId::proportional(9.0),
+                            egui::Color32::from_rgb(0x3A, 0x2A, 0x15),
+                        );
+                    }
+                    if resp.clicked() {
+                        command = Some(match index {
+                            0 => egui::ViewportCommand::Close,
+                            1 => egui::ViewportCommand::Minimized(true),
+                            // In real fullscreen the green light restores the window,
+                            // otherwise it toggles maximize.
+                            _ if fullscreen => egui::ViewportCommand::Fullscreen(false),
+                            _ => egui::ViewportCommand::Maximized(!maxed),
+                        });
+                    }
+                }
+                if let Some(command) = command {
+                    self.pending_title_drag = false;
+                    self.title_drag_anchor = None;
+                    self.active_resize = None;
+                    ctx.send_viewport_cmd(command);
+                    return;
+                }
+
+                // Never allow title-bar dragging while a border/corner resize gesture is active.
+                if self.active_resize.is_some() {
+                    self.pending_title_drag = false;
+                    self.title_drag_anchor = None;
+                    return;
+                }
+
+                let edge_inset = if fullscreen || maxed { 0.0 } else { 7.0 };
+                let drag_rect = egui::Rect::from_min_max(
+                    egui::pos2(rect.left() + edge_inset, rect.top() + edge_inset),
+                    egui::pos2(close.left() - 12.0, rect.bottom()),
+                );
+                let resp = ui.interact(
+                    drag_rect,
+                    egui::Id::new("titlebar-drag"),
+                    egui::Sense::click_and_drag(),
+                );
+                if resp.double_clicked() {
+                    self.pending_title_drag = false;
+                    self.title_drag_anchor = None;
+                    if fullscreen {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                    } else {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maxed));
+                    }
+                } else {
+                    // IMPORTANT: Never call `Self::hit_test_resize_zone(&ctx, ...)` inside
+                    // `ctx.input(|i| ...)` because `egui::Context::input` takes an exclusive
+                    // write lock on `ContextImpl`, which would self-deadlock on re-entry.
+                    let raw_press_pos = ctx.input(|i| {
+                        if i.pointer.primary_pressed() {
+                            i.pointer.interact_pos()
+                        } else {
+                            None
+                        }
+                    });
+                    let press_pos = raw_press_pos.filter(|pos| {
+                        self.active_resize.is_none()
+                            && os_primary_mouse_down(&ctx)
+                            && drag_rect.contains(*pos)
+                            && Self::hit_test_resize_zone(&ctx, *pos).is_none()
+                    });
+                    if let Some(pos) = press_pos {
+                        self.title_drag_anchor =
+                            Some(self.capture_title_drag_anchor(&ctx, pos, rect.width()));
+                    }
+
+                    if self.title_drag_anchor.is_some() {
+                        if !os_primary_mouse_down(&ctx) || !ctx.input(|i| i.pointer.primary_down()) {
+                            self.title_drag_anchor = None;
+                            self.pending_title_drag = false;
+                        } else if let Some(mut anchor) = self.title_drag_anchor {
+                            if Self::hit_test_resize_zone(&ctx, anchor.press_local).is_some() {
+                                self.title_drag_anchor = None;
+                                self.pending_title_drag = false;
+                            } else if let Some(cur_screen) = os_cursor_points(&ctx) {
+                                let delta = cur_screen - anchor.screen_cursor;
+                                if !anchor.is_moving {
+                                    if delta.length() >= 2.5 {
+                                        anchor.is_moving = true;
+                                        if fullscreen || maxed {
+                                            if fullscreen {
+                                                ctx.send_viewport_cmd(
+                                                    egui::ViewportCommand::Fullscreen(false),
+                                                );
+                                            }
+                                            if maxed {
+                                                ctx.send_viewport_cmd(
+                                                    egui::ViewportCommand::Maximized(false),
+                                                );
+                                            }
+                                            let w = if self.last_unmaximized_width > 200.0
+                                                && self.last_unmaximized_width
+                                                    < anchor.monitor_size.x * 0.96
+                                            {
+                                                self.last_unmaximized_width
+                                            } else {
+                                                anchor.monitor_size.x * 0.72
+                                            };
+                                            let x = (cur_screen.x - w * anchor.ratio_x).clamp(
+                                                anchor.monitor_min.x,
+                                                (anchor.monitor_min.x + anchor.monitor_size.x - w)
+                                                    .max(anchor.monitor_min.x),
+                                            );
+                                            let y = (cur_screen.y - anchor.grab_y).clamp(
+                                                anchor.monitor_min.y,
+                                                (anchor.monitor_min.y
+                                                    + anchor.monitor_size.y
+                                                    - TITLEBAR_H)
+                                                    .max(anchor.monitor_min.y),
+                                            );
+                                            let restored_pos = egui::pos2(x, y);
+                                            anchor.screen_cursor = cur_screen;
+                                            anchor.start_pos = restored_pos;
+                                            anchor.last_sent_pos = restored_pos;
+                                            self.title_drag_anchor = Some(anchor);
+                                            ctx.send_viewport_cmd(
+                                                egui::ViewportCommand::OuterPosition(restored_pos),
+                                            );
+                                            ctx.request_repaint();
+                                        } else {
+                                            let next_pos = anchor.start_pos + delta;
+                                            anchor.last_sent_pos = next_pos;
+                                            self.title_drag_anchor = Some(anchor);
+                                            ctx.send_viewport_cmd(
+                                                egui::ViewportCommand::OuterPosition(next_pos),
+                                            );
+                                            ctx.request_repaint();
+                                        }
+                                    }
+                                } else {
+                                    let next_pos = anchor.start_pos + delta;
+                                    if (next_pos - anchor.last_sent_pos).length() >= 0.5 {
+                                        anchor.last_sent_pos = next_pos;
+                                        self.title_drag_anchor = Some(anchor);
+                                        ctx.send_viewport_cmd(
+                                            egui::ViewportCommand::OuterPosition(next_pos),
+                                        );
+                                    }
+                                    ctx.request_repaint();
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+    }
+
+    /// Hit-tests the outer edges and corners of the borderless window for resizing.
+    /// Returns `None` when the window is maximized or fullscreen, or when `pos` is inside the interior.
+    pub(super) fn hit_test_resize_zone(
+        ctx: &egui::Context,
+        pos: egui::Pos2,
+    ) -> Option<(egui::viewport::ResizeDirection, egui::CursorIcon)> {
+        use egui::viewport::ResizeDirection as Dir;
+        let (maximized, fullscreen, rect) = ctx.input(|i| {
+            (
+                i.viewport().maximized.unwrap_or(false),
+                i.viewport().fullscreen.unwrap_or(false),
+                i.content_rect(),
+            )
+        });
+        if maximized || fullscreen {
+            return None;
+        }
+        let edge = 7.0;
+        let corner = 15.0;
+        let left = pos.x - rect.left();
+        let right = rect.right() - pos.x;
+        let top = pos.y - rect.top();
+        let bottom = rect.bottom() - pos.y;
+        if left < 0.0 || right < 0.0 || top < 0.0 || bottom < 0.0 {
+            return None;
+        }
+        let on_border = left < edge || right < edge || top < edge || bottom < edge;
+        if !on_border {
+            return None;
+        }
+        if left < corner && top < corner {
+            Some((Dir::NorthWest, egui::CursorIcon::ResizeNwSe))
+        } else if right < corner && top < corner {
+            Some((Dir::NorthEast, egui::CursorIcon::ResizeNeSw))
+        } else if left < corner && bottom < corner {
+            Some((Dir::SouthWest, egui::CursorIcon::ResizeNeSw))
+        } else if right < corner && bottom < corner {
+            Some((Dir::SouthEast, egui::CursorIcon::ResizeNwSe))
+        } else if top < edge {
+            Some((Dir::North, egui::CursorIcon::ResizeVertical))
+        } else if bottom < edge {
+            Some((Dir::South, egui::CursorIcon::ResizeVertical))
+        } else if left < edge {
+            Some((Dir::West, egui::CursorIcon::ResizeHorizontal))
+        } else {
+            Some((Dir::East, egui::CursorIcon::ResizeHorizontal))
+        }
+    }
+
+    /// Handles window border/corner resizing with zero delay via native `BeginResize` and
+    /// hardware mouse state polling (`os_primary_mouse_down`), so releasing the mouse button
+    /// stops resizing immediately without ever sticking or moving the window.
+    pub(super) fn draw_resize_zones(&mut self, ctx: &egui::Context) {
+        if !os_primary_mouse_down(ctx) || !ctx.input(|i| i.pointer.primary_down()) {
+            self.active_resize = None;
+        }
+
+        if let Some(active) = self.active_resize {
+            ctx.set_cursor_icon(active.cursor);
+            return;
+        }
+
+        let Some(pos) = ctx
+            .input(|i| i.pointer.latest_pos().or_else(|| i.pointer.interact_pos()))
+        else {
+            return;
+        };
+        let Some((direction, cursor)) = Self::hit_test_resize_zone(ctx, pos) else {
+            return;
+        };
+        ctx.set_cursor_icon(cursor);
+        if ctx.input(|i| i.pointer.primary_pressed()) && os_primary_mouse_down(ctx) {
+            self.pending_title_drag = false;
+            self.title_drag_anchor = None;
+            self.active_resize = Some(WindowResizeAnchor { cursor });
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
+        }
+    }
+
+    pub(super) fn apply_resize_cursor(&self, ctx: &egui::Context) {
+        if let Some(active) = self.active_resize {
+            ctx.set_cursor_icon(active.cursor);
+            return;
+        }
+        if let Some(pos) = ctx
+            .input(|i| i.pointer.latest_pos().or_else(|| i.pointer.interact_pos()))
+        {
+            if let Some((_, cursor)) = Self::hit_test_resize_zone(ctx, pos) {
+                ctx.set_cursor_icon(cursor);
+            }
+        }
+    }
+}

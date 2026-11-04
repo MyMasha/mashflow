@@ -1,0 +1,36 @@
+﻿cargo :     Checking canvas-desktop v1.26.1 (C:\Users\rawsq\Documents\OpenHands-main\MashNais\crates\canvas-desktop)
+Au caractère Ligne:1 : 54
++ ... n\MashNais; cargo check -p canvas-desktop --message-format short 2>&1 ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (    Checking ca...canvas-desktop):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+crates\canvas-desktop\src\app.rs:11496:33: warning: variable does not need to be mutable
+crates\canvas-desktop\src\tools.rs:1534:9: warning: variable does not need to be mutable
+crates\canvas-desktop\src\app.rs:384:5: warning: field `new_profile_prompt` is never read
+crates\canvas-desktop\src\i18n.rs:9:5: warning: field `preference` is never read
+crates\canvas-desktop\src\i18n.rs:31:12: warning: associated items `new` and `preference` are never used
+crates\canvas-desktop\src\engine.rs:17:7: warning: constant `KEEP_FULL_TAIL` is never used
+crates\canvas-desktop\src\engine.rs:18:7: warning: constant `OLD_TOOL_OUTPUT_CHARS` is never used
+crates\canvas-desktop\src\engine.rs:31:8: warning: function `spawn` is never used
+crates\canvas-desktop\src\engine.rs:327:9: warning: fields `conv_id`, `role`, `mode`, `status`, and `last_step` are 
+never read
+crates\canvas-desktop\src\engine.rs:341:8: warning: function `list_subagents` is never used
+crates\canvas-desktop\src\engine.rs:603:8: warning: function `build_messages` is never used
+crates\canvas-desktop\src\llm.rs:145:8: warning: function `complete_streaming` is never used
+crates\canvas-desktop\src\mcp.rs:137:12: warning: associated function `start` is never used
+crates\canvas-desktop\src\model.rs:77:12: warning: method `group_key` is never used
+crates\canvas-desktop\src\store.rs:598:8: warning: function `add_usage` is never used
+crates\canvas-desktop\src\store.rs:1062:8: warning: function `set_conversation_model` is never used
+crates\canvas-desktop\src\store.rs:1327:8: warning: function `update_automation` is never used
+crates\canvas-desktop\src\theme.rs:177:5: warning: variant `Left` is never constructed
+crates\canvas-desktop\src\theme.rs:214:8: warning: function `play` is never used
+crates\canvas-desktop\src\theme.rs:624:8: warning: function `eye_icon` is never used
+crates\canvas-desktop\src\theme.rs:657:8: warning: function `trash_icon` is never used
+crates\canvas-desktop\src\theme.rs:681:8: warning: function `more_vertical` is never used
+crates\canvas-desktop\src\tools.rs:441:8: warning: function `execute` is never used
+crates\canvas-desktop\src\browser.rs:175:4: warning: function `url_encode_Simple` should have a snake case name: help: 
+convert the identifier to snake case (notice the capitalization): `url_encode_simple`
+warning: `canvas-desktop` (bin "MashFlow") generated 24 warnings (run `cargo fix --bin "MashFlow" -p canvas-desktop` 
+to apply 2 suggestions)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.25s

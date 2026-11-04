@@ -1,0 +1,118 @@
+[package]
+name = "canvas-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OpenHands Agent Canvas — Leptos/WASM port of the React frontend"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+leptos = { version = "0.8", features = ["csr"] }
+leptos_router = { version = "0.8" }
+wasm-bindgen = "=0.2.129"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+send_wrapper = "0.6"
+futures = "0.3"
+regex-lite = "0.1"
+console_error_panic_hook = "0.1"
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+uuid = { version = "1", features = ["v4", "js"] }
+getrandom = { version = "0.3", features = ["wasm_js"] }
+percent-encoding = "2"
+openhands-types.workspace = true
+indexmap = { version = "2", features = ["serde"] }
+any_spawner = { version = "0.3", features = ["wasm-bindgen"] }
+
+[dependencies.web-sys]
+version = "0.3"
+features = [
+  "AbortController",
+  "AbortSignal",
+  "AddEventListenerOptions",
+  "Blob",
+  "BlobPropertyBag",
+  "Clipboard",
+  "CloseEvent",
+  "CssStyleDeclaration",
+  "CustomEvent",
+  "CustomEventInit",
+  "DataTransfer",
+  "Document",
+  "DomRect",
+  "DomTokenList",
+  "DragEvent",
+  "Element",
+  "ErrorEvent",
+  "Event",
+  "EventTarget",
+  "File",
+  "FileList",
+  "FileReader",
+  "FocusEvent",
+  "FormData",
+  "Headers",
+  "History",
+  "HtmlAnchorElement",
+  "HtmlAudioElement",
+  "HtmlButtonElement",
+  "HtmlCollection",
+  "HtmlDivElement",
+  "HtmlDocument",
+  "HtmlElement",
+  "HtmlHeadElement",
+  "HtmlIFrameElement",
+  "HtmlInputElement",
+  "HtmlMediaElement",
+  "HtmlScriptElement",
+  "HtmlSelectElement",
+  "HtmlStyleElement",
+  "HtmlTextAreaElement",
+  "InputEvent",
+  "IntersectionObserver",
+  "IntersectionObserverEntry",
+  "IntersectionObserverInit",
+  "KeyboardEvent",
+  "Location",
+  "MediaQueryList",
+  "MediaQueryListEvent",
+  "MessageEvent",
+  "MouseEvent",
+  "MutationObserver",
+  "MutationObserverInit",
+  "Navigator",
+  "Node",
+  "NodeList",
+  "Performance",
+  "PointerEvent",
+  "Range",
+  "ReadableStream",
+  "Request",
+  "RequestCredentials",
+  "RequestInit",
+  "RequestMode",
+  "ResizeObserver",
+  "ResizeObserverEntry",
+  "Response",
+  "ScrollBehavior",
+  "ScrollIntoViewOptions",
+  "ScrollLogicalPosition",
+  "ScrollToOptions",
+  "Selection",
+  "Storage",
+  "StorageEvent",
+  "Text",
+  "TextDecoder",
+  "Url",
+  "VisibilityState",
+  "UrlSearchParams",
+  "WebSocket",
+  "WheelEvent",
+  "Window",
+]
+
+[dev-dependencies]

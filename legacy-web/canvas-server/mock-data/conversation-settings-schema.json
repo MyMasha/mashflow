@@ -1,0 +1,70 @@
+{
+  "model_name": "ConversationSettings",
+  "sections": [
+    {
+      "key": "general",
+      "label": "General",
+      "fields": [
+        {
+          "key": "max_iterations",
+          "label": "Max iterations",
+          "section": "general",
+          "description": "Maximum number of agent steps allowed before the conversation stops.",
+          "section_label": "General",
+          "value_type": "integer",
+          "default": 500,
+          "choices": [],
+          "depends_on": [],
+          "prominence": "major",
+          "secret": false,
+          "required": true
+        }
+      ]
+    },
+    {
+      "key": "verification",
+      "label": "Verification",
+      "fields": [
+        {
+          "key": "confirmation_mode",
+          "label": "Confirmation mode",
+          "description": "Pause for confirmation before the agent performs high-risk actions.",
+          "section": "verification",
+          "section_label": "Verification",
+          "value_type": "boolean",
+          "default": false,
+          "choices": [],
+          "depends_on": [],
+          "prominence": "major",
+          "secret": false,
+          "required": true
+        },
+        {
+          "key": "security_analyzer",
+          "label": "Security analyzer",
+          "description": "Choose how OpenHands should analyze actions before asking for confirmation.",
+          "section": "verification",
+          "section_label": "Verification",
+          "value_type": "string",
+          "default": "llm",
+          "choices": [
+            {
+              "label": "llm",
+              "value": "llm"
+            },
+            {
+              "label": "none",
+              "value": "none"
+            }
+          ],
+          "depends_on": [
+            "confirmation_mode"
+          ],
+          "prominence": "major",
+          "secret": false,
+          "required": false
+        }
+      ]
+    }
+  ]
+}
