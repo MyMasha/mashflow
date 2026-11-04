@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="fr" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<title>MashFlow</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
+<meta name="description" content="MashFlow Mobile — le harnais d'agents IA sur ton téléphone." />
+<meta name="theme-color" content="#181818" />
+<meta name="color-scheme" content="dark light" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="apple-mobile-web-app-title" content="MashFlow" />
+<meta name="mobile-web-app-capable" content="yes" />
+<link rel="manifest" href="manifest.webmanifest" />
+<link rel="icon" href="assets/favicon-32x32.png" sizes="32x32" />
+<link rel="apple-touch-icon" href="assets/apple-touch-icon.png" />
+<link rel="stylesheet" href="css/tokens.css" />
+<link rel="stylesheet" href="css/app.css" />
+</head>
+<body>
+
+<div id="app">
+  <!-- app bar: desktop titlebar + conversation header, collapsed for phones -->
+  <header class="appbar" id="appbar">
+    <button class="iconbtn" id="btn-drawer" aria-label="Ouvrir le menu" aria-expanded="false"></button>
+    <div class="appbar__title">
+      <span class="appbar__brand" id="bar-brand">MashFlow</span>
+      <span class="appbar__h1" id="bar-title">Home</span>
+    </div>
+    <div class="appbar__actions">
+      <button class="iconbtn" id="btn-mode" aria-label="Changer de mode" title="Mode PC / GitHub"></button>
+      <button class="iconbtn" id="btn-palette" aria-label="Palette de commandes" title="Commandes"></button>
+      <button class="iconbtn" id="btn-panel" aria-label="Panneau" title="Panneau" hidden></button>
+    </div>
+  </header>
+
+  <!-- screens are rendered here -->
+  <main class="screen" id="screen" role="main" tabindex="-1"></main>
+
+  <!-- bottom navigation: the desktop sidebar, flattened for touch -->
+  <nav class="tabbar" id="tabbar" aria-label="Navigation principale"></nav>
+</div>
+
+<!-- desktop sidebar -> off-canvas drawer -->
+<div class="scrim" id="scrim" data-open="false"></div>
+<aside class="drawer" id="drawer" data-open="false" aria-label="Navigation">
+  <div class="drawer__head">
+    <div class="drawer__logo">M</div>
+    <div class="drawer__name">MashFlow</div>
+    <div class="spacer"></div>
+    <button class="iconbtn iconbtn--sm" id="btn-drawer-close" aria-label="Fermer"></button>
+  </div>
+  <div class="drawer__body" id="drawer-body"></div>
+  <div class="drawer__foot" id="drawer-foot"></div>
+</aside>
+
+<!-- command palette (Ctrl+K on desktop) -->
+<div class="palette" id="palette" data-open="false" role="dialog" aria-label="Command menu">
+  <div class="palette__input">
+    <span id="palette-ico"></span>
+    <input id="palette-input" placeholder="Search actions, pages, and settings..." autocomplete="off" spellcheck="false" />
+    <button class="iconbtn iconbtn--sm" id="palette-close" aria-label="Fermer la palette"></button>
+  </div>
+  <div class="palette__list" id="palette-list"></div>
+</div>
+
+<!-- bottom sheet: right-hand panels (Context / Files / Terminal / Agents / Review) -->
+<div class="sheet" id="sheet" data-open="false" role="dialog" aria-label="Panneau">
+  <div class="sheet__grab"></div>
+  <div class="sheet__head">
+    <h2 id="sheet-title">Panneau</h2>
+    <button class="iconbtn iconbtn--sm" id="sheet-close" aria-label="Fermer le panneau"></button>
+  </div>
+  <div class="sheet__body" id="sheet-body"></div>
+</div>
+
+<div class="toast-stack" id="toasts" aria-live="polite"></div>
+
+<noscript>
+  <div style="padding:24px;font-family:system-ui;color:#ECECEC">
+    MashFlow Mobile a besoin de JavaScript pour fonctionner.
+  </div>
+</noscript>
+
+<script type="module" src="js/main.js"></script>
+</body>
+</html>

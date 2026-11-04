@@ -1,0 +1,158 @@
+/* ============================================================================
+ * MashFlow Mobile — design tokens
+ * Source of truth: the desktop app (see MashFlow repo):
+ *   style/tailwind.css:84-146      -> --oh-* semantic tokens
+ *   crates/openhands-types/data/color-themes.json -> theme "openhands-neutral"
+ *   crates/canvas-desktop/src/theme.rs:7-20        -> native shell ramp
+ * The default desktop theme is DARK ("openhands-neutral"), so this file ships
+ * the same dark ramp plus a light variant used by Settings > Appearance.
+ * ========================================================================== */
+
+:root {
+  color-scheme: dark;
+
+  /* grey ramp — theme "openhands-neutral" (desktop default) */
+  --cool-grey-50: #F7F7F7;
+  --cool-grey-100: #ECECEC;
+  --cool-grey-200: #DCDCDC;
+  --cool-grey-300: #BEBEBE;
+  --cool-grey-400: #979797;
+  --cool-grey-500: #737373;
+  --cool-grey-600: #565656;
+  --cool-grey-700: #404040;
+  --cool-grey-800: #313131;
+  --cool-grey-900: #282828;
+  --cool-grey-925: #202020;
+  --cool-grey-950: #181818;
+  --cool-grey-975: #101010;
+
+  /* surfaces (desktop: background / surface / surface-raised / surface-deep) */
+  --background: var(--cool-grey-950);
+  --surface: var(--cool-grey-925);
+  --surface-raised: var(--cool-grey-900);
+  --surface-deep: var(--cool-grey-975);
+  --overlay: var(--cool-grey-925);
+  --sidebar: var(--cool-grey-950);
+  --scrim: rgba(0, 0, 0, .62);
+
+  /* text */
+  --foreground: var(--cool-grey-100);
+  --muted-foreground: var(--cool-grey-400);
+  --text-secondary: var(--cool-grey-300);
+  --text-dim: var(--cool-grey-500);
+  --text-subtle: var(--cool-grey-600);
+  --contrast: #FFFFFF;
+
+  /* borders */
+  --border: var(--cool-grey-700);
+  --border-subtle: var(--cool-grey-800);
+  --separator: rgba(113, 120, 136, .5);
+  --border-width: 1px;
+  --focus: #FFFFFF;
+
+  /* brand + status (identical in every desktop theme) */
+  --primary: #C9B974;
+  --primary-foreground: var(--cool-grey-950);
+  --logo: #CFB755;
+  --success: #A5E75E;
+  --success-foreground: var(--cool-grey-950);
+  --warning: #C9B974;
+  --warning-foreground: var(--cool-grey-950);
+  --danger: #E76A5E;
+  --danger-foreground: var(--cool-grey-50);
+  --status-success: #1FBD53;
+  --status-error: #FF684E;
+
+  /* interaction */
+  --interactive-hover: var(--cool-grey-700);
+  --interactive-hover-low: var(--cool-grey-900);
+  --interactive-active: var(--cool-grey-800);
+  --selection: var(--cool-grey-600);
+  --scrollbar: rgba(151, 151, 151, .30);
+  --scrollbar-hover: rgba(151, 151, 151, .50);
+
+  /* radii — desktop: --oh-radius 8px, bubbles 16, composer 14, cards 10, chips 8 */
+  --radius-field: 8px;
+  --radius-sm: 6px;
+  --radius-card: 10px;
+  --radius-composer: 14px;
+  --radius-bubble: 16px;
+  --radius-pill: 999px;
+  --radius-sheet: 18px;
+
+  /* spacing — desktop --spacing: .25rem */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+  --sp-8: 32px;
+
+  /* typography */
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro", "Segoe UI", Roboto,
+    "Helvetica Neue", "Noto Sans", Arial, sans-serif, "Apple Color Emoji",
+    "Segoe UI Emoji", "Noto Color Emoji";
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+    "Liberation Mono", "Courier New", monospace;
+  --text-xs: 11px;
+  --text-sm: 12.5px;
+  --text-base: 14px;
+  --text-md: 15px;
+  --text-lg: 16px;
+  --text-xl: 20px;
+  --text-2xl: 28px;
+  --label-size: 11px;         /* "Assistant" label in the desktop conversation */
+  --chat-input-size: 16px;    /* desktop: chat input 16px/20px */
+
+  /* layout — desktop constants (app/mod.rs:23-27) */
+  --sidebar-w: 262px;
+  --titlebar-h: 34px;
+  --nav-row-h: 40px;
+  --composer-radius: var(--radius-composer);
+
+  /* motion — desktop animation_time 0.14s */
+  --t-fast: 140ms;
+  --t-med: 220ms;
+  --ease: cubic-bezier(.2, .7, .3, 1);
+
+  /* safe areas (iOS notch / Android gesture bar) */
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+}
+
+/* Light variant: same structure, flipped ramp. Mirrors the desktop theme
+ * switch (attribute based, never a class — see color_themes.rs). */
+:root[data-theme="light"] {
+  color-scheme: light;
+  --background: #FAFAFA;
+  --surface: #FFFFFF;
+  --surface-raised: #F1F1F1;
+  --surface-deep: #FFFFFF;
+  --overlay: #FFFFFF;
+  --sidebar: #F5F5F5;
+  --scrim: rgba(0, 0, 0, .35);
+
+  --foreground: #141414;
+  --muted-foreground: #666666;
+  --text-secondary: #3F3F3F;
+  --text-dim: #8A8A8A;
+  --text-subtle: #A8A8A8;
+  --contrast: #000000;
+
+  --border: #D8D8D8;
+  --border-subtle: #E6E6E6;
+  --separator: rgba(0, 0, 0, .12);
+  --focus: #141414;
+
+  --primary: #8A7326;
+  --primary-foreground: #FFFFFF;
+  --interactive-hover: #E8E8E8;
+  --interactive-hover-low: #F0F0F0;
+  --interactive-active: #DEDEDE;
+  --selection: #D0D0D0;
+  --scrollbar: rgba(0, 0, 0, .18);
+  --scrollbar-hover: rgba(0, 0, 0, .3);
+}

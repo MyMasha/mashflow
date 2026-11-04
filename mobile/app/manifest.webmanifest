@@ -1,0 +1,50 @@
+{
+  "name": "MashFlow — AI Agent Harness",
+  "short_name": "MashFlow",
+  "description": "Le harnais d'agents IA sur mobile : streaming du PC en direct, ou travail via GitHub quand le PC est éteint.",
+  "id": "/mashflow-mobile/",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "display_override": ["window-controls-overlay", "standalone", "minimal-ui"],
+  "orientation": "any",
+  "background_color": "#181818",
+  "theme_color": "#181818",
+  "lang": "fr",
+  "dir": "ltr",
+  "categories": ["developer", "productivity", "utilities"],
+  "icons": [
+    {
+      "src": "assets/android-chrome-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "assets/android-chrome-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "assets/android-chrome-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Streaming du PC",
+      "short_name": "Live PC",
+      "url": "./index.html#/live",
+      "icons": [{ "src": "assets/android-chrome-192x192.png", "sizes": "192x192" }]
+    },
+    {
+      "name": "GitHub",
+      "short_name": "GitHub",
+      "url": "./index.html#/github",
+      "icons": [{ "src": "assets/android-chrome-192x192.png", "sizes": "192x192" }]
+    }
+  ]
+}
