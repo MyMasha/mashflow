@@ -198,7 +198,7 @@ Distribué sous licence **MIT** — voir `Cargo.toml` pour les métadonnées du 
 
 <div align="center">
 
-**MashFlow** — *The best harness.*
+**MashFlow** — *The best harness.*<br />
 Fait avec 🦀 Rust, sans webview.
 
 </div>
