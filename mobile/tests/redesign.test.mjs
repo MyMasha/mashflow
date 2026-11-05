@@ -1,0 +1,482 @@
+/* Tests de la refonte mobile :
+ *   1. Barre du bas à 3 onglets : Chat (gauche), Project (milieu), Settings (droite)
+ *   2. Chat : zone du prompt en bas (.composer-dock) et conversation IA en direct au-dessus (.thread)
+ *   3. Project : historique + ouverture d'un projet directement dans Chat + swipe gauche (Sidebar) / swipe droite (Histoire)
+ *   4. Settings : refonte complète avec statut en-tête, filtres de catégories, clé API IA + collage + puces de modèles
+ *
+ * Run: node --test tests/redesign.test.mjs
+ */
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+
+function createMiniDom() {
+  class MiniClassList {
+    constructor(node) {
+      this.node = node;
+    }
+    _set() {
+      return new Set(String(this.node.className || '').split(/\s+/).filter(Boolean));
+    }
+    _write(s) {
+      this.node.className = [...s].join(' ');
+    }
+    add(...names) {
+      const s = this._set();
+      for (const n of names) if (n) s.add(n);
+      this._write(s);
+    }
+    remove(...names) {
+      const s = this._set();
+      for (const n of names) s.delete(n);
+      this._write(s);
+    }
+    toggle(name, force) {
+      const s = this._set();
+      const shouldAdd = force === undefined ? !s.has(name) : Boolean(force);
+      if (shouldAdd) s.add(name);
+      else s.delete(name);
+      this._write(s);
+      return shouldAdd;
+    }
+    contains(name) {
+      return this._set().has(name);
+    }
+  }
+
+  class MiniNode {
+    constructor(tagName) {
+      this.tagName = String(tagName || 'div').toUpperCase();
+      this.id = '';
+      this.className = '';
+      this.dataset = {};
+      this.style = {};
+      this.attributes = {};
+      this.children = [];
+      this.parentNode = null;
+      this.listeners = new Map();
+      this._text = '';
+      this._html = '';
+      this.value = '';
+      this.type = 'text';
+      this.placeholder = '';
+      this.disabled = false;
+      this.hidden = false;
+      this.scrollTop = 0;
+      this.scrollHeight = 40;
+      this.clientHeight = 400;
+      this.classList = new MiniClassList(this);
+    }
+    get isConnected() {
+      return true;
+    }
+    get firstChild() {
+      return this.children[0] || null;
+    }
+    get lastElementChild() {
+      return this.children.at(-1) || null;
+    }
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const idx = this.parentNode.children.indexOf(this);
+      return idx >= 0 ? this.parentNode.children[idx + 1] || null : null;
+    }
+    get textContent() {
+      if (this.tagName === '#TEXT') return this._text;
+      return this._text + this.children.map((c) => c.textContent).join('');
+    }
+    set textContent(v) {
+      this.children = [];
+      this._text = String(v == null ? '' : v);
+    }
+    get innerHTML() {
+      return this._html || this.textContent;
+    }
+    set innerHTML(v) {
+      this.children = [];
+      this._html = String(v == null ? '' : v);
+      this._text = this._html.replace(/<[^>]+>/g, '');
+    }
+    appendChild(child) {
+      if (!child) return child;
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      this.children.push(child);
+      if (this.tagName === 'SELECT' && child.tagName === 'OPTION' && (child.selected || !this.value)) {
+        this.value = child.value;
+      }
+      return child;
+    }
+    insertBefore(node, ref) {
+      if (!ref) return this.appendChild(node);
+      if (node.parentNode) node.parentNode.removeChild(node);
+      node.parentNode = this;
+      const idx = this.children.indexOf(ref);
+      if (idx < 0) this.children.push(node);
+      else this.children.splice(idx, 0, node);
+      return node;
+    }
+    replaceChild(fresh, old) {
+      const idx = this.children.indexOf(old);
+      if (idx >= 0) {
+        old.parentNode = null;
+        fresh.parentNode = this;
+        this.children[idx] = fresh;
+      }
+      return old;
+    }
+    removeChild(child) {
+      this.children = this.children.filter((c) => c !== child);
+      if (child) child.parentNode = null;
+      return child;
+    }
+    setAttribute(k, v) {
+      this.attributes[k] = String(v);
+      if (k === 'id') this.id = String(v);
+      if (k === 'class') this.className = String(v);
+      if (k === 'type') this.type = String(v);
+      if (k === 'placeholder') this.placeholder = String(v);
+      if (k === 'value') this.value = String(v);
+      if (k === 'selected') this.selected = Boolean(v);
+    }
+    getAttribute(k) {
+      return this.attributes[k] ?? null;
+    }
+    removeAttribute(k) {
+      delete this.attributes[k];
+    }
+    focus() {}
+    scrollTo() {}
+    addEventListener(type, fn) {
+      const list = this.listeners.get(type) || [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+    removeEventListener(type, fn) {
+      const list = this.listeners.get(type) || [];
+      this.listeners.set(type, list.filter((f) => f !== fn));
+    }
+    dispatchEvent(ev) {
+      const list = this.listeners.get(ev.type) || [];
+      for (const fn of list) fn.call(this, { ...ev, target: this, currentTarget: this, preventDefault: () => {} });
+      return true;
+    }
+    matches(sel) {
+      const s = sel.trim();
+      if (!s) return false;
+      if (s.startsWith('#')) return this.id === s.slice(1);
+      if (s.startsWith('.')) return this.classList.contains(s.slice(1));
+      if (s.includes('.')) {
+        const [tag, cls] = s.split('.');
+        return (!tag || this.tagName === tag.toUpperCase()) && this.classList.contains(cls);
+      }
+      if (s.startsWith('[data-')) {
+        const m = s.match(/^\[data-([a-z-]+)(?:="([^"]*)")?\]$/i);
+        if (m) {
+          const camel = m[1].replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+          const val = this.dataset[camel];
+          return m[2] === undefined ? val !== undefined : String(val) === m[2];
+        }
+      }
+      return this.tagName === s.toUpperCase();
+    }
+    querySelectorAll(selector) {
+      const groups = selector.split(',').map((g) => g.trim()).filter(Boolean);
+      const out = [];
+      const matchChain = (node, parts) => {
+        if (!node.matches(parts.at(-1))) return false;
+        let cur = node.parentNode;
+        for (let i = parts.length - 2; i >= 0; i -= 1) {
+          while (cur && cur.tagName && !cur.matches(parts[i])) cur = cur.parentNode;
+          if (!cur || !cur.tagName) return false;
+          cur = cur.parentNode;
+        }
+        return true;
+      };
+      const walk = (n) => {
+        for (const c of n.children) {
+          if (c.tagName !== '#TEXT') {
+            if (groups.some((g) => matchChain(c, g.split(/\s+/)))) out.push(c);
+            walk(c);
+          }
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(selector) {
+      return this.querySelectorAll(selector)[0] || null;
+    }
+  }
+
+  const docRoot = new MiniNode('document');
+  const ids = ['screen', 'tabbar', 'bar-title', 'bar-brand', 'btn-mode', 'drawer', 'drawer-body', 'drawer-foot', 'scrim', 'btn-drawer', 'palette', 'palette-list', 'palette-input', 'toasts', 'sheet'];
+  const byId = new Map();
+  for (const id of ids) {
+    const n = new MiniNode('div');
+    n.id = id;
+    byId.set(id, n);
+    docRoot.appendChild(n);
+  }
+  const store = new Map();
+  const localStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: (k) => store.delete(k),
+    clear: () => store.clear(),
+  };
+  const document = {
+    documentElement: new MiniNode('html'),
+    body: docRoot,
+    hidden: false,
+    createElement: (tag) => new MiniNode(tag),
+    createElementNS: (_ns, tag) => new MiniNode(tag),
+    createTextNode: (txt) => {
+      const n = new MiniNode('#text');
+      n._text = String(txt);
+      return n;
+    },
+    getElementById: (id) => byId.get(id) || docRoot.querySelector(`#${id}`),
+    querySelector: (sel) => (sel.startsWith('#') && !sel.includes(' ') ? byId.get(sel.slice(1)) || docRoot.querySelector(sel) : docRoot.querySelector(sel)),
+    querySelectorAll: (sel) => docRoot.querySelectorAll(sel),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  const location = { origin: 'http://127.0.0.1:47821', href: 'http://127.0.0.1:47821/', hash: '#/chat' };
+  const history = {
+    replaceState: (_s, _t, url) => {
+      if (typeof url === 'string' && url.startsWith('#')) location.hash = url;
+    },
+  };
+  const win = {
+    document,
+    localStorage,
+    location,
+    history,
+    innerHeight: 800,
+    navigator: { userAgent: 'node', onLine: true },
+    Node: MiniNode,
+    HTMLElement: MiniNode,
+    Event,
+    CustomEvent,
+    MouseEvent: Event,
+    confirm: () => true,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  return { window: win, document };
+}
+
+function mountDom(fetchImpl) {
+  const { window, document } = createMiniDom();
+  const keys = ['window', 'document', 'navigator', 'location', 'history', 'localStorage', 'HTMLElement', 'Node', 'Event', 'MouseEvent', 'CustomEvent', 'fetch'];
+  const saved = {};
+  for (const k of keys) {
+    saved[k] = { had: k in globalThis, value: globalThis[k] };
+  }
+  const apply = (k, v) => Object.defineProperty(globalThis, k, { value: v, configurable: true, writable: true, enumerable: true });
+  for (const k of keys) {
+    if (window[k] !== undefined) apply(k, window[k]);
+  }
+  apply('window', window);
+  apply('document', document);
+  const f = fetchImpl || (async () => ({ ok: false, status: 503, json: async () => ({}), text: async () => '' }));
+  apply('fetch', f);
+  window.fetch = f;
+  return {
+    window,
+    document,
+    restore() {
+      for (const [k, prev] of Object.entries(saved)) {
+        if (!prev.had) delete globalThis[k];
+        else apply(k, prev.value);
+      }
+    },
+  };
+}
+
+test('1. Barre du bas : Chat à gauche, Project au milieu, Settings à droite', async () => {
+  const { document, restore } = mountDom();
+  try {
+    const main = await import(`../app/js/main.js?r=${Math.random()}`);
+    main.route({ force: true });
+
+    const tabs = document.querySelectorAll('#tabbar .tabbar__item');
+    assert.equal(tabs.length, 3, 'exactement 3 onglets dans la barre du bas');
+    assert.deepEqual(
+      tabs.map((b) => b.dataset.tab),
+      ['chat', 'project', 'settings'],
+      'ordre : chat (gauche), project (milieu), settings (droite)',
+    );
+    assert.equal(tabs[0].dataset.active, 'true', 'Chat est actif par défaut');
+    assert.ok(document.querySelector('#screen .thread'), 'le fil de conversation est affiché en haut');
+    assert.ok(document.querySelector('#screen .composer-dock'), 'la zone du prompt est affichée en bas');
+  } finally {
+    restore();
+  }
+});
+
+test('2. Chat en direct : prompt en bas, réponse IA en direct au-dessus et sauvegarde dans Project', async () => {
+  const aiCalls = [];
+  const { window, restore } = mountDom(async (url, init = {}) => {
+    aiCalls.push({ url, body: init.body ? JSON.parse(init.body) : null });
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        candidates: [{ content: { parts: [{ text: 'Bonjour depuis **Gemini** en direct !' }] } }],
+      }),
+      text: async () => '',
+    };
+  });
+
+  try {
+    const stateMod = await import('../app/js/lib/state.js');
+    const chatMod = await import('../app/js/ui/screens/chat.js');
+
+    const settings = {
+      ...stateMod.defaultSettings(),
+      aiProvider: 'gemini',
+      aiApiKey: 'AIzaSyTestLiveKey123456',
+      aiModel: 'gemini-2.0-flash',
+      githubRepo: 'MyMasha/mashflow',
+    };
+    stateMod.saveSettings(settings);
+    const app = {
+      mode: 'github',
+      currentId: '',
+      conversations: [],
+      settings,
+      navigate(h) {
+        window.location.hash = h;
+      },
+      refreshConversations: async () => {},
+    };
+
+    const root = chatMod.render(app, new URLSearchParams());
+    const input = root.querySelector('.composer__input');
+    const sendBtn = root.querySelectorAll('.sendbtn').at(-1);
+    assert.ok(input && sendBtn, 'le composer et le bouton envoyer sont présents en bas du chat');
+
+    input.value = 'Explique l’architecture du projet';
+    sendBtn.dispatchEvent(new window.Event('click'));
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.equal(aiCalls.length, 1, 'un appel IA en direct a été envoyé');
+    const bubbles = root.querySelectorAll('.bubble--user');
+    assert.equal(bubbles.length, 1);
+    assert.equal(bubbles[0].textContent, 'Explique l’architecture du projet');
+
+    const agentReplies = root.querySelectorAll('.msg--agent');
+    assert.equal(agentReplies.length, 1, 'la réponse de l’IA est affichée dans le fil au-dessus du prompt');
+    assert.match(agentReplies[0].textContent, /Bonjour depuis Gemini en direct/);
+
+    // La conversation est sauvegardée dans l'historique Project et peut être rouverte dans Chat
+    const savedList = stateMod.loadRecent();
+    assert.equal(savedList.length, 1);
+    assert.equal(savedList[0].messages.length, 2);
+
+    const reopened = chatMod.render(app, new URLSearchParams(`id=${savedList[0].id}`));
+    assert.equal(reopened.querySelectorAll('.bubble--user').length, 1, 'message utilisateur restauré');
+    assert.equal(reopened.querySelectorAll('.msg--agent').length, 1, 'réponse IA restaurée');
+    chatMod.destroy();
+  } finally {
+    restore();
+  }
+});
+
+test('3. Project : clic ouvre dans Chat, swipe gauche ouvre la Side Barre, swipe droite remet l’Histoire', async () => {
+  const { window, restore } = mountDom();
+  try {
+    const stateMod = await import('../app/js/lib/state.js');
+    const historyMod = await import('../app/js/ui/screens/history.js');
+
+    window.localStorage.clear();
+    stateMod.pushRecent({
+      id: 'local-42',
+      title: 'Refonte UI Mobile',
+      workingDir: 'MyMasha/mashflow',
+      updatedAt: Date.now(),
+      status: 'finished',
+      messages: [
+        { role: 'user', content: 'Refais le mobile', ts: Date.now() - 1000 },
+        { role: 'assistant', content: 'C’est fait !', ts: Date.now() },
+      ],
+    });
+
+    const navigated = [];
+    const app = {
+      mode: 'github',
+      currentId: '',
+      settings: { ...stateMod.defaultSettings(), githubRepo: 'MyMasha/mashflow' },
+      conversations: [],
+      navigate(hash) {
+        navigated.push(hash);
+      },
+      refreshConversations: async () => {},
+    };
+
+    const root = historyMod.render(app);
+    assert.equal(root.dataset.view, 'history', 'par défaut Project affiche l’Histoire');
+    assert.equal(historyMod.isSidebarOpen(), false);
+
+    // Swipe à gauche (dx = -120) -> ouvre la Side Barre
+    root.dispatchEvent({ type: 'touchstart', touches: [{ clientX: 260, clientY: 200 }] });
+    root.dispatchEvent({ type: 'touchend', changedTouches: [{ clientX: 120, clientY: 205 }] });
+    assert.equal(historyMod.isSidebarOpen(), true, 'swipe gauche ouvre la Side Barre');
+    assert.equal(root.dataset.view, 'sidebar');
+    assert.equal(root.querySelector('.project-sidebar').dataset.open, 'true');
+
+    // Swipe à droite (dx = +130) -> referme la Side Barre et affiche l'Histoire
+    root.dispatchEvent({ type: 'touchstart', touches: [{ clientX: 80, clientY: 200 }] });
+    root.dispatchEvent({ type: 'touchend', changedTouches: [{ clientX: 220, clientY: 202 }] });
+    assert.equal(historyMod.isSidebarOpen(), false, 'swipe droite remet l’Histoire');
+    assert.equal(root.dataset.view, 'history');
+    assert.equal(root.querySelector('.project-sidebar').dataset.open, 'false');
+
+    // Ouvrir un projet dans la liste l'ouvre directement dans Chat
+    const openBtn = root.querySelector('.listrow__main');
+    assert.ok(openBtn, 'ligne de projet présente');
+    openBtn.dispatchEvent(new window.Event('click'));
+    assert.equal(app.currentId, 'local-42');
+    assert.deepEqual(navigated, ['#/chat?id=local-42'], 'ouvrir un projet navigue vers #/chat?id=...');
+
+    historyMod.destroy();
+  } finally {
+    restore();
+  }
+});
+
+test('4. Settings : en-tête de statut, onglets de catégories et configuration rapide de l’IA', async () => {
+  const { window, restore } = mountDom();
+  try {
+    const stateMod = await import('../app/js/lib/state.js');
+    const settingsMod = await import('../app/js/ui/screens/settings.js');
+
+    const patches = [];
+    const app = {
+      mode: 'github',
+      settings: { ...stateMod.defaultSettings() },
+      navigate: () => {},
+      connect: async () => false,
+      setSettings(patch) {
+        patches.push(patch);
+        Object.assign(app.settings, patch);
+      },
+    };
+
+    const root = settingsMod.render(app);
+    assert.ok(root.querySelector('.settings-hero'), 'en-tête de statut présent');
+    const catBtns = root.querySelectorAll('.settings-tabs button');
+    assert.equal(catBtns.length, 6, '6 onglets de catégories dans Settings');
+
+    // Filtrer sur la catégorie IA
+    const aiTab = catBtns.find((b) => b.dataset.cat === 'ai');
+    aiTab.dispatchEvent(new window.Event('click'));
+    const visibleCards = root.querySelectorAll('.settings-card').filter((c) => !c.classList.contains('hidden'));
+    assert.equal(visibleCards.length, 1, 'seule la carte IA est affichée quand le filtre IA est actif');
+    assert.equal(visibleCards[0].dataset.cat, 'ai');
+  } finally {
+    restore();
+  }
+});

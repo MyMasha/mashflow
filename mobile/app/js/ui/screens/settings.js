@@ -27,13 +27,150 @@ const EFFORTS = ['none', 'low', 'medium', 'high', 'max'];
 const AGENT_MODES = ['code', 'architect', 'debug', 'autonomous', 'fast'];
 
 export function render(app) {
-  const root = el('div', { class: 'screen--pad' });
+  const root = el('div', { class: 'screen--pad settings-screen' });
   const s = app.settings;
 
   /** Persistance muette : aucun re-render, aucune notification. */
   const silent = (patch) => app.setSettings(patch, { silent: true });
 
-  root.appendChild(section(t('settings.connection'), [
+  /* --- En-tête de statut moderne (Clé IA + Version + Mode) --- */
+  const hasAiKey = Boolean(String(s.aiApiKey || '').trim());
+  const aiBadge = el(
+    'span',
+    { class: `pill ${hasAiKey ? 'pill--green' : 'pill--gold'}` },
+    iconEl('sparkles', 12),
+    el('span', {
+      class: 'pill__txt',
+      text: hasAiKey ? `${t('settings.aiReady')} · ${aiModelName(s)}` : t('settings.aiMissing'),
+    }),
+  );
+  const verBadge = el(
+    'span',
+    { class: 'pill' },
+    iconEl('check', 12),
+    el('span', { class: 'pill__txt', text: `v${updater.localVersion()}` }),
+  );
+  const modeBadge = el(
+    'span',
+    { class: `pill ${app.mode === 'pc' ? 'pill--green' : ''}` },
+    iconEl(app.mode === 'pc' ? 'monitor' : 'github', 12),
+    el('span', { class: 'pill__txt', text: app.mode === 'pc' ? t('common.pcOnline') : t('common.githubMode') }),
+  );
+
+  const hero = el(
+    'div',
+    { class: 'card settings-hero', style: { marginBottom: '10px', padding: '12px' } },
+    el(
+      'div',
+      { class: 'row', style: { justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' } },
+      el(
+        'div',
+        { class: 'row', style: { gap: '8px', alignItems: 'center' } },
+        iconEl('settings', 18),
+        el('strong', { style: { fontSize: '15px' }, text: t('settings.title') }),
+      ),
+      verBadge,
+    ),
+    el('div', { class: 'row', style: { gap: '6px', flexWrap: 'wrap', marginTop: '8px' } }, aiBadge, modeBadge),
+  );
+  root.appendChild(hero);
+
+  /* --- Barre d'onglets rapides par catégorie --- */
+  const categories = [
+    ['all', t('settings.tabAll'), 'settings'],
+    ['ai', t('settings.tabAi'), 'sparkles'],
+    ['update', t('settings.tabUpdate'), 'refresh'],
+    ['github', t('settings.tabGithub'), 'github'],
+    ['pc', t('settings.tabPc'), 'monitor'],
+    ['app', t('settings.tabApp'), 'toolbox'],
+  ];
+  const tabBar = el('div', {
+    class: 'row settings-tabs',
+    style: { gap: '6px', overflowX: 'auto', paddingBottom: '8px', marginBottom: '6px' },
+  });
+  const cards = [];
+  let activeCat = 'all';
+
+  const applyFilter = (cat) => {
+    activeCat = cat;
+    for (const btn of tabBar.children) {
+      btn.dataset.active = String(btn.dataset.cat === cat);
+    }
+    for (const c of cards) {
+      const match = cat === 'all' || c.dataset.cat === cat;
+      c.classList.toggle('hidden', !match);
+    }
+  };
+
+  for (const [catId, label, ic] of categories) {
+    tabBar.appendChild(
+      el(
+        'button',
+        {
+          class: 'chipbtn',
+          type: 'button',
+          dataset: { cat: catId, active: String(catId === activeCat) },
+          onclick: () => applyFilter(catId),
+        },
+        iconEl(ic, 13),
+        el('span', { text: label }),
+      ),
+    );
+  }
+  root.appendChild(tabBar);
+
+  const addSection = (cat, iconName, title, rows) => {
+    const c = section(title, rows, iconName);
+    c.dataset.cat = cat;
+    cards.push(c);
+    root.appendChild(c);
+    return c;
+  };
+
+  // 1. Clé API de l'IA en premier (priorité mobile)
+  addSection('ai', 'sparkles', t('settings.ai'), aiRows(app, silent, s, aiBadge));
+
+  // 2. Mise à jour automatique GitHub (version-X.Y.Z)
+  addSection('update', 'refresh', t('settings.update'), updateRows(app, silent, s));
+
+  // 3. GitHub & Dépôt du projet
+  addSection('github', 'github', t('settings.github'), [
+    field(
+      t('settings.githubToken'),
+      input(s.githubToken, 'ghp_…', (v) => silent({ githubToken: v.trim() }), { type: 'password' }),
+    ),
+    field(
+      t('settings.githubRepo'),
+      input(s.githubRepo, 'owner/repo', (v) => silent({ githubRepo: v.trim() }), { inputmode: 'url' }),
+    ),
+    field(
+      t('settings.githubBranch'),
+      input(s.githubBranch, 'main', (v) => silent({ githubBranch: v.trim() || 'main' })),
+    ),
+    el(
+      'button',
+      {
+        class: 'btn',
+        onclick: async (e) => {
+          const btn = e.currentTarget;
+          btn.disabled = true;
+          try {
+            const user = await app.gh.user();
+            toast(t('settings.ghUser', { login: user.login }), 'ok', 2600);
+          } catch (err) {
+            toast(`${t('common.error')}: ${err.message}`, 'error', 4200);
+          } finally {
+            btn.disabled = false;
+          }
+        },
+      },
+      iconEl('github', 15),
+      t('settings.testGh'),
+    ),
+  ]);
+
+  // 4. Connexion PC, Agent & Streaming
+  addSection('pc', 'monitor', t('settings.connection'), [
     field(t('settings.mode'), select(
       [
         [MODES.AUTO, t('settings.modeAuto')],
@@ -82,72 +219,32 @@ export function render(app) {
       el('span', { class: `pill ${app.mode === 'pc' ? 'pill--green' : ''}` }, el('span', { class: 'pill__txt', text: app.mode === 'pc' ? t('common.pcOnline') : t('common.pcOffline') })),
     ),
     el('div', { class: 'field__hint', text: t('settings.bridgeHint') }),
-  ]));
+  ]);
 
-  root.appendChild(section(t('settings.github'), [
-    field(
-      t('settings.githubToken'),
-      input(s.githubToken, 'ghp_…', (v) => silent({ githubToken: v.trim() }), { type: 'password' }),
-    ),
-    field(
-      t('settings.githubRepo'),
-      input(s.githubRepo, 'owner/repo', (v) => silent({ githubRepo: v.trim() }), { inputmode: 'url' }),
-    ),
-    field(
-      t('settings.githubBranch'),
-      input(s.githubBranch, 'main', (v) => silent({ githubBranch: v.trim() || 'main' })),
-    ),
-    el(
-      'button',
-      {
-        class: 'btn',
-        onclick: async (e) => {
-          const btn = e.currentTarget;
-          btn.disabled = true;
-          try {
-            const user = await app.gh.user();
-            toast(t('settings.ghUser', { login: user.login }), 'ok', 2600);
-          } catch (err) {
-            toast(`${t('common.error')}: ${err.message}`, 'error', 4200);
-          } finally {
-            btn.disabled = false;
-          }
-        },
-      },
-      iconEl('github', 15),
-      t('settings.testGh'),
-    ),
-  ]));
-
-  root.appendChild(section(t('settings.agent'), [
+  addSection('pc', 'toolbox', t('settings.agent'), [
     field(t('settings.model'), input(s.model, t('home.modelAuto'), (v) => silent({ model: v.trim() }))),
     field(t('settings.provider'), input(s.provider, 'openrouter / deepseek / ollama…', (v) => silent({ provider: v.trim() }))),
     field(t('settings.effort'), select(EFFORTS.map((x) => [x, x]), s.effort, (v) => silent({ effort: v }))),
     field(t('settings.agentMode'), select(AGENT_MODES.map((x) => [x, x]), s.agentMode, (v) => silent({ agentMode: v }))),
-  ]));
+  ]);
 
-  // IA et mises à jour avant « Apparence » : le sélecteur de langue doit rester
-  // le dernier `<select>` de l'écran (contrat vérifié par tests/screens.ui.test.mjs).
-  root.appendChild(section(t('settings.ai'), aiRows(app, silent, s)));
-
-  root.appendChild(section(t('settings.stream'), [
+  addSection('pc', 'monitor', t('settings.stream'), [
     field(t('settings.fps'), range(s.streamFps, 1, 20, 1, (v) => silent({ streamFps: Number(v) }))),
     field(t('settings.quality'), range(s.streamQuality, 20, 95, 5, (v) => silent({ streamQuality: Number(v) }))),
     field(t('settings.scale'), range(s.streamScale, 25, 100, 5, (v) => silent({ streamScale: Number(v) }))),
-  ]));
+  ]);
 
-  root.appendChild(section(t('settings.update'), updateRows(app, silent, s)));
-
-  root.appendChild(section(t('settings.app'), [
+  // 5. Apparence, Langue (dernier <select>) & Sauvegarde
+  addSection('app', 'settings', t('settings.app'), [
     field(t('settings.theme'), select([['dark', t('settings.themeDark')], ['light', t('settings.themeLight')]], s.theme, (v) => silent({ theme: v }))),
     field(
       t('settings.language'),
       // seule valeur qui justifie de reconstruire l'écran : tous les libellés changent
       select(LANGUAGES.map((l) => [l.id, l.label]), s.language, (v) => app.setSettings({ language: v }, { silent: true, rerender: 'route' })),
     ),
-  ]));
+  ]);
 
-  root.appendChild(section(t('settings.backup'), backupRows(app, silent, s)));
+  addSection('app', 'folder', t('settings.backup'), backupRows(app, silent, s));
 
   root.appendChild(el('div', { class: 'dim', style: { fontSize: '11.5px', padding: '14px 2px 0', lineHeight: '1.5' } }, t('settings.footer')));
 
@@ -170,9 +267,16 @@ const KEY_HINTS = {
   custom: 'settings.aiKeyHintCustom',
 };
 
+const QUICK_MODELS = {
+  gemini: ['gemini-2.0-flash', 'gemini-2.5-flash', 'gemini-2.5-pro'],
+  openai: ['gpt-4o-mini', 'gpt-4o', 'o3-mini'],
+  anthropic: ['claude-3-5-sonnet-latest', 'claude-3-5-haiku-latest'],
+  custom: ['llama3.1', 'deepseek-coder', 'qwen2.5-coder'],
+};
+
 /** Section « clé API de l'IA » : fournisseur, clé, modèle, URL, bouton de test. */
-function aiRows(app, silent, s) {
-  const provider = AI_PROVIDERS.includes(s.aiProvider) ? s.aiProvider : 'gemini';
+function aiRows(app, silent, s, heroBadge) {
+  let provider = AI_PROVIDERS.includes(s.aiProvider) ? s.aiProvider : 'gemini';
 
   const hint = el('div', { class: 'field__hint', text: t(KEY_HINTS[provider] || KEY_HINTS.gemini) });
   const status = el('div', { class: 'field__hint' });
@@ -183,6 +287,11 @@ function aiRows(app, silent, s) {
   }, { type: 'password' });
   keyNode.setAttribute('autocomplete', 'off');
   keyNode.setAttribute('data-1p-ignore', 'true');
+
+  const modelNode = input(s.aiModel || '', AI_DEFAULT_MODELS[provider] || t('settings.aiModelAuto'), (v) => {
+    silent({ aiModel: String(v || '').trim() });
+    paintStatus();
+  });
 
   const reveal = el('button', {
     class: 'btn btn--ghost btn--sm',
@@ -195,15 +304,62 @@ function aiRows(app, silent, s) {
     },
   });
 
+  const pasteBtn = el('button', {
+    class: 'btn btn--ghost btn--sm',
+    type: 'button',
+    text: t('settings.pasteKey'),
+    onclick: async () => {
+      let clip = readClipboardText() || '';
+      if (!clip && typeof navigator !== 'undefined' && navigator.clipboard) {
+        clip = await navigator.clipboard.readText().catch(() => '');
+      }
+      const clean = normalizeKey(clip);
+      if (!clean) return;
+      keyNode.value = clean;
+      silent({ aiApiKey: clean });
+      paintStatus();
+      toast(t('settings.saved'), 'ok', 1600);
+    },
+  });
+
+  const modelChips = el('div', { class: 'row', style: { gap: '6px', flexWrap: 'wrap' } });
+  const rebuildModelChips = () => {
+    clear(modelChips);
+    for (const m of QUICK_MODELS[provider] || QUICK_MODELS.gemini) {
+      modelChips.appendChild(
+        el(
+          'button',
+          {
+            class: 'chipbtn',
+            type: 'button',
+            onclick: () => {
+              modelNode.value = m;
+              silent({ aiModel: m });
+              paintStatus();
+            },
+          },
+          el('span', { text: m }),
+        ),
+      );
+    }
+  };
+  rebuildModelChips();
+
   const paintStatus = () => {
     const key = normalizeKey(keyNode.value);
-    status.textContent = key ? `${t('settings.aiModel')} : ${aiModelName({ ...s, aiApiKey: key, aiProvider: provider })}` : t('settings.aiNoKey');
+    const activeModel = aiModelName({ ...app.settings, aiApiKey: key, aiProvider: provider, aiModel: modelNode.value });
+    status.textContent = key ? `${t('settings.aiModel')} : ${activeModel}` : t('settings.aiNoKey');
     status.classList.toggle('dim', Boolean(key));
+    if (heroBadge) {
+      heroBadge.className = `pill ${key ? 'pill--green' : 'pill--gold'}`;
+      const txt = heroBadge.querySelector('.pill__txt');
+      if (txt) txt.textContent = key ? `${t('settings.aiReady')} · ${activeModel}` : t('settings.aiMissing');
+    }
   };
   paintStatus();
 
   const testBtn = el('button', {
-    class: 'btn btn--sm',
+    class: 'btn btn--primary btn--sm',
     type: 'button',
     text: t('settings.aiTest'),
     onclick: async () => {
@@ -236,22 +392,20 @@ function aiRows(app, silent, s) {
         AI_PROVIDERS.map((p) => [p, t(PROVIDER_LABELS[p] || p)]),
         provider,
         (v) => {
+          provider = v;
           silent({ aiProvider: v });
           hint.textContent = t(KEY_HINTS[v] || KEY_HINTS.gemini);
           keyNode.placeholder = v === 'gemini' ? 'AIza…' : v === 'anthropic' ? 'sk-ant-…' : 'sk-…';
+          modelNode.placeholder = AI_DEFAULT_MODELS[v] || t('settings.aiModelAuto');
+          rebuildModelChips();
           paintStatus();
         },
       ),
     ),
-    field(t('settings.aiKey'), el('div', { class: 'row', style: { gap: '8px' } }, keyNode, reveal)),
+    field(t('settings.aiKey'), el('div', { class: 'row', style: { gap: '6px' } }, keyNode, pasteBtn, reveal)),
     hint,
-    field(
-      t('settings.aiModel'),
-      input(s.aiModel || '', AI_DEFAULT_MODELS[provider] || t('settings.aiModelAuto'), (v) => {
-        silent({ aiModel: String(v || '').trim() });
-        paintStatus();
-      }),
-    ),
+    field(t('settings.aiModel'), modelNode),
+    modelChips,
     field(
       t('settings.aiBaseUrl'),
       input(s.aiBaseUrl || '', provider === 'custom' ? 'http://192.168.1.20:11434/v1' : '', (v) => silent({ aiBaseUrl: String(v || '').trim() })),
@@ -435,11 +589,16 @@ function backupRows(app, silent) {
 
 /* --------------------------------------------------------------- helpers --- */
 
-function section(title, rows) {
+function section(title, rows, iconName = '') {
   const card = el(
     'div',
-    { class: 'card', style: { marginBottom: '12px' } },
-    el('div', { class: 'card__head' }, el('h3', { text: title })),
+    { class: 'card settings-card', style: { marginBottom: '12px' } },
+    el(
+      'div',
+      { class: 'card__head', style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+      iconName ? iconEl(iconName, 16) : null,
+      el('h3', { text: title }),
+    ),
   );
   const body = el('div', { class: 'card__body', style: { display: 'flex', flexDirection: 'column', gap: '10px' } });
   for (const row of rows) body.appendChild(row);

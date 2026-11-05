@@ -26,7 +26,7 @@ const GH_API = 'https://api.github.com';
 export const DEFAULT_REPO = 'MyMasha/mashflow';
 
 /** Version connue du bundle web (gardée en phase avec AndroidManifest par un test). */
-export const FALLBACK_VERSION = '1.0.3';
+export const FALLBACK_VERSION = '1.0.4';
 
 /** Intervalle minimum entre deux contrôles automatiques (24 h). */
 export const AUTO_CHECK_INTERVAL = 24 * 60 * 60 * 1000;

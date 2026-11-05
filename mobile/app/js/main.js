@@ -110,6 +110,11 @@ export const app = {
     if (location.hash === hash) route({ force: true });
     else location.hash = hash;
   },
+
+  openDrawer: () => openDrawer(),
+  closeDrawer: () => closeDrawer(),
+  openPanel: (tab) => openPanel(app, tab),
+  refreshConversations: (opts) => refreshConversations(opts),
 };
 
 function setMode(mode) {
@@ -123,20 +128,22 @@ function setMode(mode) {
 }
 
 export async function refreshConversations({ quiet = false } = {}) {
+  const localList = loadRecent().map((r) => normalizeConversation(r.id, r));
   if (app.mode !== 'pc' || !app.pc) {
-    app.conversations = loadRecent().map((r) => normalizeConversation(r.id, r));
+    app.conversations = sortConversations(localList);
     renderShell();
     return app.conversations;
   }
   try {
     const data = await app.pc.conversations();
     const list = Array.isArray(data) ? data : (data && data.conversations) || [];
-    app.conversations = sortConversations(
-      list.map((item) => normalizeConversation(item.id || item.conv_id, item.meta || item)),
-    );
+    const pcConvs = list.map((item) => normalizeConversation(item.id || item.conv_id, item.meta || item));
+    const seen = new Set(pcConvs.map((c) => c.id));
+    const merged = [...pcConvs, ...localList.filter((c) => !seen.has(c.id))];
+    app.conversations = sortConversations(merged);
   } catch (err) {
     if (!quiet) domToast(`${t('common.error')}: ${err.message}`, 'error');
-    app.conversations = [];
+    app.conversations = sortConversations(localList);
   }
   renderShell();
   return app.conversations;
@@ -144,13 +151,16 @@ export async function refreshConversations({ quiet = false } = {}) {
 
 /* --------------------------------------------------------------- router --- */
 
+const chatTitle = () => (app.conversations.find((c) => c.id === app.currentId) || {}).title || t('nav.chat');
+
 const SCREENS = {
-  home: { mod: HomeScreen, title: () => t('nav.home'), tab: 'home' },
-  chat: { mod: ChatScreen, title: () => (app.conversations.find((c) => c.id === app.currentId) || {}).title || t('nav.home'), tab: 'home' },
-  history: { mod: HistoryScreen, title: () => t('history.title'), tab: 'history' },
-  live: { mod: LiveScreen, title: () => t('live.title'), tab: 'live' },
-  github: { mod: GitHubScreen, title: () => t('gh.title'), tab: 'github' },
-  customize: { mod: CustomizeScreen, title: () => t('nav.customize'), tab: 'customize' },
+  home: { mod: ChatScreen, title: chatTitle, tab: 'chat' },
+  chat: { mod: ChatScreen, title: chatTitle, tab: 'chat' },
+  project: { mod: HistoryScreen, title: () => t('nav.project'), tab: 'project' },
+  history: { mod: HistoryScreen, title: () => t('nav.project'), tab: 'project' },
+  live: { mod: LiveScreen, title: () => t('live.title'), tab: 'project' },
+  github: { mod: GitHubScreen, title: () => t('gh.title'), tab: 'project' },
+  customize: { mod: CustomizeScreen, title: () => t('nav.customize'), tab: 'project' },
   settings: { mod: SettingsScreen, title: () => t('settings.title'), tab: 'settings' },
 };
 
@@ -170,9 +180,11 @@ export function route({ force = false } = {}) {
     return route({ force: true });
   }
   const entry = SCREENS[name];
-  if (name === 'chat') app.currentId = params.get('id') || '';
+  const nextId = name === 'chat' || name === 'home' ? params.get('id') || '' : app.currentId;
+  const sameRoute = app.screenName === name && app.currentId === nextId;
+  if (name === 'chat' || name === 'home') app.currentId = nextId;
 
-  if (!force && app.screenName === name && !params.get('id')) return;
+  if (!force && sameRoute && !params.get('id')) return;
   if (app.screen && typeof app.screen.destroy === 'function') {
     try {
       app.screen.destroy();
@@ -250,10 +262,8 @@ function renderTabbar(name, params) {
   if (!bar) return;
   clear(bar);
   const items = [
-    { id: 'home', icon: 'message-square', label: t('nav.home'), hash: '#/home', match: ['home', 'chat'] },
-    { id: 'live', icon: 'monitor', label: t('nav.live'), hash: '#/live', match: ['live'] },
-    { id: 'github', icon: 'github', label: t('nav.github'), hash: '#/github', match: ['github'] },
-    { id: 'history', icon: 'history', label: t('nav.history'), hash: '#/history', match: ['history'] },
+    { id: 'chat', icon: 'message-square', label: t('nav.chat'), hash: '#/chat', match: ['home', 'chat'] },
+    { id: 'project', icon: 'folder', label: t('nav.project'), hash: '#/history', match: ['history', 'project', 'live', 'github', 'customize'] },
     { id: 'settings', icon: 'settings', label: t('nav.settings'), hash: '#/settings', match: ['settings'] },
   ];
   for (const it of items) {
@@ -296,7 +306,8 @@ function renderDrawer() {
         class: 'navrow navrow--new',
         onclick: () => {
           closeDrawer();
-          app.navigate('#/home');
+          app.currentId = '';
+          app.navigate('#/chat');
         },
       },
       iconEl('plus', 18),

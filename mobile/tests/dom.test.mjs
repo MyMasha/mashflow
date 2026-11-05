@@ -67,7 +67,7 @@ async function loadMain(window) {
   return mod;
 }
 
-test('shell boots offline: GitHub mode, tabs, drawer and home composer', async (t) => {
+test('shell boots offline: GitHub mode, 3 tabs (Chat, Project, Settings), drawer and live chat composer', async (t) => {
   const { window, document, restore } = await bootDom();
   t.after(restore);
   const mod = await loadMain(window);
@@ -75,10 +75,10 @@ test('shell boots offline: GitHub mode, tabs, drawer and home composer', async (
   assert.equal(mod.app.mode, 'github', 'without a bridge the app must fall back to GitHub mode');
 
   const tabs = [...document.querySelectorAll('#tabbar .tabbar__item')];
-  assert.equal(tabs.length, 5, 'bottom nav mirrors the desktop sidebar');
+  assert.equal(tabs.length, 3, 'bottom nav has Chat (left), Project (middle), Settings (right)');
   assert.deepEqual(
     tabs.map((b) => b.textContent.trim()),
-    ['Accueil', 'Live PC', 'GitHub', 'Historique', 'Réglages'],
+    ['Chat', 'Project', 'Réglages'],
   );
 
   const navrows = [...document.querySelectorAll('#drawer-body .navrow')].map((n) => n.textContent.trim());
@@ -89,10 +89,8 @@ test('shell boots offline: GitHub mode, tabs, drawer and home composer', async (
   const brand = document.querySelector('#bar-brand').textContent;
   assert.ok(brand.includes('Mode GitHub'), `brand should show the resolved mode, got "${brand}"`);
 
-  assert.ok(document.querySelector('#screen .composer textarea'), 'home composer is rendered');
-  assert.ok(document.querySelector('#screen .home__hello h1').textContent.includes('MashFlow'));
-  const banner = document.querySelector('#screen .banner');
-  assert.ok(banner && /GitHub/i.test(banner.textContent), 'offline banner explains the fallback');
+  assert.ok(document.querySelector('#screen .thread'), 'chat thread is rendered above composer');
+  assert.ok(document.querySelector('#screen .composer-dock .composer textarea'), 'chat composer is rendered at the bottom');
 });
 
 test('navigation switches screens and re-renders the app bar', async (t) => {
@@ -109,7 +107,7 @@ test('navigation switches screens and re-renders the app bar', async (t) => {
 
   mod.app.navigate('#/history');
   await wait(60);
-  assert.ok(/Historique des conversations/.test(document.querySelector('#bar-title').textContent), 'app bar title follows the route');
+  assert.ok(/Project|Historique/.test(document.querySelector('#bar-title').textContent), 'app bar title follows the route');
   assert.ok(document.querySelector('#screen .searchbar input'), 'history has the search field');
   assert.ok(document.querySelector('#screen .segmented'), 'history has the All/Active/Pinned/Archived filter');
   const filters = [...document.querySelectorAll('#screen .segmented button')].map((b) => b.textContent.trim());

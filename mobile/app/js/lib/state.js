@@ -362,16 +362,53 @@ export function loadRecent() {
   }
 }
 
+export function getRecent(id) {
+  if (!id) return null;
+  return loadRecent().find((r) => r && r.id === id) || null;
+}
+
 export function pushRecent(entry) {
   const storage = getStorage();
-  if (!storage || !entry || !entry.id) return;
-  const list = loadRecent().filter((r) => r.id !== entry.id);
-  list.unshift(entry);
+  if (!storage || !entry || !entry.id) return null;
+  const current = loadRecent();
+  const prev = current.find((r) => r && r.id === entry.id) || {};
+  const merged = { ...prev, ...entry };
+  const list = current.filter((r) => r && r.id !== entry.id);
+  list.unshift(merged);
   try {
     storage.setItem(RECENT_KEY, JSON.stringify(list.slice(0, 40)));
   } catch {
     /* ignore */
   }
+  return merged;
+}
+
+export function updateRecent(id, patch) {
+  const storage = getStorage();
+  if (!storage || !id || !patch || typeof patch !== 'object') return null;
+  const list = loadRecent();
+  const idx = list.findIndex((r) => r && r.id === id);
+  if (idx < 0) return null;
+  list[idx] = { ...list[idx], ...patch };
+  try {
+    storage.setItem(RECENT_KEY, JSON.stringify(list.slice(0, 40)));
+  } catch {
+    /* ignore */
+  }
+  return list[idx];
+}
+
+export function removeRecent(id) {
+  const storage = getStorage();
+  if (!storage || !id) return false;
+  const list = loadRecent();
+  const next = list.filter((r) => r && r.id !== id);
+  try {
+    storage.setItem(RECENT_KEY, JSON.stringify(next));
+  } catch {
+    /* ignore */
+  }
+  return next.length !== list.length;
 }
 
 /* ------------------------------------------------------------- helpers --- */

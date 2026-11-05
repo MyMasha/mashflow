@@ -11,10 +11,10 @@
  *     rien ».
  */
 
-import { el, append, clear, iconEl, toast } from '../dom.js';
+import { el, clear, iconEl, toast } from '../dom.js';
 import * as i18n from '../../lib/i18n.js';
 import { relativeTime, debounce } from '../../lib/format.js';
-import { loadRecent } from '../../lib/state.js';
+import { loadRecent, updateRecent, removeRecent } from '../../lib/state.js';
 
 const { t } = i18n;
 
@@ -25,20 +25,86 @@ const relTime = (ts) =>
     ? i18n.relTime(ts)
     : relativeTime(ts, Date.now(), typeof i18n.getLanguage === 'function' ? i18n.getLanguage() : 'fr');
 
-const ui = { query: '', filter: 'all', project: '' };
+const ui = { query: '', filter: 'all', project: '', sidebarOpen: false };
 
 /** Verrou anti-double-tap : une seule action en vol par conversation. */
 const pending = new Set();
 
 /** Debounce de recherche de l'écran courant (annulé dans `destroy`). */
 let pendingPaint = null;
+let applySidebarState = null;
+
+export function setSidebarOpen(open) {
+  ui.sidebarOpen = Boolean(open);
+  if (typeof applySidebarState === 'function') applySidebarState();
+}
+
+export function isSidebarOpen() {
+  return Boolean(ui.sidebarOpen);
+}
 
 export function render(app) {
   // l'écran repart toujours de son état par défaut : un filtre laissé sur
   // « Archivées » ne doit pas suivre l'utilisateur d'une navigation à l'autre
   resetFilters();
 
-  const root = el('div', { class: 'screen--pad' });
+  const root = el('div', {
+    class: 'screen--pad project-screen',
+    dataset: { view: 'history' },
+  });
+
+  /* --- Barre supérieure Project : Histoire (swipe droite) | Sidebar (swipe gauche) | + Nouveau --- */
+  const histBtn = el(
+    'button',
+    {
+      class: 'chipbtn',
+      dataset: { viewBtn: 'history', active: 'true' },
+      onclick: () => setSidebarOpen(false),
+    },
+    iconEl('history', 14),
+    el('span', { text: t('history.viewHistory') }),
+  );
+  const sideBtn = el(
+    'button',
+    {
+      class: 'chipbtn',
+      dataset: { viewBtn: 'sidebar', active: 'false' },
+      onclick: () => setSidebarOpen(!ui.sidebarOpen),
+    },
+    iconEl('panel', 14),
+    el('span', { text: t('history.openSidebar') }),
+  );
+  const newChatBtn = el(
+    'button',
+    {
+      class: 'btn btn--primary btn--sm',
+      onclick: () => {
+        app.currentId = '';
+        app.navigate('#/chat');
+      },
+    },
+    iconEl('plus', 14),
+    el('span', { text: t('history.newChat') }),
+  );
+
+  const topBar = el(
+    'div',
+    { class: 'row project-topbar', style: { gap: '8px', marginBottom: '6px', flexWrap: 'wrap' } },
+    histBtn,
+    sideBtn,
+    el('div', { class: 'spacer' }),
+    newChatBtn,
+  );
+  const swipeHint = el('div', {
+    class: 'project-swipe-hint dim',
+    style: { fontSize: '11.5px', marginBottom: '8px' },
+    text: t('history.swipeHint'),
+  });
+  root.appendChild(topBar);
+  root.appendChild(swipeHint);
+
+  /* --- Zone Histoire (recherche + filtres + liste des projets/conversations) --- */
+  const historyPane = el('div', { class: 'project-history' });
 
   const search = el('input', {
     placeholder: t('history.search'),
@@ -60,7 +126,7 @@ export function render(app) {
     repaintSoon.cancel();
     paint();
   });
-  root.appendChild(el('div', { class: 'searchbar' }, iconEl('search', 16), search));
+  historyPane.appendChild(el('div', { class: 'searchbar' }, iconEl('search', 16), search));
 
   const seg = el('div', { class: 'segmented', style: { marginTop: '8px' } });
   const filters = [
@@ -83,25 +149,245 @@ export function render(app) {
       }),
     );
   }
-  root.appendChild(seg);
+  historyPane.appendChild(seg);
+
+  const projectBadgeHost = el('div', { style: { marginTop: '6px' } });
+  historyPane.appendChild(projectBadgeHost);
 
   const listHost = el('div', { style: { marginTop: '10px' } });
-  root.appendChild(listHost);
+  historyPane.appendChild(listHost);
 
   const modeNote = el('div', { class: 'dim', style: { fontSize: '12px', padding: '8px 2px' } });
-  root.appendChild(modeNote);
+  historyPane.appendChild(modeNote);
+
+  /* --- Side Barre (ouverte par swipe à gauche dans Project) --- */
+  const sidebarProjectsHost = el('div', { class: 'col', style: { gap: '4px' } });
+  const sidebarScrim = el('div', {
+    class: 'project-sidebar-scrim',
+    dataset: { open: 'false' },
+    onclick: () => setSidebarOpen(false),
+  });
+  const sidebar = el(
+    'aside',
+    {
+      class: 'project-sidebar',
+      dataset: { open: 'false' },
+      'aria-label': t('history.sidebarTitle'),
+    },
+    el(
+      'div',
+      { class: 'row', style: { justifyContent: 'space-between', marginBottom: '10px' } },
+      el('div', { style: { fontWeight: '600', fontSize: '15px' }, text: t('history.sidebarTitle') }),
+      el(
+        'button',
+        { class: 'btn btn--sm', onclick: () => setSidebarOpen(false) },
+        iconEl('history', 14),
+        el('span', { text: t('history.viewHistory') }),
+      ),
+    ),
+    el(
+      'button',
+      {
+        class: 'navrow navrow--new',
+        onclick: () => {
+          setSidebarOpen(false);
+          app.currentId = '';
+          app.navigate('#/chat');
+        },
+      },
+      iconEl('plus', 18),
+      el('span', { class: 'navrow__label', text: t('nav.new') }),
+    ),
+    el('div', { class: 'drawer__section', text: t('nav.projects') }),
+    sidebarProjectsHost,
+    el('div', { class: 'drawer__section', text: t('home.tools') }),
+    el(
+      'div',
+      { class: 'col', style: { gap: '4px' } },
+      el(
+        'button',
+        { class: 'navrow', onclick: () => { setSidebarOpen(false); app.navigate('#/github'); } },
+        iconEl('github', 17),
+        el('span', { class: 'navrow__label', text: t('gh.title') }),
+      ),
+      el(
+        'button',
+        { class: 'navrow', onclick: () => { setSidebarOpen(false); app.navigate('#/live'); } },
+        iconEl('monitor', 17),
+        el('span', { class: 'navrow__label', text: t('live.title') }),
+      ),
+      el(
+        'button',
+        { class: 'navrow', onclick: () => { setSidebarOpen(false); app.navigate('#/customize'); } },
+        iconEl('toolbox', 17),
+        el('span', { class: 'navrow__label', text: t('nav.customize') }),
+      ),
+      el(
+        'button',
+        {
+          class: 'navrow',
+          onclick: () => {
+            setSidebarOpen(false);
+            if (typeof app.openPanel === 'function') app.openPanel('context');
+          },
+        },
+        iconEl('panel', 17),
+        el('span', { class: 'navrow__label', text: t('panel.context') }),
+      ),
+      el(
+        'button',
+        {
+          class: 'navrow',
+          onclick: () => {
+            setSidebarOpen(false);
+            if (typeof app.openPanel === 'function') app.openPanel('files');
+          },
+        },
+        iconEl('folder', 17),
+        el('span', { class: 'navrow__label', text: t('panel.files') }),
+      ),
+      el(
+        'button',
+        {
+          class: 'navrow',
+          onclick: () => {
+            setSidebarOpen(false);
+            if (typeof app.openPanel === 'function') app.openPanel('terminal');
+          },
+        },
+        iconEl('terminal', 17),
+        el('span', { class: 'navrow__label', text: t('panel.terminal') }),
+      ),
+    ),
+  );
+
+  root.appendChild(historyPane);
+  root.appendChild(sidebarScrim);
+  root.appendChild(sidebar);
+
+  applySidebarState = () => {
+    const open = Boolean(ui.sidebarOpen);
+    root.dataset.view = open ? 'sidebar' : 'history';
+    sidebar.dataset.open = String(open);
+    sidebarScrim.dataset.open = String(open);
+    histBtn.dataset.active = String(!open);
+    sideBtn.dataset.active = String(open);
+  };
+
+  /* --- Gestes Swipe : Swipe Gauche -> Sidebar | Swipe Droite -> Histoire --- */
+  let startX = null;
+  let startY = null;
+  const pointOf = (ev) => {
+    const touch = (ev.changedTouches && ev.changedTouches[0]) || (ev.touches && ev.touches[0]) || ev;
+    return {
+      x: Number(touch && touch.clientX != null ? touch.clientX : touch && touch.pageX),
+      y: Number(touch && touch.clientY != null ? touch.clientY : touch && touch.pageY),
+    };
+  };
+  const onStart = (ev) => {
+    const p = pointOf(ev);
+    if (!Number.isFinite(p.x)) return;
+    startX = p.x;
+    startY = Number.isFinite(p.y) ? p.y : 0;
+  };
+  const onEnd = (ev) => {
+    if (startX == null) return;
+    const p = pointOf(ev);
+    const sx = startX;
+    const sy = startY || 0;
+    startX = null;
+    startY = null;
+    if (!Number.isFinite(p.x)) return;
+    const dx = p.x - sx;
+    const dy = (Number.isFinite(p.y) ? p.y : 0) - sy;
+    if (Math.abs(dx) < 45 || Math.abs(dx) <= Math.abs(dy)) return;
+    if (dx < -45) {
+      // Swipe à gauche -> ouvre la Side Barre
+      setSidebarOpen(true);
+    } else if (dx > 45) {
+      // Swipe à droite -> affiche l'Histoire
+      setSidebarOpen(false);
+    }
+  };
+  root.addEventListener('touchstart', onStart, { passive: true });
+  root.addEventListener('touchend', onEnd, { passive: true });
+  root.addEventListener('pointerdown', onStart);
+  root.addEventListener('pointerup', onEnd);
 
   paint();
 
-  /** Repeint la liste depuis l'état courant de `app`. */
+  /** Repeint la liste depuis l'état courant de `app` (une seule lecture de `app.conversations`). */
   function paint() {
     clear(listHost);
+    clear(projectBadgeHost);
+    clear(sidebarProjectsHost);
+
     const source =
       app.mode === 'pc'
         ? app.conversations || []
         : loadRecent().map((r) => ({ ...r, title: r.title || t('history.task'), updatedAt: r.updatedAt || r.createdAt }));
+
+    // Peuple la liste des projets dans la Side Barre à partir de `source`
+    const folders = new Set();
+    if (app.settings && app.settings.githubRepo) folders.add(app.settings.githubRepo);
+    for (const c of source) {
+      if (c && c.workingDir) folders.add(c.workingDir);
+    }
+    sidebarProjectsHost.appendChild(
+      el(
+        'button',
+        {
+          class: 'navrow',
+          dataset: { active: String(!ui.project) },
+          onclick: () => {
+            ui.project = '';
+            setSidebarOpen(false);
+            paint();
+          },
+        },
+        iconEl('folder', 16),
+        el('span', { class: 'navrow__label', text: t('history.allProjects') }),
+      ),
+    );
+    for (const dir of folders) {
+      sidebarProjectsHost.appendChild(
+        el(
+          'button',
+          {
+            class: 'navrow',
+            dataset: { active: String(ui.project === dir) },
+            onclick: () => {
+              ui.project = dir;
+              setSidebarOpen(false);
+              paint();
+            },
+          },
+          iconEl('folder', 16),
+          el('span', { class: 'navrow__label', text: dir }),
+        ),
+      );
+    }
+
+    if (ui.project) {
+      projectBadgeHost.appendChild(
+        el(
+          'button',
+          {
+            class: 'pill pill--gold',
+            onclick: () => {
+              ui.project = '';
+              paint();
+            },
+          },
+          iconEl('folder', 11),
+          el('span', { class: 'pill__txt', text: `${ui.project} ×` }),
+        ),
+      );
+    }
+
     const q = ui.query.trim().toLowerCase();
     const rows = source.filter((c) => {
+      if (ui.project && c.workingDir !== ui.project) return false;
       if (q && !`${c.title || ''} ${c.workingDir || ''}`.toLowerCase().includes(q)) return false;
       if (ui.filter === 'pinned' && !c.pinned) return false;
       if (ui.filter === 'archived' && !c.archived) return false;
@@ -132,7 +418,10 @@ export function render(app) {
             {
               class: 'listrow__main',
               style: { textAlign: 'left' },
-              onclick: () => app.navigate(`#/chat?id=${encodeURIComponent(conv.id)}`),
+              onclick: () => {
+                app.currentId = conv.id;
+                app.navigate(`#/chat?id=${encodeURIComponent(conv.id)}`);
+              },
             },
             el('span', { class: 'listrow__title', text: conv.title || t('history.untitled') }),
             el(
@@ -172,17 +461,37 @@ export function render(app) {
 }
 
 /**
- * Applique une action sur le bridge puis repeint la liste (`paint` est la
- * fonction locale de l'écran, passée explicitement : plus d'import circulaire
- * de main.js et plus de liste figée après un épinglage).
+ * Applique une action sur le bridge (en mode PC) ou sur le stockage local
+ * (en mode mobile) puis repeint la liste immédiatement.
  */
 async function act(app, conv, action, paint) {
+  if (pending.has(conv.id)) return; // double tap : une seule action envoyée
+  if (action === 'delete' && typeof window !== 'undefined' && typeof window.confirm === 'function') {
+    if (!window.confirm(t('history.deleteConfirm', { title: conv.title || t('history.untitled') }))) return;
+  }
+
+  // Mode mobile / local : épingler, archiver et supprimer fonctionnent hors PC
   if (app.mode !== 'pc' || !app.pc) {
-    toast(t('history.pcOnly'), 'info', 2400);
+    if (action === 'delete') {
+      removeRecent(conv.id);
+    } else if (action === 'pin') {
+      conv.pinned = !conv.pinned;
+      updateRecent(conv.id, { pinned: conv.pinned });
+    } else if (action === 'archive') {
+      conv.archived = !conv.archived;
+      updateRecent(conv.id, { archived: conv.archived });
+    }
+    if (typeof app.refreshConversations === 'function') {
+      try {
+        await app.refreshConversations({ quiet: true });
+      } catch {
+        /* ignore */
+      }
+    }
+    if (typeof paint === 'function') paint();
+    toast(doneLabel(conv, action), 'ok', 1600);
     return;
   }
-  if (pending.has(conv.id)) return; // double tap : une seule action envoyée
-  if (action === 'delete' && !window.confirm(t('history.deleteConfirm', { title: conv.title || t('history.untitled') }))) return;
 
   pending.add(conv.id);
   try {
@@ -240,6 +549,7 @@ export function resetFilters() {
   ui.query = '';
   ui.filter = 'all';
   ui.project = '';
+  ui.sidebarOpen = false;
 }
 
 export function destroy() {
@@ -247,4 +557,5 @@ export function destroy() {
     pendingPaint.cancel();
     pendingPaint = null;
   }
+  applySidebarState = null;
 }

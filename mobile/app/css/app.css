@@ -1000,3 +1000,67 @@ progress { accent-color: var(--primary); }
 @media (prefers-reduced-motion: reduce) {
   * { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 }
+
+/* ------------------------------------------- project sidebar & settings --- */
+
+.chipbtn[data-active="true"] {
+  background: color-mix(in srgb, var(--primary) 18%, var(--surface-raised));
+  color: var(--primary);
+  border-color: color-mix(in srgb, var(--primary) 45%, var(--border));
+}
+
+.project-screen {
+  position: relative;
+}
+
+.project-sidebar-scrim {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.52);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--t-med) var(--ease);
+  z-index: 44;
+}
+.project-sidebar-scrim[data-open="true"] {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.project-sidebar {
+  position: fixed;
+  top: calc(var(--appbar-h) + var(--safe-top));
+  bottom: calc(var(--tabbar-h) + var(--safe-bottom));
+  right: 0;
+  width: min(84vw, 310px);
+  background: var(--surface-deep);
+  border-left: 1px solid var(--border);
+  padding: var(--sp-3);
+  overflow-y: auto;
+  transform: translateX(102%);
+  visibility: hidden;
+  transition: transform var(--t-med) var(--ease), visibility 0s linear var(--t-med);
+  z-index: 45;
+  box-shadow: -12px 0 32px rgba(0, 0, 0, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.project-sidebar[data-open="true"] {
+  transform: translateX(0);
+  visibility: visible;
+  transition-delay: 0s;
+}
+
+.settings-hero {
+  background: linear-gradient(135deg, var(--surface) 0%, var(--surface-raised) 100%);
+  border: 1px solid var(--border);
+}
+
+.settings-tabs {
+  scrollbar-width: none;
+}
+.settings-tabs::-webkit-scrollbar {
+  display: none;
+}
+

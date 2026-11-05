@@ -145,21 +145,33 @@ export function extractText(provider, data) {
  * Appelle le fournisseur et renvoie le texte. Lève `AIError` (message court,
  * `hint` = key | model | quota | network) pour que l'UI affiche une consigne.
  */
-export async function chat(settings, { system = '', messages = [], maxTokens = 1024, temperature = 0.4, timeout = DEFAULT_TIMEOUT, fetchImpl } = {}) {
+export async function chat(settings, { system = '', messages = [], maxTokens = 1024, temperature = 0.4, timeout = DEFAULT_TIMEOUT, signal, fetchImpl } = {}) {
   const doFetch = fetchImpl || (typeof fetch === 'function' ? fetch : null);
   if (!doFetch) throw new AIError('fetch indisponible', { hint: 'network' });
   const key = aiKey(settings);
-  if (!key) throw new AIError('clé API absente', { hint: 'key', provider: settings.aiProvider });
+  if (!key && !(settings && settings.aiProvider === 'custom' && settings.aiBaseUrl)) {
+    throw new AIError('clé API absente', { hint: 'key', provider: settings.aiProvider });
+  }
 
   const req = buildRequest(settings, { system, messages, maxTokens, temperature });
   const t = timeoutSignal(timeout);
+  const onExternalAbort = () => {
+    try {
+      t.cancel();
+    } catch {
+      /* ignore */
+    }
+  };
+  if (signal && typeof signal.addEventListener === 'function') {
+    signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
   let res;
   try {
     res = await doFetch(req.url, {
       method: 'POST',
       headers: req.headers,
       body: JSON.stringify(req.body),
-      signal: t.signal,
+      signal: signal || t.signal,
     });
   } catch (err) {
     t.cancel();

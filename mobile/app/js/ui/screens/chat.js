@@ -26,7 +26,7 @@ import * as i18nNS from '../../lib/i18n.js';
 import { renderMarkdown, relativeTime } from '../../lib/format.js';
 import { toViewItems, eventKind, KIND } from '../../lib/events.js';
 import * as ai from '../../lib/ai.js';
-import { aiKey } from '../../lib/state.js';
+import { aiKey, aiModelName, getRecent, pushRecent } from '../../lib/state.js';
 
 const PAGE = 200; // événements par requête
 const POLL_MS = 2000; // cadence du poll
@@ -81,6 +81,85 @@ const state = {
   enhancing: false,
 };
 
+function isPcConv() {
+  const app = state.app;
+  const id = state.id;
+  return Boolean(app && app.mode === 'pc' && app.pc && id && !id.startsWith('local-') && !id.startsWith('gh-'));
+}
+
+function saveLocalConv(app, convId, title, events, status = 'finished') {
+  if (!convId) return;
+  const settings = (app && app.settings) || {};
+  const messages = (events || [])
+    .filter((e) => e && (e.source === 'user' || e.source === 'agent' || e.source === 'assistant'))
+    .map((e) => ({
+      role: e.source === 'user' ? 'user' : 'assistant',
+      content: String(e.message || e.content || e.text || ''),
+      ts: e.timestamp || Date.now(),
+    }));
+  const existing = getRecent(convId) || {};
+  pushRecent({
+    ...existing,
+    id: convId,
+    title: title || existing.title || t('history.untitled'),
+    workingDir: existing.workingDir || settings.githubRepo || 'MashFlow',
+    updatedAt: Date.now(),
+    status,
+    messages,
+    events: (events || []).slice(-MAX_EVENTS),
+  });
+  if (app && typeof app.refreshConversations === 'function') {
+    app.refreshConversations({ quiet: true }).catch(() => {});
+  }
+}
+
+function loadLocal() {
+  const app = state.app;
+  const settings = (app && app.settings) || {};
+  const saved = state.id ? getRecent(state.id) : null;
+  if (saved) {
+    if (Array.isArray(saved.events) && saved.events.length) {
+      state.events = saved.events.slice();
+    } else if (Array.isArray(saved.messages) && saved.messages.length) {
+      state.events = saved.messages.map((m, idx) => ({
+        id: `m-${idx}`,
+        source: m.role === 'user' ? 'user' : 'agent',
+        message: String(m.content || ''),
+        timestamp: m.ts || saved.updatedAt || Date.now(),
+      }));
+    } else if (saved.prompt || saved.title) {
+      state.events = [
+        {
+          id: 'm-0',
+          source: 'user',
+          message: String(saved.prompt || saved.title || ''),
+          timestamp: saved.updatedAt || Date.now(),
+        },
+      ];
+    } else {
+      state.events = [];
+    }
+    state.total = state.events.length;
+    state.meta = {
+      title: saved.title || t('nav.chat'),
+      status: saved.status === 'running' ? 'finished' : saved.status || 'idle',
+      llm_model: aiModelName(settings) || settings.model || 'gemini-2.0-flash',
+      updated_at: saved.updatedAt || Date.now(),
+    };
+  } else {
+    state.events = [];
+    state.total = 0;
+    state.meta = {
+      title: t('nav.chat'),
+      status: 'idle',
+      llm_model: aiModelName(settings) || settings.model || 'gemini-2.0-flash',
+    };
+  }
+  state.ready = true;
+  paint();
+  safeScrollBottom();
+}
+
 export function render(app, params) {
   const id = (params && params.get('id')) || app.currentId || '';
   reset(); // annule timer, requêtes et rendu de l'écran précédent
@@ -88,51 +167,11 @@ export function render(app, params) {
   state.id = id;
 
   const root = el('div', {
-    class: 'screen',
+    class: 'screen chat-screen',
     style: { display: 'flex', flexDirection: 'column', minHeight: 0, flex: '1 1 auto' },
   });
 
-  if (app.mode !== 'pc' || !app.pc) {
-    root.appendChild(
-      el(
-        'div',
-        { class: 'screen--pad' },
-        el(
-          'div',
-          { class: 'banner banner--gold' },
-          iconEl('info', 16),
-          el(
-            'div',
-            {},
-            el('div', { text: t('common.githubMode') }),
-            el('div', { class: 'dim', style: { fontSize: '12px', marginTop: '2px' }, text: t('live.offlineHint') }),
-          ),
-        ),
-        el(
-          'button',
-          { class: 'btn btn--block', style: { marginTop: '12px' }, onclick: () => app.navigate('#/github?tab=tasks') },
-          iconEl('github', 16),
-          t('gh.tasks'),
-        ),
-      ),
-    );
-    return root;
-  }
-
-  if (!id) {
-    root.appendChild(
-      el(
-        'div',
-        { class: 'empty' },
-        iconEl('message-square', 26),
-        el('div', { class: 'empty__title', text: t('chat.empty') }),
-        el('button', { class: 'btn btn--primary', style: { marginTop: '8px' }, onclick: () => app.navigate('#/home') }, t('nav.new')),
-      ),
-    );
-    return root;
-  }
-
-  const statusLine = el('div', { class: 'statusline' });
+  const statusLine = el('div', { class: 'statusline chat-statusline' });
   const thread = el('div', { class: 'thread' });
   const scroller = el('div', { class: 'screen', style: { flex: '1 1 auto', minHeight: 0, padding: '0' } });
   const jump = el(
@@ -148,14 +187,34 @@ export function render(app, params) {
     { class: 'btn btn--sm hidden', style: { alignSelf: 'center' }, onclick: () => loadEarlier() },
     t('chat.loadEarlier'),
   );
-  const emptyNode = el('div', { class: 'empty' }, iconEl('message-square', 26), el('div', { text: t('chat.empty') }));
+  const settings = (app && app.settings) || {};
+  const hasKey = Boolean(aiKey(settings)) || (settings.aiProvider === 'custom' && Boolean(settings.aiBaseUrl));
+  const emptyNode = el(
+    'div',
+    { class: 'empty chat-welcome' },
+    el('img', { class: 'home__logo', src: 'assets/favicon.svg', alt: '', width: '48', height: '48' }),
+    el('div', { class: 'empty__title', text: t('home.title') }),
+    el('div', { text: t('chat.empty') }),
+    !hasKey && app.mode !== 'pc'
+      ? el(
+          'button',
+          {
+            class: 'btn btn--primary btn--sm',
+            style: { marginTop: '8px' },
+            onclick: () => app.navigate('#/settings'),
+          },
+          iconEl('settings', 15),
+          t('chat.openSettings'),
+        )
+      : null,
+  );
   const errorText = el('div');
   const errorNode = el(
     'div',
     { class: 'empty hidden' },
     iconEl('alert-circle', 24),
     errorText,
-    el('button', { class: 'btn', onclick: () => load() }, t('common.retry')),
+    el('button', { class: 'btn', onclick: () => (isPcConv() ? load() : loadLocal()) }, t('common.retry')),
   );
 
   append(thread, [earlierBtn, emptyNode, errorNode]);
@@ -234,6 +293,24 @@ export function render(app, params) {
     iconEl('sparkles', 16),
   );
 
+  const newChatBtn = el(
+    'button',
+    {
+      class: 'chipbtn',
+      title: t('chat.newConv'),
+      'aria-label': t('chat.newConv'),
+      onclick: () => {
+        app.currentId = '';
+        state.id = '';
+        loadLocal();
+        if (location.hash !== '#/chat') app.navigate('#/chat');
+        input.focus();
+      },
+    },
+    iconEl('plus', 13),
+    el('span', { text: t('chat.newConv') }),
+  );
+
   state.nodes.input = input;
   state.nodes.sendBtn = sendBtn;
   state.nodes.stopBtn = stopBtn;
@@ -259,12 +336,20 @@ export function render(app, params) {
         },
         iconEl('panel', 16),
       ),
-      el(
-        'button',
-        { class: 'chipbtn', onclick: () => app.navigate(`#/live?conv=${encodeURIComponent(id)}`) },
-        iconEl('monitor', 13),
-        el('span', { text: t('nav.live') }),
-      ),
+      newChatBtn,
+      app.mode === 'pc'
+        ? el(
+            'button',
+            { class: 'chipbtn', onclick: () => app.navigate(`#/live?conv=${encodeURIComponent(state.id)}`) },
+            iconEl('monitor', 13),
+            el('span', { text: t('nav.live') }),
+          )
+        : el(
+            'button',
+            { class: 'chipbtn', onclick: () => app.navigate('#/history') },
+            iconEl('folder', 13),
+            el('span', { text: t('nav.project') }),
+          ),
       el('div', { class: 'spacer' }),
       enhanceBtn,
       stopBtn,
@@ -309,22 +394,152 @@ export function render(app, params) {
 
   async function send() {
     const text = input.value.trim();
-    const pc = state.app && state.app.pc;
-    if (!text || !pc || state.sending) return;
+    if (!text || state.sending) return;
     const gen = state.gen;
     state.sending = true;
     input.value = '';
     autosize();
+
+    // 1) Conversation PC existante
+    if (isPcConv()) {
+      const pc = state.app && state.app.pc;
+      try {
+        await pc.sendMessage(state.id, text);
+        if (gen !== state.gen) return;
+        state.autoScroll = true;
+        jump.classList.add('hidden');
+        poll(); // récupère tout de suite l'écho du message
+      } catch (err) {
+        if (gen !== state.gen) return;
+        toast(`${t('common.error')}: ${errMessage(err)}`, 'error', 4000);
+      } finally {
+        if (gen === state.gen) state.sending = false;
+      }
+      return;
+    }
+
+    // 2) Conversation IA en direct sur mobile (ou nouvelle conversation)
+    const curApp = state.app;
+    const curSettings = (curApp && curApp.settings) || {};
+    if (!state.id) {
+      state.id = `local-${Date.now()}`;
+      if (curApp) curApp.currentId = state.id;
+    }
+    const convTitle = (state.meta && state.meta.title && state.meta.title !== t('nav.chat'))
+      ? state.meta.title
+      : text.slice(0, 80);
+
+    state.events.push({
+      id: `u-${Date.now()}-${state.events.length}`,
+      kind: KIND.MESSAGE,
+      source: 'user',
+      content: text,
+      message: text,
+      timestamp: Date.now(),
+    });
+    state.total = state.events.length;
+    state.meta = {
+      ...(state.meta || {}),
+      title: convTitle,
+      status: 'running',
+      llm_model: aiModelName(curSettings) || curSettings.model || 'gemini-2.0-flash',
+      updated_at: Date.now(),
+    };
+    state.autoScroll = true;
+    jump.classList.add('hidden');
+    saveLocalConv(curApp, state.id, convTitle, state.events, 'running');
+    paint();
+    safeScrollBottom(true);
+
+    const hasAiKey = Boolean(aiKey(curSettings)) || (curSettings.aiProvider === 'custom' && Boolean(curSettings.aiBaseUrl));
+    if (!hasAiKey) {
+      const warnMsg = `⚠️ **${t('settings.aiMissing')}**\n\n${t('chat.noKeyWarning')}`;
+      state.events.push({
+        id: `a-${Date.now()}-${state.events.length}`,
+        kind: KIND.MESSAGE,
+        source: 'agent',
+        content: warnMsg,
+        message: warnMsg,
+        timestamp: Date.now(),
+      });
+      state.total = state.events.length;
+      state.meta = { ...state.meta, status: 'finished', updated_at: Date.now() };
+      saveLocalConv(curApp, state.id, convTitle, state.events, 'finished');
+      if (gen === state.gen) {
+        state.sending = false;
+        paint();
+        safeScrollBottom(true);
+      }
+      return;
+    }
+
+    const ctrl = newController();
     try {
-      await pc.sendMessage(id, text);
+      const history = state.events
+        .filter((e) => e && (e.source === 'user' || e.source === 'agent' || e.source === 'assistant'))
+        .map((e) => ({
+          role: e.source === 'user' ? 'user' : 'assistant',
+          content: String(e.message || e.content || ''),
+        }));
+      const repoCtx = curSettings.githubRepo ? `Active project/repository: ${curSettings.githubRepo} (${curSettings.githubBranch || 'main'}).` : '';
+      const system = [
+        'You are MashFlow AI, an expert coding and software engineering assistant running live on mobile.',
+        repoCtx,
+        `Agent mode: ${curSettings.agentMode || 'code'}. Answer clearly in the user's language using concise Markdown.`,
+      ]
+        .filter(Boolean)
+        .join(' ');
+
+      const reply = await ai.chat(curSettings, {
+        system,
+        messages: history,
+        maxTokens: 2048,
+        signal: ctrl ? ctrl.signal : undefined,
+      });
       if (gen !== state.gen) return;
-      state.autoScroll = true;
-      jump.classList.add('hidden');
-      poll(); // récupère tout de suite l'écho du message
+      const replyText = typeof reply === 'string' ? reply : String((reply && reply.text) || '');
+      state.events.push({
+        id: `a-${Date.now()}-${state.events.length}`,
+        kind: KIND.MESSAGE,
+        source: 'agent',
+        content: replyText,
+        message: replyText,
+        timestamp: Date.now(),
+      });
+      state.total = state.events.length;
+      state.meta = {
+        ...state.meta,
+        status: 'finished',
+        llm_model: (reply && typeof reply === 'object' && reply.model) || state.meta.llm_model,
+        updated_at: Date.now(),
+      };
+      state.error = '';
+      saveLocalConv(curApp, state.id, convTitle, state.events, 'finished');
+      paint();
+      safeScrollBottom(true);
     } catch (err) {
       if (gen !== state.gen) return;
-      toast(`${t('common.error')}: ${errMessage(err)}`, 'error', 4000);
+      if (isAbort(err)) {
+        state.meta = { ...state.meta, status: 'paused', updated_at: Date.now() };
+        saveLocalConv(curApp, state.id, convTitle, state.events, 'paused');
+        paintStatus();
+        return;
+      }
+      const msg = errMessage(err);
+      state.events.push({
+        id: `e-${Date.now()}-${state.events.length}`,
+        kind: KIND.ERROR,
+        source: 'agent',
+        error: msg,
+        timestamp: Date.now(),
+      });
+      state.total = state.events.length;
+      state.meta = { ...state.meta, status: 'error', updated_at: Date.now() };
+      saveLocalConv(curApp, state.id, convTitle, state.events, 'error');
+      paint();
+      safeScrollBottom(true);
     } finally {
+      releaseController(ctrl);
       if (gen === state.gen) state.sending = false;
     }
   }
@@ -379,8 +594,17 @@ export function render(app, params) {
   }
 
   async function stopRun() {
+    if (state.stopBusy) return; // anti-double-tap
+    if (!isPcConv()) {
+      abortAll();
+      state.sending = false;
+      state.meta = { ...(state.meta || {}), status: 'paused', updated_at: Date.now() };
+      toast(tk('chat.stopSent', 'Arrêt demandé', 'Stop requested'), 'info', 1800);
+      paintStatus();
+      return;
+    }
     const pc = state.app && state.app.pc;
-    if (!pc || state.stopBusy) return; // anti-double-tap
+    if (!pc) return;
     const gen = state.gen;
     state.stopBusy = true;
     setRunButtons(state.lastStatus === 'running');
@@ -404,11 +628,15 @@ export function render(app, params) {
   }
 
   autosize();
-  load();
-  state.timer = setInterval(() => {
-    if (typeof document !== 'undefined' && document.hidden) return;
-    poll();
-  }, POLL_MS);
+  if (isPcConv()) {
+    load();
+    state.timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      poll();
+    }, POLL_MS);
+  } else {
+    loadLocal();
+  }
 
   return root;
 }
