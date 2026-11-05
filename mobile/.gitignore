@@ -5,3 +5,10 @@ __pycache__/
 *.pyc
 .DS_Store
 .mashflow/
+
+# sortie de compilation Android (l'APK signé est versionné dans release/)
+android/build/
+android/.gradle/
+release/*.idsig
+release/phone-shot.png
+release/phone-shot-small.png

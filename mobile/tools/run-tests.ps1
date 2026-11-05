@@ -1,4 +1,4 @@
-# Lance toute la vérification du projet MashFlow-Mobile.
+﻿# Lance toute la vérification du projet MashFlow-Mobile.
 #   powershell -ExecutionPolicy Bypass -File tools/run-tests.ps1
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
@@ -32,7 +32,13 @@ Step "Syntaxe JS (node --check)" {
 }
 
 Step "Tests unitaires + e2e (node --test)" {
-  node --test tests/lib.test.mjs tests/test_agent.mjs tests/e2e.mjs tests/dom.test.mjs
+  $suites = @("tests/lib.test.mjs", "tests/test_agent.mjs", "tests/e2e.mjs")
+  if (Test-Path "node_modules\jsdom") {
+    $suites += "tests/dom.test.mjs"
+  } else {
+    Write-Host "  (tests DOM ignores : jsdom absent -> npm install)" -ForegroundColor Yellow
+  }
+  node --test $suites
 }
 
 Step "Syntaxe Python" {

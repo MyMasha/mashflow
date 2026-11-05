@@ -95,9 +95,47 @@ rapport dans `.mashflow/last-run.md` (lisible depuis l'app, onglet *Runs*).
 > Sans Pages ni bridge, ouvre `app/index.html` depuis un serveur local
 > (`python -m http.server 8000 -d app`) — le mode GitHub fonctionne, le service worker non.
 
+## 3 bis. APK Android natif (sans Gradle)
+
+L'app existe aussi en **APK** : `android/` contient une coquille native minimale
+(une `Activity` + un `WebView` + un serveur d'assets `127.0.0.1`), qui embarque la PWA
+telle quelle. Aucun Gradle, aucune dépendance AndroidX : `aapt2` → `javac` → `d8` →
+`zipalign` → `apksigner`, avec le SDK local + le JDK d'Android Studio.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File android/build-apk.ps1                    # construit
+powershell -File android/build-apk.ps1 -Install                                   # + adb install
+powershell -File android/build-apk.ps1 -Install -Launch                           # + lancement
+```
+
+* APK produit : `release/MashFlow-Mobile-1.0.0.apk` (~190 Ko, minSdk 24, targetSdk 34)
+* APK déjà construit et **installé sur le Pixel 9 branché** (`adb install` : `Success`)
+* Vérification du rendu **sur le téléphone**, sans dépendre de l'écran verrouillé :
+  le WebView est piloté via le protocole DevTools (CDP) et le DOM est inspecté.
+
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File tools/phone-check.ps1
+  ```
+
+  Contrôles effectués : page chargée, titre, **5 onglets** de la barre du bas,
+  entrées du drawer, composer de l'accueil, thème sombre `rgb(24,24,24)`,
+  tokens (`#C9B974`, sidebar 262 px), zéro erreur JS → `RENDU CONFORME`.
+
+Pourquoi pas un simple `file://` ? Un `file://` donne une origine `null` (localStorage
+fragile, `fetch` vers GitHub bloqué) alors que `http://127.0.0.1` est une **origine
+sécurisée** : service worker, `fetch` et l'API GitHub fonctionnent exactement comme
+dans un navigateur.
+
+Deux pièges rencontrés et traités, documentés dans `android/build-apk.ps1` :
+`aapt2` sous Windows écrit les chemins d'assets avec des **antislashs** (le serveur
+essaie `css/app.css` puis `css\app.css`), et réécrire l'archive ZIP pour les normaliser
+casse `resources.arsc` (Android 11+ exige qu'il reste *stored* et aligné 4 octets).
+
 ## 4. Structure
 
 ```
+android/                  APK natif : AndroidManifest + MainActivity + AssetServer + build-apk.ps1
+release/                  APK signé prêt à installer
 app/                      PWA (aucune dépendance, aucun build)
   index.html              coquille : app bar, drawer, écrans, sheet, palette, toasts
   css/tokens.css          tokens desktop (couleurs, rayons, typo, layout)
