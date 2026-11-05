@@ -21,6 +21,8 @@ import {
 import { PcClient, probeBridge } from './lib/pc-client.js';
 import { GitHubClient, parseRepo } from './lib/github-client.js';
 import { normalizeConversation, sortConversations } from './lib/events.js';
+import * as updater from './lib/updater.js';
+import { onUpdateEvent } from './lib/native.js';
 
 import * as HomeScreen from './ui/screens/home.js';
 import * as ChatScreen from './ui/screens/chat.js';
@@ -260,7 +262,8 @@ function renderTabbar(name, params) {
       'button',
       {
         class: 'tabbar__item',
-        dataset: { active: String(active) },
+        // `tab` sert aussi au CSS (pastille de mise à jour) et aux tests.
+        dataset: { active: String(active), tab: it.id },
         onclick: () => app.navigate(it.hash),
         'aria-label': it.label,
       },
@@ -690,6 +693,29 @@ function wireServiceWorker() {
     });
 }
 
+/**
+ * Contrôle de mise à jour automatique (une fois par 24 h, jamais bloquant).
+ *
+ * Convention demandée : le dépôt porte un fichier `version-1.0.1`, `version-1.0.2`…
+ * dont SEUL LE NOM compte. Si le nom est plus récent que la version installée,
+ * l'app prévient et laisse installer depuis les Réglages.
+ */
+async function autoCheckUpdate() {
+  try {
+    if (!updater.shouldAutoCheck(app.settings)) return;
+    if (!app.settings.githubToken) return; // dépôt privé : sans jeton, 404 garanti
+    const res = await updater.checkForUpdate(app.settings);
+    if (!res || !res.ok) return;
+    app.setSettings({ lastUpdateCheck: Date.now() }, { silent: true });
+    if (!res.updateAvailable) return;
+    domToast(t('settings.updateAvailable', { remote: res.remote, local: res.local }), 'info', 6000);
+    // une pastille sur l'onglet Réglages, pour retrouver le bouton d'installation
+    if (typeof document !== 'undefined') document.documentElement.dataset.update = res.remote;
+  } catch {
+    /* un contrôle de mise à jour ne doit jamais gêner le démarrage */
+  }
+}
+
 async function boot() {
   if (bootState.started) return;
   bootState.started = true;
@@ -701,10 +727,30 @@ async function boot() {
   // service worker (installable PWA) — only on secure origins
   wireServiceWorker();
 
+  // état de l'installation native de l'APK (téléchargement, progression)
+  onUpdateEvent((detail) => {
+    const d = detail || {};
+    // Le pont natif (MainActivity.emitUpdateEvent) envoie `phase` :
+    // download | ready | error. On tolère aussi l'ancien champ `state` pour ne
+    // pas casser un APK plus vieux que l'app. Sans cette lecture, un échec de
+    // téléchargement s'affichait comme une progression à 0 % (l'utilisateur ne
+    // voyait jamais l'erreur) et la fin du téléchargement restait muette.
+    const phase = String(d.phase || d.state || 'download');
+    const pct = Math.max(0, Math.min(100, Math.round(Number(d.percent) || 0)));
+    if (phase === 'error') {
+      domToast(t('settings.updateError', { error: d.message || d.error || '?' }), 'error', 5000);
+    } else if (phase === 'ready') {
+      domToast(t('settings.updateReady'), 'ok', 6000);
+    } else {
+      domToast(t('settings.updateDownloading', { percent: pct }), 'info', 1600);
+    }
+  });
+
   renderShell();
   route({ force: true });
   await app.connect({ quiet: true });
   route({ force: true });
+  autoCheckUpdate();
 }
 
 if (typeof document !== 'undefined') {

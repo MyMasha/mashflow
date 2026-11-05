@@ -1,22 +1,26 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  MashFlow Mobile — APK Android.
-  Coquille native minimale : une Activity + un WebView qui charge la PWA embarquée
-  (app/ copiée dans assets/) servie par un petit serveur HTTP local (127.0.0.1).
-  Origine http://127.0.0.1 = contexte sécurisé : localStorage, fetch, service worker
-  et appels à l'API GitHub fonctionnent sans CORS bancal.
+  Coquille Android de MashFlow Mobile.
+
+  versionName / versionCode : c'est LA version installée. build-apk.ps1 l'impose
+  via ses parametres VersionName / VersionCode, et app/js/lib/updater.js la
+  compare au fichier « version-X.Y.Z » du depot pour decider d'une mise a jour.
+  Un test (tests/updater.test.mjs) verifie que FALLBACK_VERSION et cette valeur
+  restent identiques.
+
+  allowBackup + fullBackupContent : les reglages (jeton GitHub, cle API IA)
+  vivent dans SharedPreferences + getFilesDir() ; la sauvegarde Android les
+  restaure sur un nouveau telephone.
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.novatool.mashflow"
-    android:versionCode="1"
-    android:versionName="1.0.0">
+    android:versionCode="10002"
+    android:versionName="1.0.2">
 
-    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
-
-    <!-- mode GitHub + mode PC (bridge sur le LAN) -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application
         android:label="MashFlow"
@@ -39,5 +43,12 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Partage lecture seule de l'APK telecharge avec l'installeur systeme. -->
+        <provider
+            android:name=".ApkProvider"
+            android:authorities="com.novatool.mashflow.apk"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>

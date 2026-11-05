@@ -1,16 +1,29 @@
-# ---------------------------------------------------------------------------
+﻿# ---------------------------------------------------------------------------
 #  MashFlow Mobile — construction de l'APK sans Gradle
 #  aapt2 -> javac -> d8 -> zipalign -> apksigner, avec le SDK Android local.
 #
 #    powershell -ExecutionPolicy Bypass -File android/build-apk.ps1
 #    powershell -File android/build-apk.ps1 -Install          # + adb install
 #    powershell -File android/build-apk.ps1 -Install -Launch  # + lancement
+#
+#  AUTO-UPDATE : à chaque build, le script écrit (ou réécrit) le fichier
+#  « version-X.Y.Z » à la racine du dépôt. C'est CE NOM DE FICHIER que lit
+#  l'app sur le téléphone (app/js/lib/updater.js) pour savoir si une mise à
+#  jour existe : version du fichier > versionName de l'APK installé.
+#
+#    -Bump              incrémente automatiquement la version (1.0.1 -> 1.0.2)
+#    -VersionName 1.2.0 fixe la version explicitement
+#    -Debuggable        APK débuggable (active le pont CDP des outils de test)
+#    -VersionFileDir    dossier où écrire le(s) fichier(s) « version-… »
 # ---------------------------------------------------------------------------
 param(
   [switch]$Install,
   [switch]$Launch,
-  [string]$VersionName = "1.0.0",
-  [int]$VersionCode = 1
+  [switch]$Bump,
+  [switch]$Debuggable,
+  [string]$VersionName = "",
+  [int]$VersionCode = 0,
+  [string]$VersionFileDir = ""
 )
 
 # "Continue" volontairement : javac / d8 / apksigner écrivent leurs notes sur stderr,
@@ -20,11 +33,41 @@ $ErrorActionPreference = "Continue"
 $project = Split-Path -Parent $PSScriptRoot
 $androidDir = $PSScriptRoot
 $build = Join-Path $androidDir "build"
-$apkName = "MashFlow-Mobile-$VersionName.apk"
 $releaseDir = Join-Path $project "release"
 
 function Fail($msg) { Write-Host "ERREUR: $msg" -ForegroundColor Red; exit 1 }
 function Step($msg) { Write-Host ""; Write-Host "== $msg" -ForegroundColor Cyan }
+
+# ------------------------------------------------------- version (auto-update) ---
+# La racine du dépôt est le parent de mobile/ ; c'est là que vit « version-X.Y.Z ».
+if (-not $VersionFileDir) { $VersionFileDir = Split-Path -Parent $project }
+
+# version la plus haute déjà publiée (les deux emplacements lus par updater.js)
+$known = @()
+foreach ($dir in @($VersionFileDir, $project)) {
+  if (Test-Path $dir) {
+    $known += Get-ChildItem $dir -File -Filter "version-*" -ErrorAction SilentlyContinue |
+              ForEach-Object { if ($_.Name -match '^version-(\d+)\.(\d+)\.(\d+)$') { "$($Matches[1]).$($Matches[2]).$($Matches[3])" } }
+  }
+}
+$highest = $known | Sort-Object { [version]$_ } -Descending | Select-Object -First 1
+
+if ($Bump) {
+  if (-not $highest) { $highest = "1.0.0" }
+  $v = [version]$highest
+  $VersionName = "{0}.{1}.{2}" -f $v.Major, $v.Minor, ($v.Build + 1)
+  Write-Host "Bump : $highest -> $VersionName" -ForegroundColor Yellow
+}
+if (-not $VersionName) { $VersionName = if ($highest) { $highest } else { "1.0.0" } }
+if ($VersionName -notmatch '^\d+\.\d+\.\d+$') { Fail "VersionName invalide : '$VersionName' (attendu X.Y.Z)" }
+if (-not $VersionCode -or $VersionCode -lt 1) {
+  # versionCode dérivé de la version : monotonique, jamais oublié
+  $p = $VersionName.Split(".")
+  $VersionCode = [int]$p[0] * 10000 + [int]$p[1] * 100 + [int]$p[2]
+}
+
+$apkName = "MashFlow-Mobile-$VersionName.apk"
+Write-Host "version    : $VersionName (code $VersionCode)" -ForegroundColor Yellow
 
 # ---------------------------------------------------------------- toolchain ---
 $sdk = "$env:LOCALAPPDATA\Android\Sdk"
@@ -61,6 +104,36 @@ New-Item -ItemType Directory -Path (Join-Path $build "assets") | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $build "gen") | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $build "classes") | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $build "dex") | Out-Null
+
+# ------------------------------------------------------- manifeste de build ---
+# aapt2 link --version-code/--version-name NE remplacent PAS les attributs déjà
+# déclarés dans le manifeste : ils ne servent que de valeur par défaut, et le
+# manifeste gagne. Sans cette réécriture l'APK s'appelait
+# « MashFlow-Mobile-1.0.2.apk » tout en contenant versionName 1.0.1 : l'app se
+# croyait donc toujours à l'ancienne version, le fichier « version-X.Y.Z » du
+# dépôt restait supérieur, et l'auto-update proposait la même mise à jour en
+# boucle. Le manifeste patché vit dans build/ (jamais dans le dépôt).
+$manifestSrc = Join-Path $androidDir "AndroidManifest.xml"
+$manifestOut = Join-Path $build "AndroidManifest.xml"
+$manifestXml = [System.IO.File]::ReadAllText($manifestSrc, [System.Text.Encoding]::UTF8)
+$manifestXml = [regex]::Replace($manifestXml, 'android:versionCode="[^"]*"', ('android:versionCode="{0}"' -f $VersionCode))
+$manifestXml = [regex]::Replace($manifestXml, 'android:versionName="[^"]*"', ('android:versionName="{0}"' -f $VersionName))
+if ($Debuggable) {
+  if ($manifestXml -match 'android:debuggable="[^"]*"') {
+    $manifestXml = [regex]::Replace($manifestXml, 'android:debuggable="[^"]*"', 'android:debuggable="true"')
+  } else {
+    $manifestXml = [regex]::Replace($manifestXml, '<application', '<application android:debuggable="true"', 1)
+  }
+}
+[System.IO.File]::WriteAllText($manifestOut, $manifestXml, (New-Object System.Text.UTF8Encoding($false)))
+$check = [System.IO.File]::ReadAllText($manifestOut, [System.Text.Encoding]::UTF8)
+if ($check -notmatch ('android:versionName="{0}"' -f [regex]::Escape($VersionName))) {
+  Fail "le manifeste de build n'a pas recu versionName=$VersionName"
+}
+if ($check -notmatch ('android:versionCode="{0}"' -f $VersionCode)) {
+  Fail "le manifeste de build n'a pas recu versionCode=$VersionCode"
+}
+if ($Debuggable) { Write-Host "debug      : debuggable=true (pont CDP actif)" -ForegroundColor Yellow }
 New-Item -ItemType Directory -Path $releaseDir -Force | Out-Null
 
 # la PWA embarquée
@@ -78,7 +151,7 @@ Step "aapt2 link (manifeste + assets)"
 & $aapt2 link `
   -o (Join-Path $build "base.apk") `
   -I $androidJar `
-  --manifest (Join-Path $androidDir "AndroidManifest.xml") `
+  --manifest $manifestOut `
   -R (Join-Path $build "res.zip") `
   -A (Join-Path $build "assets") `
   --java (Join-Path $build "gen") `
@@ -149,6 +222,30 @@ if ($verifyCode -ne 0) { Fail "apksigner verify" }
 $size = [math]::Round((Get-Item $apk).Length / 1KB, 0)
 Write-Host ""
 Write-Host "APK pret : $apk ($size KB)" -ForegroundColor Green
+
+# ------------------------------------------------------- fichier de version ---
+# Contrat de l'auto-updater : le NOM du fichier porte la version, son contenu
+# n'est jamais lu. UN SEUL emplacement : la racine du dépôt. Un doublon dans
+# mobile/ rendrait la version publiée ambiguë (le test le refuse), et le repli
+# de updater.js sur le dossier mobile/ ne sert qu'aux anciens dépôts.
+Step "Fichier de version (déclencheur de l'auto-update)"
+$versionFileName = "version-$VersionName"
+$versionBody = @(
+  "MashFlow Mobile $VersionName"
+  "versionCode : $VersionCode"
+  "APK        : mobile/release/$apkName"
+  "construit   : $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+  ""
+  "C'est le NOM de ce fichier qui pilote la mise à jour, pas son contenu."
+) -join "`r`n"
+$target = Join-Path $VersionFileDir $versionFileName
+Set-Content -Path $target -Value $versionBody -Encoding UTF8 -NoNewline
+Write-Host "  $target"
+# Nettoyage d'un éventuel doublon laissé par un build précédent.
+Get-ChildItem $project -File -Filter "version-*" -ErrorAction SilentlyContinue | ForEach-Object {
+  Remove-Item $_.FullName -Force
+  Write-Host "  doublon retire : $($_.Name)" -ForegroundColor DarkYellow
+}
 
 # ------------------------------------------------------------------ install ---
 if ($Install) {

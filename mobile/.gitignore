@@ -16,3 +16,4 @@ release/app-screenshot.png
 release/explore/
 release/*.log
 release/*.log.err
+release/e2e-*.png

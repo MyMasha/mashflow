@@ -255,3 +255,61 @@ test('live screen falls back to the offline state without a PC', async (t) => {
   assert.ok(/PC injoignable/.test(node.textContent));
   assert.ok(node.querySelector('button'), 'retry button present');
 });
+
+/* ------------------------------------------------- événements de mise à jour --- */
+
+/*
+ * Le pont natif (MainActivity.emitUpdateEvent) publie
+ * `new CustomEvent('mashflow:update', { detail: { phase, percent, message, version } })`.
+ * Régression corrigée : main.js lisait `detail.state`, un champ que le natif
+ * n'envoie jamais. Résultat sur le téléphone : un échec de téléchargement
+ * s'affichait comme « Téléchargement 0 % » et la fin du téléchargement restait
+ * silencieuse. Ce test verrouille le contrat réellement émis par le Java.
+ */
+function fireUpdate(window, detail) {
+  window.dispatchEvent(new window.CustomEvent('mashflow:update', { detail }));
+}
+
+function lastToast(document) {
+  const stack = document.getElementById('toasts');
+  const nodes = stack ? [...stack.querySelectorAll('.toast')] : [];
+  return nodes[nodes.length - 1] || null;
+}
+
+test("mise à jour : une erreur de téléchargement native s'affiche comme une erreur", async (t) => {
+  const { window, document, restore } = await bootDom();
+  t.after(restore);
+  await loadMain(window);
+  fireUpdate(window, { phase: 'error', percent: 0, message: 'GitHub HTTP 403', version: '9.9.9' });
+  await wait(20);
+  const toast = lastToast(document);
+  assert.ok(toast, 'un toast est affiché');
+  assert.ok(toast.classList.contains('toast--error'), `toast d'erreur attendu, reçu « ${toast.className} »`);
+  assert.ok(/GitHub HTTP 403/.test(toast.textContent), 'le message natif est repris tel quel');
+  assert.ok(!/Téléchargement/.test(toast.textContent), "une erreur ne doit pas être présentée comme une progression");
+});
+
+test("mise à jour : la fin du téléchargement (phase ready) est annoncée", async (t) => {
+  const { window, document, restore } = await bootDom();
+  t.after(restore);
+  await loadMain(window);
+  fireUpdate(window, { phase: 'download', percent: 42, message: '', version: '9.9.9' });
+  await wait(20);
+  assert.ok(/42/.test(lastToast(document).textContent), 'la progression réelle est affichée');
+  fireUpdate(window, { phase: 'ready', percent: 100, message: 'MashFlow-Mobile-9.9.9.apk', version: '9.9.9' });
+  await wait(20);
+  const toast = lastToast(document);
+  assert.ok(toast.classList.contains('toast--ok'), `toast de succès attendu, reçu « ${toast.className} »`);
+  assert.ok(/APK prêt/.test(toast.textContent), 'l’installeur est annoncé');
+});
+
+test('mise à jour : l’ancien champ state reste toléré', async (t) => {
+  const { window, document, restore } = await bootDom();
+  t.after(restore);
+  await loadMain(window);
+  fireUpdate(window, { state: 'error', error: 'réseau coupé' });
+  await wait(20);
+  const toast = lastToast(document);
+  assert.ok(toast.classList.contains('toast--error'), 'state/error encore compris');
+  assert.ok(/réseau coupé/.test(toast.textContent));
+});

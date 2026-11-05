@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Sauvegarde Android (android:fullBackupContent).
+
+  Le jeton GitHub et la clé API IA vivent dans les SharedPreferences
+  (`mashflow.native`) et dans getFilesDir(). Ils sont volontairement SAUVEGARDÉS :
+  réinstaller l'app ou changer de téléphone ne doit pas obliger à les ressaisir —
+  c'est précisément le bug « la clé API ne survit pas aux versions ».
+
+  Le cache (APK téléchargés) est exclu : inutile, potentiellement des dizaines
+  de Mo.
+-->
+<full-backup-content>
+    <include domain="sharedpref" path="." />
+    <include domain="file" path="." />
+    <exclude domain="file" path="updates" />
+    <exclude domain="external" path="." />
+</full-backup-content>

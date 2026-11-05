@@ -25,6 +25,8 @@ import { t } from '../../lib/i18n.js';
 import * as i18nNS from '../../lib/i18n.js';
 import { renderMarkdown, relativeTime } from '../../lib/format.js';
 import { toViewItems, eventKind, KIND } from '../../lib/events.js';
+import * as ai from '../../lib/ai.js';
+import { aiKey } from '../../lib/state.js';
 
 const PAGE = 200; // événements par requête
 const POLL_MS = 2000; // cadence du poll
@@ -76,6 +78,7 @@ const state = {
   fatalError: '', // erreur de chargement complet (carte + Réessayer)
   sending: false,
   stopBusy: false,
+  enhancing: false,
 };
 
 export function render(app, params) {
@@ -170,6 +173,7 @@ export function render(app, params) {
     input: null,
     sendBtn: null,
     stopBtn: null,
+    enhanceBtn: null,
   };
 
   /* ------------------------------------------------------------- composer --- */
@@ -216,9 +220,24 @@ export function render(app, params) {
     },
     iconEl('square', 15),
   );
+  /* ✨ : réécrit le brouillon en tâche d'ingénierie claire. Avec une clé API on
+   * passe par le modèle, sinon par le gabarit local — le bouton ne reste jamais
+   * sans effet. Il n'écrase jamais un brouillon vide. */
+  const enhanceBtn = el(
+    'button',
+    {
+      class: 'iconbtn iconbtn--sm',
+      title: t('composer.enhance'),
+      'aria-label': t('composer.enhance'),
+      onclick: () => enhance(),
+    },
+    iconEl('sparkles', 16),
+  );
+
   state.nodes.input = input;
   state.nodes.sendBtn = sendBtn;
   state.nodes.stopBtn = stopBtn;
+  state.nodes.enhanceBtn = enhanceBtn;
 
   const composer = el(
     'div',
@@ -247,6 +266,7 @@ export function render(app, params) {
         el('span', { text: t('nav.live') }),
       ),
       el('div', { class: 'spacer' }),
+      enhanceBtn,
       stopBtn,
       sendBtn,
     ),
@@ -306,6 +326,55 @@ export function render(app, params) {
       toast(`${t('common.error')}: ${errMessage(err)}`, 'error', 4000);
     } finally {
       if (gen === state.gen) state.sending = false;
+    }
+  }
+
+  /** ✨ — réécrit le brouillon en tâche d'ingénierie claire. */
+  async function enhance() {
+    const draft = input.value.trim();
+    if (!draft) {
+      toast(tk('composer.enhanceEmpty', "Écris d'abord une demande.", 'Write something first.'), 'info', 2000);
+      return;
+    }
+    if (state.enhancing) return;
+    const gen = state.gen;
+    state.enhancing = true;
+    enhanceBtn.disabled = true;
+    try {
+      const settings = (state.app && state.app.settings) || {};
+      const useAi = settings.aiEnhance !== false && Boolean(aiKey(settings));
+      const out = useAi ? await ai.enhancePrompt(settings, draft) : ai.localEnhance(draft);
+      if (gen !== state.gen) return;
+      const text = String(out || '').trim();
+      if (!text) throw new Error(tk('composer.enhanceEmpty', 'réponse vide', 'empty answer'));
+      input.value = text;
+      autosize();
+      input.focus();
+    } catch (err) {
+      if (gen !== state.gen) return;
+      // IA injoignable (sans clé, hors ligne, quota) : on ne perd jamais le
+      // brouillon, on le structure avec le gabarit local et on le dit.
+      let applied = false;
+      try {
+        input.value = ai.localEnhance(draft);
+        autosize();
+        input.focus();
+        applied = true;
+      } catch {
+        /* brouillon vide entre-temps */
+      }
+      toast(
+        applied
+          ? tk('composer.enhanceLocal', 'IA indisponible : gabarit local appliqué.', 'AI unavailable: local template applied.')
+          : `${t('common.error')}: ${errMessage(err)}`,
+        applied ? 'info' : 'error',
+        3600,
+      );
+    } finally {
+      if (gen === state.gen) {
+        state.enhancing = false;
+        enhanceBtn.disabled = false;
+      }
     }
   }
 

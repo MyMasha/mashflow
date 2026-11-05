@@ -1,6 +1,37 @@
-/* Local settings + persisted UI state (localStorage). No DOM, no fetch. */
+/* Local settings + persisted UI state. No DOM, no fetch.
+ *
+ * DOUBLE PERSISTANCE (correctif « la clé API disparaît entre deux versions ») :
+ * les réglages sont écrits à la fois dans le `localStorage` du WebView et dans
+ * le miroir natif Android (`native.js` → SharedPreferences + fichier). Le
+ * `localStorage` est indexé par ORIGINE : quand la coquille loopback bascule sur
+ * un port de repli (47822-47825) parce que 47821 est pris, l'origine change et
+ * le `localStorage` est vide — jeton GitHub et clé API compris. Le miroir natif
+ * n'a pas cette fragilité. Chaque écriture est horodatée (`savedAt`) et, au
+ * démarrage, la copie la PLUS RÉCENTE gagne puis répare l'autre.
+ */
+
+import { readMirror, writeMirror } from './native.js';
 
 const KEY = 'mashflow.mobile.settings.v1';
+
+/** Fournisseurs d'IA proposés dans les Réglages. */
+export const AI_PROVIDERS = ['gemini', 'openai', 'anthropic', 'custom'];
+
+/** Endpoints par défaut — la clé API saisie sur le téléphone est utilisée ici. */
+export const AI_ENDPOINTS = {
+  gemini: 'https://generativelanguage.googleapis.com/v1beta',
+  openai: 'https://api.openai.com/v1',
+  anthropic: 'https://api.anthropic.com/v1',
+  custom: '',
+};
+
+/** Modèle par défaut par fournisseur (l'utilisateur peut le changer). */
+export const AI_DEFAULT_MODELS = {
+  gemini: 'gemini-2.0-flash',
+  openai: 'gpt-4o-mini',
+  anthropic: 'claude-3-5-haiku-latest',
+  custom: '',
+};
 
 export const MODES = { AUTO: 'auto', PC: 'pc', GITHUB: 'github' };
 
@@ -19,6 +50,21 @@ export function defaultSettings() {
     agentWorkflow: 'mashflow-agent.yml',
     agentEventType: 'mashflow-task',
 
+    // --- clé API de l'IA (saisie sur le téléphone) ---
+    aiProvider: 'gemini',       // gemini | openai | anthropic | custom
+    aiApiKey: '',               // jamais journalisée, jamais envoyée au bridge
+    aiModel: '',                // vide = modèle par défaut du fournisseur
+    aiBaseUrl: '',              // vide = endpoint du fournisseur (custom: requis)
+    aiEnhance: true,            // ✨ du composer : réécrit le prompt via l'IA
+
+    // --- mises à jour de l'APK (fichier `version-X.Y.Z` du dépôt) ---
+    updateRepo: 'MyMasha/mashflow',
+    updateBranch: 'mobile',
+    updatePrefix: 'version-',
+    autoCheckUpdates: true,
+    lastUpdateCheck: 0,         // epoch ms du dernier contrôle
+    skippedUpdate: '',          // version que l'utilisateur a choisi d'ignorer
+
     // --- agent preferences (mirrors the desktop composer pills) ---
     model: '',
     provider: '',
@@ -31,11 +77,53 @@ export function defaultSettings() {
     streamFps: 6,               // screen streaming target
     streamQuality: 60,          // JPEG quality
     streamScale: 70,            // % of the capture size
+
+    savedAt: 0,                 // epoch ms de la dernière écriture (0 = inconnu)
   };
 }
 
 const isBrowser = typeof window !== 'undefined' && typeof window.localStorage !== 'undefined';
 
+/** Horodatage d'écriture d'une copie de réglages (0 = inconnu). */
+function savedAtOf(obj) {
+  const n = Math.round(Number(obj && obj.savedAt));
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function parseStoredSettings(raw) {
+  if (!raw || typeof raw !== 'string') return null;
+  let parsed = null;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  return parsed;
+}
+
+/** Écrit les réglages dans les DEUX magasins (localStorage + miroir natif). */
+function persistBoth(settings, savedAt) {
+  const stamp = savedAt || Date.now();
+  const payload = { ...settings, savedAt: stamp };
+  if (isBrowser) {
+    try {
+      window.localStorage.setItem(KEY, JSON.stringify(payload));
+    } catch {
+      /* quota / mode privé : le miroir natif prend le relais */
+    }
+  }
+  writeMirror(payload, stamp);
+  return stamp;
+}
+
+/**
+ * Réglages courants : la copie la plus récente entre `localStorage` et le
+ * miroir natif, puis réparation du magasin perdant.
+ *
+ * Sans ça, un repli de port au démarrage (ou un WebView nettoyé) rendait un
+ * `localStorage` vide alors que le miroir natif contenait encore la clé API.
+ */
 export function loadSettings() {
   const base = defaultSettings();
   // aucun choix persisté : on suit le thème du système
@@ -47,22 +135,46 @@ export function loadSettings() {
     }
   }
   if (!isBrowser) return base;
-  let raw = null;
+
+  let fromLocal = null;
   try {
-    raw = window.localStorage.getItem(KEY);
+    fromLocal = parseStoredSettings(window.localStorage.getItem(KEY));
   } catch {
-    return base;
+    fromLocal = null;
   }
-  if (!raw) return base;
-  let parsed = null;
+  const mirror = readMirror();
+  const fromNative = mirror && mirror.settings ? { ...mirror.settings, savedAt: mirror.savedAt } : null;
+
+  let chosen = null;
+  if (fromLocal && fromNative) {
+    chosen = savedAtOf(fromLocal) >= savedAtOf(fromNative) ? fromLocal : fromNative;
+  } else {
+    chosen = fromLocal || fromNative;
+  }
+  if (!chosen) return base;
+
+  const clean = sanitizeSettings({ ...base, ...chosen });
+
+  // Réparation : les deux copies partagent désormais le même contenu, donc un
+  // futur repli de port ou un nettoyage WebView ne peut plus « perdre la clé ».
+  // Comparaison par contenu (et non par identité d'objet) : sinon on réécrivait
+  // le stockage à chaque démarrage.
+  if (!sameSettings(fromLocal, fromNative)) {
+    const stamp = savedAtOf(chosen) || Date.now();
+    persistBoth(clean, stamp);
+    clean.savedAt = stamp;
+  }
+  return clean;
+}
+
+/** Deux copies de réglages portent-elles exactement le même contenu ? */
+function sameSettings(a, b) {
+  if (!a || !b) return !a && !b;
   try {
-    parsed = JSON.parse(raw);
+    return JSON.stringify(a) === JSON.stringify(b);
   } catch {
-    return base;
+    return false;
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return base;
-  const merged = { ...base, ...parsed };
-  return sanitizeSettings(merged);
 }
 
 const EFFORTS = ['none', 'low', 'medium', 'high', 'max'];
@@ -95,6 +207,18 @@ export function sanitizeSettings(input) {
     provider: str(s.provider),
     effort: oneOf(s.effort, EFFORTS, 'medium'),
     agentMode: oneOf(s.agentMode, AGENT_MODES, 'code'),
+    aiProvider: oneOf(s.aiProvider, AI_PROVIDERS, 'gemini'),
+    aiApiKey: str(s.aiApiKey).trim(),
+    aiModel: str(s.aiModel).trim(),
+    aiBaseUrl: str(s.aiBaseUrl).trim(),
+    aiEnhance: s.aiEnhance !== false,
+    updateRepo: str(s.updateRepo).trim() || 'MyMasha/mashflow',
+    updateBranch: str(s.updateBranch).trim() || 'mobile',
+    updatePrefix: str(s.updatePrefix).trim() || 'version-',
+    autoCheckUpdates: s.autoCheckUpdates !== false,
+    lastUpdateCheck: int(s.lastUpdateCheck, 0, 0, Number.MAX_SAFE_INTEGER),
+    skippedUpdate: str(s.skippedUpdate).trim(),
+    savedAt: int(s.savedAt, 0, 0, Number.MAX_SAFE_INTEGER),
     theme: oneOf(s.theme, THEMES, 'dark'),
     language: oneOf(s.language, LANGS, 'fr'),
     streamFps: int(s.streamFps, 6, 1, 20),
@@ -103,14 +227,76 @@ export function sanitizeSettings(input) {
   };
 }
 
+/**
+ * Persiste les réglages dans les deux magasins et renvoie l'objet horodaté.
+ * `savedAt` sert d'arbitre au prochain démarrage (voir `loadSettings`).
+ */
 export function saveSettings(settings) {
-  if (!isBrowser) return settings;
-  try {
-    window.localStorage.setItem(KEY, JSON.stringify(settings));
-  } catch {
-    /* quota / private mode: settings stay in memory */
+  if (!settings || typeof settings !== 'object') return settings;
+  const stamp = Date.now();
+  persistBoth(settings, stamp);
+  const next = { ...settings, savedAt: stamp };
+  return next;
+}
+
+/* ------------------------------------------------- réglages : export/import --- */
+
+/**
+ * Réglages sérialisés pour survivre à un changement de téléphone.
+ * `withSecrets: false` retire le jeton GitHub et la clé API.
+ */
+export function exportSettings(settings, { withSecrets = true } = {}) {
+  const s = sanitizeSettings(settings || {});
+  const out = { ...s };
+  if (!withSecrets) {
+    out.githubToken = '';
+    out.aiApiKey = '';
+    out.bridgeToken = '';
   }
-  return settings;
+  return JSON.stringify({ app: 'mashflow-mobile', kind: 'settings', exportedAt: new Date().toISOString(), settings: out }, null, 2);
+}
+
+/**
+ * Lit un export (objet complet ou simple JSON de réglages) et renvoie les
+ * réglages assainis, ou `null` si le texte n'est pas exploitable.
+ */
+export function importSettings(text) {
+  if (!text || typeof text !== 'string') return null;
+  let parsed = null;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const raw = parsed.settings && typeof parsed.settings === 'object' ? parsed.settings : parsed;
+  const keys = Object.keys(raw);
+  if (!keys.length) return null;
+  // garde-fou : un JSON quelconque (réponse d'API, liste…) ne doit pas écraser
+  // les réglages avec du bruit.
+  const known = Object.keys(defaultSettings());
+  if (!keys.some((k) => known.includes(k))) return null;
+  return sanitizeSettings(raw);
+}
+
+/** Clé API de l'IA effectivement utilisable ('' si absente). */
+export function aiKey(settings) {
+  const s = settings || loadSettings();
+  return String(s.aiApiKey || '').trim();
+}
+
+/** Base URL d'API pour le fournisseur courant (sans slash final). */
+export function aiEndpoint(settings) {
+  const s = settings || loadSettings();
+  const custom = String(s.aiBaseUrl || '').trim();
+  const base = custom || AI_ENDPOINTS[s.aiProvider] || '';
+  return base.replace(/\/+$/, '');
+}
+
+/** Modèle utilisé pour le fournisseur courant. */
+export function aiModelName(settings) {
+  const s = settings || loadSettings();
+  return String(s.aiModel || '').trim() || AI_DEFAULT_MODELS[s.aiProvider] || '';
 }
 
 export function patchSettings(patch) {

@@ -1,0 +1,265 @@
+/* Auto-updater GitHub — convention « le NOM du fichier porte la version ».
+ *
+ * Règle demandée : le dépôt contient un fichier nommé `version-1.0.1` (puis
+ * `version-1.0.2`, etc. à chaque mise à jour). Le téléphone ne lit JAMAIS son
+ * contenu : il liste les noms de fichiers du dépôt, extrait la version la plus
+ * haute, et la compare à la version installée (`versionName` de l'APK, exposée
+ * par la coquille native). Plus haute ⇒ mise à jour proposée.
+ *
+ * Pourquoi lister par API et pas `raw.githubusercontent.com` : le dépôt
+ * `MyMasha/mashflow` est PRIVÉ (l'API anonyme répond 404). Le contrôle a donc
+ * besoin du jeton GitHub déjà stocké dans les Réglages ; sans jeton, l'app le
+ * dit explicitement au lieu d'annoncer « à jour ».
+ *
+ * L'APK à installer est cherché dans l'ordre :
+ *   1. release GitHub dont le tag est la version (`1.0.1` ou `v1.0.1`) ;
+ *   2. fichier `mobile/release/MashFlow-Mobile-<version>.apk` ;
+ *   3. fichier `release/MashFlow-Mobile-<version>.apk` ;
+ *   4. n'importe quel `.apk` de ces dossiers dont le nom contient la version.
+ */
+
+import { appVersion, installApk, canInstallApk } from './native.js';
+
+const GH_API = 'https://api.github.com';
+
+/** Dépôt réel du projet — celui où l'APK et `version-X.Y.Z` sont publiés. */
+export const DEFAULT_REPO = 'MyMasha/mashflow';
+
+/** Version connue du bundle web (gardée en phase avec AndroidManifest par un test). */
+export const FALLBACK_VERSION = '1.0.2';
+
+/** Intervalle minimum entre deux contrôles automatiques (24 h). */
+export const AUTO_CHECK_INTERVAL = 24 * 60 * 60 * 1000;
+
+/** Version installée : APK natif si disponible, sinon version du bundle web. */
+export function localVersion() {
+  const v = appVersion();
+  return normalize(v) || FALLBACK_VERSION;
+}
+
+/** `'1.0.1'` → `[1,0,1]` ; renvoie `null` si ce n'est pas une version. */
+export function parseVersion(text) {
+  const m = /^v?(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?$/.exec(String(text || '').trim());
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 0 : Number(m[4])];
+}
+
+export function normalize(text) {
+  const p = parseVersion(text);
+  return p ? `${p[0]}.${p[1]}.${p[2]}` : '';
+}
+
+/** Compare deux versions façon semver : -1, 0 ou 1. */
+export function compareVersions(a, b) {
+  const pa = parseVersion(a);
+  const pb = parseVersion(b);
+  if (!pa || !pb) return 0;
+  for (let i = 0; i < 4; i += 1) {
+    if (pa[i] !== pb[i]) return pa[i] > pb[i] ? 1 : -1;
+  }
+  return 0;
+}
+
+/**
+ * Extrait la version la plus haute des noms de fichiers d'un dossier.
+ * Exporté pour les tests : c'est la règle métier de l'updater.
+ */
+export function versionFromNames(names, prefix = 'version-') {
+  const p = String(prefix || 'version-').toLowerCase();
+  let best = '';
+  for (const name of Array.isArray(names) ? names : []) {
+    const base = String(name || '');
+    if (!base.toLowerCase().startsWith(p)) continue;
+    const v = normalize(base.slice(p.length));
+    if (!v) continue;
+    if (!best || compareVersions(v, best) > 0) best = v;
+  }
+  return best;
+}
+
+function repoParts(full) {
+  const m = /^([\w.-]+)\/([\w.-]+)$/.exec(String(full || '').trim());
+  return m ? { owner: m[1], repo: m[2] } : null;
+}
+
+function authHeaders(token, accept) {
+  const h = { Accept: accept || 'application/vnd.github+json' };
+  if (token) h.Authorization = `Bearer ${token}`;
+  return h;
+}
+
+async function getJson(url, { token, fetchImpl, timeout = 15000, accept } = {}) {
+  const doFetch = fetchImpl || (typeof fetch === 'function' ? fetch : null);
+  if (!doFetch) throw Object.assign(new Error('fetch indisponible'), { hint: 'network' });
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), timeout) : null;
+  let res;
+  try {
+    res = await doFetch(url, { headers: authHeaders(token, accept), signal: ctrl ? ctrl.signal : undefined });
+  } catch (err) {
+    if (timer) clearTimeout(timer);
+    const aborted = err && (err.name === 'AbortError' || err.code === 20);
+    throw Object.assign(new Error(aborted ? 'délai dépassé' : 'réseau injoignable'), { hint: 'network' });
+  }
+  if (timer) clearTimeout(timer);
+  if (res.status === 404) {
+    // soit dépôt privé sans jeton, soit jeton sans accès, soit mauvais nom
+    throw Object.assign(new Error(token ? 'dépôt introuvable pour ce jeton' : 'dépôt privé : jeton requis'), {
+      hint: token ? 'repo' : 'token',
+      status: 404,
+    });
+  }
+  if (res.status === 401) throw Object.assign(new Error('jeton GitHub invalide ou expiré'), { hint: 'token', status: 401 });
+  if (res.status === 403) throw Object.assign(new Error('accès refusé (portée du jeton ?)'), { hint: 'token', status: 403 });
+  if (!res.ok) throw Object.assign(new Error(`GitHub HTTP ${res.status}`), { hint: 'repo', status: res.status });
+  return res.json();
+}
+
+/**
+ * Cherche l'APK correspondant à la version. Renvoie `{url, headers, fileName}`,
+ * ou `null`. L'URL est celle de l'API (le téléchargement natif rejoue le jeton),
+ * donc elle fonctionne aussi sur un dépôt privé.
+ */
+export async function findApk(repo, version, { token, branch = 'main', fetchImpl } = {}) {
+  const r = repoParts(repo);
+  if (!r) return null;
+  const enc = encodeURIComponent;
+  const wanted = normalize(version);
+
+  // 1. release GitHub taguée
+  for (const tag of [`v${wanted}`, wanted]) {
+    try {
+      const data = await getJson(`${GH_API}/repos/${r.owner}/${r.repo}/releases/tags/${enc(tag)}`, { token, fetchImpl });
+      const assets = (data && Array.isArray(data.assets) ? data.assets : []).filter((a) => /\.apk$/i.test(a.name || ''));
+      const hit =
+        assets.find((a) => String(a.name || '').toLowerCase().includes(wanted)) || assets[0];
+      if (hit && hit.url) {
+        return {
+          url: hit.url,
+          headers: { Accept: 'application/octet-stream', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+          fileName: hit.name || `MashFlow-Mobile-${wanted}.apk`,
+        };
+      }
+    } catch {
+      /* pas de release : on tentera les fichiers du dépôt */
+    }
+  }
+
+  // 2/3/4. fichiers versionnés dans le dépôt
+  for (const dir of ['mobile/release', 'release']) {
+    let listing = null;
+    try {
+      listing = await getJson(`${GH_API}/repos/${r.owner}/${r.repo}/contents/${dir}?ref=${enc(branch)}`, { token, fetchImpl });
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(listing)) continue;
+    const apks = listing.filter((f) => f && f.type === 'file' && /\.apk$/i.test(f.name || ''));
+    const hit = apks.find((f) => f.name.includes(wanted)) || null;
+    if (hit) {
+      return {
+        url: hit.url,
+        headers: { Accept: 'application/vnd.github.raw', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+        fileName: hit.name,
+        rawUrl: hit.download_url || '',
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Contrôle complet. Ne lève jamais : renvoie
+ *   `{ ok, local, remote, updateAvailable, file, apk, reason }`
+ * ou `{ ok:false, local, error, hint }`.
+ *
+ * `hint` : 'token' (jeton manquant/invalide) | 'repo' | 'network' | 'none'.
+ */
+export async function checkForUpdate(settings, { fetchImpl, timeout = 15000 } = {}) {
+  const local = localVersion();
+  const repo = repoParts((settings && settings.updateRepo) || DEFAULT_REPO);
+  if (!repo) return { ok: false, local, error: 'dépôt invalide (owner/nom)', hint: 'repo' };
+
+  const token = String((settings && settings.githubToken) || '').trim();
+  const requested = String((settings && settings.updateBranch) || 'main').trim() || 'main';
+  const prefix = String((settings && settings.updatePrefix) || 'version-');
+
+  // Le fichier de version vit à la racine ; on tolère aussi `mobile/`.
+  const dirs = ['', 'mobile'];
+  // Branches essayées dans l'ordre : celle des réglages, puis les deux
+  // conventions du dépôt. Sans ce repli, une app livrée depuis `mobile` mais
+  // réglée sur `main` répondrait « aucun fichier de version » alors que la
+  // publication existe.
+  const branches = [requested, 'mobile', 'main'].filter((b, i, all) => b && all.indexOf(b) === i);
+
+  let branch = requested;
+  let remote = '';
+  let file = '';
+  let lastErr = null;
+  let fatal = null;
+  for (const candidate of branches) {
+    for (const dir of dirs) {
+      const path = dir ? `/contents/${dir}?ref=${encodeURIComponent(candidate)}` : `/contents?ref=${encodeURIComponent(candidate)}`;
+      let listing = null;
+      try {
+        listing = await getJson(`${GH_API}/repos/${repo.owner}/${repo.repo}${path}`, { token, fetchImpl, timeout });
+      } catch (err) {
+        lastErr = err;
+        // jeton manquant/invalide : inutile d'interroger les autres branches
+        if (err && (err.hint === 'token' || err.status === 401 || err.status === 403)) {
+          fatal = err;
+          break;
+        }
+        continue;
+      }
+      if (!Array.isArray(listing)) continue;
+      const dirNames = listing.map((f) => f && f.name).filter(Boolean);
+      const best = versionFromNames(dirNames, prefix);
+      if (best && (!remote || compareVersions(best, remote) > 0)) {
+        remote = best;
+        file = (dir ? `${dir}/` : '') + `${prefix}${best}`;
+        branch = candidate;
+      }
+    }
+    if (fatal || remote) break;
+  }
+
+  if (!remote) {
+    if (fatal) return { ok: false, local, error: fatal.message, hint: fatal.hint || 'token' };
+    if (lastErr) return { ok: false, local, error: lastErr.message, hint: lastErr.hint || 'repo' };
+    return { ok: false, local, error: `aucun fichier « ${prefix}X.Y.Z » sur ${branch}`, hint: 'repo' };
+  }
+
+  const updateAvailable = compareVersions(remote, local) > 0;
+  let apk = null;
+  if (updateAvailable) {
+    try {
+      apk = await findApk(`${repo.owner}/${repo.repo}`, remote, { token, branch, fetchImpl });
+    } catch {
+      apk = null;
+    }
+  }
+  return { ok: true, local, remote, updateAvailable, file, apk, branch, repo: `${repo.owner}/${repo.repo}` };
+}
+
+/** Faut-il lancer le contrôle automatique ? (24 h) */
+export function shouldAutoCheck(settings, now = Date.now()) {
+  if (!settings || settings.autoCheckUpdates === false) return false;
+  const last = Number(settings.lastUpdateCheck) || 0;
+  return now - last >= AUTO_CHECK_INTERVAL;
+}
+
+/**
+ * Installe la mise à jour détectée.
+ * Renvoie `{ via: 'native'|'link'|'none', reason }` — le WebView ne peut pas
+ * installer un APK, on retombe alors sur l'ouverture de la page de release.
+ */
+export function install(result) {
+  if (!result || !result.apk) return { via: 'none', reason: 'apk-introuvable' };
+  if (!canInstallApk()) {
+    const page = result.repo ? `https://github.com/${result.repo}/releases` : '';
+    return { via: 'link', reason: 'permission', page };
+  }
+  const ok = installApk(result.apk.url, result.remote, result.apk.headers);
+  return ok ? { via: 'native', reason: 'ok' } : { via: 'none', reason: 'pont-natif-absent' };
+}

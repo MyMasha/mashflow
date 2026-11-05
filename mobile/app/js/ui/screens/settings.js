@@ -9,7 +9,17 @@
 import { el, append, clear, iconEl, toast } from '../dom.js';
 import * as i18n from '../../lib/i18n.js';
 import { debounce } from '../../lib/format.js';
-import { MODES } from '../../lib/state.js';
+import {
+  MODES,
+  AI_PROVIDERS,
+  AI_DEFAULT_MODELS,
+  exportSettings,
+  importSettings,
+  aiModelName,
+} from '../../lib/state.js';
+import * as ai from '../../lib/ai.js';
+import * as updater from '../../lib/updater.js';
+import { isNative, canInstallApk, openInstallPermission, copyText, readClipboardText, restartApp, appVersion } from '../../lib/native.js';
 
 const { t, LANGUAGES } = i18n;
 
@@ -116,11 +126,17 @@ export function render(app) {
     field(t('settings.agentMode'), select(AGENT_MODES.map((x) => [x, x]), s.agentMode, (v) => silent({ agentMode: v }))),
   ]));
 
+  // IA et mises à jour avant « Apparence » : le sélecteur de langue doit rester
+  // le dernier `<select>` de l'écran (contrat vérifié par tests/screens.ui.test.mjs).
+  root.appendChild(section(t('settings.ai'), aiRows(app, silent, s)));
+
   root.appendChild(section(t('settings.stream'), [
     field(t('settings.fps'), range(s.streamFps, 1, 20, 1, (v) => silent({ streamFps: Number(v) }))),
     field(t('settings.quality'), range(s.streamQuality, 20, 95, 5, (v) => silent({ streamQuality: Number(v) }))),
     field(t('settings.scale'), range(s.streamScale, 25, 100, 5, (v) => silent({ streamScale: Number(v) }))),
   ]));
+
+  root.appendChild(section(t('settings.update'), updateRows(app, silent, s)));
 
   root.appendChild(section(t('settings.app'), [
     field(t('settings.theme'), select([['dark', t('settings.themeDark')], ['light', t('settings.themeLight')]], s.theme, (v) => silent({ theme: v }))),
@@ -131,9 +147,288 @@ export function render(app) {
     ),
   ]));
 
+  root.appendChild(section(t('settings.backup'), backupRows(app, silent, s)));
+
   root.appendChild(el('div', { class: 'dim', style: { fontSize: '11.5px', padding: '14px 2px 0', lineHeight: '1.5' } }, t('settings.footer')));
 
   return root;
+}
+
+/* ------------------------------------------------------------------- IA --- */
+
+const PROVIDER_LABELS = {
+  gemini: 'settings.aiProviderGemini',
+  openai: 'settings.aiProviderOpenai',
+  anthropic: 'settings.aiProviderAnthropic',
+  custom: 'settings.aiProviderCustom',
+};
+
+const KEY_HINTS = {
+  gemini: 'settings.aiKeyHintGemini',
+  openai: 'settings.aiKeyHintOpenai',
+  anthropic: 'settings.aiKeyHintAnthropic',
+  custom: 'settings.aiKeyHintCustom',
+};
+
+/** Section « clé API de l'IA » : fournisseur, clé, modèle, URL, bouton de test. */
+function aiRows(app, silent, s) {
+  const provider = AI_PROVIDERS.includes(s.aiProvider) ? s.aiProvider : 'gemini';
+
+  const hint = el('div', { class: 'field__hint', text: t(KEY_HINTS[provider] || KEY_HINTS.gemini) });
+  const status = el('div', { class: 'field__hint' });
+
+  const keyNode = input(s.aiApiKey || '', 'AIza… / sk-…', (v) => {
+    silent({ aiApiKey: normalizeKey(v) });
+    paintStatus();
+  }, { type: 'password' });
+  keyNode.setAttribute('autocomplete', 'off');
+  keyNode.setAttribute('data-1p-ignore', 'true');
+
+  const reveal = el('button', {
+    class: 'btn btn--ghost btn--sm',
+    type: 'button',
+    text: t('settings.aiShow'),
+    onclick: () => {
+      const hidden = keyNode.type === 'password';
+      keyNode.type = hidden ? 'text' : 'password';
+      reveal.textContent = hidden ? t('settings.aiHide') : t('settings.aiShow');
+    },
+  });
+
+  const paintStatus = () => {
+    const key = normalizeKey(keyNode.value);
+    status.textContent = key ? `${t('settings.aiModel')} : ${aiModelName({ ...s, aiApiKey: key, aiProvider: provider })}` : t('settings.aiNoKey');
+    status.classList.toggle('dim', Boolean(key));
+  };
+  paintStatus();
+
+  const testBtn = el('button', {
+    class: 'btn btn--sm',
+    type: 'button',
+    text: t('settings.aiTest'),
+    onclick: async () => {
+      if (testBtn.disabled) return;
+      const current = { ...app.settings, aiApiKey: normalizeKey(keyNode.value), aiProvider: provider };
+      testBtn.disabled = true;
+      testBtn.textContent = t('settings.aiTesting');
+      status.classList.remove('dim');
+      status.textContent = t('settings.aiTesting');
+      const res = await ai.testKey(current);
+      testBtn.disabled = false;
+      testBtn.textContent = t('settings.aiTest');
+      if (res.ok) {
+        status.textContent = t('settings.aiOk', { model: res.model, ms: res.ms });
+        toast(t('settings.aiOk', { model: res.model, ms: res.ms }), 'ok', 2600);
+      } else {
+        status.textContent = t('settings.aiFail', { error: res.error || '?' });
+        toast(t('settings.aiFail', { error: res.error || '?' }), 'error', 3800);
+      }
+    },
+  });
+
+  return [
+    el('div', { class: 'field__hint', text: t('settings.aiHint') }),
+    field(
+      t('settings.aiProvider'),
+      select(
+        AI_PROVIDERS.map((p) => [p, t(PROVIDER_LABELS[p] || p)]),
+        provider,
+        (v) => {
+          silent({ aiProvider: v });
+          hint.textContent = t(KEY_HINTS[v] || KEY_HINTS.gemini);
+          keyNode.placeholder = v === 'gemini' ? 'AIza…' : v === 'anthropic' ? 'sk-ant-…' : 'sk-…';
+          paintStatus();
+        },
+      ),
+    ),
+    field(t('settings.aiKey'), el('div', { class: 'row', style: { gap: '8px' } }, keyNode, reveal)),
+    hint,
+    field(
+      t('settings.aiModel'),
+      input(s.aiModel || '', AI_DEFAULT_MODELS[provider] || t('settings.aiModelAuto'), (v) => {
+        silent({ aiModel: String(v || '').trim() });
+        paintStatus();
+      }),
+    ),
+    field(
+      t('settings.aiBaseUrl'),
+      input(s.aiBaseUrl || '', provider === 'custom' ? 'http://192.168.1.20:11434/v1' : '', (v) => silent({ aiBaseUrl: String(v || '').trim() })),
+    ),
+    switchRow(t('settings.aiEnhance'), s.aiEnhance !== false, (v) => silent({ aiEnhance: v })),
+    el('div', { class: 'row', style: { gap: '8px', alignItems: 'center' } }, testBtn),
+    status,
+  ];
+}
+
+/** Les clés collées depuis un gestionnaire de mots de passe arrivent avec des espaces/retours. */
+function normalizeKey(value) {
+  return String(value || '').replace(/[\s\u00a0]+/g, '');
+}
+
+/* --------------------------------------------------------- mise à jour --- */
+
+/** Section « mise à jour » : version installée, contrôle GitHub, installation. */
+function updateRows(app, silent, s) {
+  const local = updater.localVersion();
+  // version déclarée dans l'APK (versionName Gradle) : peut différer du repli JS
+  const apkVersion = typeof appVersion === 'function' ? appVersion() : '';
+  const last = el('div', { class: 'field__hint', text: t('settings.updateLatest', { version: '—' }) });
+  const installBtn = el('button', { class: 'btn btn--primary btn--sm', type: 'button', hidden: true });
+
+  let latest = null;
+
+  // Une mise à jour repérée au démarrage (autoCheckUpdate) est déjà connue : on
+  // l'annonce tout de suite, sans exiger un nouveau contrôle réseau.
+  const pending = typeof document !== 'undefined' ? document.documentElement.dataset.update || '' : '';
+  if (pending) last.textContent = t('settings.updateAvailable', { remote: pending, local });
+
+  const paint = (res) => {
+    if (!res) return;
+    if (!res.ok) {
+      last.textContent = t('settings.updateError', { error: res.error || '?' });
+      if (res.hint === 'token') last.textContent += ' · ' + t('settings.updateTokenHint');
+      installBtn.hidden = true;
+      return;
+    }
+    last.textContent = `${t('settings.updateLatest', { version: res.remote })} · ${
+      res.updateAvailable ? t('settings.updateAvailable', { remote: res.remote, local: res.local }) : t('settings.updateNone', { version: res.local })
+    }`;
+    if (!res.updateAvailable) {
+      installBtn.hidden = true;
+      latest = null;
+      // plus rien en attente : la pastille de l'onglet doit disparaître
+      delete document.documentElement.dataset.update;
+      return;
+    }
+    latest = res;
+    installBtn.hidden = false;
+    installBtn.textContent = t('settings.updateInstall', { version: res.remote });
+    installBtn.disabled = !res.apk;
+    if (!res.apk) last.textContent += ' · ' + t('settings.updateNoApk', { version: res.remote });
+  };
+
+  const checkBtn = el('button', {
+    class: 'btn btn--sm',
+    type: 'button',
+    text: t('settings.updateCheck'),
+    onclick: async () => {
+      if (checkBtn.disabled) return;
+      checkBtn.disabled = true;
+      checkBtn.textContent = t('settings.updateChecking');
+      last.textContent = t('settings.updateChecking');
+      const res = await updater.checkForUpdate(app.settings);
+      checkBtn.disabled = false;
+      checkBtn.textContent = t('settings.updateCheck');
+      installBtn.disabled = false;
+      if (res && res.ok) silent({ lastUpdateCheck: Date.now() });
+      paint(res);
+    },
+  });
+
+  installBtn.addEventListener('click', () => {
+    if (!latest) return;
+    if (!canInstallApk()) {
+      openInstallPermission();
+      toast(t('settings.updatePermission'), 'info', 4000);
+      return;
+    }
+    const out = updater.install(latest);
+    // La progression réelle arrive ensuite par « mashflow:update » (traité dans
+    // main.js) : ici on annonce le départ, et on verrouille le bouton pour
+    // éviter deux téléchargements concurrents de la même mise à jour.
+    if (out.via === 'native') {
+      installBtn.disabled = true;
+      toast(t('settings.updateStarted'), 'info', 2400);
+    }
+    else if (out.via === 'link' && out.page) {
+      window.open(out.page, '_blank', 'noopener');
+      toast(t('settings.updatePermission'), 'info', 4000);
+    } else toast(t('settings.updateError', { error: out.reason || '?' }), 'error', 3600);
+  });
+
+  return [
+    el('div', { class: 'field__hint', text: t('settings.updateHint') }),
+    // Dépôt privé : sans jeton GitHub, l'API répond 404. Autant le dire AVANT
+    // que l'utilisateur appuie sur « Vérifier » plutôt qu'après.
+    ...(s.githubToken ? [] : [el('div', { class: 'field__hint field__hint--warn', text: t('settings.updateTokenHint') })]),
+    // Dépôt et branche éditables : si le projet est renommé ou forké, on corrige
+    // depuis le téléphone au lieu de reconstruire un APK.
+    field(
+      t('settings.updateRepo'),
+      input(s.updateRepo || updater.DEFAULT_REPO, 'owner/name', (v) => {
+        const repo = String(v || '').trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '');
+        silent({ updateRepo: /^[\w.-]+\/[\w.-]+$/.test(repo) ? repo : updater.DEFAULT_REPO });
+      }, { inputmode: 'text' }),
+    ),
+    field(
+      t('settings.updateBranch'),
+      input(s.updateBranch || 'mobile', 'mobile', (v) => silent({ updateBranch: String(v || '').trim() || 'mobile' }), { inputmode: 'text' }),
+    ),
+    el('div', { class: 'kv' }, el('span', { class: 'kv__k', text: t('settings.updateInstalled') }), el('span', { class: 'kv__v mono', text: `${local}${apkVersion && apkVersion !== local ? ` · APK ${apkVersion}` : ''}` })),
+    switchRow(t('settings.updateAuto'), s.autoCheckUpdates !== false, (v) => silent({ autoCheckUpdates: v })),
+    el('div', { class: 'row', style: { gap: '8px', flexWrap: 'wrap' } }, checkBtn, installBtn),
+    last,
+  ];
+}
+
+/* ------------------------------------------------------------ sauvegarde --- */
+
+/** Export/import des réglages : la clé API survit à une réinstallation. */
+function backupRows(app, silent) {
+  const status = el('div', { class: 'field__hint' });
+
+  const exportBtn = el('button', {
+    class: 'btn btn--sm',
+    type: 'button',
+    text: t('settings.backupExport'),
+    onclick: async () => {
+      const text = exportSettings(app.settings, { withSecrets: true });
+      const ok = copyText(text);
+      if (!ok && typeof navigator !== 'undefined' && navigator.clipboard) {
+        await navigator.clipboard.writeText(text).catch(() => {});
+      }
+      status.textContent = t('settings.backupExported');
+      toast(t('settings.backupExported'), 'ok', 2400);
+    },
+  });
+
+  const importBtn = el('button', {
+    class: 'btn btn--sm',
+    type: 'button',
+    text: t('settings.backupImport'),
+    onclick: async () => {
+      let text = readClipboardText() || '';
+      if (!text && typeof navigator !== 'undefined' && navigator.clipboard) {
+        text = await navigator.clipboard.readText().catch(() => '');
+      }
+      const parsed = importSettings(text);
+      if (!parsed) {
+        status.textContent = t('settings.backupInvalid');
+        toast(t('settings.backupInvalid'), 'error', 3200);
+        return;
+      }
+      app.setSettings(parsed, { silent: true, rerender: 'route' });
+      status.textContent = t('settings.backupImported');
+      toast(t('settings.backupImported'), 'ok', 2400);
+    },
+  });
+
+  const resetBtn = el('button', {
+    class: 'btn btn--danger btn--sm',
+    type: 'button',
+    text: t('settings.backupReset'),
+    onclick: () => {
+      app.setSettings({ aiApiKey: '', bridgeToken: '', githubToken: '' }, { silent: true });
+      status.textContent = t('settings.backupResetDone');
+      toast(t('settings.backupResetDone'), 'ok', 2400);
+    },
+  });
+
+  return [
+    el('div', { class: 'field__hint', text: t('settings.backupHint') }),
+    el('div', { class: 'row', style: { gap: '8px', flexWrap: 'wrap' } }, exportBtn, importBtn, resetBtn),
+    status,
+  ];
 }
 
 /* --------------------------------------------------------------- helpers --- */
@@ -175,6 +470,31 @@ function input(value, placeholder, onChange, opts = {}) {
   });
   node.addEventListener('change', () => onChange(node.value));
   return node;
+}
+
+/**
+ * Interrupteur (`.switch` + `aria-checked`) : au moins 44 px de cible tactile
+ * grâce au padding de la ligne, et l'état est exposé aux lecteurs d'écran.
+ */
+function switchRow(label, value, onChange) {
+  const knob = el('button', {
+    class: 'switch',
+    type: 'button',
+    role: 'switch',
+    'aria-checked': value ? 'true' : 'false',
+    'aria-label': label,
+  });
+  knob.addEventListener('click', () => {
+    const next = knob.getAttribute('aria-checked') !== 'true';
+    knob.setAttribute('aria-checked', next ? 'true' : 'false');
+    onChange(next);
+  });
+  return el(
+    'div',
+    { class: 'row row--between', style: { gap: '12px', minHeight: '44px', alignItems: 'center' } },
+    el('span', { class: 'field__label', text: label }),
+    knob,
+  );
 }
 
 function select(options, value, onChange) {

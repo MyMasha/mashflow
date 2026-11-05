@@ -1,14 +1,25 @@
 package com.novatool.mashflow;
 
 import android.app.Activity;
+import android.app.ActivityManager;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
 import android.view.View;
 import android.view.ViewGroup;
+import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebChromeClient;
@@ -17,27 +28,56 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.TextView;
+import android.widget.Toast;
 
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 
 /**
- * The whole app: one Activity hosting a WebView that loads the bundled PWA from
- * the loopback AssetServer. No remote code, no WebView-to-server round trip.
+ * Coquille Android de MashFlow Mobile : serveur d'assets local + WebView + pont
+ * natif {@code window.MashFlowNative}.
  *
- * Modes handled by the PWA itself:
- *   - PC  : the phone talks to bridge/bridge.py on the LAN (streaming + control)
- *   - GitHub : straight to api.github.com when the PC is off
+ * Le pont natif existe pour trois choses que le WebView ne sait pas faire :
+ *
+ *  1. CONSERVER LES RÉGLAGES. Le {@code localStorage} est indexé par origine et
+ *     l'app est servie en loopback : un repli de port (47821 -> 47822) ou un
+ *     nettoyage du WebView vide le {@code localStorage}, donc la clé API et le
+ *     jeton GitHub disparaissent. Le miroir ci-dessous (SharedPreferences +
+ *     fichier dans {@code getFilesDir()}) survit aux mises à jour de l'APK, au
+ *     port et au cache WebView.
+ *
+ *  2. INSTALLER UNE MISE À JOUR. Un APK ne s'installe que par Intent système ;
+ *     {@link NativeBridge#installApk} télécharge (avec le jeton GitHub si le
+ *     dépôt est privé) puis ouvre l'installeur via {@link ApkProvider}.
+ *
+ *  3. Coller/copier de façon fiable (export/import des réglages).
  */
 public class MainActivity extends Activity {
 
+    /** Nom exposé au WebView — doit rester aligné avec app/js/lib/native.js. */
+    static final String BRIDGE_NAME = "MashFlowNative";
+    static final String PREFS = "mashflow.native";
+    static final String MIRROR_PREF_KEY = "settings.mirror";
+    static final String MIRROR_FILE = "mashflow-settings.json";
+    static final String UPDATE_DIR = "updates";
+
     private AssetServer server;
     private WebView web;
+    private final Handler ui = new Handler(Looper.getMainLooper());
 
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
-        // Le débogage WebView expose le localStorage (jeton GitHub) à tout hôte
+        // Le débogage WebView expose le localStorage (jeton GitHub, clé API) à tout hôte
         // USB : activé pour une compilation débuggable, ou à la demande explicite
         // des outils de vérification lorsque ADB est actif :
         //   adb shell am start --ez webview_debug true -n com.novatool.mashflow/.MainActivity
@@ -71,9 +111,13 @@ public class MainActivity extends Activity {
                 // the LAN bridge speaks plain http on purpose (local network)
                 settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
             }
-            settings.setUserAgentString(settings.getUserAgentString() + " MashFlowMobile/1.0.0");
+            settings.setUserAgentString(settings.getUserAgentString() + " MashFlowMobile/" + versionName());
 
             web.setBackgroundColor(0xFF181818);
+
+            // Le pont doit exister AVANT le chargement de la page : main.js lit le
+            // miroir natif dès le boot pour restaurer la clé API.
+            web.addJavascriptInterface(new NativeBridge(), BRIDGE_NAME);
 
             web.setWebViewClient(new WebViewClient() {
                 @Override
@@ -152,6 +196,390 @@ public class MainActivity extends Activity {
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         }
     }
+
+    /* ------------------------------------------------------------ utilitaires --- */
+
+    /** versionName réel de l'APK (lu dans le manifeste, jamais codé en dur). */
+    private String versionName() {
+        try {
+            PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+            if (info.versionName != null) return info.versionName;
+        } catch (Exception ignored) {
+        }
+        return "0";
+    }
+
+    private int versionCode() {
+        try {
+            PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+            if (Build.VERSION.SDK_INT >= 28) return (int) info.getLongVersionCode();
+            return info.versionCode;
+        } catch (Exception ignored) {
+            return 0;
+        }
+    }
+
+    private static String escapeJson(String value) {
+        if (value == null) return "";
+        StringBuilder out = new StringBuilder(value.length() + 16);
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            switch (c) {
+                case '"': out.append("\\\""); break;
+                case '\\': out.append("\\\\"); break;
+                case '\n': out.append("\\n"); break;
+                case '\r': out.append("\\r"); break;
+                case '\t': out.append("\\t"); break;
+                default:
+                    if (c < 0x20) out.append(String.format("\\u%04x", (int) c));
+                    else out.append(c);
+            }
+        }
+        return out.toString();
+    }
+
+    /** Envoie un événement au JS : window.dispatchEvent(new CustomEvent('mashflow:update', {detail})) */
+    private void emitUpdateEvent(String phase, int percent, String message, String version) {
+        final String js = "(function(){try{var d={phase:\"" + escapeJson(phase) + "\",percent:" + percent
+                + ",message:\"" + escapeJson(message) + "\",version:\"" + escapeJson(version) + "\"};"
+                + "window.dispatchEvent(new CustomEvent('mashflow:update',{detail:d}));}catch(e){}})()";
+        ui.post(new Runnable() {
+            @Override
+            public void run() {
+                if (web != null) web.evaluateJavascript(js, null);
+            }
+        });
+    }
+
+    /* ---------------------------------------------------------- pont natif --- */
+
+    /** Objet exposé au WebView sous le nom {@code window.MashFlowNative}. */
+    public class NativeBridge {
+
+        /** Identité de l'app : version installée, appareil, niveau d'API. */
+        @JavascriptInterface
+        public String info() {
+            JSONObject out = new JSONObject();
+            try {
+                out.put("native", true);
+                out.put("versionName", versionName());
+                out.put("versionCode", versionCode());
+                out.put("packageName", getPackageName());
+                out.put("sdk", Build.VERSION.SDK_INT);
+                out.put("device", Build.MANUFACTURER + " " + Build.MODEL);
+                ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+                if (am != null) {
+                    ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+                    am.getMemoryInfo(mi);
+                    out.put("ramMb", mi.totalMem / (1024 * 1024));
+                }
+            } catch (Exception ignored) {
+            }
+            return out.toString();
+        }
+
+        /**
+         * Miroir des réglages : {@code {"savedAt":<ms>,"settings":{...}}}.
+         * Chaîne vide s'il n'y a jamais eu d'écriture.
+         */
+        @JavascriptInterface
+        public String readSettings() {
+            try {
+                SharedPreferences prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+                String mirrored = prefs.getString(MIRROR_PREF_KEY, null);
+                // second filet : le fichier survit à une corruption de SharedPreferences
+                String fromFile = readMirrorFile();
+                if (mirrored == null || mirrored.length() < 2) return fromFile == null ? "" : fromFile;
+                if (fromFile == null || fromFile.length() < 2) return mirrored;
+                long a = stampOf(mirrored);
+                long b = stampOf(fromFile);
+                return b > a ? fromFile : mirrored;
+            } catch (Exception error) {
+                Log.w("MashFlow", "readSettings: " + error);
+                return "";
+            }
+        }
+
+        /**
+         * Écrit le miroir. {@code commit()} (et non {@code apply()}) : l'écriture
+         * doit être sur disque avant que l'utilisateur ne ferme l'app.
+         */
+        @JavascriptInterface
+        public boolean writeSettings(String json) {
+            if (json == null || json.length() < 2) return false;
+            try {
+                JSONObject parsed = new JSONObject(json);
+                if (parsed.optJSONObject("settings") == null) return false;
+            } catch (Exception error) {
+                Log.w("MashFlow", "writeSettings: JSON invalide");
+                return false;
+            }
+            try {
+                SharedPreferences prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+                boolean ok = prefs.edit().putString(MIRROR_PREF_KEY, json).commit();
+                writeMirrorFile(json);
+                return ok;
+            } catch (Exception error) {
+                Log.w("MashFlow", "writeSettings: " + error);
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean clearSettings() {
+            try {
+                getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(MIRROR_PREF_KEY).commit();
+                File f = new File(getFilesDir(), MIRROR_FILE);
+                if (f.exists()) f.delete();
+                return true;
+            } catch (Exception error) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean copyText(String text) {
+            try {
+                ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm == null || text == null) return false;
+                cm.setPrimaryClip(ClipData.newPlainText("MashFlow", text));
+                return true;
+            } catch (Exception error) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public String readText() {
+            try {
+                ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm == null || !cm.hasPrimaryClip() || cm.getPrimaryClip() == null) return "";
+                ClipData.Item item = cm.getPrimaryClip().getItemAt(0);
+                CharSequence text = item == null ? null : item.coerceToText(MainActivity.this);
+                return text == null ? "" : text.toString();
+            } catch (Exception error) {
+                return "";
+            }
+        }
+
+        /** « Installer des applications inconnues » accordé à MashFlow ? */
+        @JavascriptInterface
+        public boolean canInstallApk() {
+            try {
+                if (Build.VERSION.SDK_INT >= 26) return getPackageManager().canRequestPackageInstalls();
+                return true;
+            } catch (Exception error) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean openInstallPermission() {
+            try {
+                if (Build.VERSION.SDK_INT >= 26) {
+                    Intent intent = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES);
+                    intent.setData(Uri.parse("package:" + getPackageName()));
+                    startActivity(intent);
+                    return true;
+                }
+                return false;
+            } catch (Exception error) {
+                return false;
+            }
+        }
+
+        /** Ajoute des fichiers .apk au partage (sans androidx : voir ApkProvider). */
+        @JavascriptInterface
+        public void installApk(String url, String version, String headersJson) {
+            downloadApk(url, version, headersJson);
+        }
+
+        /** Rouvre l'activité (après import de réglages). */
+        @JavascriptInterface
+        public void restartApp(int delayMs) {
+            ui.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    Intent intent = new Intent(MainActivity.this, MainActivity.class);
+                    intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_NEW_TASK);
+                    finish();
+                    startActivity(intent);
+                    Runtime.getRuntime().exit(0);
+                }
+            }, Math.max(0, delayMs));
+        }
+    }
+
+    /* ------------------------------------------------------ fichiers miroir --- */
+
+    private String readMirrorFile() {
+        File file = new File(getFilesDir(), MIRROR_FILE);
+        if (!file.exists()) return null;
+        try (InputStream in = new java.io.FileInputStream(file)) {
+            byte[] buf = new byte[(int) file.length()];
+            int read = 0;
+            while (read < buf.length) {
+                int n = in.read(buf, read, buf.length - read);
+                if (n < 0) break;
+                read += n;
+            }
+            return new String(buf, 0, read, "UTF-8");
+        } catch (Exception error) {
+            return null;
+        }
+    }
+
+    private void writeMirrorFile(String json) {
+        File file = new File(getFilesDir(), MIRROR_FILE);
+        File tmp = new File(getFilesDir(), MIRROR_FILE + ".tmp");
+        try (OutputStream out = new FileOutputStream(tmp)) {
+            out.write(json.getBytes("UTF-8"));
+            out.flush();
+        } catch (Exception error) {
+            Log.w("MashFlow", "writeMirrorFile: " + error);
+            return;
+        }
+        // remplacement atomique : jamais de miroir tronqué
+        if (!tmp.renameTo(file)) {
+            if (file.exists()) file.delete();
+            tmp.renameTo(file);
+        }
+    }
+
+    private static long stampOf(String json) {
+        try {
+            return new JSONObject(json).optLong("savedAt", 0L);
+        } catch (Exception error) {
+            return 0L;
+        }
+    }
+
+    /* ------------------------------------------------- téléchargement d'APK --- */
+
+    /**
+     * Télécharge l'APK dans {@code cacheDir/updates} puis ouvre l'installeur.
+     * Les en-têtes (jeton GitHub d'un dépôt privé) sont rejoués tels quels.
+     */
+    private void downloadApk(final String rawUrl, final String version, final String headersJson) {
+        if (rawUrl == null || rawUrl.isEmpty()) {
+            emitUpdateEvent("error", 0, "URL vide", version);
+            return;
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                File target = null;
+                try {
+                    HttpURLConnection conn = (HttpURLConnection) new URL(rawUrl).openConnection();
+                    conn.setInstanceFollowRedirects(true);
+                    conn.setConnectTimeout(20000);
+                    conn.setReadTimeout(60000);
+                    conn.setRequestProperty("User-Agent", "MashFlowMobile/" + versionName());
+                    if (headersJson != null && headersJson.length() > 2) {
+                        JSONObject headers = new JSONObject(headersJson);
+                        Iterator<String> keys = headers.keys();
+                        while (keys.hasNext()) {
+                            String key = keys.next();
+                            conn.setRequestProperty(key, headers.optString(key, ""));
+                        }
+                    }
+                    conn.connect();
+                    int code = conn.getResponseCode();
+                    if (code < 200 || code >= 300) {
+                        emitUpdateEvent("error", 0, "GitHub HTTP " + code, version);
+                        return;
+                    }
+                    long total = conn.getContentLengthLong();
+                    File dir = new File(getCacheDir(), UPDATE_DIR);
+                    if (!dir.exists() && !dir.mkdirs()) {
+                        emitUpdateEvent("error", 0, "dossier de téléchargement refusé", version);
+                        return;
+                    }
+                    target = new File(dir, "MashFlow-Mobile-" + (version.isEmpty() ? "update" : version) + ".apk");
+                    File partial = new File(dir, target.getName() + ".part");
+                    long done = 0;
+                    int lastPercent = -1;
+                    try (InputStream in = conn.getInputStream();
+                         OutputStream out = new FileOutputStream(partial)) {
+                        byte[] buffer = new byte[64 * 1024];
+                        int read;
+                        while ((read = in.read(buffer)) > 0) {
+                            out.write(buffer, 0, read);
+                            done += read;
+                            if (total > 0) {
+                                int percent = (int) (done * 100 / total);
+                                if (percent != lastPercent) {
+                                    lastPercent = percent;
+                                    emitUpdateEvent("download", percent, "", version);
+                                }
+                            }
+                        }
+                        out.flush();
+                    }
+                    if (partial.length() < 1024) {
+                        partial.delete();
+                        emitUpdateEvent("error", 0, "fichier reçu invalide", version);
+                        return;
+                    }
+                    if (target.exists()) target.delete();
+                    if (!partial.renameTo(target)) {
+                        emitUpdateEvent("error", 0, "écriture impossible", version);
+                        return;
+                    }
+                    emitUpdateEvent("ready", 100, target.getName(), version);
+                    launchInstaller(target);
+                } catch (Exception error) {
+                    Log.w("MashFlow", "downloadApk: " + error);
+                    emitUpdateEvent("error", 0, String.valueOf(error.getMessage()), version);
+                }
+            }
+        }, "mashflow-update").start();
+    }
+
+    /** Ouvre l'installeur système sur l'APK téléchargé. */
+    private boolean launchInstaller(File apk) {
+        try {
+            if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+                openInstallPermissionFromUi();
+                emitUpdateEvent("error", 0, "autorisez « installer des applications inconnues »", "");
+                return false;
+            }
+            Uri uri = ApkProvider.uriFor(apk);
+            Intent intent = new Intent(Intent.ACTION_VIEW);
+            intent.setDataAndType(uri, ApkProvider.MIME);
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            ui.post(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        startActivity(intent);
+                    } catch (Exception error) {
+                        Toast.makeText(MainActivity.this, "Installeur indisponible : " + error, Toast.LENGTH_LONG).show();
+                    }
+                }
+            });
+            return true;
+        } catch (Exception error) {
+            Log.w("MashFlow", "launchInstaller: " + error);
+            return false;
+        }
+    }
+
+    private void openInstallPermissionFromUi() {
+        ui.post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Intent intent = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES);
+                    intent.setData(Uri.parse("package:" + getPackageName()));
+                    startActivity(intent);
+                } catch (Exception ignored) {
+                }
+            }
+        });
+    }
+
+    /* ------------------------------------------------------------- cycle de vie --- */
 
     @Override
     public void onBackPressed() {
