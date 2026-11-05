@@ -9,7 +9,7 @@
 
 import { iconEl, el, clear, append, toast as domToast, openSheet, closeSheet, qs } from './ui/dom.js';
 import { iconSVG } from './lib/icons.js';
-import { t, setLanguage } from './lib/i18n.js';
+import { t, setLanguage, relTime } from './lib/i18n.js';
 import {
   loadSettings,
   saveSettings as persistSettings,
@@ -37,7 +37,8 @@ const bootState = { started: false };
 
 export const app = {
   settings: loadSettings(),
-  mode: 'github',           // resolved: 'pc' | 'github'  pc: null,                 // PcClient when connected
+  mode: 'github',           // resolved: 'pc' | 'github'
+  pc: null,                 // PcClient when connected
   pcHealth: null,
   gh: null,                 // GitHubClient
   conversations: [],        // PC conversations (normalized)

@@ -6,6 +6,7 @@ import android.content.pm.ApplicationInfo;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.PermissionRequest;
@@ -38,24 +39,25 @@ public class MainActivity extends Activity {
         super.onCreate(state);
         // Le débogage WebView expose le localStorage (jeton GitHub) à tout hôte
         // USB : activé pour une compilation débuggable, ou à la demande explicite
-        // des outils de vérification :
+        // des outils de vérification lorsque ADB est actif :
         //   adb shell am start --ez webview_debug true -n com.novatool.mashflow/.MainActivity
         boolean debuggable = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
-        boolean debugExtra = getIntent() != null && getIntent().getBooleanExtra("webview_debug", false);
+        boolean adbEnabled = Settings.Global.getInt(getContentResolver(), Settings.Global.ADB_ENABLED, 0) == 1;
+        boolean debugExtra = adbEnabled && getIntent() != null && getIntent().getBooleanExtra("webview_debug", false);
         if ((debuggable || debugExtra) && Build.VERSION.SDK_INT >= 19) {
             WebView.setWebContentsDebuggingEnabled(true);
         }
 
         try {
             server = new AssetServer(getAssets());
-            int port = server.start();
+            final int port = server.start();
 
             web = new WebView(this);
             WebSettings settings = web.getSettings();
             settings.setJavaScriptEnabled(true);
             settings.setDomStorageEnabled(true);
             settings.setDatabaseEnabled(true);
-            settings.setJavaScriptCanOpenWindowsAutomatically(true);
+            settings.setJavaScriptCanOpenWindowsAutomatically(false);
             settings.setSupportMultipleWindows(false);
             settings.setLoadWithOverviewMode(false);
             settings.setUseWideViewPort(false);
@@ -110,8 +112,15 @@ public class MainActivity extends Activity {
             web.setWebChromeClient(new WebChromeClient() {
                 @Override
                 public void onPermissionRequest(final PermissionRequest request) {
-                    // micro uniquement : accorder caméra/captation d'écran au
-                    // premier venu serait une faille
+                    // micro uniquement pour l'origine locale du serveur d'assets :
+                    // accorder caméra/micro à une origine externe serait une faille
+                    Uri origin = request.getOrigin();
+                    String host = origin != null ? origin.getHost() : null;
+                    int originPort = origin != null ? origin.getPort() : -1;
+                    if (!"127.0.0.1".equals(host) || originPort != port) {
+                        request.deny();
+                        return;
+                    }
                     List<String> granted = new ArrayList<>();
                     for (String resource : request.getResources()) {
                         if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(resource)) {

@@ -234,32 +234,52 @@ def workspace_of(meta: dict) -> Path | None:
 
 
 SKIP_DIRS = {".git", "node_modules", "target", "dist", "__pycache__"}
+SECRET_DIRS = {".ssh", ".aws", ".gnupg", ".kube"}
 # noms de fichiers que le pont ne sert jamais, même dans le workspace
 SECRET_NAMES = {
     ".env",
     ".env.local",
     ".npmrc",
     ".netrc",
+    ".pypirc",
+    ".git-credentials",
     "id_rsa",
+    "id_dsa",
+    "id_ecdsa",
     "id_ed25519",
     "credentials",
     "credentials.json",
 }
-SECRET_SUFFIXES = (".pem", ".key", ".pfx", ".p12", ".kdbx")
+SAFE_ENV_NAMES = {".env.example", ".env.sample", ".env.template"}
+SECRET_SUFFIXES = (".pem", ".key", ".pfx", ".p12", ".kdbx", ".jks", ".keystore", ".ovpn")
+
+
+def _is_secret_name(name: str) -> bool:
+    clean = (name or "").rstrip(". ").lower()
+    if not clean:
+        return False
+    if clean in SECRET_NAMES or clean in SECRET_DIRS or clean.endswith(SECRET_SUFFIXES):
+        return True
+    if (clean == ".env" or clean.startswith(".env.")) and clean not in SAFE_ENV_NAMES:
+        return True
+    return False
 
 
 def _confine(root: Path, rel: str) -> Path:
     """Résout `rel` sous `root`, refuse toute sortie de l'arbre."""
     rel = (rel or "").strip().strip("/\\")
+    if ":" in rel or "\x00" in rel:
+        raise PermissionError("path escapes the workspace")
     base = root.resolve()
     target = (base / rel).resolve() if rel else base
     try:
-        target.relative_to(base)
+        rel_parts = target.relative_to(base).parts
     except ValueError:
         raise PermissionError("path escapes the workspace")
-    lowered = target.name.lower()
-    if lowered in SECRET_NAMES or lowered.endswith(SECRET_SUFFIXES):
-        raise PermissionError("this file looks like a secret and is not served")
+    raw_parts = [p for p in rel.replace("\\", "/").split("/") if p and p != "."]
+    for part in (*raw_parts, *rel_parts, target.name if rel else ""):
+        if _is_secret_name(part):
+            raise PermissionError("this file looks like a secret and is not served")
     return target
 
 
@@ -270,7 +290,10 @@ def list_dir(root: Path, rel: str = "", limit: int = 400, offset: int = 0) -> di
     if not target.is_dir():
         raise FileNotFoundError(str(target))
     base = root.resolve()
-    all_entries = [e for e in target.iterdir() if e.name not in SKIP_DIRS]
+    all_entries = [
+        e for e in target.iterdir()
+        if e.name not in SKIP_DIRS and not _is_secret_name(e.name)
+    ]
     all_entries.sort(key=lambda p: (not p.is_dir(), p.name.lower()))
     window = all_entries[offset : offset + limit]
     entries = []
@@ -319,6 +342,25 @@ def read_text_file(root: Path, rel: str, max_bytes: int = 256 * 1024) -> dict:
         "truncated": size > len(data),
         "content": text,
     }
+
+
+def _redact_command(raw: str) -> str:
+    """Masque les clés/jetons passés en argument CLI d'un serveur MCP stdio."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    text = re.sub(
+        r"(--(?:api[-_]?key|token|secret|password|key)|-k)(\s+|=)(\S+)",
+        r"\1\2***",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(
+        r"\b([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)[A-Z0-9_]*)=\S+",
+        r"\1=***",
+        text,
+    )
+    return text
 
 
 def config_snapshot() -> dict:
@@ -380,7 +422,7 @@ def config_snapshot() -> dict:
                         "id": name,
                         "name": name,
                         "transport": transport,
-                        "command": srv.get("command", ""),
+                        "command": _redact_command(srv.get("command", "")),
                         # `https://user:token@host/sse` fuitait le jeton du serveur MCP
                         "url": _redact_url(srv.get("url", "")),
                         "enabled": srv.get("enabled", True),
@@ -1120,31 +1162,40 @@ class BridgeState:
         self.frames = 0
         self.lock = threading.Lock()
         self._failures = 0
-        self._blocked_until = 0.0
+        self._failures_by_ip: dict[str, int] = {}
+        self._blocked_until: dict[str, float] = {}
 
-    def check(self, provided: str | None) -> bool:
-        """Comparaison à temps constant + ralentissement après échecs répétés.
+    def check(self, provided: str | None, client_ip: str = "") -> bool:
+        """Comparaison à temps constant + ralentissement par IP après échecs répétés.
 
         Un code à 6 chiffres sans limitation se brute-forçait en ~5 minutes
         (3266 requêtes/s sur une seule connexion) et donnait le contrôle
-        clavier/souris du PC.
+        clavier/souris du PC. Le suivi par IP évite qu'un hôte tiers sur le
+        LAN ne pénalise le téléphone légitime.
         """
         if not self.auth_enabled:
             return True
         if not provided:
             return False
+        ip = client_ip or "global"
+        now = time.time()
         ok = hmac.compare_digest(str(provided), str(self.token))
         with self.lock:
             if ok:
                 self._failures = 0
+                self._failures_by_ip.pop(ip, None)
+                self._blocked_until.pop(ip, None)
                 return True
             self._failures += 1
-            failures = self._failures
-        if failures >= MAX_AUTH_FAILURES:
-            # chaque essai raté devient de plus en plus cher : 1e6 combinaisons
-            # à ~2 s pièce = plusieurs semaines, sans bloquer le vrai téléphone
-            # (un code juste passe toujours).
-            time.sleep(min(2.0, 0.02 * (2 ** min(failures - MAX_AUTH_FAILURES, 7))))
+            failures = self._failures_by_ip.get(ip, 0) + 1
+            self._failures_by_ip[ip] = failures
+            if failures >= MAX_AUTH_FAILURES:
+                delay = min(2.0, 0.02 * (2 ** min(failures - MAX_AUTH_FAILURES, 7)))
+                self._blocked_until[ip] = now + delay
+            else:
+                delay = 0.0
+        if delay > 0:
+            time.sleep(delay)
         return False
 
 
@@ -1261,7 +1312,8 @@ class Handler(BaseHTTPRequestHandler):
         # il est masqué dans les journaux ; l'app, elle, utilise l'en-tête.
         if not provided and method == "GET":
             provided = (query.get("token") or [None])[0]
-        ok = bool(STATE and STATE.check(provided))
+        client_ip = self.client_address[0] if getattr(self, "client_address", None) else ""
+        ok = bool(STATE and STATE.check(provided, client_ip=client_ip))
         if not ok:
             # corps non consommé : on ferme plutôt que de désynchroniser le keep-alive
             self.close_connection = True

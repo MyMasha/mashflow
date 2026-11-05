@@ -72,15 +72,17 @@ jobs:
         # aucune trace lisible)
         if: always()
         run: |
-          git add -A
+          git add -A -- . ':!.github/workflows'
           # .mashflow/ est gitignoré pour les runs locaux : on force le rapport
-          git add -f .mashflow/last-run.md 2>/dev/null || true
+          git add -f -- .mashflow/last-run.md 2>/dev/null || true
           if git diff --cached --quiet; then
             echo "no changes to commit"
             exit 0
           fi
-          PROMPT_ONE_LINE=$(printf '%s' "${MASHFLOW_PROMPT:-manual run}" | tr '\n' ' ' | cut -c1-72)
+          PROMPT_ONE_LINE=$(printf '%s' "${MASHFLOW_PROMPT:-manual run}" | tr '\r\n\t' '   ' | tr -cd '[:print:]' | cut -c1-72)
           git commit -m "mashflow: ${PROMPT_ONE_LINE}"
-          git push origin HEAD
+          TARGET_BRANCH="${MASHFLOW_BRANCH:-${GITHUB_REF_NAME}}"
+          git push origin "HEAD:refs/heads/${TARGET_BRANCH}"
         env:
           MASHFLOW_PROMPT: ${{ github.event.client_payload.prompt || github.event.inputs.prompt }}
+          MASHFLOW_BRANCH: ${{ github.event.client_payload.branch || github.event.inputs.branch }}

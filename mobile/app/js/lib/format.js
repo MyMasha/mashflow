@@ -9,22 +9,30 @@ export function escapeHtml(input) {
 /** Inline markdown for a single line already escaped. */
 function inline(text) {
   let out = escapeHtml(text);
-  // inline code first so its content is not touched by later rules
-  const codes = [];
-  out = out.replace(/`([^`]+)`/g, (_m, code) => {
-    codes.push(code);
-    return `\u0000${codes.length - 1}\u0000`;
-  });
+  // inline code and generated HTML tags are stashed so their attributes/content
+  // are never mutated by subsequent emphasis rules (*, _, ~)
+  const tokens = [];
+  const stash = (html) => {
+    tokens.push(html);
+    return `\u0000${tokens.length - 1}\u0000`;
+  };
+  out = out.replace(/`([^`]+)`/g, (_m, code) => stash(`<code>${code}</code>`));
   out = out
-    .replace(/!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)/g, '<img alt="$1" src="$2" loading="lazy" />')
-    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
-    .replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener noreferrer">$2</a>')
+    .replace(/!\[([^\]]*)\]\((https?:\/\/[^\s)<>"']+)\)/g, (_m, alt, url) =>
+      stash(`<img alt="${alt}" src="${url}" loading="lazy" />`),
+    )
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)<>"']+)\)/g, (_m, label, url) =>
+      stash(`<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`),
+    )
+    .replace(/(^|[\s(])(https?:\/\/[^\s<)"']+)/g, (_m, pre, url) =>
+      `${pre}${stash(`<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`)}`,
+    )
     .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
     .replace(/(^|\W)__([^_]+)__(?=\W|$)/g, '$1<strong>$2</strong>')
     .replace(/(^|\W)\*([^*\n]+)\*(?=\W|$)/g, '$1<em>$2</em>')
     .replace(/(^|\W)_([^_\n]+)_(?=\W|$)/g, '$1<em>$2</em>')
     .replace(/~~([^~]+)~~/g, '<del>$1</del>');
-  return out.replace(/\u0000(\d+)\u0000/g, (_m, i) => `<code>${codes[Number(i)]}</code>`);
+  return out.replace(/\u0000(\d+)\u0000/g, (_m, i) => tokens[Number(i)]);
 }
 
 /**

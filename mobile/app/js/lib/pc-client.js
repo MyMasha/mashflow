@@ -45,17 +45,22 @@ export class PcClient {
     return h;
   }
 
-  async request(path, { method = 'GET', params, body, raw = false, timeout } = {}) {
+  async request(path, { method = 'GET', params, body, raw = false, timeout, signal } = {}) {
     if (!this._fetch) throw new PcError('fetch unavailable', 0);
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const ms = timeout || this.timeout;
     const timer = controller ? setTimeout(() => controller.abort(), ms) : null;
+    const onAbort = () => controller && controller.abort();
+    if (signal && controller) {
+      if (signal.aborted) controller.abort();
+      else if (typeof signal.addEventListener === 'function') signal.addEventListener('abort', onAbort, { once: true });
+    }
     try {
       const res = await this._fetch(this.url(path, params), {
         method,
         headers: this.headers(body ? { 'Content-Type': 'application/json' } : undefined),
         body: body ? JSON.stringify(body) : undefined,
-        signal: controller ? controller.signal : undefined,
+        signal: controller ? controller.signal : signal,
         cache: 'no-store',
       });
       if (!res.ok) {
@@ -85,6 +90,9 @@ export class PcClient {
     } finally {
       // le timer couvre désormais aussi la lecture du corps (await plus haut)
       if (timer) clearTimeout(timer);
+      if (signal && typeof signal.removeEventListener === 'function') {
+        signal.removeEventListener('abort', onAbort);
+      }
     }
   }
 
@@ -110,9 +118,10 @@ export class PcClient {
    * Returns { start, total, meta, events }.
    */
   events(id, opts = {}) {
-    const { since = 0, limit = 200, tail = 0 } = typeof opts === 'number' ? { since: opts } : opts || {};
+    const { since = 0, limit = 200, tail = 0, signal } = typeof opts === 'number' ? { since: opts } : opts || {};
     return this.request(`/api/conversations/${encodeURIComponent(id)}/events`, {
       params: { since, limit, tail },
+      signal,
     });
   }
 
@@ -145,10 +154,12 @@ export class PcClient {
     });
   }
 
-  pointer({ type, x, y, button = 'left', deltaX = 0, deltaY = 0 }) {
+  pointer({ type, x, y, button = 'left', deltaX = 0, deltaY = 0, space }) {
+    const body = { type, x, y, button, deltaX, deltaY };
+    if (space !== undefined) body.space = space;
     return this.request('/api/input/pointer', {
       method: 'POST',
-      body: { type, x, y, button, deltaX, deltaY },
+      body,
       timeout: 4000,
     });
   }

@@ -1,4 +1,4 @@
-﻿# ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 #  MashFlow Mobile — construction de l'APK sans Gradle
 #  aapt2 -> javac -> d8 -> zipalign -> apksigner, avec le SDK Android local.
 #
@@ -126,16 +126,19 @@ if ($LASTEXITCODE -ne 0) { Fail "zipalign" }
 
 # --------------------------------------------------------------------- sign ---
 Step "Signature"
-$keystore = Join-Path $androidDir "debug.keystore"
+$keystore = if ($env:MASHFLOW_KEYSTORE_PATH) { $env:MASHFLOW_KEYSTORE_PATH } else { Join-Path $androidDir "debug.keystore" }
+$ksPass   = if ($env:MASHFLOW_KEYSTORE_PASS) { $env:MASHFLOW_KEYSTORE_PASS } else { "mashflow" }
+$keyPass  = if ($env:MASHFLOW_KEY_PASS)      { $env:MASHFLOW_KEY_PASS }      else { $ksPass }
+$keyAlias = if ($env:MASHFLOW_KEY_ALIAS)     { $env:MASHFLOW_KEY_ALIAS }     else { "mashflow" }
 if (-not (Test-Path $keystore)) {
-  Write-Host "keystore de debug absent -> generation"
-  & $keytool -genkeypair -keystore $keystore -alias mashflow -storepass mashflow -keypass mashflow `
+  Write-Host "keystore absent -> generation ($keystore)"
+  & $keytool -genkeypair -keystore $keystore -alias $keyAlias -storepass $ksPass -keypass $keyPass `
     -keyalg RSA -keysize 2048 -validity 10950 -dname "CN=MashFlow Debug, O=MashFlow, C=FR"
   if ($LASTEXITCODE -ne 0) { Fail "keytool" }
 }
 $apk = Join-Path $releaseDir $apkName
-& $apksigner sign --ks $keystore --ks-pass pass:mashflow --key-pass pass:mashflow `
-  --ks-key-alias mashflow --min-sdk-version 24 --out $apk $aligned
+& $apksigner sign --ks $keystore --ks-pass "pass:$ksPass" --key-pass "pass:$keyPass" `
+  --ks-key-alias $keyAlias --min-sdk-version 24 --out $apk $aligned
 if ($LASTEXITCODE -ne 0) { Fail "apksigner sign" }
 
 $verifyOut = & $apksigner verify --print-certs $apk 2>&1

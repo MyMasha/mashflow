@@ -15,6 +15,10 @@ import java.net.URLDecoder;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadFactory;
 
 /**
  * Minimal static HTTP server bound to 127.0.0.1 that serves the PWA bundled in
@@ -31,6 +35,7 @@ public final class AssetServer {
      * lancement, puisque l'origine changeait.
      */
     private static final int[] CANDIDATE_PORTS = {47821, 47822, 47823, 47824, 47825};
+    private static final int WORKER_THREADS = 8;
 
     private static final Map<String, String> MIME = new HashMap<>();
 
@@ -54,6 +59,7 @@ public final class AssetServer {
     private final AssetManager assets;
     private ServerSocket server;
     private Thread acceptor;
+    private ExecutorService pool;
     private volatile boolean running;
     private int port;
 
@@ -77,20 +83,33 @@ public final class AssetServer {
         }
         port = server.getLocalPort();
         running = true;
+        pool = Executors.newFixedThreadPool(WORKER_THREADS, new ThreadFactory() {
+            @Override
+            public Thread newThread(Runnable r) {
+                Thread t = new Thread(r, "mashflow-asset");
+                t.setDaemon(true);
+                return t;
+            }
+        });
         acceptor = new Thread(new Runnable() {
             @Override
             public void run() {
                 while (running) {
                     try {
                         final Socket client = server.accept();
-                        Thread worker = new Thread(new Runnable() {
-                            @Override
-                            public void run() {
-                                handle(client);
+                        try {
+                            pool.execute(new Runnable() {
+                                @Override
+                                public void run() {
+                                    handle(client);
+                                }
+                            });
+                        } catch (RejectedExecutionException rejected) {
+                            try {
+                                client.close();
+                            } catch (IOException ignored) {
                             }
-                        }, "mashflow-asset");
-                        worker.setDaemon(true);
-                        worker.start();
+                        }
                     } catch (IOException e) {
                         break;
                     }
@@ -104,6 +123,9 @@ public final class AssetServer {
 
     public void stop() {
         running = false;
+        if (pool != null) {
+            pool.shutdownNow();
+        }
         try {
             if (server != null) server.close();
         } catch (IOException ignored) {
@@ -182,6 +204,7 @@ public final class AssetServer {
             String head = "HTTP/1.1 200 OK\r\n"
                     + "Content-Type: " + mime + "\r\n"
                     + "Content-Length: " + body.length + "\r\n"
+                    + "X-Content-Type-Options: nosniff\r\n"
                     + "Cache-Control: no-cache\r\n"
                     + "Connection: close\r\n\r\n";
             out.write(head.getBytes("UTF-8"));
@@ -224,6 +247,7 @@ public final class AssetServer {
         String head = "HTTP/1.1 " + status + " Error\r\n"
                 + "Content-Type: text/plain; charset=utf-8\r\n"
                 + "Content-Length: " + body.length + "\r\n"
+                + "X-Content-Type-Options: nosniff\r\n"
                 + "Connection: close\r\n\r\n";
         out.write(head.getBytes("UTF-8"));
         out.write(body);

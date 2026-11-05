@@ -124,6 +124,36 @@ export async function readFileTool(root, filePath) {
   }
 }
 
+async function assertRealpathWritable(root, full, relative) {
+  const realRoot = await fs.realpath(root).catch(() => path.resolve(root));
+  const relParts = path.relative(root, full).split(path.sep).filter(Boolean);
+  let cursor = path.resolve(root);
+  for (const part of relParts) {
+    cursor = path.join(cursor, part);
+    let lst = null;
+    try {
+      lst = await fs.lstat(cursor);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') break;
+      throw err;
+    }
+    if (lst.isSymbolicLink()) {
+      throw new Error(`refusing to write through symbolic link: ${relative}`);
+    }
+    const realCursor = await fs.realpath(cursor);
+    const relReal = path.relative(realRoot, realCursor);
+    if (relReal === '..' || relReal.startsWith(`..${path.sep}`) || path.isAbsolute(relReal)) {
+      throw new Error(`path escapes the repository through a link: ${relative}`);
+    }
+    const relPosix = relReal.split(path.sep).join('/');
+    for (const prefix of PROTECTED_PREFIXES) {
+      if (relPosix === prefix.replace(/\/$/, '') || relPosix.startsWith(prefix)) {
+        throw new Error(`refusing to write inside ${prefix} (${relative})`);
+      }
+    }
+  }
+}
+
 export async function writeFileTool(root, filePath, content) {
   const full = assertWritable(root, filePath);
   const text = String(content == null ? '' : content);
@@ -131,7 +161,9 @@ export async function writeFileTool(root, filePath, content) {
   if (bytes > MAX_FILE_BYTES) {
     throw new Error(`content too large (${bytes} > ${MAX_FILE_BYTES} bytes) — write a smaller file`);
   }
+  await assertRealpathWritable(root, full, filePath);
   await fs.mkdir(path.dirname(full), { recursive: true });
+  await assertRealpathWritable(root, full, filePath);
   await fs.writeFile(full, text, 'utf8');
   return { path: filePath, bytes };
 }
@@ -373,7 +405,8 @@ async function appendReport(root, payload, result, error) {
     '',
   ];
   if (result && result.changed.length) {
-    lines.push('## Files changed', '', ...result.changed.map((f) => `- \`${f}\``), '');
+    const safeChanged = result.changed.map((f) => `- \`${String(f).replace(/[`\r\n]/g, '')}\``);
+    lines.push('## Files changed', '', ...safeChanged, '');
   }
   const target = path.join(root, '.mashflow', 'last-run.md');
   await fs.mkdir(path.dirname(target), { recursive: true });
