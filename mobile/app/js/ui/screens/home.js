@@ -1,16 +1,38 @@
-/* Home screen — the desktop home composer, reflowed for a phone.
- * Composer anatomy mirrors crates/canvas-desktop/src/app/home.rs:214-544:
- * textarea, action row (+ / model / effort / sparkles ... mode / mic / send),
- * then the recessed tray (workspace · branch · tools · plugins).
+/* Accueil — le composer du bureau, reflué pour un téléphone.
+ * Anatomie identique à crates/canvas-desktop/src/app/home.rs:214-544 :
+ * textarea, rangée d'actions (+ / modèle / effort / sparkles … mode / micro /
+ * envoyer), puis le plateau (workspace · branche · outils · plugins).
+ *
+ * CONTRAT DE RENDU : régler un réglage depuis cet écran ne reconstruit JAMAIS
+ * l'écran (`setSettings(patch, { silent: true })` sans `rerender: 'route'`) ;
+ * la chip concernée est mise à jour en place. Avant, `setSettings()` renvoyait
+ * l'écran en haut (scrollTop 900 → 0), volait le focus (INPUT → BODY) et
+ * effaçait le brouillon du composer.
  */
 
 import { el, append, clear, iconEl, toast, openSheet, closeSheet } from '../dom.js';
-import { t } from '../../lib/i18n.js';
+import * as i18n from '../../lib/i18n.js';
 import { relativeTime } from '../../lib/format.js';
 import { parseRepo } from '../../lib/github-client.js';
+import { pushRecent } from '../../lib/state.js';
+
+const { t } = i18n;
+
+/** Temps relatif localisé : `relTime` de lib/i18n.js, avec repli sur
+ *  `relativeTime` de format.js en lui passant la langue courante. */
+const relTime = (ts) =>
+  typeof i18n.relTime === 'function'
+    ? i18n.relTime(ts)
+    : relativeTime(ts, Date.now(), typeof i18n.getLanguage === 'function' ? i18n.getLanguage() : 'fr');
 
 const EFFORTS = ['none', 'low', 'medium', 'high', 'max'];
 const AGENT_MODES = ['code', 'architect', 'debug', 'autonomous', 'fast'];
+
+/* État volatil de l'écran : la reconnaissance vocale en cours et le timer de
+ * focus. Les deux doivent mourir avec l'écran — sinon, naviguer pendant la
+ * dictée fait écrire la transcription dans un textarea détaché. */
+let dictation = null;
+let focusTimer = null;
 
 export function render(app) {
   const root = el('div', { class: 'screen--pad' });
@@ -25,14 +47,17 @@ export function render(app) {
     ),
   );
 
-  // project pill -> repo (GitHub) / workspace (PC)
-  const projectName = app.settings.githubRepo ? parseRepo(app.settings.githubRepo)?.repo || app.settings.githubRepo : t('home.noProject');
+  // pastille projet -> dépôt (GitHub) / workspace (PC)
+  const projectLabel = el('span', {
+    style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+    text: repoLabel(app.settings.githubRepo),
+  });
   wrap.appendChild(
     el(
       'button',
-      { class: 'project-pill', onclick: () => openProjectSheet(app) },
+      { class: 'project-pill', onclick: () => openProjectSheet(app, { setRepo }) },
       iconEl(app.settings.githubRepo ? 'folder-open' : 'folder', 15),
-      el('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, text: projectName }),
+      projectLabel,
       iconEl('chevron-down', 14),
     ),
   );
@@ -53,19 +78,19 @@ export function render(app) {
 
   const modelChip = el(
     'button',
-    { class: 'chipbtn', onclick: () => cycle(app, 'model') },
+    { class: 'chipbtn', title: t('composer.model'), 'aria-label': t('composer.model'), onclick: () => cycle(app, 'model', modelChip) },
     iconEl('brain', 13),
-    el('span', { text: app.settings.model || 'auto' }),
+    el('span', { text: app.settings.model || t('home.modelAuto') }),
   );
   const effortChip = el(
     'button',
-    { class: 'chipbtn', onclick: () => cycle(app, 'effort') },
+    { class: 'chipbtn', title: t('composer.effort'), 'aria-label': t('composer.effort'), onclick: () => cycle(app, 'effort', effortChip) },
     iconEl('zap', 13),
     el('span', { text: app.settings.effort }),
   );
   const modeChip = el(
     'button',
-    { class: 'chipbtn', onclick: () => cycle(app, 'agentMode') },
+    { class: 'chipbtn', title: t('composer.mode'), 'aria-label': t('composer.mode'), onclick: () => cycle(app, 'agentMode', modeChip) },
     el('span', { text: app.settings.agentMode }),
   );
 
@@ -87,11 +112,12 @@ export function render(app) {
     ),
   );
 
+  const branchLabel = el('span', { text: app.settings.githubBranch || t('home.selectBranch') });
   const tray = el(
     'div',
     { class: 'composer__tray' },
-    el('button', { class: 'tray-chip', onclick: () => openProjectSheet(app) }, iconEl('monitor', 13), el('span', { text: t('home.localWorkspace') }), iconEl('chevron-down', 12)),
-    el('button', { class: 'tray-chip', onclick: () => openBranchSheet(app) }, iconEl('git-branch', 13), el('span', { text: app.settings.githubBranch || t('home.selectBranch') })),
+    el('button', { class: 'tray-chip', onclick: () => openProjectSheet(app, { setRepo }) }, iconEl('monitor', 13), el('span', { text: t('home.localWorkspace') }), iconEl('chevron-down', 12)),
+    el('button', { class: 'tray-chip', onclick: () => openBranchSheet(app, { setBranch }) }, iconEl('git-branch', 13), branchLabel),
     el('div', { class: 'spacer' }),
     el('button', { class: 'tray-chip', onclick: () => app.navigate('#/customize') }, iconEl('tools', 13), el('span', { text: t('home.tools') })),
     el('button', { class: 'tray-chip', onclick: () => app.navigate('#/customize') }, iconEl('puzzle', 13), el('span', { text: t('home.plugins') })),
@@ -117,7 +143,7 @@ export function render(app) {
     );
   }
 
-  // recent conversations (PC) / recent tasks (GitHub)
+  // conversations récentes (PC) / tâches récentes (GitHub)
   const recent = (app.conversations || []).slice(0, 3);
   if (recent.length) {
     wrap.appendChild(el('div', { class: 'drawer__section', style: { margin: '4px 2px 0' }, text: t('nav.conversations') }));
@@ -135,7 +161,7 @@ export function render(app) {
             el(
               'span',
               { class: 'listrow__meta' },
-              el('span', { text: relativeTime(conv.updatedAt) || '—' }),
+              el('span', { text: relTime(conv.updatedAt) || '—' }),
               conv.model ? el('span', { text: conv.model }) : null,
             ),
           ),
@@ -148,31 +174,102 @@ export function render(app) {
 
   root.appendChild(wrap);
 
+  /* ------------------------------------------------------------- envoi --- */
+
   const submit = async () => {
+    // Verrou : sur mobile un double tap partait deux fois -> deux runs GitHub
+    // Actions facturés (et sur PC, deux prompts dans la même conversation).
+    if (submit.busy) return;
     const text = textarea.value.trim();
     if (!text) return;
+    const draft = textarea.value;
+    submit.busy = true;
+    sendBtn.disabled = true;
+    sendBtn.setAttribute('aria-busy', 'true');
     textarea.value = '';
     autosize();
-    await sendPrompt(app, text);
+    let sent = false;
+    try {
+      sent = await sendPrompt(app, text);
+    } finally {
+      submit.busy = false;
+      sendBtn.disabled = false;
+      sendBtn.removeAttribute('aria-busy');
+    }
+    if (!sent) {
+      // rien n'est parti : on rend le prompt à l'utilisateur au lieu de le perdre
+      textarea.value = draft;
+      autosize();
+      textarea.focus();
+    }
   };
+  submit.busy = false;
 
   sendBtn.addEventListener('click', submit);
   textarea.addEventListener('keydown', (e) => {
+    if (e.isComposing) return; // frappe IME en cours : « Entrée » valide la composition
     if (e.key === 'Enter' && !e.shiftKey && !e.altKey) {
       e.preventDefault();
       submit();
     }
   });
 
-  setTimeout(() => {
+  if (focusTimer) clearTimeout(focusTimer);
+  focusTimer = setTimeout(() => {
+    focusTimer = null;
     if (window.innerWidth >= 860) textarea.focus();
   }, 60);
 
   return root;
+
+  /* --------------------------------------------------- vues en place --- */
+
+  /** Met à jour la chip SANS repeindre l'écran (`chip.lastElementChild`). */
+  function setChip(chip, value) {
+    const label = chip && chip.lastElementChild;
+    if (label) label.textContent = value;
+  }
+
+  function cycle(appRef, key, chip) {
+    if (key === 'model') {
+      openModelSheet(appRef, { pick: (value) => setChip(chip, value || t('home.modelAuto')) });
+      return;
+    }
+    const list = key === 'effort' ? EFFORTS : AGENT_MODES;
+    const index = list.indexOf(appRef.settings[key]);
+    const next = list[(index + 1) % list.length];
+    appRef.setSettings({ [key]: next }, { silent: true });
+    setChip(chip, next);
+  }
+
+  /** Dépôt choisi : une seule persistance muette, deux libellés mis à jour. */
+  function setRepo(repo, branch) {
+    const patch = { githubRepo: repo };
+    if (branch) patch.githubBranch = branch;
+    app.setSettings(patch, { silent: true });
+    projectLabel.textContent = repoLabel(repo);
+    if (branch) branchLabel.textContent = branch;
+  }
+
+  function setBranch(branch) {
+    const next = branch || 'main';
+    app.setSettings({ githubBranch: next }, { silent: true });
+    branchLabel.textContent = next;
+  }
 }
 
 /* --------------------------------------------------------------- actions --- */
 
+function repoLabel(repo) {
+  if (!repo) return t('home.noProject');
+  const parsed = parseRepo(repo);
+  return (parsed && parsed.repo) || repo;
+}
+
+/**
+ * Envoie le prompt. Renvoie `true` si le run est parti, `false` si rien n'a été
+ * envoyé (auquel cas le composer restaure le brouillon).
+ */
 async function sendPrompt(app, text) {
   if (app.mode === 'pc' && app.pc) {
     try {
@@ -182,48 +279,55 @@ async function sendPrompt(app, text) {
       const newest = (app.conversations || [])[0];
       if (newest) app.navigate(`#/chat?id=${encodeURIComponent(newest.id)}`);
       else app.navigate('#/live');
+      return true;
     } catch (err) {
       toast(`${t('common.error')}: ${err.message}`, 'error', 4000);
+      return false;
     }
-    return;
   }
 
-  // GitHub mode: dispatch the agent workflow
+  // Mode GitHub : on déclenche le workflow de l'agent
   const repo = parseRepo(app.settings.githubRepo || '');
   if (!app.settings.githubToken || !repo) {
     toast(t('gh.noToken'), 'error', 4000);
     app.navigate('#/settings');
-    return;
+    return false;
   }
   try {
-    await app.gh.dispatchTask(app.settings.githubRepo, {
+    const run = await app.gh.dispatchTask(app.settings.githubRepo, {
       prompt: text,
       branch: app.settings.githubBranch,
       model: app.settings.model,
       mode: app.settings.agentMode,
       eventType: app.settings.agentEventType,
     });
+    // Trace locale de la tâche : la liste « Tâches » de GitHub ne dit pas ce
+    // qui a été lancé depuis le téléphone (pushRecent n'était jamais appelé).
+    const createdAt = new Date().toISOString();
+    pushRecent({
+      id: (run && (run.id || run.run_id)) ? String(run.id || run.run_id) : `gh-${Date.now().toString(36)}`,
+      title: text.split('\n')[0].slice(0, 90) || t('history.untitled'),
+      createdAt,
+      updatedAt: createdAt,
+      source: 'github',
+    });
+    if (typeof app.refreshConversations === 'function') {
+      try {
+        await app.refreshConversations({ quiet: true });
+      } catch {
+        /* l'historique local suffit : le prochain rafraîchissement corrigera */
+      }
+    }
     toast(t('gh.dispatched'), 'ok', 3000);
     app.navigate('#/github?tab=tasks');
+    return true;
   } catch (err) {
     toast(`${t('common.error')}: ${err.message}`, 'error', 5000);
+    return false;
   }
 }
 
-function cycle(app, key) {
-  const s = app.settings;
-  if (key === 'effort') {
-    const i = EFFORTS.indexOf(s.effort);
-    app.setSettings({ effort: EFFORTS[(i + 1) % EFFORTS.length] }, { silent: true });
-  } else if (key === 'agentMode') {
-    const i = AGENT_MODES.indexOf(s.agentMode);
-    app.setSettings({ agentMode: AGENT_MODES[(i + 1) % AGENT_MODES.length] }, { silent: true });
-  } else if (key === 'model') {
-    openModelSheet(app);
-  }
-}
-
-function openModelSheet(app) {
+function openModelSheet(app, { pick } = {}) {
   const models = ['', 'deepseek-chat', 'deepseek-reasoner', 'gpt-4o', 'claude-sonnet-4', 'gemini-2.5-pro', 'llama3.3'];
   const body = el('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } });
   for (const m of models) {
@@ -232,23 +336,32 @@ function openModelSheet(app) {
         'button',
         {
           class: 'navrow',
-          dataset: { active: String((app.settings.model || '') === m) },
+          dataset: { active: String((app.settings.model || '') === m), model: m },
           onclick: () => {
             app.setSettings({ model: m }, { silent: true });
+            if (typeof pick === 'function') pick(m);
             closeSheet();
           },
         },
         iconEl('brain', 16),
-        el('span', { class: 'navrow__label', text: m || 'auto' }),
+        el('span', { class: 'navrow__label', text: m || t('home.modelAuto') }),
       ),
     );
   }
   openSheet(t('settings.model'), body);
 }
 
-function openBranchSheet(app) {
+function openBranchSheet(app, { setBranch } = {}) {
   const body = el('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } });
-  const input = el('input', { class: 'input', value: app.settings.githubBranch || 'main', placeholder: 'main' });
+  const input = el('input', {
+    class: 'input',
+    value: app.settings.githubBranch || 'main',
+    placeholder: 'main',
+    autocapitalize: 'off',
+    autocorrect: 'off',
+    spellcheck: 'false',
+    inputmode: 'text',
+  });
   body.appendChild(el('div', { class: 'field' }, el('span', { class: 'field__label', text: t('home.selectBranch') }), input));
   body.appendChild(
     el(
@@ -256,7 +369,9 @@ function openBranchSheet(app) {
       {
         class: 'btn btn--primary btn--block',
         onclick: () => {
-          app.setSettings({ githubBranch: input.value.trim() || 'main' }, { silent: true });
+          const next = input.value.trim() || 'main';
+          if (typeof setBranch === 'function') setBranch(next);
+          else app.setSettings({ githubBranch: next }, { silent: true });
           closeSheet();
           toast(t('settings.saved'), 'ok', 1400);
         },
@@ -270,7 +385,10 @@ function openBranchSheet(app) {
     app.pc
       .status()
       .then((st) => {
-        info.textContent = st && st.window ? `${st.window.title || 'MashFlow'} · ${st.window.w}x${st.window.h}` : t('live.noWindow');
+        const win = st && st.window;
+        info.textContent = win
+          ? `${win.title || t('home.title')} · ${win.w}x${win.h}`
+          : t('live.noWindow');
       })
       .catch(() => {
         info.textContent = t('live.offline');
@@ -279,7 +397,7 @@ function openBranchSheet(app) {
   openSheet(t('home.selectBranch'), body);
 }
 
-function openProjectSheet(app) {
+function openProjectSheet(app, { setRepo } = {}) {
   const body = el('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } });
 
   if (app.mode === 'pc' && app.pc) {
@@ -313,7 +431,15 @@ function openProjectSheet(app) {
     return;
   }
 
-  const input = el('input', { class: 'input', value: app.settings.githubRepo || '', placeholder: 'owner/repo' });
+  const input = el('input', {
+    class: 'input',
+    value: app.settings.githubRepo || '',
+    placeholder: 'owner/repo',
+    autocapitalize: 'off',
+    autocorrect: 'off',
+    spellcheck: 'false',
+    inputmode: 'url',
+  });
   body.appendChild(el('div', { class: 'field' }, el('span', { class: 'field__label', text: t('settings.githubRepo') }), input));
   const listBox = el('div', { class: 'list' });
   body.appendChild(listBox);
@@ -323,7 +449,9 @@ function openProjectSheet(app) {
       {
         class: 'btn btn--primary btn--block',
         onclick: () => {
-          app.setSettings({ githubRepo: input.value.trim() }, { silent: true });
+          const next = input.value.trim();
+          if (typeof setRepo === 'function') setRepo(next);
+          else app.setSettings({ githubRepo: next }, { silent: true });
           closeSheet();
         },
       },
@@ -344,7 +472,8 @@ function openProjectSheet(app) {
               {
                 class: 'listrow',
                 onclick: () => {
-                  app.setSettings({ githubRepo: repo.full, githubBranch: repo.defaultBranch }, { silent: true });
+                  if (typeof setRepo === 'function') setRepo(repo.full, repo.defaultBranch);
+                  else app.setSettings({ githubRepo: repo.full, githubBranch: repo.defaultBranch }, { silent: true });
                   closeSheet();
                 },
               },
@@ -370,23 +499,35 @@ function enhance(app, textarea) {
     toast(t('home.hint'), 'info');
     return;
   }
-  textarea.value = `${text}\n\nContexte: \nContraintes: \nRésultat attendu: `;
+  textarea.value = `${text}${t('home.enhanceTemplate')}`;
   textarea.dispatchEvent(new Event('input'));
   textarea.focus();
 }
 
+/** Dictée vocale : on garde la référence pour pouvoir `abort()` dans `destroy()`. */
 function dictate(app, textarea) {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SR) {
-    toast('Dictée indisponible ici (WebView Android) — utilise le clavier', 'error', 3600);
+    toast(t('home.voiceUnavailable'), 'error', 3600);
     return;
   }
+  if (dictation) {
+    // une seule dictée à la fois : la précédente écrivait dans un nœud détaché
+    try {
+      dictation.abort();
+    } catch {
+      /* déjà arrêtée */
+    }
+    dictation = null;
+  }
   const rec = new SR();
+  dictation = rec;
   rec.lang = app.settings.language === 'en' ? 'en-US' : 'fr-FR';
   rec.interimResults = true;
   rec.continuous = false;
   const before = textarea.value;
   rec.onresult = (event) => {
+    if (dictation !== rec) return; // écran quitté : on n'écrit plus rien
     let out = '';
     for (let i = event.resultIndex; i < event.results.length; i += 1) out += event.results[i][0].transcript;
     textarea.value = `${before}${before ? ' ' : ''}${out}`;
@@ -396,12 +537,37 @@ function dictate(app, textarea) {
     const code = (event && event.error) || 'unknown';
     const msg =
       code === 'not-allowed' || code === 'service-not-allowed'
-        ? 'Micro refusé — autorise le micro pour MashFlow dans Android'
+        ? t('home.voiceDenied')
         : code === 'no-speech'
-          ? 'Aucune parole détectée'
-          : `Dictée : ${code}`;
+          ? t('home.voiceNoSpeech')
+          : t('home.voiceError', { code });
     toast(msg, 'error', 3200);
+    if (dictation === rec) dictation = null;
   };
-  rec.onstart = () => toast('🎤 Dictée en cours… parle maintenant', 'info', 2000);
-  rec.start();
+  rec.onend = () => {
+    if (dictation === rec) dictation = null;
+  };
+  rec.onstart = () => toast(t('home.voiceListening'), 'info', 2000);
+  try {
+    rec.start();
+  } catch (err) {
+    dictation = null;
+    toast(`${t('common.error')}: ${err.message}`, 'error', 2800);
+  }
+}
+
+/** Le routeur appelle `destroy()` à chaque changement d'écran. */
+export function destroy() {
+  if (focusTimer) {
+    clearTimeout(focusTimer);
+    focusTimer = null;
+  }
+  if (dictation) {
+    try {
+      dictation.abort();
+    } catch {
+      /* déjà arrêtée */
+    }
+    dictation = null;
+  }
 }

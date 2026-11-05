@@ -29,7 +29,7 @@ import {
 } from '../app/js/lib/events.js';
 
 import { defaultSettings, resolveBridgeUrl, MODES } from '../app/js/lib/state.js';
-import { PcClient, probeBridge } from '../app/js/lib/pc-client.js';
+import { PcClient, probeBridge, normalizeBase } from '../app/js/lib/pc-client.js';
 import {
   GitHubClient,
   GitHubError,
@@ -266,14 +266,34 @@ test('PcClient raises PcError on HTTP failures', async () => {
   await assert.rejects(() => client.conversations(), (err) => err.status === 401 && err.name === 'PcError');
 });
 
-test('frameUrl carries quality, scale and token', () => {
+test('frameUrl carries quality and scale but never the pairing code', () => {
   const client = new PcClient({ baseUrl: 'http://x:8788', token: 'tok' });
   const url = client.frameUrl({ quality: 55, scale: 60, window: true, bust: 1 });
   assert.ok(url.startsWith('http://x:8788/api/screen/frame.jpg?'));
   assert.ok(url.includes('q=55'));
   assert.ok(url.includes('s=60'));
   assert.ok(url.includes('win=1'));
-  assert.ok(url.includes('token=tok'));
+  // le code d'appairage circule dans l'en-tête X-MashFlow-Token, jamais dans
+  // l'URL (historique du navigateur, referrer, journaux du bridge)
+  assert.ok(!url.includes('token='), 'the pairing code must not leak in the URL');
+});
+
+test('screenshot sends the stream settings as query params', async () => {
+  const f = mockFetch(() => ({ ok: true, status: 200, headers: { get: () => 'image/jpeg' }, blob: async () => 'blob' }));
+  const client = new PcClient({ baseUrl: 'http://x:8788', token: 'tok', fetchImpl: f });
+  const res = await client.screenshot({ quality: 45, scale: 80 });
+  assert.ok(res);
+  assert.ok(f.calls[0].url.includes('q=45'), f.calls[0].url);
+  assert.ok(f.calls[0].url.includes('s=80'), f.calls[0].url);
+  assert.equal(f.calls[0].init.headers['X-MashFlow-Token'], 'tok');
+});
+
+test('normalizeBase adds the missing scheme (a bare host resolved against the page)', () => {
+  assert.equal(normalizeBase('192.168.1.24:8788'), 'http://192.168.1.24:8788');
+  assert.equal(normalizeBase('http://pc:8788/'), 'http://pc:8788');
+  assert.equal(normalizeBase(''), '');
+  const client = new PcClient({ baseUrl: '192.168.1.24:8788' });
+  assert.ok(client.url('/api/health').startsWith('http://192.168.1.24:8788/api/health'));
 });
 
 test('probeBridge returns null when unreachable', async () => {

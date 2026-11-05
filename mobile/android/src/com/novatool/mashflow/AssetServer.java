@@ -11,6 +11,7 @@ import java.io.InputStreamReader;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.URLDecoder;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -22,6 +23,14 @@ import java.util.Map;
  * like in a browser.
  */
 public final class AssetServer {
+
+    /**
+     * Port fixe de préférence : l'origine `http://127.0.0.1:<port>` est la clé
+     * du localStorage. Avec un port aléatoire (0), TOUS les réglages (jeton
+     * GitHub, code d'appairage, thème, langue) disparaissaient à chaque
+     * lancement, puisque l'origine changeait.
+     */
+    private static final int[] CANDIDATE_PORTS = {47821, 47822, 47823, 47824, 47825};
 
     private static final Map<String, String> MIME = new HashMap<>();
 
@@ -53,7 +62,19 @@ public final class AssetServer {
     }
 
     public int start() throws IOException {
-        server = new ServerSocket(0, 32, InetAddress.getByName("127.0.0.1"));
+        InetAddress loopback = InetAddress.getByName("127.0.0.1");
+        for (int candidate : CANDIDATE_PORTS) {
+            try {
+                server = new ServerSocket(candidate, 32, loopback);
+                break;
+            } catch (IOException busy) {
+                server = null;
+            }
+        }
+        if (server == null) {
+            // dernier recours : port éphémère (les réglages ne survivront pas)
+            server = new ServerSocket(0, 32, loopback);
+        }
         port = server.getLocalPort();
         running = true;
         acceptor = new Thread(new Runnable() {
@@ -115,7 +136,11 @@ public final class AssetServer {
             // strip query / fragment
             int q = target.indexOf('?');
             if (q >= 0) target = target.substring(0, q);
-            target = target.replace("%20", " ");
+            try {
+                target = URLDecoder.decode(target, "UTF-8");
+            } catch (Exception ignored) {
+                // garde la cible brute
+            }
             if (target.endsWith("/")) target = target + "index.html";
             if (target.startsWith("/")) target = target.substring(1);
             if (target.length() == 0) target = "index.html";
@@ -134,7 +159,16 @@ public final class AssetServer {
                 body = readAsset(path.replace('/', '\\'));
             }
             if (body == null) {
-                // SPA fallback
+                // Un asset manquant doit être un 404, pas du HTML : sinon le
+                // WebView refuse le module (« MIME type of text/html ») et le
+                // service worker met ce HTML en cache sous la clé du .js.
+                int slash = path.lastIndexOf('/');
+                String last = slash >= 0 ? path.substring(slash + 1) : path;
+                if (last.indexOf('.') >= 0) {
+                    writeText(client, 404, "not found");
+                    return;
+                }
+                // route SPA inconnue -> coquille
                 body = readAsset("index.html");
                 path = "index.html";
             }

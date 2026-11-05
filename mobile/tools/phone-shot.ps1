@@ -11,7 +11,7 @@ Start-Sleep -Milliseconds 700
 adb shell wm dismiss-keyguard | Out-Null
 adb shell input swipe 540 1900 540 700 180 | Out-Null
 Start-Sleep -Milliseconds 700
-adb shell am start -n com.novatool.mashflow/.MainActivity | Out-Null
+adb shell am start --ez webview_debug true -n com.novatool.mashflow/.MainActivity | Out-Null
 Start-Sleep -Seconds 4
 
 cmd /c "adb exec-out screencap -p > `"$shot`""

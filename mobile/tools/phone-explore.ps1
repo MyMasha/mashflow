@@ -18,7 +18,7 @@ adb shell svc power stayon true | Out-Null
 }
 
 Write-Host "== lancement de l'app =="
-adb shell am start -n com.novatool.mashflow/.MainActivity | Out-Null
+adb shell am start --ez webview_debug true -n com.novatool.mashflow/.MainActivity | Out-Null
 Start-Sleep -Seconds 3
 
 $appPid = (adb shell pidof com.novatool.mashflow) -replace "\s", ""

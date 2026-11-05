@@ -108,7 +108,10 @@ powershell -File android/build-apk.ps1 -Install                                 
 powershell -File android/build-apk.ps1 -Install -Launch                           # + lancement
 ```
 
-* APK produit : `release/MashFlow-Mobile-1.0.0.apk` (~190 Ko, minSdk 24, targetSdk 34)
+* APK produit : `release/MashFlow-Mobile-1.0.0.apk` (~243 Ko, minSdk 24, targetSdk 34)
+* Le WebView sert l'app sur un **port local fixe** (`127.0.0.1:47821`, repli 47822-47825) :
+  l'origine est la clé du `localStorage`, donc un port aléatoire effaçait **tous les réglages**
+  (jeton GitHub, code d'appairage, thème, langue) à chaque lancement.
 * APK déjà construit et **installé sur le Pixel 9 branché** (`adb install` : `Success`)
 * Vérification du rendu **sur le téléphone**, sans dépendre de l'écran verrouillé :
   le WebView est piloté via le protocole DevTools (CDP) et le DOM est inspecté.
@@ -172,12 +175,12 @@ tools/run-tests.ps1       tout vérifier en une commande
 | `GET /api/health` | version, hôte, écran, store, app détectée |
 | `GET /api/pc/status` | fenêtre MashFlow (titre, rect), écran virtuel |
 | `GET /api/screen/frame.jpg?q=&s=&win=` | frame JPEG de la fenêtre (ou de l'écran) |
-| `POST /api/input/pointer` | `{type: click\|down\|up\|move\|drag\|scroll, x, y}` (0..1) |
+| `POST /api/input/pointer` | `{type: click\|down\|up\|move\|drag\|scroll, x, y, button, deltaX, deltaY, space}` (0..1) |
 | `POST /api/input/key` · `/api/input/text` | clavier réel sur le PC (`SendInput`) |
 | `POST /api/pc/window` | `focus` · `minimize` · `maximize` · `close` |
 | `POST /api/pc/prompt` | focus + frappe + Entrée (nouveau prompt) |
 | `GET /api/conversations` | conversations du store desktop (`%APPDATA%\.MashFlow`) |
-| `GET /api/conversations/{id}/events?since=&limit=&tail=` | lecture incrémentale des événements |
+| `GET /api/conversations/{id}/events?since=&limit=&tail=` | lecture incrémentale (`next` = curseur autoritatif) |
 | `POST /api/conversations/{id}/messages` | injecte un message dans l'app du PC |
 | `POST /api/conversations/{id}/(pin\|archive\|delete)` | épingler / archiver / mettre à la corbeille |
 | `GET /api/conversations/{id}/files` · `/file` | workspace de la conversation (lecture seule) |
@@ -190,14 +193,24 @@ Détail et sécurité : [`bridge/README.md`](bridge/README.md).
 powershell -ExecutionPolicy Bypass -File tools/run-tests.ps1
 ```
 
-* **59 tests Node** (`lib`, `agent`, `e2e`, `dom`) : markdown sûr (XSS), fusion action+observation,
-  clients HTTP (URL/params/erreurs), dispatch GitHub, outils de l'agent (traversée de chemin refusée),
-  cohérence du bundle (chaque asset, chaque icône, chaque import, chaque export, tokens desktop,
-  safe-areas) **et un vrai DOM (jsdom)** : démarrage de la coquille, routage, palette, rendu de la
-  conversation depuis des événements desktop bruts (bulle, carte outil, markdown, erreur, statut).
-* **Tests Python** : le bridge est **réellement démarré** sur un port libre, avec un store
+* **128 tests Node** (`tests/*.mjs`) : markdown sûr (XSS) **et borné** (une clôture de code
+  exotique gelait le renderer), fusion action+observation, ids de rendu stables, clients HTTP
+  (URL/params/erreurs/limite de taux), dispatch GitHub, outils et garde-fous de l'agent,
+  cohérence du bundle (chaque asset, chaque import, tokens desktop, safe-areas, manifest,
+  service worker, contrastes ≥ 4,5:1) **et un vrai DOM (jsdom)** : démarrage de la coquille,
+  routage, palette, **écran de conversation** (rendu incrémental, polls concurrents, Stop),
+  **écran Live** (boucle de capture unique, gestes down/move/up, backoff 401), **écran GitHub**
+  (pas de duplication, éditeur récupérable), réglages (brouillon conservé, langue), historique
+  et panneau (pas de course entre onglets).
+* **18 tests Python** : le bridge est **réellement démarré** sur un port libre, avec un store
   temporaire — santé, conversations, événements incrémentaux, fichiers, traversée bloquée,
   pin/archive, JPEG valide (`FF D8`), statique, code d'appairage (401/200), `--selftest`.
+* **32 vérifications de sécurité** (`python tools/bridge-security-check.py`) : traversée
+  d'identifiant (`.`, `..`, `%2e%2e`), suppression massive refusée, `meta.json` illisible
+  préservé, écritures concurrentes valides, JSON malformé refusé, `HEAD` sans corps, asset
+  manquant en 404, `Host` inconnu en 421, ralentissement du brute-force.
+* **CI GitHub** : `.github/workflows/mobile-tests.yml` lance syntaxe + tests Node (20 et 22),
+  tests Python et gardes de sécurité à chaque push (aucune CI ne les exécutait avant).
 * **Smoke test bout en bout sur tes vraies données** :
 
   ```powershell
@@ -214,12 +227,27 @@ powershell -ExecutionPolicy Bypass -File tools/run-tests.ps1
 ## 7. Sécurité
 
 * Le bridge écoute sur le LAN : **chaque route `/api` exige le code d'appairage** (6 chiffres,
-  aléatoire à chaque démarrage) ; `--no-auth` existe mais pour un réseau de confiance.
-* Aucune écriture dans le store du desktop (sauf `pinned`/`archived`, écriture atomique) :
-  l'envoi de message passe par le **clavier réel** du PC, pas par une injection dans les fichiers.
+  aléatoire à chaque démarrage via `secrets`), comparé en temps constant, avec un délai
+  croissant après 12 échecs — un code à 6 chiffres ne se force plus en 5 minutes.
+  `--no-auth` existe mais pour un réseau de confiance.
+* **`Host` vérifié** (anti DNS-rebinding) et **aucun `Access-Control-Allow-Origin: *`** :
+  une page web hostile ne peut ni lire l'API ni piloter le clavier du PC depuis le navigateur.
+* **Identifiants de conversation confinés** : `.`, `..`, `.trash` et leurs variantes
+  encodées sont refusés (un `POST /api/conversations/./delete` déplaçait tout le store).
+* Aucune écriture dans le store du desktop (sauf `pinned`/`archived`, verrou + fichier
+  temporaire unique + `os.replace`) : l'envoi de message passe par le **clavier réel** du PC,
+  pas par une injection dans les fichiers. Un `meta.json` illisible est refusé plutôt
+  qu'écrasé (il perdait le titre, le workspace et l'usage de la conversation).
+* Le bridge se déclare *per-monitor DPI aware*, ne prend jamais un terminal pour MashFlow, et
+  **vérifie** que la fenêtre est bien au premier plan avant de taper (sinon 409, aucune frappe).
+* Rien n'est journalisé par défaut ; avec `MASHFLOW_DEBUG=1` le code d'appairage est masqué
+  dans les logs.
 * Le PAT GitHub est stocké dans le `localStorage` du téléphone et n'est envoyé qu'à `api.github.com`
-  (en-tête `Authorization`), jamais à un tiers ni dans une URL.
-* Les fichiers du workspace sont servis **en lecture seule**, avec refus de toute remontée `..`.
+  (en-tête `Authorization`), jamais à un tiers ni dans une URL. Le WebView n'active le débogage
+  CDP que sur compilation débuggable ou sur demande explicite (`--ez webview_debug true`).
+* Les fichiers du workspace sont servis **en lecture seule**, avec refus de toute remontée `..`
+  et des fichiers manifestement secrets (`.env`, `*.pem`, `id_rsa`, `.npmrc`…).
+* Le service worker ne met **jamais** en cache `/api/` ni `api.github.com`.
 
 ## 8. Dépannage
 
@@ -229,6 +257,9 @@ powershell -ExecutionPolicy Bypass -File tools/run-tests.ps1
 | Stream noir / figé | MashFlow est peut-être minimisé : bouton *focus* ; sinon `--selftest` montre si la capture passe |
 | Les clics tombent à côté | l'app envoie des coordonnées normalisées ; si la fenêtre change de taille, relance le stream |
 | `401 unauthorized` | code d'appairage faux ou bridge relancé (nouveau code) |
+| `409 cannot bring the window to the front` | Windows refuse le vol de focus : clique une fois sur MashFlow, puis réessaie |
+| `port 8788 indisponible` | un autre bridge tourne : `--port 8789` |
+| Réglages perdus après réinstallation de l'APK | les données sont liées à l'origine `127.0.0.1:47821` : réinstalle sans changer le port |
 | Tâche GitHub qui ne démarre pas | le workflow doit exister sur la **branche par défaut** (les `repository_dispatch` se déclenchent là) |
 | Run en échec avec `API_KEY is missing` | secret `MASHFLOW_API_KEY` absent |
 

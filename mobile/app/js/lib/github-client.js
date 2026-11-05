@@ -42,12 +42,19 @@ export function fromBase64(b64) {
 }
 
 export function parseRepo(full) {
-  const s = String(full || '').trim();
+  const s = String(full || '').trim().replace(/\/+$/, '');
   const m = s.match(/^([\w.-]+)\/([\w.-]+)$/);
   if (m) return { owner: m[1], repo: m[2].replace(/\.git$/, '') };
   const url = s.match(/github\.com[/:]([\w.-]+)\/([\w.-]+?)(?:\.git)?(?:$|[/?#])/);
   if (url) return { owner: url[1], repo: url[2] };
   return null;
+}
+
+/** Un dépôt mal saisi doit lever une erreur lisible, pas un TypeError. */
+function requireRepo(full) {
+  const r = parseRepo(full);
+  if (!r) throw new GitHubError(`invalid repo "${full}"`, 400);
+  return r;
 }
 
 export class GitHubClient {
@@ -98,6 +105,14 @@ export class GitHubClient {
       if (res.status === 204) return null;
       const text = await res.text();
       if (!res.ok) {
+        const remaining = res.headers && res.headers.get ? res.headers.get('x-ratelimit-remaining') : null;
+        const reset = Number(res.headers && res.headers.get ? res.headers.get('x-ratelimit-reset') : 0) * 1000;
+        const retryAfter = Number(res.headers && res.headers.get ? res.headers.get('retry-after') : 0) * 1000;
+        if (res.status === 429 || (res.status === 403 && remaining === '0')) {
+          const when = reset ? new Date(reset) : retryAfter ? new Date(Date.now() + retryAfter) : null;
+          const hint = when ? ` — réessaie à ${when.toLocaleTimeString()}` : '';
+          throw new GitHubError(`limite GitHub atteinte${hint}`, 429, text);
+        }
         let message = `GitHub ${res.status}`;
         try {
           const parsed = JSON.parse(text);
@@ -137,7 +152,7 @@ export class GitHubClient {
   }
 
   branches(full) {
-    const r = parseRepo(full);
+    const r = requireRepo(full);
     return this.request(`/repos/${r.owner}/${r.repo}/branches`, { params: { per_page: 100 } }).then(
       (list) => (list || []).map((b) => ({ name: b.name, sha: b.commit && b.commit.sha })),
     );
@@ -146,8 +161,10 @@ export class GitHubClient {
   /* --------------------------------------------------------------- files */
 
   async tree(full, ref) {
-    const r = parseRepo(full);
-    const data = await this.request(`/repos/${r.owner}/${r.repo}/git/trees/${encodeURIComponent(ref)}`, { params: { recursive: 1 } });
+    const r = requireRepo(full);
+    // sans ref explicite l'API renvoie 404 (`/git/trees/undefined`)
+    const branch = ref || (await this.repo(full)).defaultBranch || 'main';
+    const data = await this.request(`/repos/${r.owner}/${r.repo}/git/trees/${encodeURIComponent(branch)}`, { params: { recursive: 1 } });
     const entries = Array.isArray(data && data.tree) ? data.tree : [];
     return entries.map((e) => ({
       path: e.path,
@@ -158,7 +175,7 @@ export class GitHubClient {
   }
 
   async contents(full, path, ref) {
-    const r = parseRepo(full);
+    const r = requireRepo(full);
     const data = await this.request(`/repos/${r.owner}/${r.repo}/contents/${encodePath(path)}`, { params: { ref } });
     if (Array.isArray(data)) {
       return data.map((e) => ({
@@ -169,14 +186,22 @@ export class GitHubClient {
         name: e.name,
       }));
     }
+    if (!data || typeof data !== 'object') {
+      throw new GitHubError(`unexpected contents payload for ${path}`, 502, data);
+    }
+    // GitHub renvoie content: "" + encoding: "none" au-delà de 1 Mo : committer
+    // ce vide écraserait le fichier.
+    if (data.encoding && data.encoding !== 'base64') {
+      throw new GitHubError(`fichier trop gros pour l’édition mobile (${data.size || '?'} o) — ${path}`, 413, data);
+    }
     return {
       path: data.path,
       type: 'file',
       size: data.size || 0,
       sha: data.sha,
       content: data.content ? fromBase64(data.content) : '',
-      encoding: data.encoding,
-      truncated: Boolean(data.content && data.content.length && !data.content.trim().endsWith('=')),
+      encoding: data.encoding || 'base64',
+      truncated: false,
     };
   }
 
@@ -194,7 +219,7 @@ export class GitHubClient {
   }
 
   deleteFile(full, { path, message, branch, sha }) {
-    const r = parseRepo(full);
+    const r = requireRepo(full);
     return this.request(`/repos/${r.owner}/${r.repo}/contents/${encodePath(path)}`, {
       method: 'DELETE',
       body: { message: message || `mashflow: delete ${path}`, sha, ...(branch ? { branch } : {}) },
@@ -203,7 +228,7 @@ export class GitHubClient {
 
   /** Latest commits on a branch (used as the "Git changes" review list). */
   commits(full, { ref, perPage = 20 } = {}) {
-    const r = parseRepo(full);
+    const r = requireRepo(full);
     return this.request(`/repos/${r.owner}/${r.repo}/commits`, { params: { sha: ref, per_page: perPage } }).then(
       (list) =>
         (list || []).map((c) => ({
@@ -216,7 +241,7 @@ export class GitHubClient {
   }
 
   compare(full, base, head) {
-    const r = parseRepo(full);
+    const r = requireRepo(full);
     return this.request(`/repos/${r.owner}/${r.repo}/compare/${encodeURIComponent(base)}...${encodeURIComponent(head)}`);
   }
 
@@ -249,7 +274,7 @@ export class GitHubClient {
   }
 
   workflowRuns(full, { workflow, branch, perPage = 15 } = {}) {
-    const r = parseRepo(full);
+    const r = requireRepo(full);
     const path = workflow
       ? `/repos/${r.owner}/${r.repo}/actions/workflows/${encodeURIComponent(workflow)}/runs`
       : `/repos/${r.owner}/${r.repo}/actions/runs`;
@@ -261,7 +286,7 @@ export class GitHubClient {
   /** Toutes les exécutions du dépôt, sans filtre de workflow (repli quand le
    *  workflow MashFlow n'a pas encore été installé dans le dépôt). */
   repoRuns(full, { branch, perPage = 15 } = {}) {
-    const r = parseRepo(full);
+    const r = requireRepo(full);
     return this.request(`/repos/${r.owner}/${r.repo}/actions/runs`, { params: { per_page: perPage, branch } }).then(
       (data) => ((data && data.workflow_runs) || []).map(normalizeRun),
     );
@@ -280,12 +305,12 @@ export class GitHubClient {
   }
 
   workflowRun(full, id) {
-    const r = parseRepo(full);
+    const r = requireRepo(full);
     return this.request(`/repos/${r.owner}/${r.repo}/actions/runs/${id}`).then(normalizeRun);
   }
 
   workflowJobs(full, id) {
-    const r = parseRepo(full);
+    const r = requireRepo(full);
     return this.request(`/repos/${r.owner}/${r.repo}/actions/runs/${id}/jobs`).then((data) =>
       ((data && data.jobs) || []).map((j) => ({
         id: j.id,
@@ -300,7 +325,7 @@ export class GitHubClient {
   }
 
   cancelRun(full, id) {
-    const r = parseRepo(full);
+    const r = requireRepo(full);
     return this.request(`/repos/${r.owner}/${r.repo}/actions/runs/${id}/cancel`, { method: 'POST' });
   }
 
@@ -319,7 +344,7 @@ export class GitHubClient {
   /* -------------------------------------------------------------- issues */
 
   issues(full, { state = 'open', perPage = 20, labels } = {}) {
-    const r = parseRepo(full);
+    const r = requireRepo(full);
     return this.request(`/repos/${r.owner}/${r.repo}/issues`, { params: { state, per_page: perPage, labels } }).then(
       (list) =>
         (list || [])
@@ -329,7 +354,7 @@ export class GitHubClient {
   }
 
   createIssue(full, { title, body, labels }) {
-    const r = parseRepo(full);
+    const r = requireRepo(full);
     return this.request(`/repos/${r.owner}/${r.repo}/issues`, {
       method: 'POST',
       body: { title, body: body || '', ...(labels && labels.length ? { labels } : {}) },
@@ -337,7 +362,7 @@ export class GitHubClient {
   }
 
   commentIssue(full, number, body) {
-    const r = parseRepo(full);
+    const r = requireRepo(full);
     return this.request(`/repos/${r.owner}/${r.repo}/issues/${number}/comments`, { method: 'POST', body: { body } });
   }
 }

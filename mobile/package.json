@@ -6,8 +6,9 @@
   "description": "MashFlow Mobile — PWA du harnais MashFlow (streaming PC + mode GitHub)",
   "scripts": {
     "serve": "python bridge/bridge.py",
-    "test": "node --test tests/lib.test.mjs tests/test_agent.mjs tests/e2e.mjs tests/dom.test.mjs",
+    "test": "node --check app/js/main.js && node --test \"tests/*.mjs\"",
     "test:python": "python -m unittest discover -s tests -p \"test_*.py\" -v",
+    "test:security": "python tools/bridge-security-check.py",
     "selftest": "python bridge/bridge.py --selftest"
   },
   "devDependencies": {

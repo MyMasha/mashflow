@@ -38,15 +38,69 @@ const isBrowser = typeof window !== 'undefined' && typeof window.localStorage !=
 
 export function loadSettings() {
   const base = defaultSettings();
+  // aucun choix persisté : on suit le thème du système
+  if (isBrowser && typeof window.matchMedia === 'function') {
+    try {
+      if (window.matchMedia('(prefers-color-scheme: light)').matches) base.theme = 'light';
+    } catch {
+      /* ignore */
+    }
+  }
   if (!isBrowser) return base;
+  let raw = null;
   try {
-    const raw = window.localStorage.getItem(KEY);
-    if (!raw) return base;
-    const parsed = JSON.parse(raw);
-    return { ...base, ...(parsed && typeof parsed === 'object' ? parsed : {}) };
+    raw = window.localStorage.getItem(KEY);
   } catch {
     return base;
   }
+  if (!raw) return base;
+  let parsed = null;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return base;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return base;
+  const merged = { ...base, ...parsed };
+  return sanitizeSettings(merged);
+}
+
+const EFFORTS = ['none', 'low', 'medium', 'high', 'max'];
+const AGENT_MODES = ['code', 'architect', 'debug', 'autonomous', 'fast'];
+const THEMES = ['dark', 'light'];
+const LANGS = ['fr', 'en'];
+
+/** Never trust localStorage: a stringified "6" or a false enum breaks the shell. */
+export function sanitizeSettings(input) {
+  const s = { ...defaultSettings(), ...(input && typeof input === 'object' ? input : {}) };
+  const str = (v) => (typeof v === 'string' ? v : v == null ? '' : String(v));
+  const int = (v, fallback, min, max) => {
+    const n = Math.round(Number(v));
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, n));
+  };
+  const oneOf = (v, list, fallback) => (list.includes(v) ? v : fallback);
+  return {
+    ...s,
+    mode: oneOf(s.mode, [MODES.AUTO, MODES.PC, MODES.GITHUB], MODES.AUTO),
+    bridgeUrl: str(s.bridgeUrl).trim(),
+    bridgeToken: str(s.bridgeToken).trim(),
+    autoConnect: s.autoConnect !== false,
+    githubToken: str(s.githubToken).trim(),
+    githubRepo: str(s.githubRepo).trim(),
+    githubBranch: str(s.githubBranch).trim() || 'main',
+    agentWorkflow: str(s.agentWorkflow).trim() || 'mashflow-agent.yml',
+    agentEventType: str(s.agentEventType).trim() || 'mashflow-task',
+    model: str(s.model),
+    provider: str(s.provider),
+    effort: oneOf(s.effort, EFFORTS, 'medium'),
+    agentMode: oneOf(s.agentMode, AGENT_MODES, 'code'),
+    theme: oneOf(s.theme, THEMES, 'dark'),
+    language: oneOf(s.language, LANGS, 'fr'),
+    streamFps: int(s.streamFps, 6, 1, 20),
+    streamQuality: int(s.streamQuality, 60, 10, 95),
+    streamScale: int(s.streamScale, 70, 10, 100),
+  };
 }
 
 export function saveSettings(settings) {
@@ -94,9 +148,12 @@ export function pushRecent(entry) {
 
 /** Default bridge URL: same origin when the PWA is served by bridge.py. */
 export function resolveBridgeUrl(settings) {
-  if (settings && settings.bridgeUrl) return String(settings.bridgeUrl).replace(/\/+$/, '');
+  if (settings && settings.bridgeUrl) return String(settings.bridgeUrl).trim().replace(/\/+$/, '');
   if (typeof window !== 'undefined' && window.location) {
-    return window.location.origin;
+    const origin = window.location.origin;
+    // file:// -> origin "null" : aucune sonde possible, on laisse le bridge vide
+    if (!origin || origin === 'null') return '';
+    return origin;
   }
   return '';
 }

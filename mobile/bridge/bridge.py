@@ -28,13 +28,14 @@ from __future__ import annotations
 import argparse
 import base64
 import ctypes
+import hmac
 import io
 import json
 import mimetypes
 import os
 import platform
-import random
 import re
+import secrets
 import shutil
 import socket
 import sys
@@ -87,28 +88,48 @@ def conversation_roots() -> list[Path]:
     return roots
 
 
-EVENT_RE = re.compile(r"^event-(\d{5})-(.+)\.json$")
+# L'index n'est pas borné à 5 chiffres : au-delà de 99999 événements le fichier
+# `event-100000-…` n'était jamais listé (donc jamais livré au téléphone).
+EVENT_RE = re.compile(r"^event-(\d+)-.+\.json$")
+# domaines de noms réservés du store : jamais un identifiant de conversation
+RESERVED_IDS = {"", ".", "..", ".trash", ".tmp"}
 
 
 def safe_id(conv_id: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_.-]", "", conv_id or "")
+    """Identifiant de conversation sur : ni séparateur, ni `..`, ni `.trash`."""
+    cid = re.sub(r"[^A-Za-z0-9_.-]", "", str(conv_id or ""))
+    if not cid or cid.startswith(".") or cid in RESERVED_IDS:
+        return ""
+    return cid
 
 
 def find_conversation(conv_id: str) -> Path | None:
+    """Dossier de conversation **confiné** au store (`.`, `..` refusés)."""
     cid = safe_id(conv_id)
     if not cid:
         return None
     for root in conversation_roots():
-        candidate = root / cid
-        if candidate.is_dir():
+        try:
+            base = root.resolve()
+        except OSError:
+            continue
+        candidate = (base / cid).resolve()
+        try:
+            candidate.relative_to(base)
+        except ValueError:
+            continue  # sortie de l'arbre (lien, `..`, chemin absolu) : ignoré
+        if candidate != base and candidate.is_dir():
             return candidate
     return None
 
 
 def read_json(path: Path, default=None):
+    """Lit un JSON du store en tolérant le BOM (Notepad, éditeurs Windows)."""
     try:
-        with path.open("r", encoding="utf-8", errors="replace") as fh:
+        with path.open("r", encoding="utf-8-sig", errors="replace") as fh:
             return json.load(fh)
+    except FileNotFoundError:
+        return default
     except Exception:
         return default
 
@@ -135,46 +156,71 @@ def list_conversations() -> list[dict]:
                     "id": entry.name,
                     "meta": meta,
                     "events": count_events(entry),
-                    "path": str(entry),
                 }
             )
     out.sort(key=lambda c: str(c["meta"].get("updated_at") or c["meta"].get("created_at") or ""), reverse=True)
     return out
 
 
+def _redact_url(url) -> str:
+    return re.sub(r"//[^/@\s]+@", "//***@", str(url or ""))
+
+
 def event_files(conv_dir: Path) -> list[Path]:
+    """Fichiers d'événements triés par **index numérique** (pas lexicographique)."""
     events_dir = conv_dir / "events"
     if not events_dir.is_dir():
         return []
-    files = [p for p in events_dir.iterdir() if p.is_file() and EVENT_RE.match(p.name)]
-    files.sort(key=lambda p: p.name)
-    return files
+    found: list[tuple[int, str, Path]] = []
+    try:
+        for path in events_dir.iterdir():
+            match = EVENT_RE.match(path.name)
+            if match and path.is_file():
+                found.append((int(match.group(1)), path.name, path))
+    except OSError:
+        return []
+    found.sort()
+    return [path for _, _, path in found]
 
 
 def count_events(conv_dir: Path) -> int:
     return len(event_files(conv_dir))
 
 
+MAX_EVENT_LIMIT = 1000
+
+
 def read_events(conv_dir: Path, since: int = 0, limit: int = 200, tail: bool = False) -> dict:
+    """Lecture incrémentale.
+
+    `next` est le curseur **autoritatif** : il compte les fichiers réellement
+    consommés, pas les événements parsés. Avant, un fichier partiel faisait
+    relire indéfiniment la même position au client (événement suivant jamais
+    livré).
+    """
+    limit = max(1, min(int(limit or 200), MAX_EVENT_LIMIT))
+    since = max(0, int(since or 0))
     files = event_files(conv_dir)
     total = len(files)
-    if tail:
-        start = max(0, total - max(1, limit))
-        chunk = files[start : start + limit]
-    else:
-        start = max(0, min(since, total))
-        chunk = files[start : start + max(1, limit)]
+    start = max(0, total - limit) if tail else min(since, total)
+    chunk = files[start : start + limit]
     events = []
+    skipped = 0
     for path in chunk:
         ev = read_json(path, None)
         if isinstance(ev, dict):
             events.append(ev)
+        else:
+            skipped += 1
+    meta = read_json(conv_dir / "meta.json", {}) or {}
     return {
         "start": start,
+        "next": start + len(chunk),
         "total": total,
         "count": len(events),
+        "skipped": skipped,
         "events": events,
-        "meta": read_json(conv_dir / "meta.json", {}) or {},
+        "meta": meta if isinstance(meta, dict) else {},
     }
 
 
@@ -187,56 +233,99 @@ def workspace_of(meta: dict) -> Path | None:
     return path if path.is_dir() else None
 
 
-def list_dir(root: Path, rel: str = "", limit: int = 400) -> dict:
+SKIP_DIRS = {".git", "node_modules", "target", "dist", "__pycache__"}
+# noms de fichiers que le pont ne sert jamais, même dans le workspace
+SECRET_NAMES = {
+    ".env",
+    ".env.local",
+    ".npmrc",
+    ".netrc",
+    "id_rsa",
+    "id_ed25519",
+    "credentials",
+    "credentials.json",
+}
+SECRET_SUFFIXES = (".pem", ".key", ".pfx", ".p12", ".kdbx")
+
+
+def _confine(root: Path, rel: str) -> Path:
+    """Résout `rel` sous `root`, refuse toute sortie de l'arbre."""
     rel = (rel or "").strip().strip("/\\")
-    target = (root / rel).resolve() if rel else root.resolve()
+    base = root.resolve()
+    target = (base / rel).resolve() if rel else base
     try:
-        target.relative_to(root.resolve())
-    except Exception:
+        target.relative_to(base)
+    except ValueError:
         raise PermissionError("path escapes the workspace")
+    lowered = target.name.lower()
+    if lowered in SECRET_NAMES or lowered.endswith(SECRET_SUFFIXES):
+        raise PermissionError("this file looks like a secret and is not served")
+    return target
+
+
+def list_dir(root: Path, rel: str = "", limit: int = 400, offset: int = 0) -> dict:
+    limit = max(1, min(int(limit or 400), 2000))
+    offset = max(0, int(offset or 0))
+    target = _confine(root, rel)
     if not target.is_dir():
         raise FileNotFoundError(str(target))
+    base = root.resolve()
+    all_entries = [e for e in target.iterdir() if e.name not in SKIP_DIRS]
+    all_entries.sort(key=lambda p: (not p.is_dir(), p.name.lower()))
+    window = all_entries[offset : offset + limit]
     entries = []
-    for entry in sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))[:limit]:
-        if entry.name in (".git", "node_modules", "target"):
-            continue
+    for entry in window:
         try:
+            is_dir = entry.is_dir()
             size = entry.stat().st_size if entry.is_file() else 0
         except OSError:
-            size = 0
+            continue
         entries.append(
             {
                 "name": entry.name,
-                "path": str(entry.relative_to(root.resolve())).replace("\\", "/"),
-                "is_dir": entry.is_dir(),
+                "path": str(entry.relative_to(base)).replace("\\", "/"),
+                "is_dir": is_dir,
                 "size": size,
             }
         )
-    return {"root": str(root), "path": rel, "entries": entries}
+    return {
+        "root": str(base),
+        "path": (rel or "").strip().strip("/\\"),
+        "entries": entries,
+        "total": len(all_entries),
+        "truncated": offset + len(window) < len(all_entries),
+    }
 
 
 def read_text_file(root: Path, rel: str, max_bytes: int = 256 * 1024) -> dict:
-    rel = (rel or "").strip().strip("/\\")
-    target = (root / rel).resolve() if rel else root.resolve()
-    try:
-        target.relative_to(root.resolve())
-    except Exception:
-        raise PermissionError("path escapes the workspace")
+    """Lit au plus `max_bytes` : le fichier entier n'est jamais chargé en RAM."""
+    target = _confine(root, rel)
     if not target.is_file():
         raise FileNotFoundError(str(target))
-    data = target.read_bytes()[:max_bytes]
+    try:
+        size = target.stat().st_size
+    except OSError:
+        size = 0
+    with target.open("rb") as fh:
+        data = fh.read(max_bytes)
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         text = data.decode("latin-1", errors="replace")
-    return {"path": rel, "size": target.stat().st_size, "content": text}
+    return {
+        "path": (rel or "").strip().strip("/\\"),
+        "size": size,
+        "bytes_returned": len(data),
+        "truncated": size > len(data),
+        "content": text,
+    }
 
 
 def config_snapshot() -> dict:
     """What the desktop app has loaded: active provider/model, skills, MCP, plugins."""
     root = data_root()
     legacy = legacy_root()
-    out: dict = {"active": {}, "skills": [], "mcp": [], "plugins": [], "root": str(root)}
+    out: dict = {"active": {}, "skills": [], "mcp": [], "plugins": []}
 
     cfg = read_json(root / "config.json", None) or read_json(legacy / "config.json", {}) or {}
     if isinstance(cfg, dict):
@@ -292,7 +381,8 @@ def config_snapshot() -> dict:
                         "name": name,
                         "transport": transport,
                         "command": srv.get("command", ""),
-                        "url": srv.get("url", ""),
+                        # `https://user:token@host/sse` fuitait le jeton du serveur MCP
+                        "url": _redact_url(srv.get("url", "")),
                         "enabled": srv.get("enabled", True),
                     }
                 )
@@ -321,14 +411,93 @@ if IS_WINDOWS:
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    # En x64 les handles sont des pointeurs : sans `restype`, ctypes les tronque
+    # à 32 bits (OpenProcess/GetDC/CreateCompatibleDC renvoyaient une valeur
+    # invalide une fois sur deux).
+    user32.GetDC.restype = ctypes.c_void_p
+    user32.GetDC.argtypes = [ctypes.c_void_p]
+    user32.ReleaseDC.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    user32.GetForegroundWindow.restype = ctypes.c_void_p
+    user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+    user32.SetForegroundWindow.restype = ctypes.c_bool
+    user32.BringWindowToTop.argtypes = [ctypes.c_void_p]
+    user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+    user32.GetWindowThreadProcessId.restype = ctypes.c_ulong
+    user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    user32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p]
+    user32.AttachThreadInput.argtypes = [ctypes.c_ulong, ctypes.c_ulong, ctypes.c_bool]
+    gdi32.CreateCompatibleDC.restype = ctypes.c_void_p
+    gdi32.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
+    gdi32.CreateCompatibleBitmap.restype = ctypes.c_void_p
+    gdi32.CreateCompatibleBitmap.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+    gdi32.SelectObject.restype = ctypes.c_void_p
+    gdi32.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
+    gdi32.DeleteDC.argtypes = [ctypes.c_void_p]
+    # sans argtypes, ctypes convertit un handle (int > 2^31) en c_int et lève
+    # « OverflowError: int too long to convert » : la capture échouait à chaque
+    # frame dès que le handle GDI dépassait 32 bits.
+    gdi32.SetStretchBltMode.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    gdi32.StretchBlt.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_uint32,
+    ]
+    gdi32.GetDIBits.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint,
+        ctypes.c_uint,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint,
+    ]
+    user32.IsIconic.argtypes = [ctypes.c_void_p]
+    user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+    user32.GetWindowTextLengthW.argtypes = [ctypes.c_void_p]
+    user32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+    user32.GetClassNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+    user32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    user32.SendInput.argtypes = [ctypes.c_uint, ctypes.c_void_p, ctypes.c_int]
+    user32.SendInput.restype = ctypes.c_uint
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_bool, ctypes.c_ulong]
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.GetCurrentThreadId.restype = ctypes.c_ulong
 else:  # pragma: no cover - CI on non Windows
     user32 = None
     gdi32 = None
     kernel32 = None
 
+
+def enable_dpi_awareness() -> None:
+    """Sans ça, à 125/150 % les coordonnées de fenêtre sont virtualisées alors
+    que la souris attend des pixels physiques : les clics dérivaient."""
+    if not IS_WINDOWS:
+        return
+    try:
+        ctypes.WinDLL("shcore").SetProcessDpiAwareness(2)  # PER_MONITOR_AWARE
+    except Exception:
+        try:
+            user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 APP_PROCESSES = {"mashflow.exe", "mashnais.exe", "agent-canvas-desktop.exe", "agent-canvas.exe"}
 BROWSER_CLASSES = {"chrome_widgetwin_0", "chrome_widgetwin_1", "mozillawindowclass", "applicationframewindow"}
+BROWSER_PROCESSES = {"chrome.exe", "brave.exe", "msedge.exe", "firefox.exe", "opera.exe", "vivaldi.exe"}
+# un titre « MashFlow » dans un shell ne doit jamais devenir la cible des frappes
+SHELL_PROCESSES = {"cmd.exe", "powershell.exe", "pwsh.exe", "windowsterminal.exe", "conhost.exe", "explorer.exe", "bash.exe", "wsl.exe"}
 
 
 def window_process_name(hwnd) -> str:
@@ -459,7 +628,9 @@ def find_app_window(prefer: str | None = None) -> dict | None:
         blob = f"{title} {cls}".lower()
         proc = window_process_name(hwnd)
         by_process = proc in APP_PROCESSES
-        by_name = ("mashflow" in blob or "mashnais" in blob or "agent-canvas" in blob or "agent canvas" in blob) and cls.lower() not in BROWSER_CLASSES
+        name_hit = "mashflow" in blob or "mashnais" in blob or "agent-canvas" in blob or "agent canvas" in blob
+        # un terminal Windows nommé « MashFlow » attrapait les frappes de /prompt
+        by_name = name_hit and cls.lower() not in BROWSER_CLASSES and proc not in SHELL_PROCESSES
         if by_process or by_name:
             rect = RECT()
             user32.GetWindowRect(hwnd, ctypes.byref(rect))
@@ -489,7 +660,7 @@ def find_app_window(prefer: str | None = None) -> dict | None:
         value = float(area)
         if win.get("by_process"):
             value *= 10.0
-        if win.get("process") in BROWSER_CLASSES:
+        if win.get("process") in BROWSER_PROCESSES:
             value *= 0.01
         if title and "flowy" not in title:
             value *= 3.0
@@ -503,10 +674,13 @@ def find_app_window(prefer: str | None = None) -> dict | None:
     return matches[0] if matches else None
 
 
-def capture_jpeg(quality: int = 60, scale: int = 70, window: bool = True) -> bytes:
-    """Grab the MashFlow window (or the whole screen) as JPEG bytes."""
-    if not IS_WINDOWS:
-        raise RuntimeError("capture is only available on Windows")
+# GDI n'est pas réentrant sur les mêmes handles : plusieurs frames simultanées
+# (deux téléphones, ou une boucle fantôme) sérialisaient mal et pouvaient
+# épuiser le quota GDI du processus.
+_CAPTURE_LOCK = threading.Lock()
+
+
+def _capture_size(window: bool = True) -> tuple[tuple[int, int, int, int], tuple[int, int]]:
     screen = virtual_screen()
     box = None
     if window:
@@ -515,90 +689,160 @@ def capture_jpeg(quality: int = 60, scale: int = 70, window: bool = True) -> byt
             box = (win["x"], win["y"], win["w"], win["h"])
     if box is None:
         box = (screen["x"], screen["y"], screen["w"], screen["h"])
+    return box, (screen["w"], screen["h"])
 
-    src_x, src_y, src_w, src_h = box
-    factor = max(10, min(100, int(scale))) / 100.0
-    dst_w = max(1, int(src_w * factor))
-    dst_h = max(1, int(src_h * factor))
 
-    hdc_screen = user32.GetDC(0)
-    hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
-    hbmp = gdi32.CreateCompatibleBitmap(hdc_screen, dst_w, dst_h)
-    gdi32.SelectObject(hdc_mem, hbmp)
-    gdi32.SetStretchBltMode(hdc_mem, HALFTONE)
-    ok = gdi32.StretchBlt(hdc_mem, 0, 0, dst_w, dst_h, hdc_screen, src_x, src_y, src_w, src_h, SRCCOPY)
-    if not ok:
-        gdi32.StretchBlt(hdc_mem, 0, 0, dst_w, dst_h, hdc_screen, src_x, src_y, src_w, src_h, SRCCOPY)
+def capture_jpeg(quality: int = 60, scale: int = 70, window: bool = True) -> bytes:
+    """Grab the MashFlow window (or the whole screen) as JPEG bytes."""
+    if not IS_WINDOWS:
+        raise RuntimeError("capture is only available on Windows")
+    quality = max(10, min(95, int(quality or 60)))
+    factor = max(10, min(100, int(scale or 70))) / 100.0
+    with _CAPTURE_LOCK:
+        src_x, src_y, src_w, src_h = _capture_size(window)[0]
+        dst_w = max(1, int(src_w * factor))
+        dst_h = max(1, int(src_h * factor))
 
-    bmi = BITMAPINFO()
-    bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-    bmi.bmiHeader.biWidth = dst_w
-    bmi.bmiHeader.biHeight = -dst_h  # top-down
-    bmi.bmiHeader.biPlanes = 1
-    bmi.bmiHeader.biBitCount = 32
-    bmi.bmiHeader.biCompression = 0  # BI_RGB
+        hdc_screen = hdc_mem = hbmp = old_obj = None
+        try:
+            hdc_screen = user32.GetDC(None)
+            if not hdc_screen:
+                raise RuntimeError("GetDC failed")
+            hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
+            hbmp = gdi32.CreateCompatibleBitmap(hdc_screen, dst_w, dst_h)
+            if not hdc_mem or not hbmp:
+                raise RuntimeError("GDI allocation failed")
+            old_obj = gdi32.SelectObject(hdc_mem, hbmp)
+            gdi32.SetStretchBltMode(hdc_mem, HALFTONE)
+            if not gdi32.StretchBlt(
+                hdc_mem, 0, 0, dst_w, dst_h, hdc_screen, src_x, src_y, src_w, src_h, SRCCOPY
+            ):
+                raise RuntimeError(f"StretchBlt failed (err={ctypes.get_last_error()})")
 
-    buf_len = dst_w * dst_h * 4
-    buffer = ctypes.create_string_buffer(buf_len)
-    gdi32.GetDIBits(hdc_mem, hbmp, 0, dst_h, buffer, ctypes.byref(bmi), 0)
+            bmi = BITMAPINFO()
+            bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+            bmi.bmiHeader.biWidth = dst_w
+            bmi.bmiHeader.biHeight = -dst_h  # top-down
+            bmi.bmiHeader.biPlanes = 1
+            bmi.bmiHeader.biBitCount = 32
+            bmi.bmiHeader.biCompression = 0  # BI_RGB
 
-    gdi32.DeleteObject(hbmp)
-    gdi32.DeleteDC(hdc_mem)
-    user32.ReleaseDC(0, hdc_screen)
+            buffer = ctypes.create_string_buffer(dst_w * dst_h * 4)
+            if not gdi32.GetDIBits(hdc_mem, hbmp, 0, dst_h, buffer, ctypes.byref(bmi), 0):
+                raise RuntimeError("GetDIBits failed")
+            raw = buffer.raw
+        finally:
+            # désélectionner AVANT DeleteObject, sinon le bitmap fuit
+            if hdc_mem and old_obj:
+                gdi32.SelectObject(hdc_mem, old_obj)
+            if hbmp:
+                gdi32.DeleteObject(hbmp)
+            if hdc_mem:
+                gdi32.DeleteDC(hdc_mem)
+            if hdc_screen:
+                user32.ReleaseDC(None, hdc_screen)
 
-    raw = buffer.raw
     try:
         from PIL import Image  # type: ignore
-
-        img = Image.frombuffer("RGB", (dst_w, dst_h), raw, "raw", "BGRX", 0, 1)
-        out = io.BytesIO()
-        img.save(out, format="JPEG", quality=max(10, min(95, int(quality))), optimize=False)
-        return out.getvalue()
-    except Exception:
+    except ImportError:
         return _encode_jpeg_gdiplus(raw, dst_w, dst_h, quality)
+
+    img = Image.frombuffer("RGB", (dst_w, dst_h), raw, "raw", "BGRX", 0, 1)
+    out = io.BytesIO()
+    img.save(out, format="JPEG", quality=quality, optimize=False)
+    return out.getvalue()
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [
+        ("d1", ctypes.c_uint32),
+        ("d2", ctypes.c_uint16),
+        ("d3", ctypes.c_uint16),
+        ("d4", ctypes.c_ubyte * 8),
+    ]
+
+
+class _EncoderParameter(ctypes.Structure):
+    _fields_ = [
+        ("Guid", _GUID),
+        ("NumberOfValues", ctypes.c_ulong),
+        ("Type", ctypes.c_ulong),
+        ("Value", ctypes.c_void_p),
+    ]
+
+
+class _EncoderParameters(ctypes.Structure):
+    _fields_ = [("Count", ctypes.c_uint), ("Parameter", _EncoderParameter * 1)]
+
+
+def _guid(text: str) -> "_GUID":
+    hexs = text.replace("-", "").strip("{}")
+    g = _GUID()
+    g.d1 = int(hexs[0:8], 16)
+    g.d2 = int(hexs[8:12], 16)
+    g.d3 = int(hexs[12:16], 16)
+    for i in range(8):
+        g.d4[i] = int(hexs[16 + i * 2 : 18 + i * 2], 16)
+    return g
 
 
 def _encode_jpeg_gdiplus(raw: bytes, width: int, height: int, quality: int) -> bytes:
-    """JPEG fallback for machines without Pillow (GDI+, via a temp file)."""
+    """JPEG fallback for machines without Pillow (GDI+, via a temp file).
+
+    Le paramètre `quality` était ignoré (JPEG 75 figé, alors que le README
+    annonçait un réglage) et un échec renvoyait `b""`, donc une réponse 200 avec
+    0 octet que l'app affichait comme une image cassée.
+    """
     gdiplus = ctypes.WinDLL("gdiplus")
     token = ctypes.c_void_p()
     startup = ctypes.c_ulong(0)
-    gdiplus.GdiplusStartup(ctypes.byref(token), ctypes.byref(startup), None)
-
-    class GUID(ctypes.Structure):
-        _fields_ = [("d1", ctypes.c_uint32), ("d2", ctypes.c_uint16), ("d3", ctypes.c_uint16), ("d4", ctypes.c_ubyte * 8)]
-
-    def guid(text):
-        hexs = text.replace("-", "")
-        g = GUID()
-        g.d1 = int(hexs[0:8], 16)
-        g.d2 = int(hexs[8:12], 16)
-        g.d3 = int(hexs[12:16], 16)
-        for i in range(8):
-            g.d4[i] = int(hexs[16 + i * 2 : 18 + i * 2], 16)
-        return g
-
+    if gdiplus.GdiplusStartup(ctypes.byref(token), ctypes.byref(startup), None) != 0:
+        raise RuntimeError("GdiplusStartup failed")
     bmp = ctypes.c_void_p()
-    bmi = BITMAPINFO()
-    bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-    bmi.bmiHeader.biWidth = width
-    bmi.bmiHeader.biHeight = -height
-    bmi.bmiHeader.biPlanes = 1
-    bmi.bmiHeader.biBitCount = 32
-    gdiplus.GdipCreateBitmapFromScan0.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
-    gdiplus.GdipCreateBitmapFromScan0(width, height, width * 4, 0x26200A, ctypes.c_char_p(raw), ctypes.byref(bmp))
-
-    jpeg_clsid = guid("{557CF401-1A04-11D3-9A73-0000F81EF32E}")
     tmp = Path(tempfile.gettempdir()) / f"mashflow-frame-{uuid.uuid4().hex}.jpg"
-    gdiplus.GdipSaveImageToFile(bmp, ctypes.c_wchar_p(str(tmp)), ctypes.byref(jpeg_clsid), None)
-    data = tmp.read_bytes() if tmp.exists() else b""
     try:
-        tmp.unlink()
-    except OSError:
-        pass
-    gdiplus.GdipDisposeImage(bmp)
-    gdiplus.GdiplusShutdown(token)
-    return data
+        gdiplus.GdipCreateBitmapFromScan0.argtypes = [
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        status = gdiplus.GdipCreateBitmapFromScan0(
+            width, height, width * 4, 0x26200A, ctypes.c_char_p(raw), ctypes.byref(bmp)
+        )
+        if status != 0 or not bmp:
+            raise RuntimeError(f"GdipCreateBitmapFromScan0 failed (status={status})")
+
+        jpeg_clsid = _guid("557CF401-1A04-11D3-9A73-0000F81EF32E")
+        quality_guid = _guid("1D5BE4B5-FA4A-452D-9CDD-5DB35105E7EB")
+        value = ctypes.c_long(max(10, min(95, int(quality or 60))))
+        params = _EncoderParameters()
+        params.Count = 1
+        params.Parameter[0].Guid = quality_guid
+        params.Parameter[0].NumberOfValues = 1
+        params.Parameter[0].Type = 1  # EncoderParameterValueTypeLong
+        params.Parameter[0].Value = ctypes.cast(ctypes.byref(value), ctypes.c_void_p)
+
+        status = gdiplus.GdipSaveImageToFile(
+            bmp, ctypes.c_wchar_p(str(tmp)), ctypes.byref(jpeg_clsid), ctypes.byref(params)
+        )
+        if status != 0 or not tmp.exists():
+            raise RuntimeError(f"GdipSaveImageToFile failed (status={status})")
+        data = tmp.read_bytes()
+        if not data:
+            raise RuntimeError("jpeg encoding produced no bytes")
+        return data
+    finally:
+        if bmp:
+            gdiplus.GdipDisposeImage(bmp)
+        gdiplus.GdiplusShutdown(token)
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
 
 
 VK = {
@@ -621,12 +865,29 @@ VK = {
 }
 
 
-def _send_inputs(inputs: list[INPUT]) -> None:
+MAX_TEXT_CHARS = 4000
+VK_SHIFT = 0x10
+
+
+def _send_inputs(inputs: list[INPUT]) -> int:
+    """Envoie le lot et **vérifie** le retour (une file pleine en perdait une
+    partie en silence : moitié du prompt tapée, aucun signal)."""
     if not inputs:
-        return
+        return 0
     n = len(inputs)
     array = (INPUT * n)(*inputs)
-    user32.SendInput(n, array, ctypes.sizeof(INPUT))
+    sent = user32.SendInput(n, array, ctypes.sizeof(INPUT))
+    if sent != n:
+        raise RuntimeError(f"SendInput partial ({sent}/{n}, err={ctypes.get_last_error()})")
+    return sent
+
+
+def _key_inputs(vk: int, up: bool = False) -> INPUT:
+    item = INPUT(type=INPUT_KEYBOARD)
+    item.union.ki = KEYBDINPUT(
+        wVk=vk, wScan=0, dwFlags=KEYEVENTF_KEYUP if up else 0, time=0, dwExtraInfo=None
+    )
+    return item
 
 
 def send_key(key: str) -> None:
@@ -638,101 +899,215 @@ def send_key(key: str) -> None:
         return
     if vk is None:
         raise ValueError(f"unknown key {key}")
-    down = INPUT(type=INPUT_KEYBOARD)
-    down.union.ki = KEYBDINPUT(wVk=vk, wScan=0, dwFlags=0, time=0, dwExtraInfo=None)
-    up = INPUT(type=INPUT_KEYBOARD)
-    up.union.ki = KEYBDINPUT(wVk=vk, wScan=0, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=None)
-    _send_inputs([down, up])
+    _send_inputs([_key_inputs(vk), _key_inputs(vk, up=True)])
 
 
-def send_text(text: str) -> None:
+def newline_combo() -> None:
+    """Nouvelle ligne dans un composer : Maj+Entrée (Entrée seul validait le
+    prompt au milieu du texte)."""
+    _send_inputs(
+        [
+            _key_inputs(VK_SHIFT),
+            _key_inputs(VK["Enter"]),
+            _key_inputs(VK["Enter"], up=True),
+            _key_inputs(VK_SHIFT, up=True),
+        ]
+    )
+
+
+def send_text(text: str, newline: str = "shift-enter") -> dict:
     """Type arbitrary unicode text through KEYEVENTF_UNICODE."""
     if not IS_WINDOWS:
         raise RuntimeError("input injection is only available on Windows")
-    data = str(text or "")[:4000]
+    raw = str(text or "")
+    data = raw[:MAX_TEXT_CHARS]
     inputs: list[INPUT] = []
     for ch in data:
-        if ch == "\n":
-            send_key("Enter")
-            continue
         if ch == "\r":
             continue
-        code = ord(ch)
-        if code > 0xFFFF:
+        if ch == "\n":
+            if inputs:
+                _send_inputs(inputs)
+                inputs = []
+            if newline == "enter":
+                send_key("Enter")
+            else:
+                newline_combo()
             continue
-        down = INPUT(type=INPUT_KEYBOARD)
-        down.union.ki = KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=None)
-        up = INPUT(type=INPUT_KEYBOARD)
-        up.union.ki = KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, time=0, dwExtraInfo=None)
-        inputs.extend([down, up])
+        code = ord(ch)
+        # hors BMP : deux unités de code UTF-16 (les emojis étaient jetés)
+        units = [code] if code <= 0xFFFF else [
+            ((code - 0x10000) >> 10) + 0xD800,
+            ((code - 0x10000) & 0x3FF) + 0xDC00,
+        ]
+        for unit in units:
+            item = INPUT(type=INPUT_KEYBOARD)
+            item.union.ki = KEYBDINPUT(wVk=0, wScan=unit, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=None)
+            up = INPUT(type=INPUT_KEYBOARD)
+            up.union.ki = KEYBDINPUT(
+                wVk=0, wScan=unit, dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, time=0, dwExtraInfo=None
+            )
+            inputs.extend([item, up])
+        if len(inputs) >= 256:
+            _send_inputs(inputs)
+            inputs = []
     _send_inputs(inputs)
+    return {"injected": len(data), "truncated": len(raw) > len(data)}
 
 
-def pointer_event(kind: str, x: float, y: float, button: str = "left", delta_y: float = 0.0) -> None:
+MOUSEEVENTF_ABSOLUTE = 0x8000
+MOUSEEVENTF_VIRTUALDESK = 0x4000
+MOUSEEVENTF_HWHEEL = 0x01000
+MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP = 0x0020, 0x0040
+BUTTON_FLAGS = {
+    "left": (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+    "right": (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+    "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+}
+
+
+def pointer_target(x: float, y: float, space: str = "win") -> tuple[int, int]:
+    """Convertit (0..1, 0..1) en pixels écran. `space` doit correspondre à la
+    frame reçue : la capture plein écran (`space='screen'`) et la capture de
+    fenêtre (`space='win'`) n'ont pas le même repère — les clics tombaient à
+    côté dès qu'on streamait l'écran entier."""
+    fx = max(0.0, min(1.0, float(x or 0.0)))
+    fy = max(0.0, min(1.0, float(y or 0.0)))
+    if space == "screen":
+        box = virtual_screen()
+        bx, by, bw, bh = box["x"], box["y"], box["w"], box["h"]
+    else:
+        win = find_app_window()
+        if win and win["w"] > 1 and win["h"] > 1:
+            bx, by, bw, bh = win["x"], win["y"], win["w"], win["h"]
+        else:
+            box = virtual_screen()
+            bx, by, bw, bh = box["x"], box["y"], box["w"], box["h"]
+    return int(bx + fx * max(1, bw - 1)), int(by + fy * max(1, bh - 1))
+
+
+def _mouse_input(flags: int, dx: int = 0, dy: int = 0, data: int = 0) -> INPUT:
+    item = INPUT(type=INPUT_MOUSE)
+    item.union.mi = MOUSEINPUT(dx=dx, dy=dy, mouseData=data, dwFlags=flags, time=0, dwExtraInfo=None)
+    return item
+
+
+def _absolute_move(px: int, py: int) -> INPUT:
+    screen = virtual_screen()
+    ax = int((px - screen["x"]) * 65535 / max(1, screen["w"] - 1))
+    ay = int((py - screen["y"]) * 65535 / max(1, screen["h"] - 1))
+    return _mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, ax, ay)
+
+
+def pointer_event(
+    kind: str,
+    x: float,
+    y: float,
+    button: str = "left",
+    delta_y: float = 0.0,
+    delta_x: float = 0.0,
+    space: str = "win",
+) -> None:
     if not IS_WINDOWS:
         raise RuntimeError("input injection is only available on Windows")
-    screen = virtual_screen()
-    px = int(screen["x"] + max(0.0, min(1.0, float(x))) * max(1, screen["w"] - 1))
-    py = int(screen["y"] + max(0.0, min(1.0, float(y))) * max(1, screen["h"] - 1))
-    # when a window is captured, map onto that window's rect instead
-    win = find_app_window()
-    if win and win["w"] > 0:
-        px = int(win["x"] + max(0.0, min(1.0, float(x))) * max(1, win["w"] - 1))
-        py = int(win["y"] + max(0.0, min(1.0, float(y))) * max(1, win["h"] - 1))
-
-    if kind in ("move", "drag", "click", "down", "up"):
-        user32.SetCursorPos(px, py)
-    if kind == "click":
-        down = MOUSEEVENTF_RIGHTDOWN if button == "right" else MOUSEEVENTF_LEFTDOWN
-        up = MOUSEEVENTF_RIGHTUP if button == "right" else MOUSEEVENTF_LEFTUP
-        user32.mouse_event(down, 0, 0, 0, 0)
-        time.sleep(0.01)
-        user32.mouse_event(up, 0, 0, 0, 0)
+    down_flag, up_flag = BUTTON_FLAGS.get(str(button or "left"), BUTTON_FLAGS["left"])
+    if kind in ("move", "drag"):
+        px, py = pointer_target(x, y, space)
+        _send_inputs([_absolute_move(px, py)])
+    elif kind == "click":
+        px, py = pointer_target(x, y, space)
+        _send_inputs([_absolute_move(px, py), _mouse_input(down_flag)])
+        time.sleep(0.012)
+        _send_inputs([_mouse_input(up_flag)])
     elif kind == "down":
-        user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+        px, py = pointer_target(x, y, space)
+        _send_inputs([_absolute_move(px, py), _mouse_input(down_flag)])
     elif kind == "up":
-        user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+        px, py = pointer_target(x, y, space)
+        _send_inputs([_absolute_move(px, py), _mouse_input(up_flag)])
     elif kind == "scroll":
         steps = int(max(-10, min(10, float(delta_y or 0))))
-        user32.mouse_event(MOUSEEVENTF_WHEEL, 0, 0, steps * 120, 0)
+        hsteps = int(max(-10, min(10, float(delta_x or 0))))
+        batch = []
+        if steps:
+            batch.append(_mouse_input(MOUSEEVENTF_WHEEL, data=(steps * 120) & 0xFFFFFFFF))
+        if hsteps:
+            batch.append(_mouse_input(MOUSEEVENTF_HWHEEL, data=(hsteps * 120) & 0xFFFFFFFF))
+        _send_inputs(batch)
+    else:
+        raise ValueError(f"unknown pointer type {kind}")
 
 
 def focus_window() -> dict | None:
+    """Met la fenêtre au premier plan et **vérifie** que c'est bien elle.
+
+    Windows refuse le vol de focus aux processus d'arrière-plan :
+    `SetForegroundWindow` échouait et les frappes partaient dans la console ou
+    le gestionnaire de mots de passe au premier plan.
+    """
     if not IS_WINDOWS:
         return None
     win = find_app_window()
     if not win:
         return None
-    hwnd = win["hwnd"]
+    hwnd = ctypes.c_void_p(win["hwnd"])
     user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    if user32.IsIconic(hwnd):
+        time.sleep(0.05)
     user32.SetForegroundWindow(hwnd)
-    time.sleep(0.06)
+    if user32.GetForegroundWindow() != hwnd:
+        foreground = user32.GetForegroundWindow()
+        current = kernel32.GetCurrentThreadId()
+        other = user32.GetWindowThreadProcessId(foreground, None) if foreground else 0
+        if other and other != current:
+            user32.AttachThreadInput(current, other, True)
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+            user32.AttachThreadInput(current, other, False)
+    time.sleep(0.08)
+    if user32.GetForegroundWindow() != hwnd:
+        return None
     return win
 
 
 def window_action(action: str) -> dict:
     if not IS_WINDOWS:
-        return {"ok": False, "error": "windows only"}
+        raise RuntimeError("window control is only available on Windows")
     win = find_app_window()
     if not win:
         return {"ok": False, "error": "window not found"}
-    hwnd = win["hwnd"]
+    hwnd = ctypes.c_void_p(win["hwnd"])
     if action == "focus":
-        focus_window()
-    elif action == "minimize":
+        focused = focus_window()
+        if not focused:
+            return {"ok": False, "error": "cannot bring the window to the front"}
+        return {"ok": True, "window": focused}
+    if action == "minimize":
         user32.ShowWindow(hwnd, 6)
     elif action == "maximize":
         user32.ShowWindow(hwnd, 3)
     elif action == "close":
-        user32.PostMessageW(hwnd, 0x0010, 0, 0)
+        user32.PostMessageW(hwnd, 0x0010, None, None)
     else:
-        return {"ok": False, "error": f"unknown action {action}"}
-    return {"ok": True, "window": find_app_window()}
+        raise ValueError(f"unknown action {action}")
+    return {"ok": True, "window": win}
 
 
 # --------------------------------------------------------------------------- #
 # HTTP server                                                                  #
 # --------------------------------------------------------------------------- #
+
+
+MAX_AUTH_FAILURES = 12
+MAX_BODY_BYTES = 1 << 20  # 1 Mo suffit pour tous les endpoints
+
+
+class TooLarge(Exception):
+    """Corps de requête au-delà de MAX_BODY_BYTES (413)."""
+
+
+class ConflictError(Exception):
+    """Écriture impossible (verrou du desktop, conflit) -> 409."""
 
 
 class BridgeState:
@@ -744,74 +1119,163 @@ class BridgeState:
         self.requests = 0
         self.frames = 0
         self.lock = threading.Lock()
+        self._failures = 0
+        self._blocked_until = 0.0
 
     def check(self, provided: str | None) -> bool:
+        """Comparaison à temps constant + ralentissement après échecs répétés.
+
+        Un code à 6 chiffres sans limitation se brute-forçait en ~5 minutes
+        (3266 requêtes/s sur une seule connexion) et donnait le contrôle
+        clavier/souris du PC.
+        """
         if not self.auth_enabled:
             return True
-        return bool(provided) and provided == self.token
+        if not provided:
+            return False
+        ok = hmac.compare_digest(str(provided), str(self.token))
+        with self.lock:
+            if ok:
+                self._failures = 0
+                return True
+            self._failures += 1
+            failures = self._failures
+        if failures >= MAX_AUTH_FAILURES:
+            # chaque essai raté devient de plus en plus cher : 1e6 combinaisons
+            # à ~2 s pièce = plusieurs semaines, sans bloquer le vrai téléphone
+            # (un code juste passe toujours).
+            time.sleep(min(2.0, 0.02 * (2 ** min(failures - MAX_AUTH_FAILURES, 7))))
+        return False
 
 
 STATE: BridgeState | None = None
 
 
+def allowed_hosts() -> set[str]:
+    """Hôtes acceptés dans l'en-tête `Host` (anti DNS-rebinding).
+
+    Sans ce contrôle, une page hostile dont le domaine résout vers l'IP du PC
+    devenait « même origine » et pilotait l'API sans passer par CORS.
+    """
+    hosts = {"127.0.0.1", "localhost", "::1", "[::1]", "0.0.0.0", socket.gethostname().lower()}
+    try:
+        ip = lan_ip()
+        if ip:
+            hosts.add(ip.lower())
+    except Exception:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            hosts.add(str(info[4][0]).lower())
+    except Exception:
+        pass
+    return hosts
+
+
+ALLOWED_HOSTS: set[str] = set()
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = f"MashFlowBridge/{APP_VERSION}"
     protocol_version = "HTTP/1.1"
+    # sans timeout, 40 sockets muets immobilisaient 47 threads à vie
+    timeout = 20
 
     # ------------------------------------------------------------------ utils
     def log_message(self, fmt, *args):  # quieter console
         if os.environ.get("MASHFLOW_DEBUG"):
-            sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+            line = re.sub(r"token=[^&\s\"]+", "token=***", fmt % args)
+            sys.stderr.write("%s - %s\n" % (self.address_string(), line))
 
     def cors(self):
-        self.send_header("Access-Control-Allow-Origin", "*")
+        # L'app est servie par ce même serveur : aucun en-tête CORS permissif
+        # n'est nécessaire, et `*` laissait n'importe quelle page du LAN lire les
+        # réponses (donc brute-forcer le code d'appairage en JavaScript).
         self.send_header("Access-Control-Allow-Headers", "Content-Type, X-MashFlow-Token")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cache-Control", "no-store")
 
-    def send_json(self, payload, status=200):
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    def _emit(self, status: int, content_type: str, body: bytes):
         self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.cors()
         self.end_headers()
+        # HEAD ne doit jamais envoyer de corps : sinon le client strict lit la
+        # réponse suivante du keep-alive à la place du status-line
+        if self.command == "HEAD":
+            return
         try:
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
-            pass
+            self.close_connection = True
+
+    def send_json(self, payload, status=200):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self._emit(status, "application/json; charset=utf-8", body)
 
     def send_bytes(self, data: bytes, content_type: str, status=200):
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(data)))
-        self.cors()
-        self.end_headers()
-        try:
-            self.wfile.write(data)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        self._emit(status, content_type, data)
 
     def send_error_json(self, message: str, status=400):
         self.send_json({"ok": False, "error": message}, status)
 
     def body_json(self) -> dict:
+        """Lit **tout** le corps annoncé, et refuse le reste.
+
+        Avant, un JSON malformé renvoyait `{}` avec un effet de bord réel :
+        un `POST /api/input/key` tronqué tapait `Enter` dans l'application au
+        premier plan et validait le prompt en cours du desktop.
+        """
+        if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+            self.close_connection = True
+            raise ValueError("chunked request bodies are not supported")
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
-            length = 0
+            self.close_connection = True
+            raise ValueError("invalid Content-Length")
+        if length < 0:
+            self.close_connection = True
+            raise ValueError("invalid Content-Length")
+        if length > MAX_BODY_BYTES:
+            self.close_connection = True
+            raise TooLarge(f"body larger than {MAX_BODY_BYTES} bytes")
         if length <= 0:
             return {}
-        raw = self.rfile.read(min(length, 4 * 1024 * 1024))
+        raw = self.rfile.read(length)
         try:
             data = json.loads(raw.decode("utf-8"))
-            return data if isinstance(data, dict) else {}
         except Exception:
-            return {}
+            # le corps a été consommé : la connexion reste utilisable
+            raise ValueError("malformed JSON body")
+        if not isinstance(data, dict):
+            raise ValueError("a JSON object is required")
+        return data
 
-    def authorized(self, query: dict) -> bool:
-        provided = self.headers.get("X-MashFlow-Token") or (query.get("token") or [None])[0]
-        return bool(STATE and STATE.check(provided))
+    def authorized(self, query: dict, method: str = "GET", path: str = "") -> bool:
+        provided = self.headers.get("X-MashFlow-Token")
+        # le code en query reste toléré en lecture (curl, <img>, marque-page) et
+        # il est masqué dans les journaux ; l'app, elle, utilise l'en-tête.
+        if not provided and method == "GET":
+            provided = (query.get("token") or [None])[0]
+        ok = bool(STATE and STATE.check(provided))
+        if not ok:
+            # corps non consommé : on ferme plutôt que de désynchroniser le keep-alive
+            self.close_connection = True
+        return ok
+
+    def host_ok(self) -> bool:
+        raw = (self.headers.get("Host") or "").strip().lower()
+        if not raw:
+            return True  # HTTP/1.0 sans Host
+        if raw.startswith("["):
+            name = raw.split("]")[0].strip("[")
+        else:
+            name = raw.rsplit(":", 1)[0]
+        return not ALLOWED_HOSTS or name in ALLOWED_HOSTS
 
     # ------------------------------------------------------------------ verbs
     def do_OPTIONS(self):
@@ -835,24 +1299,36 @@ class Handler(BaseHTTPRequestHandler):
                 STATE.requests += 1
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
+        if not self.host_ok():
+            return self.send_error_json("unknown Host header", 421)
         query = parse_qs(parsed.query)
 
-        if not path.startswith("/api/"):
-            return self.serve_static(path, method)
-
-        if not self.authorized(query):
-            return self.send_error_json("unauthorized: pairing code required", 401)
-
         try:
+            if not path.startswith("/api/"):
+                return self.serve_static(path, method)
+            if not self.authorized(query, method, path):
+                return self.send_error_json("unauthorized: pairing code required", 401)
             return self.route_api(method, path, query)
         except PermissionError as exc:
             return self.send_error_json(str(exc), 403)
         except FileNotFoundError as exc:
             return self.send_error_json(f"not found: {exc}", 404)
+        except TooLarge as exc:
+            return self.send_error_json(str(exc), 413)
+        except ConflictError as exc:
+            return self.send_error_json(str(exc), 409)
         except ValueError as exc:
             return self.send_error_json(str(exc), 400)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+            return None
         except Exception as exc:  # keep the bridge alive whatever happens
-            return self.send_error_json(f"{type(exc).__name__}: {exc}", 500)
+            if os.environ.get("MASHFLOW_DEBUG"):
+                import traceback
+
+                traceback.print_exc()
+            # pas de détail interne au client (chemins, stack, messages système)
+            return self.send_error_json(type(exc).__name__, 500)
 
     # -------------------------------------------------------------------- api
     def route_api(self, method: str, path: str, query: dict):
@@ -869,8 +1345,6 @@ class Handler(BaseHTTPRequestHandler):
                     "python": platform.python_version(),
                     "uptime": round(time.time() - (STATE.started if STATE else time.time()), 1),
                     "auth": bool(STATE and STATE.auth_enabled),
-                    "data_root": str(data_root()),
-                    "app_dir": str(APP_DIR),
                     "screen": virtual_screen(),
                     "app_running": bool(find_app_window()) if IS_WINDOWS else False,
                 }
@@ -892,11 +1366,14 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/screen/frame.jpg":
             if not IS_WINDOWS:
                 return self.send_error_json("screen capture requires Windows", 501)
-            quality = int(q("q", 60) or 60)
-            scale = int(q("s", 70) or 70)
+            quality = max(10, min(95, int(q("q", 60) or 60)))
+            scale = max(10, min(100, int(q("s", 70) or 70)))
             use_window = str(q("win", "1")) in ("1", "true", "yes", "")
             started = time.time()
             data = capture_jpeg(quality=quality, scale=scale, window=use_window)
+            if not data:
+                # avant : 200 + 0 octet -> image cassée sans message
+                raise RuntimeError("frame capture produced no bytes")
             if STATE:
                 with STATE.lock:
                     STATE.frames += 1
@@ -908,27 +1385,37 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/input/pointer" and method == "POST":
             body = self.body_json()
             pointer_event(
-                str(body.get("type") or "move"),
+                str(body.get("type") or ""),
                 float(body.get("x") or 0.0),
                 float(body.get("y") or 0.0),
                 str(body.get("button") or "left"),
                 float(body.get("deltaY") or 0.0),
+                float(body.get("deltaX") or 0.0),
+                str(body.get("space") or "win"),
             )
             return self.send_json({"ok": True})
 
         if path == "/api/input/key" and method == "POST":
             body = self.body_json()
-            send_key(str(body.get("key") or "Enter"))
+            key = body.get("key")
+            if not isinstance(key, str) or not key:
+                raise ValueError("key is required")
+            send_key(key)
             return self.send_json({"ok": True})
 
         if path == "/api/input/text" and method == "POST":
             body = self.body_json()
-            send_text(str(body.get("text") or ""))
-            return self.send_json({"ok": True})
+            text = body.get("text")
+            if not isinstance(text, str):
+                raise ValueError("text must be a string")
+            return self.send_json({"ok": True, **send_text(text)})
 
         if path == "/api/pc/window" and method == "POST":
             body = self.body_json()
-            return self.send_json(window_action(str(body.get("action") or "focus")))
+            result = window_action(str(body.get("action") or "focus"))
+            if result.get("ok"):
+                return self.send_json(result)
+            return self.send_json(result, 409)
 
         if path == "/api/pc/prompt" and method == "POST":
             body = self.body_json()
@@ -937,7 +1424,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("empty prompt")
             win = focus_window()
             if not win:
-                return self.send_error_json("MashFlow window not found on the PC", 409)
+                return self.send_error_json("MashFlow window cannot be focused on the PC", 409)
             time.sleep(0.12)
             send_text(text)
             if body.get("submit", True):
@@ -965,7 +1452,9 @@ class Handler(BaseHTTPRequestHandler):
                 )
             if rest == "/events":
                 if not conv_dir:
-                    return self.send_json({"start": 0, "total": 0, "events": [], "meta": {}})
+                    return self.send_json(
+                        {"start": 0, "next": 0, "total": 0, "count": 0, "skipped": 0, "events": [], "meta": {}}
+                    )
                 since = int(q("since", 0) or 0)
                 limit = int(q("limit", 200) or 200)
                 tail = str(q("tail", "0") or "0") in ("1", "true", "yes")
@@ -992,14 +1481,27 @@ class Handler(BaseHTTPRequestHandler):
                 meta_path = conv_dir / "meta.json"
                 if rest == "/delete":
                     trash = conv_dir.parent / ".trash"
-                    trash.mkdir(exist_ok=True)
-                    target = trash / f"{conv_dir.name}-{int(time.time())}"
-                    shutil.move(str(conv_dir), str(target))
-                    return self.send_json({"ok": True, "moved_to": str(target)})
-                meta = read_json(meta_path, {}) or {}
+                    try:
+                        trash.mkdir(parents=True, exist_ok=True)
+                    except OSError as exc:
+                        raise ConflictError(f"cannot create the trash folder: {exc}")
+                    # suffixe aléatoire : deux suppressions dans la même seconde
+                    # imbriquaient un dossier dans l'autre
+                    target = trash / f"{conv_dir.name}-{uuid.uuid4().hex[:8]}"
+                    try:
+                        shutil.move(str(conv_dir), str(target))
+                    except OSError as exc:
+                        raise ConflictError(f"conversation is locked by the desktop app: {exc}")
+                    return self.send_json({"ok": True, "moved_to": target.name})
                 key = "pinned" if rest == "/pin" else "archived"
-                meta[key] = not bool(meta.get(key))
-                _atomic_write_json(meta_path, meta)
+                with _META_LOCK:
+                    meta = read_json(meta_path, None)
+                    if not isinstance(meta, dict):
+                        # ne JAMAIS réécrire un meta.json illisible : on perdait
+                        # le titre, le workspace et l'usage de la conversation
+                        raise ConflictError("meta.json is unreadable — refusing to overwrite it")
+                    meta[key] = not bool(meta.get(key))
+                    _atomic_write_json(meta_path, meta)
                 return self.send_json({"ok": True, "meta": meta})
 
             if rest == "/files":
@@ -1009,7 +1511,14 @@ class Handler(BaseHTTPRequestHandler):
                 root = workspace_of(meta)
                 if not root:
                     return self.send_error_json("this conversation has no workspace folder", 409)
-                return self.send_json(list_dir(root, q("path", "") or ""))
+                return self.send_json(
+                    list_dir(
+                        root,
+                        q("path", "") or "",
+                        limit=int(q("limit", 400) or 400),
+                        offset=int(q("offset", 0) or 0),
+                    )
+                )
 
             if rest == "/file":
                 if not conv_dir:
@@ -1038,7 +1547,13 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return self.send_error_json("forbidden", 403)
         if not target.is_file():
-            # SPA fallback
+            # Un asset manquant est un 404 : renvoyer index.html en 200 sous le
+            # nom d'un .js cassait le module (« Expected a JavaScript module
+            # script but the server responded with text/html ») et le service
+            # worker mettait ce HTML en cache sous la clé du .js.
+            if Path(rel).suffix:
+                raise FileNotFoundError(rel)
+            # route SPA inconnue -> coquille
             target = APP_DIR / "index.html"
             if not target.is_file():
                 return self.send_error_json("app/ not found next to bridge.py", 404)
@@ -1061,13 +1576,43 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 self.wfile.write(data)
             except (BrokenPipeError, ConnectionResetError):
-                pass
+                self.close_connection = True
+
+
+_META_LOCK = threading.Lock()
 
 
 def _atomic_write_json(path: Path, payload: dict) -> None:
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    """Écriture atomique réelle : fichier temporaire unique + fsync + retries.
+
+    Avant, `meta.tmp` était un nom fixe partagé : deux écritures concurrentes
+    (pin + archive) laissaient un `meta.json` invalide, que le desktop lit aussi.
+    """
+    data = json.dumps(payload, ensure_ascii=False, indent=2)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".meta-", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        last: Exception | None = None
+        for attempt in range(6):
+            try:
+                os.replace(tmp, path)
+                tmp = None  # type: ignore[assignment]
+                return
+            except PermissionError as exc:  # le desktop tient le fichier ouvert
+                last = exc
+                time.sleep(0.05 * (attempt + 1))
+        raise ConflictError(f"meta.json is locked by another process: {last}")
+    finally:
+        if tmp is not None:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
 
 
 # --------------------------------------------------------------------------- #
@@ -1087,10 +1632,15 @@ def lan_ip() -> str:
 
 
 def make_token() -> str:
-    return f"{random.randint(0, 999999):06d}"
+    """Code d'appairage : 6 chiffres lisibles **+** 8 caractères de secours.
 
+    `random.randint` n'est pas cryptographique et 20 bits se forçaient en
+    quelques minutes ; `secrets` garantit l'imprévisibilité.
+    """
+    return f"{secrets.randbelow(1_000_000):06d}"
 
 def selftest() -> int:
+    _safe_console()
     print("MashFlow bridge selftest")
     ok = True
     root = data_root()
@@ -1119,23 +1669,51 @@ def selftest() -> int:
     return 0 if ok else 1
 
 
+def _safe_console() -> None:
+    """La console Windows est en cp1252 : un titre de conversation avec un emoji
+    faisait planter le selftest (UnicodeEncodeError) au lieu de l'afficher."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def main(argv=None) -> int:
     global STATE
+    global ALLOWED_HOSTS
+    _safe_console()
     parser = argparse.ArgumentParser(description="MashFlow Mobile bridge")
     parser.add_argument("--port", type=int, default=8788)
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--token", default="", help="fixed pairing code (default: random)")
     parser.add_argument("--no-auth", action="store_true", help="disable the pairing code (trusted LAN only)")
+    parser.add_argument(
+        "--allow-host",
+        action="append",
+        default=[],
+        help="extra Host header allowed (e.g. my-pc.local); repeatable",
+    )
     parser.add_argument("--selftest", action="store_true")
     args = parser.parse_args(argv)
 
     if args.selftest:
         return selftest()
 
+    enable_dpi_awareness()
     token = args.token or make_token()
+    if args.token and len(args.token) < 6:
+        print("refusé: --token doit faire au moins 6 caractères (un code trop court se devine)", file=sys.stderr)
+        return 2
     STATE = BridgeState(token=token, auth=not args.no_auth, port=args.port)
+    ALLOWED_HOSTS = allowed_hosts() | {h.strip().lower() for h in args.allow_host if h.strip()}
 
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    try:
+        server = ThreadingHTTPServer((args.host, args.port), Handler)
+    except OSError as exc:
+        print(f"port {args.port} indisponible: {exc}", file=sys.stderr)
+        print("relance avec --port 8789 (ou arrête l'autre bridge)", file=sys.stderr)
+        return 2
     server.daemon_threads = True
     ip = lan_ip()
     print("=" * 66)

@@ -92,3 +92,81 @@ powershell -File tools/phone-net.ps1          # requêtes réseau en échec
 powershell -File tools/phone-pc-mode.ps1      # mode PC + streaming sur le téléphone
 powershell -File tools/phone-check.ps1        # rendu du DOM (CDP)
 ```
+
+---
+
+## 6. Deuxième audit (branche `mobile`) — bugs prouvés et corrigés
+
+Audit statique + dynamique de **tout** le dossier `mobile/` (PWA, bridge, agent,
+coquille Android, CI), avec reproduction de chaque défaut avant correctif.
+Chaque ligne « preuve » est une mesure ou une commande reproductible.
+
+### 6.1 Bloquants (app inutilisable)
+
+| # | Défaut | Preuve | Correctif |
+|---|---|---|---|
+| 1 | `renderMarkdown` part en **boucle infinie** sur une clôture de code exotique (```` ```c# ````, ```` ```ts{1,3} ````) : ni la branche « code » ni le paragraphe ne consommaient la ligne, donc l'index ne bougeait jamais | le processus gèle, `setTimeout` jamais atteint (aucune sortie, kill nécessaire) | clôture permissive + filet `if (i === start) i += 1` ; verrouillé par un test de régression |
+| 2 | `POST /api/conversations/./delete` **déplace tout le store** ; `GET /api/conversations/../` lit `%APPDATA%\.MashFlow\meta.json` | `safe_id('.') = '.'`, `find_conversation` sans `resolve()` : 2 conversations déplacées d'un coup | `safe_id` refuse `""`, `.`, `..`, `.trash` ; résolution + `relative_to()` obligatoire ; 10 variantes testées (dont `%2e%2e`) |
+| 3 | Le port du serveur d'assets Android était **aléatoire** ⇒ l'origine changeait ⇒ `localStorage` vidé à chaque lancement (jeton GitHub, code d'appairage, thème, langue) | `new ServerSocket(0, …)` puis URL `127.0.0.1:<port>` différente à chaque démarrage | ports fixes `47821…47825` ; vérifié sur le Pixel 9 : `http://127.0.0.1:47821/index.html` |
+| 4 | Le **bouton Stop n'était jamais affiché** (`hidden` jamais retiré) : impossible d'arrêter un agent | audit du DOM : `class="sendbtn sendbtn--stop hidden"` avec zéro code de retrait | `setRunButtons(running)` bascule Stop/Envoyer selon `execution_status` |
+| 5 | Course inter-conversations : ouvrir A (bridge lent) puis B affichait le contenu de A et perdait le message de B | `state` est un singleton de module, aucune garde de génération | jeton `state.gen` + `AbortController` ; toute réponse périmée est jetée |
+| 6 | Polls qui se chevauchent ⇒ messages **dupliqués** (« hello once » affiché 2×) | `setInterval(2000)` sans verrou : deux requêtes avec le même `since` | verrou `polling` + curseur `next` fourni par le bridge |
+| 7 | `setSettings()` reconstruisait l'écran : régler un curseur **effaçait le brouillon** du composer, le focus et le scroll | measured : `scrollTop` 900 → 0, focus `INPUT` → `BODY` | `setSettings(patch, {silent, rerender:'shell'\|'route'})` ; les chips se mettent à jour en place |
+
+### 6.2 Sécurité du bridge
+
+| # | Défaut | Preuve | Correctif |
+|---|---|---|---|
+| 8 | Code d'appairage à 6 chiffres **sans limitation** + comparaison non constante + `ACAO: *` + aucun contrôle du `Host` | 3266 req/s sur une connexion ⇒ 10⁶ clés en ~5 min, puis `SendInput` sur le PC | `secrets` + `hmac.compare_digest` + délai croissant après 12 échecs + `Host` vérifié (421) + suppression de l'en-tête CORS permissif |
+| 9 | `meta.json` **détruit** quand sa lecture échoue (BOM, écriture partielle) : pin/archive réécrivaient `{}` | `read_json` renvoyait `{}` puis `meta.json` devenait `{"pinned": true}` (titre, workspace, usage perdus) | `utf-8-sig` + refus d'écrire un `meta.json` illisible (409) |
+| 10 | Écriture « atomique » non atomique : `meta.tmp` à **nom fixe**, sans verrou | 8 pins concurrents → 5 × 403 ; 40 toggles → `Extra data: line 5 column 1` (JSON invalide, que le desktop lit aussi) | `tempfile.mkstemp` + `fsync` + `os.replace` sous `_META_LOCK`, retries sur `PermissionError` |
+| 11 | JSON malformé ⇒ `{}` ⇒ **`Enter` tapé** dans l'application au premier plan | `POST /api/input/key` avec `{bad json` → 200 | `body_json` strict (400), `key` obligatoire, corps toujours consommé (fin du keep-alive désynchronisé) |
+| 12 | `HEAD` renvoyait un corps (= désynchronisation HTTP/1.1) ; asset manquant renvoyé en `200 text/html` (module JS cassé, HTML en cache sous la clé du `.js`) | `HEAD /api/health` → 200 + 410 octets ; `GET /js/x.js` → `200 text/html` | `_emit()` sans corps pour `HEAD` ; 404 pour tout chemin avec extension |
+| 13 | `SetForegroundWindow` échouait **silencieusement** : les frappes partaient dans la console ou le gestionnaire de mots de passe au premier plan | `SetForegroundWindow() -> False`, `GetForegroundWindow()` inchangé, réponse `{"ok":true}` quand même | focus vérifié (+ `AttachThreadInput`), 409 sans aucune frappe si le focus n'est pas obtenu |
+| 14 | Fuite GDI à la première exception (`GetDC`/`CreateCompatibleBitmap` sans `finally`) et handles tronqués en x64 | `OverflowError: int too long to convert` sur chaque frame après ajout des `restype` | `try/finally` + désélection avant `DeleteObject` + `argtypes` complets + verrou de capture |
+| 15 | `event-100000-…` jamais listé (regex `\d{5}`), `limit=0` renvoyait 1 événement, `tail=1&limit=-1` renvoyait **vide**, et un fichier partiel bloquait le curseur du client | `{"start":0,"total":5,"count":4}` avec 6 fichiers sur disque | tri par index numérique, `limit` borné 1..1000, `next` + `skipped` dans la réponse |
+
+### 6.3 Écrans, streaming et robustesse
+
+| # | Défaut | Preuve | Correctif |
+|---|---|---|---|
+| 16 | Boucles de capture **multipliées** : chaque « Réessayer » ajoutait une boucle | 400 ms de trafic → 6 requêtes ; après 2 relances → 19 | `start()` appelle `stop()` d'abord, jeton `live.gen`, `tick` périmé non replanifié |
+| 17 | Le réglage **Qualité/Échelle** était mort (`screenshot()` n'envoyait ni `q` ni `s`) | 129 Ko/frame (~6 Mbit/s) au lieu de 44 Ko | `screenshot({quality, scale})` alimenté par les réglages |
+| 18 | Le glisser **ne marchait pas** : `pointerdown` envoyait `move`, jamais `down` | aucun `down` côté bridge, `up` orphelin | geste complet `down → move → up`, `pointercancel/leave` relâchent toujours le bouton |
+| 19 | `paint()` reconstruisait **tous** les items à chaque poll (markdown re-rendu, état déplié perdu) | 800 événements : 11 204 nœuds, frame max 202 ms toutes les 2 s | rendu incrémental par clé stable, plafond 300 nœuds, folds conservés → 2 413 nœuds, repaint ≈ 2 ms |
+| 20 | L'onglet Issues **dupliquait** son contenu à chaque création | 2 → 3 → 4 cartes | `clear(host)` + compteur de séquence |
+| 21 | Après « Lancer sur GitHub », l'URL et le segmented restaient sur « Tâches » alors que la liste affichée était « Exécutions » | `ui.tab='runs'` + `setTimeout(repaint)` non annulé | `app.navigate('#/github?tab=runs')` |
+| 22 | L'éditeur de fichier restait **bloqué à vie** après un échec de `contents()` | `editor.disabled = true` jamais réactivé, aucun bouton | récupération + « Réessayer » + verrou anti-double-commit |
+| 23 | Épingler/archiver/supprimer ne rafraîchissait **jamais** la liste de l'historique | le bridge changeait, l'écran non | `paint` passé à `act()` et repeint après l'action |
+| 24 | Course entre onglets du panneau : « Fichiers » pouvait afficher le « Contexte » | `clear(body)` + requêtes sans jeton | génération de peinture, abandon des réponses périmées |
+| 25 | `#btn-panel hidden` annulé par `.iconbtn{display:inline-flex}` ; `.pulse` absent du CSS ; `.jumpbtn` recouvrait le composer et **captait les taps** ; cibles tactiles < 44 px ; contrastes 2,4:1 | mesures DOM/CSS sur 411×923 | `[hidden]{display:none!important}`, `.pulse` défini, ancrage sur `--dock-h`, bloc `@media (pointer: coarse)` ≥ 44 px, tokens remontés ≥ 4,5:1 |
+| 26 | Clavier virtuel par-dessus le composer, feuilles en `vh` coupées | dock y=761..865 sur 923 avec ~430 px de clavier | `interactive-widget=resizes-content` + `--kb` (visualViewport) + `dvh` |
+| 27 | Agent GitHub : arguments JSON invalides exécutés avec `{}`, pas de timeout HTTP, `maxSteps` NaN ⇒ 0 étape, écriture possible dans `.github/workflows/` | — | validation + `AbortSignal.timeout`, bornes 1..20, `assertWritable`, `read_file` refusé à travers un lien |
+| 28 | CI : le garde-fou `mobile-pages.yml` utilisait `require` sous `--input-type=module` (échec systématique) et **aucun workflow ne lançait les tests** | `node --input-type=module -e "…require…"` → `require is not defined` | garde-fou corrigé + `mobile-tests.yml` (Node 20/22, Python, gardes de sécurité) |
+
+### 6.4 État après correctifs
+
+```
+128 tests Node          (tests/*.mjs)                                  OK
+ 18 tests Python        (bridge réellement démarré)                    OK
+ 32 vérifications       (tools/bridge-security-check.py)              OK
+  x  smoke live         (117 conversations réelles, frame 42 KB)       OK
+  x  Pixel 9 (USB)      tools/phone-check.ps1 → RENDU CONFORME         OK
+```
+
+Vérification sur le téléphone après reconstruction de l'APK (243 Ko) :
+
+```
+page chargée       http://127.0.0.1:47821/index.html
+5 onglets · drawer · composer · thème rgb(24,24,24)
+tokens desktop or #C9B974 · sidebar 262px · fond #181818
+aucune erreur JS   0 erreur(s)          → RENDU CONFORME
+```
+
+Commandes :
+
+```powershell
+powershell -File tools/run-tests.ps1        # tout : JS, DOM, Python, sécurité, selftest
+python tools/bridge-security-check.py       # gardes du bridge (32 assertions)
+node tools/smoke-live.mjs                   # vraies données du PC
+```

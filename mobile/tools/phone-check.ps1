@@ -16,8 +16,12 @@ adb shell wm dismiss-keyguard
 Start-Sleep -Milliseconds 700
 
 Write-Host "== lancement =="
-adb shell am start -n com.novatool.mashflow/.MainActivity
-Start-Sleep -Seconds 4
+# singleTask : sans arrêt préalable l'intent est livré à l'instance déjà en
+# cours, donc l'extra webview_debug n'est jamais lu et le CDP reste fermé
+adb shell am force-stop com.novatool.mashflow | Out-Null
+Start-Sleep -Milliseconds 600
+adb shell am start --ez webview_debug true -n com.novatool.mashflow/.MainActivity
+Start-Sleep -Seconds 5
 
 Write-Host "== socket devtools du WebView =="
 $appPid = (adb shell pidof com.novatool.mashflow) -replace "\s", ""

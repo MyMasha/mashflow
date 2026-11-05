@@ -2,17 +2,23 @@ package com.novatool.mashflow;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.PermissionRequest;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.TextView;
+
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * The whole app: one Activity hosting a WebView that loads the bundled PWA from
@@ -30,7 +36,13 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
-        if (Build.VERSION.SDK_INT >= 19) {
+        // Le débogage WebView expose le localStorage (jeton GitHub) à tout hôte
+        // USB : activé pour une compilation débuggable, ou à la demande explicite
+        // des outils de vérification :
+        //   adb shell am start --ez webview_debug true -n com.novatool.mashflow/.MainActivity
+        boolean debuggable = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+        boolean debugExtra = getIntent() != null && getIntent().getBooleanExtra("webview_debug", false);
+        if ((debuggable || debugExtra) && Build.VERSION.SDK_INT >= 19) {
             WebView.setWebContentsDebuggingEnabled(true);
         }
 
@@ -69,10 +81,28 @@ public class MainActivity extends Activity {
                     if (host == null || host.equals("127.0.0.1") || host.equals("localhost")) {
                         return false; // keep it inside
                     }
+                    // seul http/https sort du WebView (pas d'intent:// arbitraire)
+                    String scheme = url.getScheme() != null ? url.getScheme().toLowerCase() : "";
+                    if (!scheme.equals("http") && !scheme.equals("https")) {
+                        return true;
+                    }
                     try {
                         startActivity(new Intent(Intent.ACTION_VIEW, url));
                     } catch (Exception ignored) {
                     }
+                    return true;
+                }
+
+                @Override
+                public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                    // le renderer peut être tué par Android : sans ça l'écran
+                    // reste noir jusqu'au prochain lancement
+                    if (view != null) {
+                        ViewGroup parent = (ViewGroup) view.getParent();
+                        if (parent != null) parent.removeView(view);
+                        view.destroy();
+                    }
+                    recreate();
                     return true;
                 }
             });
@@ -80,11 +110,22 @@ public class MainActivity extends Activity {
             web.setWebChromeClient(new WebChromeClient() {
                 @Override
                 public void onPermissionRequest(final PermissionRequest request) {
-                    // allow mic for voice dictation when the page asks for it
+                    // micro uniquement : accorder caméra/captation d'écran au
+                    // premier venu serait une faille
+                    List<String> granted = new ArrayList<>();
+                    for (String resource : request.getResources()) {
+                        if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(resource)) {
+                            granted.add(resource);
+                        }
+                    }
+                    if (granted.isEmpty()) {
+                        request.deny();
+                        return;
+                    }
                     runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
-                            request.grant(request.getResources());
+                            request.grant(granted.toArray(new String[0]));
                         }
                     });
                 }
@@ -105,19 +146,50 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        if (web != null && web.canGoBack()) {
-            web.goBack();
+        if (web == null) {
+            super.onBackPressed();
             return;
         }
+        // 1) refermer les surcouches (palette, feuille, tiroir) via le routeur
+        web.evaluateJavascript(
+                "(function(){try{return window.mashflowBack && window.mashflowBack() ? '1' : '0';}catch(e){return '0';}})()",
+                value -> {
+                    boolean handled = value != null && value.contains("1");
+                    if (handled) return;
+                    if (web.canGoBack()) {
+                        web.goBack();
+                        return;
+                    }
+                    runOnUiThread(this::exitApp);
+                });
+    }
+
+    /** `super.onBackPressed()` n'est pas appelable depuis une lambda. */
+    private void exitApp() {
         super.onBackPressed();
+    }
+
+    @Override
+    protected void onPause() {
+        if (web != null) web.onPause();
+        super.onPause();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (web != null) web.onResume();
     }
 
     @Override
     protected void onDestroy() {
         if (server != null) server.stop();
         if (web != null) {
-            web.loadUrl("about:blank");
+            web.stopLoading();
+            ViewGroup parent = (ViewGroup) web.getParent();
+            if (parent != null) parent.removeView(web);
             web.destroy();
+            web = null;
         }
         super.onDestroy();
     }

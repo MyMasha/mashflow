@@ -47,13 +47,18 @@ export function renderMarkdown(src) {
   while (i < lines.length) {
     const line = lines[i];
 
-    // fenced code
-    const fence = line.match(/^\s*```([\w+-]*)\s*$/);
+    // fenced code — the info string is permissive on purpose: a strict class
+    // (```c#, ```ts{1,3}, ```bash title="x") used to match neither this branch
+    // nor the paragraph run below, which left `i` untouched -> infinite loop.
+    const fence = line.match(/^\s*```(.*)$/);
     if (fence) {
-      const lang = fence[1] || '';
+      const lang = String(fence[1] || '')
+        .trim()
+        .split(/\s+/)[0]
+        .replace(/[^\w+-]/g, '');
       const body = [];
       i += 1;
-      while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) {
+      while (i < lines.length && !/^\s*```/.test(lines[i])) {
         body.push(lines[i]);
         i += 1;
       }
@@ -130,6 +135,7 @@ export function renderMarkdown(src) {
     }
 
     // paragraph run
+    const start = i;
     const buf = [];
     while (
       i < lines.length &&
@@ -137,28 +143,38 @@ export function renderMarkdown(src) {
       !/^\s*```/.test(lines[i]) &&
       !/^\s{0,3}#{1,6}\s/.test(lines[i]) &&
       !/^\s*([-*+]|\d+[.)])\s/.test(lines[i]) &&
+      !/^\s*([-*_])\1{2,}\s*$/.test(lines[i]) &&
       !/^\s*>\s?/.test(lines[i])
     ) {
       buf.push(lines[i]);
       i += 1;
     }
     flushParagraph(buf);
+    // safety net: never let an unconsumed line freeze the renderer
+    if (i === start) i += 1;
   }
 
   return html.join('\n');
 }
 
-export function relativeTime(value, now = Date.now()) {
+const RELATIVE = {
+  fr: { now: 'à l’instant', min: 'min', hour: 'h', day: 'j', ago: 'il y a' },
+  en: { now: 'just now', min: 'min', hour: 'h', day: 'd', ago: '' },
+};
+
+export function relativeTime(value, now = Date.now(), lang = 'en') {
   const t = toMillis(value);
   if (!t) return '';
+  const L = RELATIVE[lang] || RELATIVE.en;
   const diff = Math.max(0, now - t);
   const min = 60_000;
   const hour = 60 * min;
   const day = 24 * hour;
-  if (diff < min) return 'just now';
-  if (diff < hour) return `${Math.floor(diff / min)} min ago`;
-  if (diff < day) return `${Math.floor(diff / hour)} h ago`;
-  if (diff < 7 * day) return `${Math.floor(diff / day)} d ago`;
+  const ago = (n, unit) => (L.ago ? `${L.ago} ${n} ${unit}` : `${n} ${unit} ago`);
+  if (diff < min) return L.now;
+  if (diff < hour) return ago(Math.floor(diff / min), L.min);
+  if (diff < day) return ago(Math.floor(diff / hour), L.hour);
+  if (diff < 7 * day) return ago(Math.floor(diff / day), L.day);
   const d = new Date(t);
   return `${d.getDate()}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
 }
@@ -166,7 +182,7 @@ export function relativeTime(value, now = Date.now()) {
 /** Accepts ISO strings, "YYYY-MM-DD HH:MM:SS" (desktop local stamps) and numbers. */
 export function toMillis(value) {
   if (value == null) return 0;
-  if (typeof value === 'number') return value < 1e12 ? value * 1000 : value;
+  if (typeof value === 'number') return Number.isFinite(value) ? (value < 1e12 ? value * 1000 : value) : 0;
   const s = String(value).trim();
   if (/^\d+$/.test(s)) {
     const n = Number(s);
@@ -187,7 +203,9 @@ export function formatBytes(bytes) {
 
 export function truncate(str, max = 80) {
   const s = String(str == null ? '' : str);
-  return s.length <= max ? s : `${s.slice(0, Math.max(0, max - 1))}…`;
+  const limit = Math.max(0, Number(max) || 0);
+  if (s.length <= limit) return s;
+  return limit <= 1 ? s.slice(0, limit) : `${s.slice(0, limit - 1)}…`;
 }
 
 export function clamp(n, min, max) {

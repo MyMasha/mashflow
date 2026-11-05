@@ -19,7 +19,7 @@ function Step($name, [scriptblock]$action) {
 
 Step "Syntaxe JS (node --check)" {
   $errors = 0
-  Get-ChildItem -Path "app/js","tests","agent" -Recurse -File -Include *.js,*.mjs | ForEach-Object {
+  Get-ChildItem -Path "app/js","tests","agent","tools" -Recurse -File -Include *.js,*.mjs | ForEach-Object {
     $path = $_.FullName
     node --check "$path" 2>&1 | Out-Null
     if ($LASTEXITCODE -ne 0) {
@@ -31,22 +31,24 @@ Step "Syntaxe JS (node --check)" {
   if ($errors -gt 0) { $global:LASTEXITCODE = 1 } else { $global:LASTEXITCODE = 0 }
 }
 
-Step "Tests unitaires + e2e (node --test)" {
-  $suites = @("tests/lib.test.mjs", "tests/test_agent.mjs", "tests/e2e.mjs")
-  if (Test-Path "node_modules\jsdom") {
-    $suites += "tests/dom.test.mjs"
-  } else {
-    Write-Host "  (tests DOM ignores : jsdom absent -> npm install)" -ForegroundColor Yellow
+Step "Tests unitaires, DOM et ecrans (node --test tests/)" {
+  if (-not (Test-Path "node_modules\jsdom")) {
+    Write-Host "  jsdom absent -> npm install" -ForegroundColor Yellow
+    npm install --no-audit --no-fund | Out-Null
   }
-  node --test $suites
+  node --test "tests/*.mjs"
 }
 
 Step "Syntaxe Python" {
-  python -m compileall -q bridge tests
+  python -m compileall -q bridge tests tools
 }
 
 Step "Tests d'integration du bridge (unittest)" {
   python -m unittest discover -s tests -p "test_*.py" -v
+}
+
+Step "Gardes de securite du bridge (traversee, meta.json, auth)" {
+  python tools/bridge-security-check.py
 }
 
 Step "Selftest du bridge (capture ecran + store)" {

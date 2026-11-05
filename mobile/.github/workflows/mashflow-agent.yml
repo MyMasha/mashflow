@@ -67,12 +67,20 @@ jobs:
         run: node agent/run.mjs
 
       - name: Commit the result
+        # même si l'agent échoue : le rapport .mashflow/last-run.md est ce que le
+        # téléphone lit dans l'onglet Runs (sinon un run en erreur ne laissait
+        # aucune trace lisible)
+        if: always()
         run: |
           git add -A
+          # .mashflow/ est gitignoré pour les runs locaux : on force le rapport
+          git add -f .mashflow/last-run.md 2>/dev/null || true
           if git diff --cached --quiet; then
             echo "no changes to commit"
             exit 0
           fi
-          SUMMARY=$(head -n 3 .mashflow/last-run.md | tail -n 1 || echo "agent run")
-          git commit -m "mashflow: ${SUMMARY:-agent run}"
+          PROMPT_ONE_LINE=$(printf '%s' "${MASHFLOW_PROMPT:-manual run}" | tr '\n' ' ' | cut -c1-72)
+          git commit -m "mashflow: ${PROMPT_ONE_LINE}"
           git push origin HEAD
+        env:
+          MASHFLOW_PROMPT: ${{ github.event.client_payload.prompt || github.event.inputs.prompt }}

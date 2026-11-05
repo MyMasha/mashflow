@@ -17,7 +17,7 @@ export class PcError extends Error {
 
 export class PcClient {
   constructor({ baseUrl = '', token = '', timeout = 8000, fetchImpl } = {}) {
-    this.baseUrl = String(baseUrl || '').replace(/\/+$/, '');
+    this.baseUrl = normalizeBase(baseUrl);
     this.token = token || '';
     this.timeout = timeout;
     this._fetch = fetchImpl || (typeof fetch !== 'undefined' ? fetch.bind(globalThis) : null);
@@ -68,13 +68,22 @@ export class PcClient {
         throw new PcError(`HTTP ${res.status} on ${path}`, res.status, detail);
       }
       if (raw) return res;
+      if (res.status === 204) return null;
       const ct = res.headers && res.headers.get ? res.headers.get('content-type') || '' : '';
-      if (ct.includes('application/json')) return res.json();
-      return res.text();
+      try {
+        if (ct.includes('application/json')) return await res.json();
+        const text = await res.text();
+        if (!text) return null;
+        return ct.includes('json') ? JSON.parse(text) : text;
+      } catch {
+        // corps tronqué / JSON invalide : on garde le statut, pas un faux « réseau coupé »
+        throw new PcError(`invalid body from ${path}`, res.status, null);
+      }
     } catch (err) {
       if (err instanceof PcError) throw err;
       throw new PcError(err && err.name === 'AbortError' ? `timeout after ${ms} ms` : String(err && err.message ? err.message : err), 0);
     } finally {
+      // le timer couvre désormais aussi la lecture du corps (await plus haut)
       if (timer) clearTimeout(timer);
     }
   }
@@ -107,18 +116,32 @@ export class PcClient {
     });
   }
 
-  screenshot() {
-    return this.request('/api/screen/frame.jpg', { raw: true, timeout: 15000 });
+  /** Frame JPEG of the desktop window (or whole screen). */
+  screenshot({ quality, scale, window: win = true, timeout = 15000 } = {}) {
+    const q = Number(quality);
+    const s = Number(scale);
+    return this.request('/api/screen/frame.jpg', {
+      raw: true,
+      timeout,
+      params: {
+        q: Number.isFinite(q) ? q : undefined,
+        s: Number.isFinite(s) ? s : undefined,
+        win: win ? 1 : 0,
+      },
+    });
   }
 
-  /** URL usable directly in <img src> (token goes in the query for that case). */
+  /**
+   * Same frame as an URL — for an <img>/preload path. The pairing code is NOT
+   * appended anymore: it belongs in the X-MashFlow-Token header only, so it
+   * never lands in the browser history, the referrer or the bridge logs.
+   */
   frameUrl({ quality, scale, window: win = true, bust } = {}) {
     return this.url('/api/screen/frame.jpg', {
       q: quality,
       s: scale,
       win: win ? 1 : 0,
       t: bust || Date.now(),
-      token: this.token || undefined,
     });
   }
 
@@ -187,4 +210,15 @@ export async function probeBridge(baseUrl, token, fetchImpl) {
   } catch {
     return null;
   }
+}
+
+/** Accepts "192.168.1.24:8788", "http://pc:8788/", "" (same origin). */
+export function normalizeBase(baseUrl) {
+  let base = String(baseUrl == null ? '' : baseUrl).trim().replace(/\/+$/, '');
+  if (!base) return '';
+  if (!/^https?:\/\//i.test(base)) {
+    // une URL sans schéma est résolue par fetch contre l'origine de la page -> 404 muet
+    base = `http://${base.replace(/^\/+/, '')}`;
+  }
+  return base;
 }

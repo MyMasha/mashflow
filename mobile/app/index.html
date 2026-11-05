@@ -3,17 +3,31 @@
 <head>
 <meta charset="utf-8" />
 <title>MashFlow</title>
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
+<!-- WCAG 1.4.4: no user-scalable=no / maximum-scale — pinch zoom stays available.
+     interactive-widget=resizes-content: without it Chrome Android keeps the
+     layout viewport full height (resizes-visual) and the composer dock stays
+     *behind* the virtual keyboard (dock y=761..865 on a 923px tall screen, the
+     keyboard covers ~430px). main.js mirrors the visualViewport inset into --kb
+     for the runtimes that ignore the hint (WebView). -->
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
 <meta name="description" content="MashFlow Mobile — le harnais d'agents IA sur ton téléphone." />
+<!-- defense in depth: the shell is same-origin, the bridge API lives on the LAN
+     (any private range: 192.168.x, 10.x, 172.16-31.x, USB adb reverse), GitHub is
+     the only remote API. A narrower list (http://192.168.*) silently blocked the
+     stream for anyone whose PC is on 10.x or behind adb reverse. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: blob: https:; connect-src 'self' http: https://api.github.com; style-src 'self' 'unsafe-inline'" />
 <meta name="theme-color" content="#181818" />
+<meta name="theme-color" content="#FAFAFA" media="(prefers-color-scheme: light)" />
 <meta name="color-scheme" content="dark light" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
 <meta name="apple-mobile-web-app-title" content="MashFlow" />
 <meta name="mobile-web-app-capable" content="yes" />
 <link rel="manifest" href="manifest.webmanifest" />
-<link rel="icon" href="assets/favicon-32x32.png" sizes="32x32" />
-<link rel="apple-touch-icon" href="assets/apple-touch-icon.png" />
+<link rel="icon" href="assets/favicon.ico" sizes="any" />
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml" />
+<link rel="icon" href="assets/favicon-32x32.png" sizes="32x32" type="image/png" />
+<link rel="apple-touch-icon" href="assets/apple-touch-icon.png" sizes="180x180" />
 <link rel="stylesheet" href="css/tokens.css" />
 <link rel="stylesheet" href="css/app.css" />
 </head>
@@ -55,7 +69,7 @@
 </aside>
 
 <!-- command palette (Ctrl+K on desktop) -->
-<div class="palette" id="palette" data-open="false" role="dialog" aria-label="Command menu">
+<div class="palette" id="palette" data-open="false" role="dialog" aria-modal="true" aria-label="Command menu">
   <div class="palette__input">
     <span id="palette-ico"></span>
     <input id="palette-input" placeholder="Search actions, pages, and settings..." autocomplete="off" spellcheck="false" />
@@ -65,7 +79,7 @@
 </div>
 
 <!-- bottom sheet: right-hand panels (Context / Files / Terminal / Agents / Review) -->
-<div class="sheet" id="sheet" data-open="false" role="dialog" aria-label="Panneau">
+<div class="sheet" id="sheet" data-open="false" role="dialog" aria-modal="true" aria-label="Panneau">
   <div class="sheet__grab"></div>
   <div class="sheet__head">
     <h2 id="sheet-title">Panneau</h2>

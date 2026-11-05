@@ -15,7 +15,7 @@ Start-Sleep -Milliseconds 600
 & cmd /c 'adb shell dumpsys window | findstr /C:"mCurrentFocus"'
 
 Write-Host "== lancement =="
-adb shell am start -n com.novatool.mashflow/.MainActivity | Out-Null
+adb shell am start --ez webview_debug true -n com.novatool.mashflow/.MainActivity | Out-Null
 Start-Sleep -Seconds 3
 
 $appPid = (adb shell pidof com.novatool.mashflow) -replace "\s", ""

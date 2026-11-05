@@ -29,7 +29,7 @@ Start-Sleep -Milliseconds 800
 Q "keyguard apres reveil" 'adb shell dumpsys window | findstr /I "mDreamingLockscreen mShowingLockscreen mCurrentFocus"'
 
 Write-Host "== lancement MashFlow =="
-adb shell am start -n com.novatool.mashflow/.MainActivity | Out-Null
+adb shell am start --ez webview_debug true -n com.novatool.mashflow/.MainActivity | Out-Null
 Start-Sleep -Seconds 3
 Q "fenetre finale" 'adb shell dumpsys window | findstr /C:"mCurrentFocus"'
 

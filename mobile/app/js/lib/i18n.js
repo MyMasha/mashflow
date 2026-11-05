@@ -2,6 +2,8 @@
  * its own strings; the mobile shell keeps the same vocabulary for the parts it
  * reproduces (navigation, composer, states). */
 
+import { relativeTime } from './format.js';
+
 const dict = {
   fr: {
     'nav.home': 'Accueil',
@@ -144,11 +146,113 @@ const dict = {
     'common.retry': 'Réessayer',
     'common.loading': 'Chargement…',
     'common.error': 'Erreur',
+    'common.back': 'Retour',
     'common.pcOnline': 'PC connecté',
     'common.pcOffline': 'PC hors ligne',
     'common.githubMode': 'Mode GitHub',
     'common.copyDone': 'Copié',
     'common.offline': 'Hors ligne',
+
+    /* --- compléments issus de l'audit (chaînes qui étaient codées en dur) --- */
+    'chat.stopSent': 'Arrêt demandé',
+    'chat.stopFailed': 'Impossible d’arrêter la tâche',
+    'chat.newMessages': 'Nouveaux messages',
+
+    'live.badCode': 'Code d’appairage invalide — vérifie-le dans Réglages › Connexion PC.',
+    'live.forbidden': 'Accès refusé par le PC (403).',
+    'live.network': 'PC injoignable — vérifie le Wi-Fi et le bridge.',
+    'live.openSettings': 'Réglages',
+    'live.noFrame': 'Aucune image',
+    'live.lastFrame': 'Dernière image',
+    'live.send': 'Envoyer',
+    'live.kbHint': 'Le texte est tapé dans la fenêtre MashFlow active du PC.',
+    'live.fullscreenUnsupported': 'Plein écran indisponible sur cet appareil',
+    'live.recording': 'Capture en cours',
+    'live.stopped': 'Capture en pause',
+
+    'gh.newIssue': 'Nouvelle issue',
+    'gh.createIssue': 'Créer l’issue',
+    'gh.issueCreated': 'Issue créée sur GitHub',
+    'gh.issueTitle': 'Titre de l’issue',
+    'gh.titleRequired': 'Un titre est requis pour créer une issue.',
+    'gh.tooBigHint': 'Ouvre ce fichier sur GitHub : au-delà de 1 Mo l’API ne renvoie plus son contenu.',
+    'gh.openOnGitHub': 'Ouvrir sur GitHub',
+    'gh.notAFile': 'Ce chemin est un dossier, pas un fichier.',
+    'gh.noContent': 'Réponse GitHub inattendue : contenu du fichier absent — rien ne sera enregistré.',
+    'gh.emptyContent': 'Éditeur vide : le fichier n’a pas été chargé, rien n’a été enregistré.',
+    'gh.rateLimited': 'Quota du jeton GitHub atteint : attends l’heure indiquée ou utilise un autre PAT.',
+    'gh.jobs': 'Tâches du run',
+    'gh.createdAt': 'Créé',
+    'gh.filterBranch': 'Branche filtrée : {branch}',
+    'gh.cancelled': 'Exécution annulée',
+    'gh.workflowMissing': 'Le workflow {workflow} n’est pas encore dans ce dépôt.',
+    'gh.workflowMissingHint': 'Voici toutes les exécutions du dépôt. Copie le workflow depuis mobile/.github/workflows/ pour activer les tâches agent.',
+
+    'customize.activeModel': 'IA active : {provider} ({model})',
+    'customize.builtin': 'INTÉGRÉ',
+    'customize.injected': 'Les skills, serveurs MCP et plugins ci-dessous sont injectés en direct dans le modèle actif.',
+    'customize.mcp': 'Serveurs MCP',
+    'customize.noMcp': 'Aucun serveur MCP déclaré.',
+    'customize.noPlugins': 'Aucun plugin.',
+    'customize.noSkills': 'Aucun skill détecté.',
+    'customize.plugin': 'plugin',
+    'customize.plugins': 'Plugins',
+    'customize.server': 'serveur',
+    'customize.skill': 'skill',
+    'customize.skills': 'Skills',
+    'customize.tools': '{count} outils',
+    'customize.user': 'UTILISATEUR',
+
+    'history.archiveDone': 'Conversation archivée',
+    'history.deleteConfirm': 'Supprimer « {title} » ?',
+    'history.deleteDone': 'Conversation supprimée',
+    'history.ghNote': '{count} tâche(s) locale(s)',
+    'history.pcNote': '{count} conversation(s) sur le PC',
+    'history.pcOnly': 'Épingler, archiver et supprimer demandent le PC connecté.',
+    'history.pinDone': 'Conversation épinglée',
+    'history.task': 'Tâche',
+    'history.unarchiveDone': 'Conversation désarchivée',
+    'history.unpinDone': 'Conversation désépinglée',
+    'history.untitled': 'Conversation sans titre',
+
+    'home.enhanceTemplate': '\n\nContexte : \nContraintes : \nRésultat attendu : ',
+    'home.modelAuto': 'auto',
+    'home.voiceDenied': 'Micro refusé — autorise le micro pour MashFlow dans Android',
+    'home.voiceError': 'Dictée : {code}',
+    'home.voiceListening': 'Dictée en cours… parle maintenant',
+    'home.voiceNoSpeech': 'Aucune parole détectée',
+    'home.voiceUnavailable': 'Dictée indisponible ici (WebView Android) — utilise le clavier',
+
+    'panel.assistantMessages': 'Messages assistant',
+    'panel.created': 'Créée',
+    'panel.errors': 'Erreurs',
+    'panel.eventTotal': 'Événements',
+    'panel.folderEmpty': 'Ce dossier est vide.',
+    'panel.messages': 'Messages',
+    'panel.mode': 'Mode',
+    'panel.noAgents': 'Aucun sous-agent lancé dans cette conversation.',
+    'panel.noAgentsHint': 'L’IA principale peut lancer un nombre illimité de sous-agents nommés (1 à 100+) en parallèle.',
+    'panel.noCommands': 'Aucune commande terminal exécutée.',
+    'panel.noFolder': 'Aucun dossier de projet',
+    'panel.noFolderHint': 'Ouvre une conversation en mode PC pour parcourir son espace de travail.',
+    'panel.noReview': 'Aucune modification non commitée détectée.',
+    'panel.reviewHint': 'Ajoute un dépôt GitHub dans les réglages pour voir les derniers commits.',
+    'panel.status': 'Statut',
+    'panel.subagent': 'sous-agent',
+    'panel.subagentBadge': 'sub',
+    'panel.tokensIn': 'Tokens entrée',
+    'panel.tokensOut': 'Tokens sortie',
+    'panel.tokensTotal': 'Tokens total',
+    'panel.toolCalls': 'Appels d’outils',
+    'panel.updated': 'Dernière activité',
+    'panel.userMessages': 'Messages utilisateur',
+    'panel.workspace': 'Workspace',
+
+    'settings.bridgeHint': 'Sur le PC : python bridge/bridge.py --port 8788 — le code d’appairage s’affiche dans la console.',
+    'settings.footer': 'MashFlow Mobile · même UI que le harnais desktop · mode PC (streaming) ou GitHub (PC éteint).',
+    'settings.ghUser': 'Connecté en tant que {login}',
+    'settings.themeDark': 'Sombre',
+    'settings.themeLight': 'Clair',
   },
   en: {
     'nav.home': 'Home',
@@ -291,11 +395,113 @@ const dict = {
     'common.retry': 'Retry',
     'common.loading': 'Loading…',
     'common.error': 'Error',
+    'common.back': 'Back',
     'common.pcOnline': 'PC connected',
     'common.pcOffline': 'PC offline',
     'common.githubMode': 'GitHub mode',
     'common.copyDone': 'Copied',
     'common.offline': 'Offline',
+
+    /* --- additions from the audit (strings that used to be hard-coded) --- */
+    'chat.stopSent': 'Stop requested',
+    'chat.stopFailed': 'Could not stop the run',
+    'chat.newMessages': 'New messages',
+
+    'live.badCode': 'Invalid pairing code — check it in Settings › PC connection.',
+    'live.forbidden': 'PC denied access (403).',
+    'live.network': 'PC unreachable — check Wi-Fi and the bridge.',
+    'live.openSettings': 'Settings',
+    'live.noFrame': 'No frame',
+    'live.lastFrame': 'Last frame',
+    'live.send': 'Send',
+    'live.kbHint': 'Text is typed into the active MashFlow window on the PC.',
+    'live.fullscreenUnsupported': 'Fullscreen not available on this device',
+    'live.recording': 'Capturing',
+    'live.stopped': 'Capture paused',
+
+    'gh.newIssue': 'New issue',
+    'gh.createIssue': 'Create issue',
+    'gh.issueCreated': 'Issue created on GitHub',
+    'gh.issueTitle': 'Issue title',
+    'gh.titleRequired': 'A title is required to create an issue.',
+    'gh.tooBigHint': 'Open this file on GitHub: above 1 MB the API no longer returns its content.',
+    'gh.openOnGitHub': 'Open on GitHub',
+    'gh.notAFile': 'This path is a folder, not a file.',
+    'gh.noContent': 'Unexpected GitHub response: file content missing — nothing will be saved.',
+    'gh.emptyContent': 'Empty editor: the file was not loaded, nothing was saved.',
+    'gh.rateLimited': 'GitHub token quota reached: wait for the indicated time or use another PAT.',
+    'gh.jobs': 'Run jobs',
+    'gh.createdAt': 'Created',
+    'gh.filterBranch': 'Filtered on branch: {branch}',
+    'gh.cancelled': 'Run cancelled',
+    'gh.workflowMissing': 'The workflow {workflow} is not in this repository yet.',
+    'gh.workflowMissingHint': 'These are all the repository runs. Copy the workflow from mobile/.github/workflows/ to enable agent tasks.',
+
+    'customize.activeModel': 'Active AI: {provider} ({model})',
+    'customize.builtin': 'BUILT-IN',
+    'customize.injected': 'The skills, MCP servers and plugins below are injected live into the active model.',
+    'customize.mcp': 'MCP Tool Servers',
+    'customize.noMcp': 'No MCP server declared.',
+    'customize.noPlugins': 'No plugins.',
+    'customize.noSkills': 'No skills detected.',
+    'customize.plugin': 'plugin',
+    'customize.plugins': 'Plugins',
+    'customize.server': 'server',
+    'customize.skill': 'skill',
+    'customize.skills': 'Skills',
+    'customize.tools': '{count} tools',
+    'customize.user': 'USER',
+
+    'history.archiveDone': 'Conversation archived',
+    'history.deleteConfirm': 'Delete “{title}”?',
+    'history.deleteDone': 'Conversation deleted',
+    'history.ghNote': '{count} local task(s)',
+    'history.pcNote': '{count} conversation(s) on the PC',
+    'history.pcOnly': 'Pin, archive and delete need the PC to be connected.',
+    'history.pinDone': 'Conversation pinned',
+    'history.task': 'Task',
+    'history.unarchiveDone': 'Conversation unarchived',
+    'history.unpinDone': 'Conversation unpinned',
+    'history.untitled': 'Untitled conversation',
+
+    'home.enhanceTemplate': '\n\nContext: \nConstraints: \nExpected result: ',
+    'home.modelAuto': 'auto',
+    'home.voiceDenied': 'Microphone denied — allow the microphone for MashFlow in Android',
+    'home.voiceError': 'Dictation: {code}',
+    'home.voiceListening': 'Listening… speak now',
+    'home.voiceNoSpeech': 'No speech detected',
+    'home.voiceUnavailable': 'Dictation unavailable here (Android WebView) — use the keyboard',
+
+    'panel.assistantMessages': 'Assistant messages',
+    'panel.created': 'Created',
+    'panel.errors': 'Errors',
+    'panel.eventTotal': 'Events',
+    'panel.folderEmpty': 'This folder is empty.',
+    'panel.messages': 'Messages',
+    'panel.mode': 'Mode',
+    'panel.noAgents': 'No sub-agents spawned in this conversation yet.',
+    'panel.noAgentsHint': 'The main AI can spawn an unlimited number of named sub-agents (1 to 100+) in parallel.',
+    'panel.noCommands': 'No terminal commands executed yet.',
+    'panel.noFolder': 'No project folder selected',
+    'panel.noFolderHint': 'Open a conversation in PC mode to browse its workspace.',
+    'panel.noReview': 'No uncommitted changes detected.',
+    'panel.reviewHint': 'Add a GitHub repository in settings to see the latest commits.',
+    'panel.status': 'Status',
+    'panel.subagent': 'sub-agent',
+    'panel.subagentBadge': 'sub',
+    'panel.tokensIn': 'Input tokens',
+    'panel.tokensOut': 'Output tokens',
+    'panel.tokensTotal': 'Total tokens',
+    'panel.toolCalls': 'Tool calls',
+    'panel.updated': 'Last activity',
+    'panel.userMessages': 'User messages',
+    'panel.workspace': 'Workspace',
+
+    'settings.bridgeHint': 'On the PC: python bridge/bridge.py --port 8788 — the pairing code is printed in the console.',
+    'settings.footer': 'MashFlow Mobile · same UI as the desktop harness · PC mode (streaming) or GitHub (PC off).',
+    'settings.ghUser': 'Signed in as {login}',
+    'settings.themeDark': 'Dark',
+    'settings.themeLight': 'Light',
   },
 };
 
@@ -315,9 +521,18 @@ export function t(key, vars) {
   const table = dict[lang] || dict.fr;
   let out = table[key] || dict.en[key] || dict.fr[key] || key;
   if (vars) {
-    for (const [k, v] of Object.entries(vars)) out = out.replace(new RegExp(`\\{${k}\\}`, 'g'), String(v));
+    for (const [k, v] of Object.entries(vars)) {
+      // la clé était interpolée telle quelle : un « { ».« } » ou un « $ » la cassait
+      const safe = String(k).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      out = out.replace(new RegExp(`\\{${safe}\\}`, 'g'), String(v));
+    }
   }
   return out;
+}
+
+/** Temps relatif localisé (le helper de lib/format.js reste neutre pour les tests). */
+export function relTime(value, now) {
+  return relativeTime(value, now || Date.now(), lang);
 }
 
 export const LANGUAGES = [

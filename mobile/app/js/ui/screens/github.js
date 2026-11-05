@@ -10,10 +10,25 @@
  * server of ours, which is exactly why this path works with the PC powered off.
  */
 
-import { el, append, clear, iconEl, toast, openSheet, closeSheet, copyText } from '../dom.js';
+import { el, clear, iconEl, toast, openSheet, closeSheet, copyText } from '../dom.js';
 import { t } from '../../lib/i18n.js';
+import * as i18n from '../../lib/i18n.js';
 import { relativeTime, formatBytes, basename, truncate } from '../../lib/format.js';
 import { parseRepo, runState } from '../../lib/github-client.js';
+
+/** Horodatage relatif localisé : i18n.js expose relTime(), on retombe sur
+ *  format.js si la version installée du module ne l’exporte pas encore. */
+function relTime(ts) {
+  return typeof i18n.relTime === 'function' ? i18n.relTime(ts) : relativeTime(ts);
+}
+
+/** t() renvoie la clé telle quelle quand elle manque au dictionnaire : à
+ *  l’écran cela donnerait « gh.newIssue ». On passe donc un repli français pour
+ *  les clés récentes de cet écran, remplacé dès que i18n.js les connaît. */
+function tr(key, repli, vars) {
+  const out = t(key, vars);
+  return out === key ? repli : out;
+}
 
 const ui = {
   tab: 'tasks',
@@ -23,6 +38,7 @@ const ui = {
   tree: null,
   runs: [],
   timer: null,
+  issuesSeq: 0, // ignore une réponse /issues périmée (onglet quitté entre-temps)
   app: null,
 };
 
@@ -59,15 +75,18 @@ export function render(app, params) {
   const repoInput = el('input', { class: 'input', value: ui.repo, placeholder: 'owner/repo' });
   repoInput.addEventListener('change', () => {
     ui.repo = repoInput.value.trim();
-    app.setSettings({ githubRepo: ui.repo }, { silent: true });
+    ui.path = '';
     ui.tree = null;
+    // rerender:false — on persiste sans reconstruire l’écran, c’est paint() qui repeint
+    app.setSettings({ githubRepo: ui.repo }, { silent: true, rerender: false });
     paint();
   });
   const branchInput = el('input', { class: 'input', value: ui.branch, placeholder: 'main', style: { maxWidth: '38%' } });
   branchInput.addEventListener('change', () => {
     ui.branch = branchInput.value.trim() || 'main';
-    app.setSettings({ githubBranch: ui.branch }, { silent: true });
+    ui.path = '';
     ui.tree = null;
+    app.setSettings({ githubBranch: ui.branch }, { silent: true, rerender: false });
     paint();
   });
   root.appendChild(
@@ -87,7 +106,7 @@ export function render(app, params) {
     ['repos', t('gh.repos'), 'repo'],
     ['issues', t('gh.issues'), 'info'],
   ];
-  const seg = el('div', { class: 'segmented', style: { marginTop: '10px' } });
+  const seg = el('div', { class: 'segmented segmented--gh', style: { marginTop: '10px' } });
   for (const [id, label, icon] of tabs) {
     seg.appendChild(
       el('button', {
@@ -109,6 +128,9 @@ export function render(app, params) {
   paint();
 
   function paint() {
+    // un auto-refresh ne doit jamais survivre au changement d’onglet : la boucle
+    // continuerait sur un nœud détaché (appels API + quota PAT gaspillés)
+    stopTimers();
     clear(host);
     if (!ui.repo || !parseRepo(ui.repo)) {
       host.appendChild(
@@ -118,7 +140,7 @@ export function render(app, params) {
     }
     if (ui.tab === 'repos') return paintRepos(app, host);
     if (ui.tab === 'files') return paintFiles(app, host, paint);
-    if (ui.tab === 'tasks') return paintTasks(app, host, paint);
+    if (ui.tab === 'tasks') return paintTasks(app, host);
     if (ui.tab === 'runs') return paintRuns(app, host);
     return paintIssues(app, host);
   }
@@ -159,7 +181,8 @@ function paintRepos(app, host) {
                 ui.repo = repo.full;
                 ui.branch = repo.defaultBranch;
                 ui.tree = null;
-                app.setSettings({ githubRepo: repo.full, githubBranch: repo.defaultBranch }, { silent: true });
+                ui.path = '';
+                app.setSettings({ githubRepo: repo.full, githubBranch: repo.defaultBranch }, { silent: true, rerender: false });
                 ui.tab = 'files';
                 app.navigate('#/github?tab=files');
               },
@@ -173,7 +196,7 @@ function paintRepos(app, host) {
                 'span',
                 { class: 'listrow__meta' },
                 el('span', { text: repo.language || '—' }),
-                el('span', { text: relativeTime(repo.updatedAt) }),
+                el('span', { text: relTime(repo.updatedAt) }),
                 repo.description ? el('span', { text: truncate(repo.description, 40) }) : null,
               ),
             ),
@@ -255,6 +278,7 @@ function paintFiles(app, host, repaint) {
         'button',
         {
           class: 'tree__row',
+          dataset: { path: file.path },
           onclick: () => openFile(app, file, repaint),
         },
         iconEl('file', 15),
@@ -267,34 +291,115 @@ function paintFiles(app, host, repaint) {
   host.appendChild(card);
 }
 
+/* Éditeur de fichier.
+ *
+ * Deux règles de sûreté :
+ *   - un échec de contents() ne laisse JAMAIS la feuille morte : l’éditeur est
+ *     réactivé, l’erreur est affichée et « Réessayer » relance le chargement ;
+ *   - un fichier non lisible (413 « trop gros », dossier, charge utile
+ *     inattendue) est bloqué : on n’écrase jamais un fichier dont on n’a pas lu
+ *     le contenu (committer un contenu vide détruirait le fichier).
+ */
 function openFile(app, file, repaint) {
+  const state = { sha: file.sha, loaded: false, saving: false, blocked: false };
+
   const body = el('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } });
   const info = el('div', { class: 'field__hint', text: `${file.path} · ${formatBytes(file.size)}` });
+  const notice = el('div', { class: 'gh-file__notice' });
   const editor = el('textarea', { class: 'code-editor', spellcheck: 'false', disabled: true, value: t('common.loading') });
   const msg = el('input', { class: 'input', value: `mashflow: update ${basename(file.path)}` });
-  const saveBtn = el('button', { class: 'btn btn--primary btn--block', disabled: true }, iconEl('git-commit', 15), t('gh.saveFile'));
+  const saveBtn = el('button', { class: 'btn btn--primary btn--block', dataset: { action: 'save-file' }, disabled: true }, iconEl('git-commit', 15), t('gh.saveFile'));
 
   body.appendChild(info);
+  body.appendChild(notice);
   body.appendChild(editor);
   body.appendChild(el('div', { class: 'field' }, el('span', { class: 'field__label', text: t('gh.commitMsg') }), msg));
   body.appendChild(saveBtn);
   openSheet(truncate(file.path, 34), body);
 
-  let sha = file.sha;
-  app.gh
-    .contents(ui.repo, file.path, ui.branch)
-    .then((data) => {
-      sha = data.sha;
-      editor.value = data.content;
-      editor.disabled = false;
-      saveBtn.disabled = false;
-    })
-    .catch((err) => {
-      editor.value = '';
-      info.textContent = err.message;
-    });
+  function showNotice(node) {
+    clear(notice);
+    if (node) notice.appendChild(node);
+  }
+
+  function openOnGithub() {
+    const encoded = String(file.path).split('/').map(encodeURIComponent).join('/');
+    window.open(`https://github.com/${ui.repo}/blob/${encodeURIComponent(ui.branch)}/${encoded}`, '_blank', 'noopener');
+  }
+
+  /** Cas terminal : l’API refuse de livrer le contenu (≥ 1 Mo, encoding:none).
+   *  Aucun bouton d’enregistrement, aucun Réessayer (il échouera toujours). */
+  function blockedBy(err) {
+    state.blocked = true;
+    state.loaded = false;
+    editor.value = '';
+    editor.disabled = true;
+    saveBtn.disabled = true;
+    showNotice(
+      el(
+        'div',
+        { class: 'banner banner--gold' },
+        iconEl('alert-circle', 16),
+        el(
+          'div',
+          { style: { flex: '1' } },
+          el('div', { text: err && err.message ? err.message : String(err) }),
+          el('div', { class: 'dim', style: { fontSize: '12px', marginTop: '2px' }, text: tr('gh.tooBigHint', 'Ouvre ce fichier sur GitHub : au-delà de 1 Mo l’API ne renvoie plus son contenu.') }),
+          el('button', { class: 'btn btn--sm', style: { marginTop: '8px' }, onclick: openOnGithub }, iconEl('globe', 13), tr('gh.openOnGitHub', 'Ouvrir sur GitHub')),
+        ),
+      ),
+    );
+  }
+
+  /** Échec récupérable : la feuille reste utilisable (éditeur actif, Réessayer). */
+  function recover(err) {
+    state.loaded = false;
+    editor.value = '';
+    editor.disabled = false;
+    saveBtn.disabled = false;
+    showNotice(errorBox(err, load));
+  }
+
+  function load() {
+    showNotice(null);
+    state.loaded = false;
+    state.blocked = false;
+    editor.value = '';
+    editor.disabled = true;
+    saveBtn.disabled = true;
+    info.textContent = `${file.path} · ${formatBytes(file.size)}`;
+    app.gh
+      .contents(ui.repo, file.path, ui.branch)
+      .then((data) => {
+        // dossier (tableau) ou charge utile sans contenu : jamais éditable
+        if (Array.isArray(data)) {
+          const err = new Error(tr('gh.notAFile', 'Ce chemin est un dossier, pas un fichier.'));
+          err.status = 415;
+          return recover(err);
+        }
+        if (!data || typeof data.content !== 'string') {
+          const err = new Error(tr('gh.noContent', 'Réponse GitHub inattendue : contenu du fichier absent — rien ne sera enregistré.'));
+          err.status = 502;
+          return recover(err);
+        }
+        state.sha = data.sha || state.sha;
+        state.loaded = true;
+        editor.value = data.content;
+        editor.disabled = false;
+        saveBtn.disabled = false;
+      })
+      .catch((err) => (err && err.status === 413 ? blockedBy(err) : recover(err)));
+  }
+  load();
 
   saveBtn.addEventListener('click', async () => {
+    // verrou anti-double-commit + garde-fou : jamais d’écrasement à l’aveugle
+    if (state.saving || state.blocked || saveBtn.disabled) return;
+    if (!state.loaded && !editor.value.trim()) {
+      toast(tr('gh.emptyContent', 'Éditeur vide : le fichier n’a pas été chargé, rien n’a été enregistré.'), 'error', 3600);
+      return;
+    }
+    state.saving = true;
     saveBtn.disabled = true;
     try {
       await app.gh.putFile(ui.repo, {
@@ -302,7 +407,7 @@ function openFile(app, file, repaint) {
         content: editor.value,
         message: msg.value || `mashflow: update ${file.path}`,
         branch: ui.branch,
-        sha,
+        sha: state.sha,
       });
       toast(t('gh.saved'), 'ok', 2200);
       closeSheet();
@@ -311,21 +416,22 @@ function openFile(app, file, repaint) {
     } catch (err) {
       toast(`${t('common.error')}: ${err.message}`, 'error', 4200);
     } finally {
-      saveBtn.disabled = false;
+      state.saving = false;
+      if (!state.blocked) saveBtn.disabled = false;
     }
   });
 }
 
 /* ---------------------------------------------------------------- tasks --- */
 
-function paintTasks(app, host, repaint) {
+function paintTasks(app, host) {
   const body = el('div', { class: 'card' });
   const head = el('div', { class: 'card__head' }, iconEl('zap', 16), el('h3', { text: t('gh.newTask') }));
   body.appendChild(head);
 
   const prompt = el('textarea', { class: 'textarea', rows: '4', placeholder: t('gh.taskPrompt') });
   const branch = el('input', { class: 'input', value: ui.branch, placeholder: 'main' });
-  const runBtn = el('button', { class: 'btn btn--primary btn--block' }, iconEl('play', 15), t('gh.runTask'));
+  const runBtn = el('button', { class: 'btn btn--primary btn--block', dataset: { action: 'run-task' } }, iconEl('play', 15), t('gh.runTask'));
 
   const inner = el(
     'div',
@@ -344,6 +450,7 @@ function paintTasks(app, host, repaint) {
       toast(t('gh.taskPrompt'), 'info', 2400);
       return;
     }
+    if (runBtn.disabled) return; // un seul dispatch par clic
     runBtn.disabled = true;
     try {
       await app.gh.dispatchTask(ui.repo, {
@@ -355,8 +462,9 @@ function paintTasks(app, host, repaint) {
       });
       prompt.value = '';
       toast(t('gh.dispatched'), 'ok', 2600);
-      ui.tab = 'runs';
-      setTimeout(() => repaint(), 400);
+      // on passe par le routeur : URL, segmented et contenu restent cohérents
+      // (et plus de setTimeout(repaint) non annulé)
+      app.navigate('#/github?tab=runs');
     } catch (err) {
       toast(`${t('common.error')}: ${err.message}`, 'error', 4600);
     } finally {
@@ -375,20 +483,31 @@ function paintTasks(app, host, repaint) {
 function paintRuns(app, host) {
   const box = el('div');
   host.appendChild(box);
-  const refreshBtn = el('button', { class: 'btn btn--sm', onclick: () => loadRuns(app, box, 15, true) }, iconEl('refresh', 13), t('gh.refresh'));
-  host.appendChild(el('div', { class: 'row', style: { marginTop: '8px' } }, refreshBtn));
+  // on annonce la branche réellement envoyée à l’API (plus de branch: '')
+  const filtered = app.settings.githubBranch || ui.branch || '—';
+  const filter = el('span', { class: 'field__hint', dataset: { branch: filtered }, text: tr('gh.filterBranch', `Branche filtrée : ${filtered}`, { branch: filtered }) });
+  const refreshBtn = el('button', { class: 'btn btn--sm', dataset: { action: 'refresh-runs' } }, iconEl('refresh', 13), t('gh.refresh'));
+  refreshBtn.addEventListener('click', async () => {
+    refreshBtn.disabled = true;
+    await loadRuns(app, box, 15, true);
+    refreshBtn.disabled = false;
+  });
+  host.appendChild(el('div', { class: 'row', style: { marginTop: '8px', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } }, refreshBtn, filter));
   loadRuns(app, box, 15, true);
 }
 
 function loadRuns(app, host, limit = 10, autoRefresh = false) {
-  if (!host) return;
+  if (!host) return Promise.resolve();
+  // une seule boucle d’auto-refresh à la fois, sinon chaque repaint en empile une
+  if (autoRefresh) stopTimers();
   clear(host);
   host.appendChild(el('div', { class: 'empty' }, iconEl('loading', 18), el('div', { text: t('common.loading') })));
+  const branch = app.settings.githubBranch || ui.branch || '';
   const fetchRuns = async () => {
     try {
       const { runs, workflowMissing } = await app.gh.agentRuns(ui.repo, {
         workflow: app.settings.agentWorkflow,
-        branch: '',
+        branch,
         perPage: limit,
       });
       ui.runs = runs;
@@ -402,13 +521,14 @@ function loadRuns(app, host, limit = 10, autoRefresh = false) {
             el(
               'div',
               {},
-              el('div', { text: `.github/workflows/${app.settings.agentWorkflow} n’est pas encore dans ce dépôt.` }),
-              el('div', { class: 'dim', style: { fontSize: '12px', marginTop: '2px' }, text: 'Voici toutes les exécutions du dépôt. Copie le workflow depuis mobile/.github/workflows/ pour activer les tâches agent.' }),
+              el('div', { text: tr('gh.workflowMissing', `Le workflow .github/workflows/${app.settings.agentWorkflow} n’est pas encore dans ce dépôt.`, { workflow: `.github/workflows/${app.settings.agentWorkflow}` }) }),
+              el('div', { class: 'dim', style: { fontSize: '12px', marginTop: '2px' }, text: tr('gh.workflowMissingHint', 'Voici toutes les exécutions du dépôt. Copie le workflow depuis mobile/.github/workflows/ pour activer les tâches agent.') }),
             ),
           ),
         );
       }
       if (!runs.length) {
+        stopTimers();
         host.appendChild(el('div', { class: 'empty' }, iconEl('activity', 22), el('div', { text: t('gh.empty') })));
         return;
       }
@@ -418,7 +538,7 @@ function loadRuns(app, host, limit = 10, autoRefresh = false) {
         card.appendChild(
           el(
             'button',
-            { class: 'listrow', onclick: () => openRun(app, run) },
+            { class: 'listrow runrow', dataset: { run: String(run.id) }, onclick: () => openRun(app, run) },
             el('span', { class: `dot dot--${st.dot}` }),
             el(
               'span',
@@ -430,7 +550,7 @@ function loadRuns(app, host, limit = 10, autoRefresh = false) {
                 el('span', { class: `pill pill--${st.tone}` }, el('span', { class: 'pill__txt', text: st.label })),
                 el('span', { text: run.branch }),
                 el('span', { text: run.sha }),
-                el('span', { text: relativeTime(run.createdAt) }),
+                el('span', { text: relTime(run.createdAt) }),
               ),
             ),
             iconEl('chevron-right', 15),
@@ -439,23 +559,24 @@ function loadRuns(app, host, limit = 10, autoRefresh = false) {
       }
       host.appendChild(card);
       const active = runs.some((r) => !runState(r).done);
-      if (autoRefresh) {
+      // on ne sonde le réseau que s’il reste une exécution à voir avancer
+      if (autoRefresh && active) {
+        if (!ui.timer) {
+          ui.timer = setInterval(() => {
+            if (document.hidden) return; // écran éteint : aucun appel inutile
+            fetchRuns();
+          }, 8000);
+        }
+      } else {
         stopTimers();
-        ui.timer = setInterval(() => {
-          if (document.hidden) return;
-          if (!active) {
-            stopTimers();
-            return;
-          }
-          fetchRuns();
-        }, 8000);
       }
     } catch (err) {
+      stopTimers(); // sur 429/401 inutile de continuer à marteler l’API
       clear(host);
       host.appendChild(errorBox(err, () => loadRuns(app, host, limit, autoRefresh)));
     }
   };
-  fetchRuns();
+  return fetchRuns();
 }
 
 function openRun(app, run) {
@@ -471,34 +592,51 @@ function openRun(app, run) {
         el('div', { class: 'row' }, el('span', { class: `pill pill--${st.tone}` }, el('span', { class: 'pill__txt', text: st.label })), el('span', { class: 'dim', text: run.event })),
         el('div', { class: 'kv' }, el('span', { class: 'kv__k', text: 'SHA' }), el('span', { class: 'kv__v', text: run.sha })),
         el('div', { class: 'kv' }, el('span', { class: 'kv__k', text: t('gh.branch') }), el('span', { class: 'kv__v', text: run.branch })),
-        el('div', { class: 'kv' }, el('span', { class: 'kv__k', text: 'Créé' }), el('span', { class: 'kv__v', text: relativeTime(run.createdAt) })),
+        el('div', { class: 'kv' }, el('span', { class: 'kv__k', text: tr('gh.createdAt', 'Créé') }), el('span', { class: 'kv__v', text: relTime(run.createdAt) })),
       ),
     ),
   );
 
-  const jobsBox = el('div', { class: 'card' }, el('div', { class: 'card__head' }, iconEl('layers', 15), el('h3', { text: 'Jobs' })));
+  const jobsBox = el('div', { class: 'card' }, el('div', { class: 'card__head' }, iconEl('layers', 15), el('h3', { text: tr('gh.jobs', 'Jobs') })));
+  const jobsBody = el('div', { class: 'gh-jobs' });
+  jobsBox.appendChild(jobsBody);
   body.appendChild(jobsBox);
-  app.gh
-    .workflowJobs(ui.repo, run.id)
-    .then((jobs) => {
-      for (const job of jobs) {
-        const details = el('div', { class: 'card__body' });
-        for (const step of job.steps) {
-          details.appendChild(
-            el(
-              'div',
-              { class: 'kv' },
-              el('span', { class: 'kv__k', text: step.name }),
-              el('span', { class: 'kv__v', text: step.conclusion || step.status }),
-            ),
+
+  // les jobs ne doivent jamais échouer en silence : erreur affichée + Réessayer
+  const loadJobs = () => {
+    clear(jobsBody);
+    jobsBody.appendChild(el('div', { class: 'card__body' }, el('div', { class: 'dim', style: { fontSize: '12px' }, text: t('common.loading') })));
+    return app.gh
+      .workflowJobs(ui.repo, run.id)
+      .then((jobs) => {
+        clear(jobsBody);
+        if (!jobs || !jobs.length) {
+          jobsBody.appendChild(el('div', { class: 'card__body' }, el('div', { class: 'dim', text: t('gh.empty') })));
+          return;
+        }
+        for (const job of jobs) {
+          const details = el('div', { class: 'card__body' });
+          for (const step of job.steps || []) {
+            details.appendChild(
+              el(
+                'div',
+                { class: 'kv' },
+                el('span', { class: 'kv__k', text: step.name }),
+                el('span', { class: 'kv__v', text: step.conclusion || step.status }),
+              ),
+            );
+          }
+          jobsBody.appendChild(
+            el('div', { style: { borderTop: '1px solid var(--border-subtle)' } }, el('div', { class: 'card__head' }, iconEl('git-commit', 14), el('h3', { text: job.name })), details),
           );
         }
-        jobsBox.appendChild(
-          el('div', { style: { borderTop: '1px solid var(--border-subtle)' } }, el('div', { class: 'card__head' }, iconEl('git-commit', 14), el('h3', { text: job.name })), details),
-        );
-      }
-    })
-    .catch(() => {});
+      })
+      .catch((err) => {
+        clear(jobsBody);
+        jobsBody.appendChild(el('div', { class: 'card__body' }, errorBox(err, loadJobs)));
+      });
+  };
+  loadJobs();
 
   const report = el('div', { class: 'card' }, el('div', { class: 'card__head' }, iconEl('file-code', 15), el('h3', { text: '.mashflow/last-run.md' })));
   const reportBody = el('div', { class: 'card__body' }, el('div', { class: 'dim', style: { fontSize: '12px' }, text: t('common.loading') }));
@@ -525,7 +663,7 @@ function openRun(app, run) {
       'div',
       { class: 'row', style: { gap: '8px' } },
       el('button', { class: 'btn', onclick: () => window.open(run.url, '_blank', 'noopener') }, iconEl('globe', 15), 'GitHub'),
-      el('button', { class: 'btn btn--danger', onclick: () => app.gh.cancelRun(ui.repo, run.id).then(() => toast('Cancel', 'ok', 1400)).catch((e) => toast(e.message, 'error', 3000)) }, t('composer.stop')),
+      el('button', { class: 'btn btn--danger', onclick: () => app.gh.cancelRun(ui.repo, run.id).then(() => toast(tr('gh.cancelled', 'Exécution annulée'), 'ok', 1400)).catch((e) => toast(`${t('common.error')}: ${e.message}`, 'error', 3000)) }, t('composer.stop')),
     ),
   );
 
@@ -535,29 +673,44 @@ function openRun(app, run) {
 /* --------------------------------------------------------------- issues --- */
 
 function paintIssues(app, host) {
+  // sans clear(host) chaque création empilait une 2e liste, un 2e bouton et un
+  // 2e gestionnaire : 2 → 3 → 4 cartes mesurées à l’audit.
+  clear(host);
+  const seq = (ui.issuesSeq += 1);
+
   const box = el('div');
   host.appendChild(box);
-  const newIssue = el('button', { class: 'btn btn--block', style: { marginTop: '8px' } }, iconEl('plus', 15), t('gh.issues'));
+  const newIssue = el(
+    'button',
+    { class: 'btn btn--block', dataset: { action: 'new-issue' }, style: { marginTop: '8px' } },
+    iconEl('plus', 15),
+    tr('gh.newIssue', 'Nouvelle issue'),
+  );
   host.appendChild(newIssue);
 
   newIssue.addEventListener('click', () => {
     const body = el('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } });
-    const title = el('input', { class: 'input', placeholder: 'Titre' });
+    const title = el('input', { class: 'input', placeholder: tr('gh.issueTitle', 'Titre de l’issue') });
     const text = el('textarea', { class: 'textarea', rows: '4', placeholder: t('gh.taskPrompt') });
-    const send = el('button', { class: 'btn btn--primary btn--block' }, t('gh.runTask'));
+    const send = el('button', { class: 'btn btn--primary btn--block', dataset: { action: 'create-issue' } }, tr('gh.createIssue', 'Créer l’issue'));
     body.appendChild(title);
     body.appendChild(text);
     body.appendChild(send);
     send.addEventListener('click', async () => {
-      if (!title.value.trim()) return;
+      const value = title.value.trim();
+      if (!value) {
+        toast(tr('gh.titleRequired', 'Un titre est requis pour créer une issue.'), 'info', 2600);
+        return;
+      }
+      if (send.disabled) return; // verrou anti-double-envoi
       send.disabled = true;
       try {
-        await app.gh.createIssue(ui.repo, { title: title.value.trim(), body: text.value, labels: ['mashflow'] });
-        toast(t('settings.saved'), 'ok', 1800);
+        await app.gh.createIssue(ui.repo, { title: value, body: text.value, labels: ['mashflow'] });
+        toast(tr('gh.issueCreated', 'Issue créée sur GitHub'), 'ok', 1800);
         closeSheet();
         paintIssues(app, host);
       } catch (err) {
-        toast(err.message, 'error', 3600);
+        toast(`${t('common.error')}: ${err.message}`, 'error', 3600);
       } finally {
         send.disabled = false;
       }
@@ -568,6 +721,7 @@ function paintIssues(app, host) {
   app.gh
     .issues(ui.repo, { state: 'open', perPage: 20 })
     .then((issues) => {
+      if (seq !== ui.issuesSeq) return; // réponse périmée : un autre paint a pris la main
       clear(box);
       if (!issues.length) {
         box.appendChild(el('div', { class: 'empty' }, iconEl('info', 20), el('div', { text: t('gh.empty') })));
@@ -578,9 +732,9 @@ function paintIssues(app, host) {
         card.appendChild(
           el(
             'div',
-            { class: 'listrow' },
+            { class: 'listrow issuecard' },
             iconEl('info', 15),
-            el('span', { class: 'listrow__main' }, el('span', { class: 'listrow__title', text: `#${issue.number} ${issue.title}` }), el('span', { class: 'listrow__meta' }, el('span', { text: issue.user || '' }), el('span', { text: relativeTime(issue.createdAt) }))),
+            el('span', { class: 'listrow__main' }, el('span', { class: 'listrow__title', text: `#${issue.number} ${issue.title}` }), el('span', { class: 'listrow__meta' }, el('span', { text: issue.user || '' }), el('span', { text: relTime(issue.createdAt) }))),
             el('span', { class: `pill ${issue.state === 'open' ? 'pill--green' : ''}` }, el('span', { class: 'pill__txt', text: issue.state })),
           ),
         );
@@ -588,6 +742,7 @@ function paintIssues(app, host) {
       box.appendChild(card);
     })
     .catch((err) => {
+      if (seq !== ui.issuesSeq) return;
       clear(box);
       box.appendChild(errorBox(err, () => paintIssues(app, host)));
     });
@@ -606,6 +761,8 @@ function errorBox(err, retry) {
       el('div', { text: err && err.message ? err.message : String(err) }),
       err && err.status === 401 ? el('div', { class: 'dim', style: { fontSize: '12px' }, text: 'Jeton invalide ou expiré — Settings › GitHub.' }) : null,
       err && err.status === 404 ? el('div', { class: 'dim', style: { fontSize: '12px' }, text: 'Dépôt introuvable ou pas encore de workflow.' }) : null,
+      err && err.status === 429 ? el('div', { class: 'dim', style: { fontSize: '12px' }, text: tr('gh.rateLimited', 'Quota du jeton GitHub atteint : attends l’heure indiquée ou utilise un autre PAT.') }) : null,
+      err && err.status === 413 ? el('div', { class: 'dim', style: { fontSize: '12px' }, text: tr('gh.tooBigHint', 'Ouvre ce fichier sur GitHub : au-delà de 1 Mo l’API ne renvoie plus son contenu.') }) : null,
       el('button', { class: 'btn btn--sm', style: { marginTop: '8px' }, onclick: retry }, t('common.retry')),
     ),
   );

@@ -31,7 +31,9 @@ jobs:
           set -e
           test -f app/index.html
           test -f app/manifest.webmanifest
-          node --input-type=module -e "JSON.parse(require('fs').readFileSync('app/manifest.webmanifest','utf8')); console.log('manifest ok')"
+          # `--input-type=module` rendait `require` indisponible : ce garde-fou
+          # échouait à chaque exécution avant même de vérifier quoi que ce soit.
+          node -e "JSON.parse(require('fs').readFileSync('app/manifest.webmanifest','utf8')); console.log('manifest ok')"
           for f in $(find app/js -name '*.js'); do node --check "$f"; done
           echo "all modules parse"
 

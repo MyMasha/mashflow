@@ -21,7 +21,6 @@ import {
 import { PcClient, probeBridge } from './lib/pc-client.js';
 import { GitHubClient, parseRepo } from './lib/github-client.js';
 import { normalizeConversation, sortConversations } from './lib/events.js';
-import { relativeTime } from './lib/format.js';
 
 import * as HomeScreen from './ui/screens/home.js';
 import * as ChatScreen from './ui/screens/chat.js';
@@ -30,7 +29,7 @@ import * as LiveScreen from './ui/screens/live.js';
 import * as GitHubScreen from './ui/screens/github.js';
 import * as CustomizeScreen from './ui/screens/customize.js';
 import * as SettingsScreen from './ui/screens/settings.js';
-import { openPanel } from './ui/panel.js';
+import { openPanel, destroy as destroyPanel } from './ui/panel.js';
 
 /* ------------------------------------------------------------------ app --- */
 
@@ -48,14 +47,29 @@ export const app = {
   screenName: '',
   ci: null,                 // GitHub Actions context { repo, branch }
 
-  setSettings(patch, { silent = false } = {}) {
+  /**
+   * Persiste les réglages SANS détruire l'écran courant (sinon le brouillon du
+   * composer, le focus et le scroll étaient perdus à chaque réglage).
+   *   rerender: 'shell' -> barre, tabbar, drawer seulement
+   *   rerender: 'route' -> reconstruit l'écran (utile quand les libellés changent)
+   */
+  setSettings(patch, { silent = false, rerender = 'shell' } = {}) {
+    const before = app.settings;
     app.settings = persistSettings({ ...app.settings, ...patch });
-    if ('theme' in patch) applyTheme(app.settings.theme);
-    if ('language' in patch) setLanguage(app.settings.language);
+    if ('theme' in patch && before.theme !== app.settings.theme) applyTheme(app.settings.theme);
+    if ('language' in patch && before.language !== app.settings.language) {
+      setLanguage(app.settings.language);
+      rerender = 'route';
+    }
     app.rebuildClients();
     if (!silent) domToast(t('settings.saved'), 'ok', 1600);
-    renderShell();
-    route({ force: true });
+    if (rerender === 'route') {
+      renderShell();
+      route({ force: true });
+    } else {
+      renderShell();
+    }
+    return app.settings;
   },
 
   rebuildClients() {
@@ -146,8 +160,14 @@ function parseHash() {
 
 export function route({ force = false } = {}) {
   const { name, params } = parseHash();
-  const entry = SCREENS[name] || SCREENS.home;
-  if (name === 'chat') app.currentId = params.get('id') || app.currentId;
+  // hash inconnu (#/nope, casse, tentative de traversée) : on revient sur
+  // l'accueil, sinon l'écran rendu ne correspondait à aucun onglet actif
+  if (!SCREENS[name]) {
+    if (location.hash && location.hash !== '#/home') history.replaceState(null, '', '#/home');
+    return route({ force: true });
+  }
+  const entry = SCREENS[name];
+  if (name === 'chat') app.currentId = params.get('id') || '';
 
   if (!force && app.screenName === name && !params.get('id')) return;
   if (app.screen && typeof app.screen.destroy === 'function') {
@@ -157,9 +177,11 @@ export function route({ force = false } = {}) {
       /* ignore */
     }
   }
+  destroyPanel();
   app.screenName = name;
-  // une navigation ferme toujours le tiroir (comportement desktop : le clic ferme le menu)
+  // une navigation ferme toujours les surcouches (tiroir, feuille, palette)
   closeDrawer();
+  closePalette();
 
   const host = qs('#screen');
   if (!host) return;
@@ -187,7 +209,14 @@ export function route({ force = false } = {}) {
   if (node) append(host, [node]);
   app.screen = entry.mod;
   updateStatusChrome();
+  renderDrawer();
   renderTabbar(name, params);
+  // après reconstruction le focus retombait sur <body> : on le rend au conteneur
+  try {
+    host.focus({ preventScroll: true });
+  } catch {
+    /* ignore */
+  }
 }
 
 /* ----------------------------------------------------------------- shell --- */
@@ -321,7 +350,7 @@ function renderDrawer() {
         el(
           'div',
           { class: 'convcard__meta' },
-          el('span', { text: relativeTime(conv.updatedAt) || '—' }),
+          el('span', { text: relTime(conv.updatedAt) || '—' }),
           conv.workingDir
             ? el(
                 'span',
@@ -467,7 +496,6 @@ function wireShell() {
 
   qs('#btn-drawer')?.addEventListener('click', openDrawer);
   qs('#btn-drawer-close')?.addEventListener('click', closeDrawer);
-  qs('#btn-drawer')?.addEventListener('click', openDrawer);
   const dc = qs('#btn-drawer-close');
   if (dc) { clear(dc); append(dc, [el('span', { class: 'icon', html: iconSVG('x', 18) })]); }
   const bd = qs('#btn-drawer');
@@ -481,20 +509,25 @@ function wireShell() {
   const sc = qs('#sheet-close');
   if (sc) { clear(sc); append(sc, [el('span', { class: 'icon', html: iconSVG('x', 16) })]); }
 
-  qs('#scrim')?.addEventListener('click', closeDrawer);
   qs('#btn-palette')?.addEventListener('click', openPalette);
   qs('#palette-close')?.addEventListener('click', closePalette);
   qs('#sheet-close')?.addEventListener('click', closeSheet);
+  // un seul gestionnaire pour le fond : il ferme tiroir, feuille et palette
   qs('#scrim')?.addEventListener('click', () => {
+    closeDrawer();
     closePalette();
     closeSheet();
   });
 
   qs('#btn-mode')?.addEventListener('click', async () => {
-    const next = app.mode === 'pc' ? MODES.GITHUB : MODES.AUTO;
+    // cycle auto -> pc -> github -> auto (un mode forcé n'était jamais réversible)
+    const order = [MODES.AUTO, MODES.PC, MODES.GITHUB];
+    const idx = Math.max(0, order.indexOf(app.settings.mode));
+    const next = order[(idx + 1) % order.length];
     app.settings = persistSettings({ ...app.settings, mode: next });
     const ok = await app.connect({ quiet: true });
-    domToast(ok ? t('common.pcOnline') : t('common.githubMode'), ok ? 'ok' : 'info', 2000);
+    const label = { auto: t('settings.modeAuto'), pc: t('settings.modePc'), github: t('settings.modeGithub') }[next] || next;
+    domToast(`${label} — ${ok ? t('common.pcOnline') : t('common.githubMode')}`, ok ? 'ok' : 'info', 2400);
     route({ force: true });
   });
 
@@ -538,6 +571,122 @@ function wireShell() {
     app.online = false;
     domToast(t('common.offline'), 'error', 3000);
   });
+
+  wireKeyboardInset();
+  wireBackButton();
+  startHeartbeat();
+}
+
+/**
+ * Le clavier virtuel ne redimensionne pas toujours le layout viewport (Chrome
+ * Android « resizes-visual », iOS Safari) : on publie la hauteur du clavier dans
+ * `--kb`, consommée par le composer, le bouton « aller en bas » et les toasts.
+ */
+function wireKeyboardInset() {
+  const vv = typeof window !== 'undefined' ? window.visualViewport : null;
+  if (!vv || typeof document === 'undefined') return;
+  let raf = null;
+  const sync = () => {
+    if (raf) return;
+    const run = () => {
+      raf = null;
+      const inset = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+      document.documentElement.style.setProperty('--kb', `${inset}px`);
+    };
+    raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(run) : setTimeout(run, 16);
+    if (raf && typeof raf.unref === 'function') raf.unref();
+  };
+  vv.addEventListener('resize', sync, { passive: true });
+  vv.addEventListener('scroll', sync, { passive: true });
+  window.addEventListener('orientationchange', sync, { passive: true });
+  sync();
+}
+
+/**
+ * Bouton retour Android : referme d'abord la palette, la feuille ou le tiroir
+ * (l'app quittait brutalement alors qu'un panneau était ouvert). Exposé à la
+ * WebView via `window.mashflowBack()`.
+ */
+function wireBackButton() {
+  if (typeof window === 'undefined') return;
+  window.mashflowBack = () => {
+    const paletteOpen = qs('#palette')?.dataset.open === 'true';
+    const sheetOpen = qs('#sheet')?.dataset.open === 'true';
+    const drawerOpen = qs('#drawer')?.dataset.open === 'true';
+    if (paletteOpen) {
+      closePalette();
+      return true;
+    }
+    if (sheetOpen) {
+      closeSheet();
+      return true;
+    }
+    if (drawerOpen) {
+      closeDrawer();
+      return true;
+    }
+    return false;
+  };
+}
+
+/**
+ * Sonde le bridge en arrière-plan quand on est en mode GitHub : sans ça, un PC
+ * qui revient en ligne laissait l'app en mode GitHub jusqu'au prochain
+ * lancement.
+ */
+let heartbeat = null;
+function startHeartbeat() {
+  if (heartbeat || typeof window === 'undefined') return;
+  let delay = 20_000;
+  const tick = async () => {
+    if (app.mode !== 'pc' && app.online && app.settings.mode !== MODES.GITHUB) {
+      const ok = await app.connect({ quiet: true }).catch(() => false);
+      if (ok) {
+        delay = 20_000;
+        route({ force: true });
+      } else {
+        delay = Math.min(delay * 1.6, 120_000);
+      }
+    } else {
+      delay = 20_000;
+    }
+    heartbeat = setTimeout(tick, delay);
+    if (heartbeat && typeof heartbeat.unref === 'function') heartbeat.unref();
+  };
+  heartbeat = setTimeout(tick, delay);
+  // unref : sous Node/jsdom (tests) un timer en attente ne doit pas bloquer la sortie
+  if (heartbeat && typeof heartbeat.unref === 'function') heartbeat.unref();
+}
+
+/**
+ * Le service worker attend `SKIP_WAITING` : sans ça une mise à jour restait
+ * inactive pendant des lancements (un correctif servi n'était jamais appliqué).
+ */
+function wireServiceWorker() {
+  if (!('serviceWorker' in navigator) || location.protocol === 'file:') return;
+  let reloading = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (reloading) return;
+    reloading = true;
+    location.reload();
+  });
+  navigator.serviceWorker
+    .register('service-worker.js')
+    .then((reg) => {
+      if (reg.waiting) reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+      reg.addEventListener('updatefound', () => {
+        const next = reg.installing;
+        if (!next) return;
+        next.addEventListener('statechange', () => {
+          if (next.state === 'installed' && navigator.serviceWorker.controller) {
+            next.postMessage({ type: 'SKIP_WAITING' });
+          }
+        });
+      });
+    })
+    .catch(() => {
+      /* offline cache is optional */
+    });
 }
 
 async function boot() {
@@ -549,11 +698,7 @@ async function boot() {
   wireShell();
 
   // service worker (installable PWA) — only on secure origins
-  if ('serviceWorker' in navigator && location.protocol !== 'file:') {
-    navigator.serviceWorker.register('service-worker.js').catch(() => {
-      /* offline cache is optional */
-    });
-  }
+  wireServiceWorker();
 
   renderShell();
   route({ force: true });

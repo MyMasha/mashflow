@@ -2,7 +2,7 @@
   "name": "MashFlow — AI Agent Harness",
   "short_name": "MashFlow",
   "description": "Le harnais d'agents IA sur mobile : streaming du PC en direct, ou travail via GitHub quand le PC est éteint.",
-  "id": "/mashflow-mobile/",
+  "id": "./",
   "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",
@@ -27,10 +27,16 @@
       "purpose": "any"
     },
     {
-      "src": "assets/android-chrome-512x512.png",
+      "src": "assets/maskable-512.png",
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "maskable"
+    },
+    {
+      "src": "assets/apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png",
+      "purpose": "any"
     }
   ],
   "shortcuts": [

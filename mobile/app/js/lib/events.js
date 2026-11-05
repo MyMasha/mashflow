@@ -10,6 +10,8 @@
  * No DOM, no fetch: importable from node for tests.
  */
 
+import { truncate } from './format.js';
+
 export const KIND = {
   MESSAGE: 'MessageEvent',
   ACTION: 'ActionEvent',
@@ -61,11 +63,12 @@ export function eventText(event) {
 
 /** One-line human summary of a tool call, mirroring the desktop tool label. */
 export function actionLabel(event) {
+  if (!event || typeof event !== 'object') return 'tool';
   const name = event.tool_name || (event.tool_call && event.tool_call.name) || 'tool';
   const args = actionArgs(event);
   const pick =
     args.command || args.path || args.file_path || args.query || args.pattern || args.url || args.name || '';
-  return pick ? `${name} · ${String(pick).replace(/\s+/g, ' ').trim()}` : name;
+  return pick ? `${name} · ${String(pick).replace(/\s+/g, ' ').trim()}` : String(name);
 }
 
 export function actionArgs(event) {
@@ -86,7 +89,14 @@ export function argumentsPreview(args) {
   const a = args || {};
   const pick =
     a.command || a.path || a.file_path || a.query || a.pattern || a.url || a.name || a.message || '';
-  return String(pick || '');
+  if (pick && typeof pick === 'object') {
+    try {
+      return truncate(JSON.stringify(pick), 120);
+    } catch {
+      return '';
+    }
+  }
+  return truncate(String(pick || ''), 120);
 }
 
 export function isErrorObservation(event) {
@@ -107,17 +117,18 @@ export function toViewItems(events) {
     const kind = eventKind(event);
 
     if (kind === KIND.MESSAGE) {
-      const role = (event.llm_message && event.llm_message.role) || (event.source === 'user' ? 'user' : 'assistant');
+      const rawRole = (event.llm_message && event.llm_message.role) || (event.source === 'user' ? 'user' : 'assistant');
+      const role = String(rawRole || 'assistant').toLowerCase();
       const text = eventText(event);
       const reasoning = typeof event.reasoning_content === 'string' ? event.reasoning_content : '';
       if (reasoning.trim()) {
-        items.push({ type: 'reasoning', text: reasoning, id: itemId(event, items.length) });
+        items.push({ type: 'reasoning', text: reasoning, id: itemId(event, items.length, 'r') });
       }
       if (text.trim()) {
         items.push({
-          type: role === 'user' ? 'user' : 'assistant',
+          type: role === 'user' ? 'user' : role === 'tool' ? 'tool-out' : 'assistant',
           text,
-          id: itemId(event, items.length),
+          id: itemId(event, items.length, 'm'),
           auto: Boolean(event.is_auto_recovery),
         });
       }
@@ -125,10 +136,18 @@ export function toViewItems(events) {
     }
 
     if (kind === KIND.ACTION) {
+      const callId = event.tool_call_id || (event.tool_call && event.tool_call.id) || '';
+      // deux ActionEvent pour le même callId : on complète la carte existante
+      const existing = callId ? openCards.get(callId) : null;
+      if (existing) {
+        existing.label = actionLabel(event);
+        existing.args = actionArgs(event);
+        continue;
+      }
       const item = {
         type: 'tool',
-        id: itemId(event, items.length),
-        callId: event.tool_call_id || (event.tool_call && event.tool_call.id) || '',
+        id: itemId(event, items.length, 'a'),
+        callId,
         name: event.tool_name || (event.tool_call && event.tool_call.name) || 'tool',
         label: actionLabel(event),
         args: actionArgs(event),
@@ -157,7 +176,7 @@ export function toViewItems(events) {
       } else {
         items.push({
           type: 'tool',
-          id: itemId(event, items.length),
+          id: itemId(event, items.length, 'o'),
           callId,
           name: event.tool_name || 'tool',
           label: event.tool_name || 'tool',
@@ -173,24 +192,28 @@ export function toViewItems(events) {
     }
 
     if (kind === KIND.ERROR) {
-      items.push({ type: 'error', text: String(event.error || 'Unknown error'), id: itemId(event, items.length) });
+      items.push({ type: 'error', text: String(event.error || 'Unknown error'), id: itemId(event, items.length, 'e') });
     }
   }
 
   return items;
 }
 
-let seq = 0;
-function itemId(event, index) {
-  seq += 1;
-  const base =
-    (event && (event.event_id || event.eventId || event.id || event.tool_call_id)) || `i${index}`;
-  return `${base}-${seq}`;
+/**
+ * Identifiant stable : le même événement produit toujours le même id, pour que
+ * le rendu incrémental puisse s'en servir comme clé de DOM. Le repli est
+ * purement indexé (avant, un compteur global rendait tous les ids différents à
+ * chaque repaint : tout le fil était reconstruit).
+ */
+function itemId(event, index, tag = '') {
+  const base = (event && (event.event_id || event.eventId || event.id || event.tool_call_id)) || null;
+  const suffix = tag ? `:${tag}` : '';
+  return base ? `${base}${suffix}` : `i${index}${suffix}`;
 }
 
-/** Resets the id counter (used by tests to keep ids deterministic). */
+/** Conservé pour la compatibilité des tests. */
 export function __resetIds() {
-  seq = 0;
+  /* plus d'état global : les ids sont déterministes */
 }
 
 export const STATUS_LABEL = {
@@ -214,12 +237,14 @@ export function statusDot(status) {
 /** meta.json -> normalized conversation summary (all keys are optional on disk). */
 export function normalizeConversation(id, meta) {
   const m = meta && typeof meta === 'object' ? meta : {};
-  const ws = m.workspace || {};
+  const ws = m.workspace && typeof m.workspace === 'object' ? m.workspace : {};
   const updated = m.updated_at || m.updatedAt || m.created_at || m.createdAt || 0;
+  const rawStatus = m.execution_status || m.status || 'idle';
+  const status = typeof rawStatus === 'object' ? rawStatus.status || rawStatus.state || 'idle' : rawStatus;
   return {
-    id: String(id),
+    id: String(id == null ? '' : id),
     title: String(m.title || 'Untitled conversation'),
-    status: String(m.execution_status || m.status || 'idle'),
+    status: String(status || 'idle'),
     createdAt: m.created_at || m.createdAt || '',
     updatedAt: updated,
     model: String(m.llm_model || m.model || ''),
