@@ -9,6 +9,7 @@ $log = Join-Path $out "run.log"
 if (Test-Path $log) { Remove-Item $log -Force }
 
 Write-Host "== reveil / keyguard =="
+adb shell svc power stayon true | Out-Null
 1..3 | ForEach-Object {
   adb shell input keyevent 224 | Out-Null
   Start-Sleep -Milliseconds 400

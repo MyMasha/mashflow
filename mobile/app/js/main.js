@@ -158,6 +158,8 @@ export function route({ force = false } = {}) {
     }
   }
   app.screenName = name;
+  // une navigation ferme toujours le tiroir (comportement desktop : le clic ferme le menu)
+  closeDrawer();
 
   const host = qs('#screen');
   if (!host) return;

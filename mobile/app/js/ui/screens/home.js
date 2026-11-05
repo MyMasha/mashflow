@@ -378,7 +378,7 @@ function enhance(app, textarea) {
 function dictate(app, textarea) {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SR) {
-    toast('Speech-to-Text indisponible sur ce navigateur', 'error', 3000);
+    toast('Dictée indisponible ici (WebView Android) — utilise le clavier', 'error', 3600);
     return;
   }
   const rec = new SR();
@@ -392,7 +392,16 @@ function dictate(app, textarea) {
     textarea.value = `${before}${before ? ' ' : ''}${out}`;
     textarea.dispatchEvent(new Event('input'));
   };
-  rec.onerror = () => toast('Dictée: erreur micro', 'error', 2600);
+  rec.onerror = (event) => {
+    const code = (event && event.error) || 'unknown';
+    const msg =
+      code === 'not-allowed' || code === 'service-not-allowed'
+        ? 'Micro refusé — autorise le micro pour MashFlow dans Android'
+        : code === 'no-speech'
+          ? 'Aucune parole détectée'
+          : `Dictée : ${code}`;
+    toast(msg, 'error', 3200);
+  };
+  rec.onstart = () => toast('🎤 Dictée en cours… parle maintenant', 'info', 2000);
   rec.start();
-  toast('🎤 Dictée en cours…', 'info', 2000);
 }

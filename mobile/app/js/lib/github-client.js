@@ -105,7 +105,9 @@ export class GitHubClient {
         } catch {
           /* keep default */
         }
-        throw new GitHubError(message, res.status, text);
+        // on garde la route fautive dans le message : sans elle, un 404 est illisible
+        const shortPath = url.replace(this.apiBase, '');
+        throw new GitHubError(`${message} · ${shortPath}`, res.status, text);
       }
       if (raw) return text;
       return text ? JSON.parse(text) : null;
@@ -254,6 +256,27 @@ export class GitHubClient {
     return this.request(path, { params: { per_page: perPage, branch } }).then((data) =>
       ((data && data.workflow_runs) || []).map(normalizeRun),
     );
+  }
+
+  /** Toutes les exécutions du dépôt, sans filtre de workflow (repli quand le
+   *  workflow MashFlow n'a pas encore été installé dans le dépôt). */
+  repoRuns(full, { branch, perPage = 15 } = {}) {
+    const r = parseRepo(full);
+    return this.request(`/repos/${r.owner}/${r.repo}/actions/runs`, { params: { per_page: perPage, branch } }).then(
+      (data) => ((data && data.workflow_runs) || []).map(normalizeRun),
+    );
+  }
+
+  /** Exécutions du workflow MashFlow, avec repli automatique sur tout le dépôt. */
+  async agentRuns(full, { workflow, branch, perPage = 15 } = {}) {
+    try {
+      return { runs: await this.workflowRuns(full, { workflow, branch, perPage }), workflowMissing: false };
+    } catch (err) {
+      if (workflow && err && err.status === 404) {
+        return { runs: await this.repoRuns(full, { branch, perPage }), workflowMissing: true, workflow };
+      }
+      throw err;
+    }
   }
 
   workflowRun(full, id) {

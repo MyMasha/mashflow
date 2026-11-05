@@ -348,3 +348,35 @@ test('normalizeRepo / normalizeRun / runState', () => {
   assert.equal(runState({ status: 'queued' }).done, false);
   assert.equal(runState({ status: 'completed', conclusion: 'failure' }).tone, 'red');
 });
+
+test('agentRuns tombe sur les runs du dépôt quand le workflow est absent', async () => {
+  const f = mockFetch((url) => {
+    if (url.includes('/actions/workflows/')) {
+      return { ok: false, status: 404, headers: { get: () => 'application/json' }, text: async () => '{"message":"Not Found"}' };
+    }
+    return jsonResponse({
+      workflow_runs: [{ id: 7, status: 'completed', conclusion: 'success', head_branch: 'main', head_sha: 'abc1234', html_url: 'u' }],
+    });
+  });
+  const gh = new GitHubClient({ token: 't', fetchImpl: f });
+  const res = await gh.agentRuns('o/r', { workflow: 'mashflow-agent.yml' });
+  assert.equal(res.workflowMissing, true);
+  assert.equal(res.runs.length, 1);
+  assert.equal(res.runs[0].id, 7);
+  assert.ok(f.calls[1].url.includes('/repos/o/r/actions/runs'), 'repli sur les runs du dépôt');
+});
+
+test('agentRuns ne masque pas les autres erreurs', async () => {
+  const f = mockFetch(() => ({ ok: false, status: 401, headers: { get: () => 'application/json' }, text: async () => '{"message":"Bad credentials"}' }));
+  const gh = new GitHubClient({ token: 't', fetchImpl: f });
+  await assert.rejects(() => gh.agentRuns('o/r', { workflow: 'x.yml' }), (err) => err.status === 401);
+});
+
+test('les erreurs GitHub incluent la route fautive', async () => {
+  const f = mockFetch(() => ({ ok: false, status: 404, headers: { get: () => 'application/json' }, text: async () => '{"message":"Not Found"}' }));
+  const gh = new GitHubClient({ token: 't', fetchImpl: f });
+  await assert.rejects(
+    () => gh.workflowRuns('o/r', { workflow: 'x.yml' }),
+    (err) => err.status === 404 && err.message.includes('/repos/o/r/actions/workflows/x.yml/runs'),
+  );
+});

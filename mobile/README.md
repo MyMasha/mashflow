@@ -186,7 +186,6 @@ tools/run-tests.ps1       tout vérifier en une commande
 Détail et sécurité : [`bridge/README.md`](bridge/README.md).
 
 ## 6. Tests
-
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools/run-tests.ps1
 ```
@@ -207,6 +206,10 @@ powershell -ExecutionPolicy Bypass -File tools/run-tests.ps1
 
   Vérifie : fenêtre MashFlow détectée, conversations réelles listées, événements → view models,
   provider/modèle + skills, frame JPEG réelle, `index.html` servi par le bridge.
+
+* **Audit complet sur le téléphone** (11 routes, 154 boutons, réseau, mode PC) :
+  [`docs/EXPLORATION.md`](docs/EXPLORATION.md) — rapport à jour avec les anomalies trouvées
+  et les correctifs appliqués.
 
 ## 7. Sécurité
 

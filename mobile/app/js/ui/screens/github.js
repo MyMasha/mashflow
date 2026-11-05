@@ -386,9 +386,28 @@ function loadRuns(app, host, limit = 10, autoRefresh = false) {
   host.appendChild(el('div', { class: 'empty' }, iconEl('loading', 18), el('div', { text: t('common.loading') })));
   const fetchRuns = async () => {
     try {
-      const runs = await app.gh.workflowRuns(ui.repo, { workflow: app.settings.agentWorkflow, branch: '', perPage: limit });
+      const { runs, workflowMissing } = await app.gh.agentRuns(ui.repo, {
+        workflow: app.settings.agentWorkflow,
+        branch: '',
+        perPage: limit,
+      });
       ui.runs = runs;
       clear(host);
+      if (workflowMissing) {
+        host.appendChild(
+          el(
+            'div',
+            { class: 'banner banner--gold', style: { marginBottom: '8px' } },
+            iconEl('info', 16),
+            el(
+              'div',
+              {},
+              el('div', { text: `.github/workflows/${app.settings.agentWorkflow} n’est pas encore dans ce dépôt.` }),
+              el('div', { class: 'dim', style: { fontSize: '12px', marginTop: '2px' }, text: 'Voici toutes les exécutions du dépôt. Copie le workflow depuis mobile/.github/workflows/ pour activer les tâches agent.' }),
+            ),
+          ),
+        );
+      }
       if (!runs.length) {
         host.appendChild(el('div', { class: 'empty' }, iconEl('activity', 22), el('div', { text: t('gh.empty') })));
         return;
