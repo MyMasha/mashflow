@@ -528,6 +528,8 @@ pub fn model_rates(model: &str, provider: &str) -> (f64, f64, f64) {
         (&["o1", "o3", "o4"], (2.00, 0.50, 8.00)),
         (&["gpt-5"], (1.25, 0.13, 10.00)),
         (&["gpt-4.1", "gpt-4o"], (2.00, 0.50, 8.00)),
+        (&["gemini-2.5-pro", "gemini-1.5-pro", "gemini-pro"], (1.25, 0.31, 5.00)),
+        (&["gemini"], (0.50, 0.12, 1.50)),
         (&["qwen"], (0.30, 0.08, 1.20)),
     ];
     for (needles, rates) in table {
@@ -539,7 +541,7 @@ pub fn model_rates(model: &str, provider: &str) -> (f64, f64, f64) {
     if provider == "chatgpt" || provider == "gemini" || provider == "openrouter" {
         (0.50, 0.12, 1.50)
     } else {
-        (0.50, 0.12, 1.50)
+        (0.25, 0.06, 0.80)
     }
 }
 
@@ -578,11 +580,29 @@ pub fn provider_for_base_url(base_url: &str) -> Option<&'static str> {
 
 pub const FERNET_PREFIX: &str = "gAAAAA";
 
-pub(crate) fn restrict_permissions(_path: &std::path::Path) {
+pub(crate) fn restrict_permissions(path: &std::path::Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(_path, fs::Permissions::from_mode(0o600));
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if let Some(username) = std::env::var_os("USERNAME")
+            .and_then(|u| u.into_string().ok())
+            .filter(|u| !u.trim().is_empty())
+        {
+            let grant_arg = format!("{}:F", username.trim());
+            let _ = std::process::Command::new("icacls")
+                .arg(path)
+                .args(["/inheritance:r", "/grant:r", &grant_arg, "/Q"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(0x0800_0000)
+                .status();
+        }
     }
 }
 

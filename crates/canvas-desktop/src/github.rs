@@ -568,7 +568,13 @@ fn git(args: &[&str], cwd: Option<&std::path::Path>, token: Option<&str>) -> Com
         cmd.current_dir(dir);
     }
     if let Some(token) = token.map(str::trim).filter(|value| !value.is_empty()) {
-        cmd.env(TOKEN_ENV, token);
+        use base64::Engine as _;
+        let basic = base64::engine::general_purpose::STANDARD
+            .encode(format!("x-access-token:{token}"));
+        cmd.env(TOKEN_ENV, token)
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraheader")
+            .env("GIT_CONFIG_VALUE_0", format!("AUTHORIZATION: basic {basic}"));
     }
     #[cfg(windows)]
     {
@@ -993,12 +999,12 @@ pub fn clone_or_open_repo(
         let target_str = target_dir.to_string_lossy().into_owned();
         let mut cloned = false;
         let mut last_err = String::new();
+        let clean_url = format!("https://github.com/{full_name}.git");
         for tok in &tokens {
             if validate_token(tok).is_err() {
                 continue;
             }
-            let clone_url = format!("https://x-access-token:{tok}@github.com/{full_name}.git");
-            let outcome = git(&["clone", &clone_url, &target_str], None, Some(tok));
+            let outcome = git(&["clone", "--", &clean_url, &target_str], None, Some(tok));
             if outcome.success || target_dir.join(".git").exists() {
                 cloned = true;
                 break;
@@ -1008,13 +1014,6 @@ pub fn clone_or_open_repo(
         if !cloned {
             return Err(format!("Échec du clonage de {full_name} : {last_err}"));
         }
-        // Strip the token from `.git/config` immediately after cloning.
-        let clean_url = format!("https://github.com/{full_name}.git");
-        let _ = git(
-            &["remote", "set-url", "origin", &clean_url],
-            Some(&target_dir),
-            None,
-        );
     }
 
     let local_path = target_dir.to_string_lossy().into_owned();

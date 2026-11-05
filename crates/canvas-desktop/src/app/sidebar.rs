@@ -40,26 +40,26 @@ impl DesktopApp {
                     self.save_prefs();
                 }
             } else {
-                let logo_rect = egui::Rect::from_center_size(header.center(), egui::vec2(28.0, 20.0));
+                let logo_rect = egui::Rect::from_center_size(header.center(), egui::vec2(28.0, 24.0));
                 ui.put(
                     logo_rect,
                     egui::Image::new(egui::include_image!(
                         "../../../../assets/svg/branding/openhands-logo.svg"
                     ))
-                    .fit_to_exact_size(egui::vec2(28.0, 20.0)),
+                    .fit_to_exact_size(egui::vec2(28.0, 24.0)),
                 );
             }
         } else {
             let logo_rect = egui::Rect::from_min_size(
-                header.left_top() + egui::vec2(12.0, 8.0),
-                egui::vec2(38.0, 25.0),
+                header.left_top() + egui::vec2(12.0, 7.5),
+                egui::vec2(32.0, 27.0),
             );
             ui.put(
                 logo_rect,
                 egui::Image::new(egui::include_image!(
                     "../../../../assets/svg/branding/openhands-logo.svg"
                 ))
-                .fit_to_exact_size(egui::vec2(38.0, 25.0)),
+                .fit_to_exact_size(egui::vec2(32.0, 27.0)),
             );
 
             let btn_size = egui::vec2(26.0, 26.0);

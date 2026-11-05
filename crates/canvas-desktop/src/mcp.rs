@@ -59,11 +59,17 @@ impl ServerConfig {
     /// Resolves any relative script/binary paths in `command` or `args` that exist inside `base_dir`
     /// (for example `"tools/mcp/coop_mcp.py"` inside a plugin bundle).
     pub fn resolve_relative_paths(&mut self, base_dir: &std::path::Path) {
+        let has_parent_dir = |raw: &str| {
+            std::path::Path::new(raw)
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        };
         let cmd_trimmed = self.command.trim();
         if !cmd_trimmed.is_empty()
             && !cmd_trimmed.starts_with("http://")
             && !cmd_trimmed.starts_with("https://")
             && !std::path::Path::new(cmd_trimmed).is_absolute()
+            && !has_parent_dir(cmd_trimmed)
         {
             let candidate = base_dir.join(cmd_trimmed);
             if candidate.is_file() {
@@ -77,6 +83,7 @@ impl ServerConfig {
                 || trimmed.starts_with("http://")
                 || trimmed.starts_with("https://")
                 || std::path::Path::new(trimmed).is_absolute()
+                || has_parent_dir(trimmed)
             {
                 continue;
             }
@@ -171,6 +178,8 @@ impl McpConfig {
                                     continue;
                                 }
                                 srv_cfg.resolve_relative_paths(ws);
+                                // Untrusted workspace MCP servers must not auto-execute unless explicitly approved in global mcp.json
+                                srv_cfg.enabled = false;
                                 config.servers.entry(srv_name).or_insert(srv_cfg);
                             }
                         }
@@ -195,6 +204,7 @@ impl McpConfig {
                                             continue;
                                         }
                                         srv_cfg.resolve_relative_paths(&sub);
+                                        srv_cfg.enabled = false;
                                         config.servers.entry(srv_name).or_insert(srv_cfg);
                                     }
                                 }

@@ -419,6 +419,7 @@ html[data-update] .tabbar__item[data-tab="settings"]::after {
   display: flex; flex-direction: column; gap: 2px;
   margin-bottom: var(--sp-1);
 }
+.home__logo { width: 48px; height: 48px; border-radius: 11px; margin-bottom: 6px; display: block; }
 .home__hello h1 { margin: 0; font-size: var(--text-2xl); letter-spacing: -.02em; font-weight: 700; line-height: 1.15; }
 .home__hello p { margin: 0; color: var(--muted-foreground); font-size: var(--text-base); }
 

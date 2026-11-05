@@ -489,7 +489,7 @@ fn next_sequence(id: &str) -> usize {
                 .map(|e| {
                     let name = e.file_name().to_string_lossy().into_owned();
                     name.strip_prefix("event-")
-                        .and_then(|rest| rest.get(..5))
+                        .and_then(|rest| rest.split('-').next())
                         .and_then(|digits| digits.parse::<usize>().ok())
                         .map(|n| n + 1)
                         .unwrap_or(1)
@@ -1837,8 +1837,18 @@ fn restore_checkpoint_dir(ckpt_dir: &std::path::Path) -> usize {
         let existed = entry.get("existed").and_then(Value::as_bool).unwrap_or(false);
         let backup_file = entry.get("backup_file").and_then(Value::as_str).unwrap_or("");
         let target = std::path::Path::new(path_str);
+        if crate::tools::is_protected_path(target) {
+            continue;
+        }
         if existed && !backup_file.is_empty() {
-            let bak = ckpt_dir.join(backup_file);
+            let Some(safe_bak) = std::path::Path::new(backup_file)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+            else {
+                continue;
+            };
+            let bak = ckpt_dir.join(safe_bak);
             if bak.exists() {
                 if let Some(parent) = target.parent() {
                     let _ = fs::create_dir_all(parent);
@@ -1895,6 +1905,14 @@ pub fn revert_single_file(
     } else {
         std::path::PathBuf::from(file_path)
     };
+    if crate::tools::is_protected_path(&resolved) {
+        return Err("access denied: protected application data directory".into());
+    }
+    if let Some(ws) = workspace.filter(|w| !w.trim().is_empty()) {
+        if !crate::tools::is_within_workspace(std::path::Path::new(ws), &resolved) {
+            return Err("access denied: file is outside the workspace directory".into());
+        }
+    }
     let resolved_norm = resolved.to_string_lossy().replace('/', "\\").to_lowercase();
     let file_norm = file_path.replace('/', "\\").to_lowercase();
 
@@ -1935,8 +1953,23 @@ pub fn revert_single_file(
                     let existed = entry.get("existed").and_then(Value::as_bool).unwrap_or(false);
                     let backup_file = entry.get("backup_file").and_then(Value::as_str).unwrap_or("");
                     let target = std::path::Path::new(p_str);
+                    if crate::tools::is_protected_path(target) {
+                        return Err("access denied: protected application data directory".into());
+                    }
+                    if let Some(ws) = workspace.filter(|w| !w.trim().is_empty()) {
+                        if !crate::tools::is_within_workspace(std::path::Path::new(ws), target) {
+                            return Err("access denied: checkpoint target is outside workspace".into());
+                        }
+                    }
                     if existed && !backup_file.is_empty() {
-                        let bak = dir.join(backup_file);
+                        let Some(safe_bak) = std::path::Path::new(backup_file)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+                        else {
+                            continue;
+                        };
+                        let bak = dir.join(safe_bak);
                         if bak.exists() {
                             fs::copy(&bak, target).map_err(|e| e.to_string())?;
                             return Ok(format!("Restored {} from checkpoint", file_path));

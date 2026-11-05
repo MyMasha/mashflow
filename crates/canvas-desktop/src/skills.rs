@@ -485,6 +485,7 @@ pub fn import_into_roots(
                                 .unwrap_or_default();
                             for (srv_name, mut srv_cfg) in plugin_mcp.servers {
                                 srv_cfg.resolve_relative_paths(&plugin_dest);
+                                srv_cfg.enabled = false;
                                 current_mcp.servers.insert(srv_name, srv_cfg);
                             }
                             if let Some(parent) = mcp_path.parent() {
@@ -675,13 +676,28 @@ pub fn import_from_github(raw_url: &str) -> Result<Vec<String>, String> {
     }
     let owner = parts[0];
     let repo = parts[1].trim_end_matches(".git");
+    if !crate::github::is_valid_full_name(&format!("{owner}/{repo}"))
+        || owner.starts_with('-')
+        || repo.starts_with('-')
+    {
+        return Err("Nom de dépôt GitHub invalide.".into());
+    }
     let mut branch: Option<String> = None;
     let mut subpath = String::new();
     let mut is_blob = false;
 
     if parts.len() >= 4 && (parts[2] == "tree" || parts[2] == "blob") {
         is_blob = parts[2] == "blob";
-        branch = Some(parts[3].to_string());
+        let raw_branch = parts[3];
+        if raw_branch.is_empty()
+            || raw_branch.starts_with('-')
+            || raw_branch.starts_with('.')
+            || raw_branch.contains("..")
+            || raw_branch.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err("Nom de branche GitHub invalide.".into());
+        }
+        branch = Some(raw_branch.to_string());
         if parts.len() > 4 {
             subpath = parts[4..].join("/");
         }
@@ -713,7 +729,7 @@ pub fn import_from_github(raw_url: &str) -> Result<Vec<String>, String> {
     if let Some(ref b) = branch {
         cmd.arg("--branch").arg(b);
     }
-    cmd.arg(&clone_url).arg(&temp_dir);
+    cmd.arg("--").arg(&clone_url).arg(&temp_dir);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

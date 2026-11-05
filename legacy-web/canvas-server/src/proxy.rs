@@ -153,7 +153,7 @@ impl Proxy {
             return resp;
         }
         let (mut parts, body) = resp.into_parts();
-        let bytes = match axum::body::to_bytes(body, usize::MAX).await {
+        let bytes = match axum::body::to_bytes(body, 1_048_576).await {
             Ok(b) => b,
             Err(e) => return bad_gateway(&e.to_string()),
         };

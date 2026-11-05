@@ -209,6 +209,17 @@ pub fn check_for_update(
     } else {
         settings.branch.trim()
     };
+    if !crate::github::is_valid_full_name(repo) {
+        return Err(format!("Nom de dépôt de mise à jour invalide : « {repo} »."));
+    }
+    if branch.is_empty()
+        || branch.starts_with('-')
+        || branch.starts_with('.')
+        || branch.contains("..")
+        || branch.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(format!("Nom de branche de mise à jour invalide : « {branch} »."));
+    }
 
     let client = http_client(20)?;
     let tokens = candidate_tokens(gh);
@@ -485,12 +496,17 @@ pub fn download_and_apply_update(
             is_installer,
             ..
         } => {
+            let safe_name = std::path::Path::new(name)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+                .ok_or_else(|| format!("Nom de fichier de mise à jour invalide : « {name} »"))?;
             let client = http_client(180)?;
             let bytes =
                 download_release_asset(&client, asset_api_url, browser_download_url, &tokens)?;
             validate_pe_executable(&bytes)?;
 
-            let dest_path = update_dir.join(name);
+            let dest_path = update_dir.join(safe_name);
             fs::write(&dest_path, &bytes)
                 .map_err(|e| format!("Écriture du fichier de mise à jour : {e}"))?;
 
@@ -513,20 +529,39 @@ pub fn download_and_apply_update(
             branch,
             commit_sha,
         } => {
+            if !crate::github::is_valid_full_name(repo) {
+                return Err(format!("Nom de dépôt invalide : « {repo} »."));
+            }
+            if branch.is_empty()
+                || branch.starts_with('-')
+                || branch.starts_with('.')
+                || branch.contains("..")
+                || branch.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err(format!("Nom de branche invalide : « {branch} »."));
+            }
             // Pull or clone `https://github.com/{repo}.git` (`main` branch) and build/apply
             let src_dir = update_dir.join("repo-main");
             let auth_tok = tokens.iter().flatten().next().cloned().unwrap_or_default();
-            let remote_url = if auth_tok.is_empty() {
-                format!("https://github.com/{repo}.git")
-            } else {
-                format!("https://x-access-token:{auth_tok}@github.com/{repo}.git")
+            let remote_url = format!("https://github.com/{repo}.git");
+            let apply_git_auth = |cmd: &mut Command| {
+                cmd.env("GIT_TERMINAL_PROMPT", "0");
+                if !auth_tok.trim().is_empty() {
+                    use base64::Engine as _;
+                    let basic = base64::engine::general_purpose::STANDARD
+                        .encode(format!("x-access-token:{}", auth_tok.trim()));
+                    cmd.env("GIT_CONFIG_COUNT", "1")
+                        .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraheader")
+                        .env("GIT_CONFIG_VALUE_0", format!("AUTHORIZATION: basic {basic}"));
+                }
             };
 
             if src_dir.join(".git").is_dir() {
                 let mut fetch_cmd = Command::new("git");
                 fetch_cmd
                     .current_dir(&src_dir)
-                    .args(["fetch", "--depth", "1", &remote_url, branch]);
+                    .args(["fetch", "--depth", "1", "--", &remote_url, branch]);
+                apply_git_auth(&mut fetch_cmd);
                 #[cfg(windows)]
                 fetch_cmd.creation_flags(CREATE_NO_WINDOW);
                 let _ = fetch_cmd.output();
@@ -547,9 +582,11 @@ pub fn download_and_apply_update(
                     "1",
                     "--branch",
                     branch,
+                    "--",
                     &remote_url,
                     &src_dir.display().to_string(),
                 ]);
+                apply_git_auth(&mut clone_cmd);
                 #[cfg(windows)]
                 clone_cmd.creation_flags(CREATE_NO_WINDOW);
                 let out = clone_cmd
@@ -730,6 +767,19 @@ fn validate_pe_executable(bytes: &[u8]) -> Result<(), String> {
             "Le fichier téléchargé n'est pas un exécutable Windows valide (en-tête MZ manquant)."
                 .to_string(),
         );
+    }
+    let pe_offset = u32::from_le_bytes([bytes[0x3C], bytes[0x3D], bytes[0x3E], bytes[0x3F]]) as usize;
+    if pe_offset < 0x40 || pe_offset + 6 > bytes.len() || &bytes[pe_offset..pe_offset + 4] != b"PE\0\0" {
+        return Err(
+            "Le fichier téléchargé n'est pas un exécutable PE valide (signature PE\\0\\0 absente)."
+                .to_string(),
+        );
+    }
+    let machine = u16::from_le_bytes([bytes[pe_offset + 4], bytes[pe_offset + 5]]);
+    if !matches!(machine, 0x8664 | 0xAA64 | 0x014C) {
+        return Err(format!(
+            "Architecture PE non supportée (0x{machine:04X})."
+        ));
     }
     Ok(())
 }

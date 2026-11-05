@@ -42,6 +42,7 @@ export function render(app) {
     el(
       'div',
       { class: 'home__hello' },
+      el('img', { class: 'home__logo', src: 'assets/favicon.svg', alt: '', width: '48', height: '48' }),
       el('h1', { text: t('home.title') }),
       el('p', { text: app.mode === 'pc' ? t('home.subtitle') : `${t('home.subtitle')} · ${t('common.githubMode')}` }),
     ),

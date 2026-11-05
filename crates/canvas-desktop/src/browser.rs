@@ -122,7 +122,8 @@ pub fn ensure_mashflow_browser_binary() -> Option<PathBuf> {
 }
 
 fn try_capture_mashflow_shell_screenshot(url: &str, out_png: & std::path::Path) -> Option<image::RgbaImage> {
-    if cfg!(test) || url.trim().is_empty() {
+    let trimmed = url.trim();
+    if cfg!(test) || trimmed.is_empty() || trimmed.starts_with('-') {
         return None;
     }
     let mash_exe = ensure_mashflow_browser_binary()?;
@@ -144,7 +145,8 @@ fn try_capture_mashflow_shell_screenshot(url: &str, out_png: & std::path::Path) 
         "--hide-scrollbars",
         "--mute-audio",
         &shot_arg,
-        url,
+        "--",
+        trimmed,
     ])
     .stdin(std::process::Stdio::null())
     .stdout(std::process::Stdio::null())
@@ -496,10 +498,14 @@ impl NativeBrowserEngine {
             target_url.strip_prefix("file://")
         {
             let clean = file_path.trim_start_matches('/');
+            if crate::tools::is_protected_path(std::path::Path::new(clean)) {
+                return Err("access denied: protected application data directory".to_string());
+            }
             let body =
                 fs::read_to_string(clean).map_err(|e| format!("failed to read {clean}: {e}"))?;
             (target_url.clone(), body, "text/html".to_string())
         } else {
+            crate::tools::validate_http_url(&target_url)?;
             let resp = self
                 .client
                 .get(&target_url)

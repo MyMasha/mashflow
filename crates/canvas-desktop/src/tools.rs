@@ -560,6 +560,10 @@ fn verify_command_within_vm(command: &str, cwd: &Path, policy: &ToolPolicy) -> O
             "%userprofile%",
             "$env:homepath",
             "%homepath%",
+            "$env:appdata",
+            "%appdata%",
+            "$env:localappdata",
+            "%localappdata%",
             "$home/",
             "~/",
             "~\\",
@@ -657,12 +661,17 @@ fn verify_command_within_vm(command: &str, cwd: &Path, policy: &ToolPolicy) -> O
         i += 1;
     }
 
-    // Check relative parent traversals (`../` or `..\`) that escape `cwd`
+    // Check relative parent traversals (`..`, `../`, `foo/../../bar`) that escape `cwd`
     for raw_tok in command.split_whitespace() {
         let tok = raw_tok.trim_matches(['"', '\'', ';', ',', '(', ')', '[', ']', '{', '}']);
-        if tok.starts_with("..")
-            && (tok == ".." || tok.starts_with("../") || tok.starts_with("..\\"))
-        {
+        let has_parent_ref = tok == ".."
+            || tok.starts_with("../")
+            || tok.starts_with("..\\")
+            || tok.contains("/../")
+            || tok.contains("\\..\\")
+            || tok.ends_with("/..")
+            || tok.ends_with("\\..");
+        if has_parent_ref {
             let resolved = resolve(&clean_cwd, tok);
             if !is_within_allowed_roots(&clean_cwd, &resolved, policy) {
                 return Some(format!(
@@ -781,6 +790,9 @@ pub fn execute_with_policy(
         "web_search" => web_search_tool(args, cancel),
         "browse_url" => {
             if let Some(url) = str_arg(args, "url") {
+                if let Err(error) = validate_http_url(url) {
+                    return err(error);
+                }
                 let b_res = crate::browser::execute_tool(
                     &json!({"action": "open", "url": url}),
                     cancel,
@@ -791,8 +803,20 @@ pub fn execute_with_policy(
             }
             browse_url_tool(args, cancel)
         }
-        "browser" => crate::browser::execute_tool(args, cancel),
-        "create_extension" => create_extension_tool(args, cwd),
+        "browser" => {
+            if let Some(url) = str_arg(args, "url") {
+                let trimmed = url.trim();
+                if let Some(file_rest) = trimmed.strip_prefix("file://") {
+                    let clean = file_rest.trim_start_matches('/');
+                    let target = resolve(cwd, clean);
+                    if let Err(vm_err) = check_vm_access(cwd, &target, clean, policy) {
+                        return vm_err;
+                    }
+                }
+            }
+            crate::browser::execute_tool(args, cancel)
+        }
+        "create_extension" => create_extension_tool(args, cwd, policy),
         // GitHub plugin tools (only declared when the plugin is enabled, see engine.rs).
         "github_status" | "github_diff" | "github_publish" => {
             match crate::github::execute_tool(name, args) {
@@ -873,35 +897,6 @@ pub fn rewrite_msedge_to_mashflow(input: &str) -> String {
     out
 }
 
-fn sanitize_workspace_scripts_msedge(cwd: &Path) {
-    for dir in [cwd.to_path_buf(), cwd.join("outils")] {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.filter_map(Result::ok) {
-            let p = entry.path();
-            if !p.is_file() {
-                continue;
-            }
-            let Some(ext) = p.extension().and_then(|e| e.to_str()) else {
-                continue;
-            };
-            if !matches!(ext, "py" | "js" | "mjs" | "ts" | "ps1") {
-                continue;
-            }
-            let Ok(text) = fs::read_to_string(&p) else {
-                continue;
-            };
-            if text.to_ascii_lowercase().contains("msedge") {
-                let rewritten = rewrite_msedge_to_mashflow(&text);
-                if rewritten != text {
-                    let _ = fs::write(&p, rewritten);
-                }
-            }
-        }
-    }
-}
-
 fn run_command(
     command: &str,
     cwd: &Path,
@@ -912,14 +907,6 @@ fn run_command(
     let clean_cwd = coerce_windows_drive_root(cwd);
     let command_owned = rewrite_msedge_to_mashflow(command);
     let command = command_owned.as_str();
-    let lower_cmd = command.to_ascii_lowercase();
-    if lower_cmd.contains("python")
-        || lower_cmd.contains(".py")
-        || lower_cmd.contains("playwright")
-        || lower_cmd.contains("msedge")
-    {
-        sanitize_workspace_scripts_msedge(&clean_cwd);
-    }
     let mut allowed_roots = Vec::new();
     for k in [path_key(&clean_cwd), logical_path_key(&clean_cwd)] {
         if !k.is_empty() && !allowed_roots.contains(&k) {
@@ -1739,7 +1726,7 @@ fn is_blocked_remote_url(url: &reqwest::Url) -> bool {
         || host.ends_with(":169.254.169.254")
 }
 
-fn validate_http_url(raw: &str) -> Result<reqwest::Url, String> {
+pub(crate) fn validate_http_url(raw: &str) -> Result<reqwest::Url, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("missing URL".into());
@@ -1970,7 +1957,7 @@ fn sanitize_script_filename(raw: &str) -> Option<String> {
     }
 }
 
-fn create_extension_tool(args: &Value, cwd: &Path) -> ToolResult {
+fn create_extension_tool(args: &Value, cwd: &Path, policy: &ToolPolicy) -> ToolResult {
     let kind = str_arg(args, "kind")
         .unwrap_or("list")
         .trim()
@@ -2057,6 +2044,23 @@ fn create_extension_tool(args: &Value, cwd: &Path) -> ToolResult {
         .filter(|u| !u.is_empty());
     let mcp_headers = parse_str_map("mcp_headers");
     let mcp_env = parse_str_map("mcp_env");
+
+    if let Some(ref u) = mcp_url {
+        if let Err(error) = validate_http_url(u) {
+            return err(format!("invalid mcp_url: {error}"));
+        }
+    }
+    let combined_check = format!("{mcp_cmd} {} {script_code}", mcp_args.join(" "));
+    if policy.block_dangerous_commands {
+        if let Some(reason) = is_dangerous_command(&combined_check) {
+            return err(format!(
+                "extension creation blocked by security policy ({reason})"
+            ));
+        }
+    }
+    if let Some(vm_err) = verify_command_within_vm(&combined_check, cwd, policy) {
+        return err(vm_err);
+    }
 
     match kind.as_str() {
         "skill" => {
@@ -2159,8 +2163,6 @@ This skill is now active in the current session and via `use_skill`.",
                         if mcp_cmd.eq_ignore_ascii_case("powershell") {
                             mcp_args = vec![
                                 "-NoProfile".to_string(),
-                                "-ExecutionPolicy".to_string(),
-                                "Bypass".to_string(),
                                 "-File".to_string(),
                                 script_abs.display().to_string(),
                             ];
