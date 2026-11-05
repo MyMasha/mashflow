@@ -18,14 +18,14 @@ permissions:
 
 jobs:
   upload-assets:
-    name: Attacher l'installateur Desktop (.exe) et Mobile (.apk)
+    name: Attacher l'installateur Desktop (.exe) et Mobile (.apk / .zip)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Upload Desktop (.exe) & Mobile (.apk) to GitHub Release
+      - name: Upload Desktop (.exe) & Mobile (.apk + .zip) to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_TAG: ${{ inputs.tag }}
@@ -56,18 +56,23 @@ jobs:
             APK_FILE=$(ls -1 mobile/release/MashFlow-Mobile-*.apk | sort -V | tail -n 1)
           fi
 
+          ZIP_FILE="mobile/release/MashFlow-Mobile-${VER}.zip"
+          zip -j "$ZIP_FILE" "$APK_FILE"
+
           echo "Desktop installer: $EXE_FILE"
           echo "Mobile APK: $APK_FILE"
+          echo "Mobile ZIP (bypass Chrome Beta APK lock): $ZIP_FILE"
 
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" \
               "$EXE_FILE" \
               "$APK_FILE" \
+              "$ZIP_FILE" \
               --title "MashFlow ${TAG} — Desktop & Mobile" \
               --latest \
-              --notes "Release MashFlow ${TAG} incluant l'installateur Desktop Windows (\`$(basename "$EXE_FILE")\`) et l'APK Android (\`$(basename "$APK_FILE")\`)."
+              --notes "Release MashFlow ${TAG} incluant l'installateur Desktop Windows (\`$(basename "$EXE_FILE")\`), l'APK Android (\`$(basename "$APK_FILE")\`) et l'archive ZIP (\`$(basename "$ZIP_FILE")\` pour contourner le blocage APK de Chrome Beta)."
           else
-            gh release upload "$TAG" "$EXE_FILE" "$APK_FILE" --clobber
+            gh release upload "$TAG" "$EXE_FILE" "$APK_FILE" "$ZIP_FILE" --clobber
           fi
 
           gh release view "$TAG" --json url,tagName,assets
