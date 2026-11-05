@@ -121,6 +121,20 @@ powershell -File android/build-apk.ps1 -Install -Launch                         
   entrées du drawer, composer de l'accueil, thème sombre `rgb(24,24,24)`,
   tokens (`#C9B974`, sidebar 262 px), zéro erreur JS → `RENDU CONFORME`.
 
+* Capture visuelle du téléphone :
+
+  ```powershell
+  powershell -File tools/phone-shot.ps1        # réveille, lance, capture release/phone-shot.png
+  python tools/screen_report.py release/phone-shot.png   # classe la capture
+  ```
+
+  `screen_report.py` distingue **app MashFlow** (fond `#181818`/`#202020` + texte +
+  accents or), **écran noir** (téléphone en veille) et **autre écran** (verrouillage,
+  launcher). Attention : un écran en veille renvoie une image noire — `phone-shot.ps1`
+  active `svc power stayon` le temps de la capture puis remet le réglage d'origine.
+  Le rendu de la page elle-même se capture aussi via CDP (`tools/phone-capture.mjs`),
+  ce qui ne dépend ni de la luminosité ni de l'écran de verrouillage.
+
 Pourquoi pas un simple `file://` ? Un `file://` donne une origine `null` (localStorage
 fragile, `fetch` vers GitHub bloqué) alors que `http://127.0.0.1` est une **origine
 sécurisée** : service worker, `fetch` et l'API GitHub fonctionnent exactement comme

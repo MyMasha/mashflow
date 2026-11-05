@@ -12,3 +12,4 @@ android/.gradle/
 release/*.idsig
 release/phone-shot.png
 release/phone-shot-small.png
+release/app-screenshot.png
