@@ -1,0 +1,73 @@
+name: Release Assets (Desktop EXE & Mobile APK)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag de la release (ex: v1.0.2)"
+        required: false
+        default: "v1.0.2"
+  release:
+    types: [published, created]
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  upload-assets:
+    name: Attacher l'installateur Desktop (.exe) et Mobile (.apk)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Upload Desktop (.exe) & Mobile (.apk) to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          TAG="${INPUT_TAG:-${RELEASE_TAG:-}}"
+          if [ -z "$TAG" ] && [[ "$REF_NAME" == v* ]]; then
+            TAG="$REF_NAME"
+          fi
+          if [ -z "$TAG" ]; then
+            LATEST_VER=$(ls -1 version-* 2>/dev/null | sed 's/^version-//' | sort -V | tail -n 1 || echo "1.0.2")
+            TAG="v${LATEST_VER}"
+          fi
+          VER="${TAG#v}"
+
+          echo "Target Release Tag: $TAG (version $VER)"
+
+          EXE_FILE="release/desktop/MashFlow-Setup-1.0.0.exe"
+          if [ ! -f "$EXE_FILE" ]; then
+            EXE_FILE=$(ls -1 release/desktop/*.exe | head -n 1)
+          fi
+
+          APK_FILE="mobile/release/MashFlow-Mobile-${VER}.apk"
+          if [ ! -f "$APK_FILE" ]; then
+            APK_FILE=$(ls -1 mobile/release/MashFlow-Mobile-*.apk | sort -V | tail -n 1)
+          fi
+
+          echo "Desktop installer: $EXE_FILE"
+          echo "Mobile APK: $APK_FILE"
+
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              "$EXE_FILE" \
+              "$APK_FILE" \
+              --title "MashFlow ${TAG} — Desktop & Mobile" \
+              --latest \
+              --notes "Release MashFlow ${TAG} incluant l'installateur Desktop Windows (\`$(basename "$EXE_FILE")\`) et l'APK Android (\`$(basename "$APK_FILE")\`)."
+          else
+            gh release upload "$TAG" "$EXE_FILE" "$APK_FILE" --clobber
+          fi
+
+          gh release view "$TAG" --json url,tagName,assets
