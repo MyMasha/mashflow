@@ -465,12 +465,18 @@ public class MainActivity extends Activity {
             emitUpdateEvent("error", 0, "URL vide", version);
             return;
         }
+        final String safeVersion = version == null ? "" : version.replaceAll("[^0-9A-Za-z._-]", "");
         new Thread(new Runnable() {
             @Override
             public void run() {
                 File target = null;
                 try {
-                    HttpURLConnection conn = (HttpURLConnection) new URL(rawUrl).openConnection();
+                    URL parsedUrl = new URL(rawUrl);
+                    if (!"https".equalsIgnoreCase(parsedUrl.getProtocol())) {
+                        emitUpdateEvent("error", 0, "HTTPS requis pour télécharger l'APK", safeVersion);
+                        return;
+                    }
+                    HttpURLConnection conn = (HttpURLConnection) parsedUrl.openConnection();
                     conn.setInstanceFollowRedirects(true);
                     conn.setConnectTimeout(20000);
                     conn.setReadTimeout(60000);
@@ -486,16 +492,21 @@ public class MainActivity extends Activity {
                     conn.connect();
                     int code = conn.getResponseCode();
                     if (code < 200 || code >= 300) {
-                        emitUpdateEvent("error", 0, "GitHub HTTP " + code, version);
+                        emitUpdateEvent("error", 0, "GitHub HTTP " + code, safeVersion);
                         return;
                     }
                     long total = conn.getContentLengthLong();
                     File dir = new File(getCacheDir(), UPDATE_DIR);
                     if (!dir.exists() && !dir.mkdirs()) {
-                        emitUpdateEvent("error", 0, "dossier de téléchargement refusé", version);
+                        emitUpdateEvent("error", 0, "dossier de téléchargement refusé", safeVersion);
                         return;
                     }
-                    target = new File(dir, "MashFlow-Mobile-" + (version.isEmpty() ? "update" : version) + ".apk");
+                    target = new File(dir, "MashFlow-Mobile-" + (safeVersion.isEmpty() ? "update" : safeVersion) + ".apk");
+                    String baseDir = dir.getCanonicalPath() + File.separator;
+                    if (!target.getCanonicalPath().startsWith(baseDir)) {
+                        emitUpdateEvent("error", 0, "chemin APK invalide", safeVersion);
+                        return;
+                    }
                     File partial = new File(dir, target.getName() + ".part");
                     long done = 0;
                     int lastPercent = -1;

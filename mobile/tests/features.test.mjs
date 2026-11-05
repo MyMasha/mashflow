@@ -12,7 +12,13 @@ import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { JSDOM } from 'jsdom';
+
+let JSDOM = null;
+try {
+  ({ JSDOM } = await import('jsdom'));
+} catch {
+  JSDOM = null;
+}
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
@@ -366,11 +372,163 @@ function fakeBridge(store = { json: null }) {
   };
 }
 
+function createMiniDom() {
+  class MiniNode {
+    constructor(tag = '') {
+      this.tagName = String(tag).toUpperCase();
+      this.children = [];
+      this.parentNode = null;
+      this.attributes = {};
+      this.dataset = {};
+      this.style = {};
+      this.listeners = new Map();
+      this._text = '';
+      this.value = '';
+      this.type = 'text';
+      this.placeholder = '';
+      this.disabled = false;
+      this.hidden = false;
+      this.selected = false;
+      this.className = '';
+      this.id = '';
+      const self = this;
+      this.classList = {
+        toggle(cls, force) {
+          const set = new Set(self.className.split(/\s+/).filter(Boolean));
+          const add = force === undefined ? !set.has(cls) : Boolean(force);
+          if (add) set.add(cls);
+          else set.delete(cls);
+          self.className = [...set].join(' ');
+        },
+        add(cls) { this.toggle(cls, true); },
+        remove(cls) { this.toggle(cls, false); },
+        contains(cls) { return self.className.split(/\s+/).includes(cls); },
+      };
+    }
+    get isConnected() {
+      let cur = this;
+      while (cur) {
+        if (cur.id === 'screen' || cur.tagName === 'DOCUMENT') return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    }
+    get textContent() {
+      if (this.tagName === '#TEXT') return this._text;
+      return this._text + this.children.map((c) => c.textContent).join('');
+    }
+    set textContent(v) {
+      this.children = [];
+      this._text = String(v == null ? '' : v);
+    }
+    set innerHTML(v) {
+      this._text = String(v == null ? '' : v);
+    }
+    get firstChild() { return this.children[0] || null; }
+    appendChild(child) {
+      if (!child) return child;
+      child.parentNode = this;
+      this.children.push(child);
+      if (this.tagName === 'SELECT' && child.tagName === 'OPTION' && (child.selected || !this.value)) {
+        this.value = child.value;
+      }
+      return child;
+    }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (typeof n === 'string') {
+          const t = new MiniNode('#text');
+          t._text = n;
+          this.appendChild(t);
+        } else if (n) {
+          this.appendChild(n);
+        }
+      }
+    }
+    removeChild(child) {
+      this.children = this.children.filter((c) => c !== child);
+    }
+    setAttribute(k, v) {
+      this.attributes[k] = String(v);
+      if (k === 'id') this.id = String(v);
+      if (k === 'class') this.className = String(v);
+      if (k === 'type') this.type = String(v);
+      if (k === 'placeholder') this.placeholder = String(v);
+      if (k === 'value') this.value = String(v);
+      if (k === 'selected') this.selected = Boolean(v);
+    }
+    getAttribute(k) { return this.attributes[k] ?? null; }
+    removeAttribute(k) { delete this.attributes[k]; }
+    addEventListener(type, fn) {
+      const list = this.listeners.get(type) || [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+    removeEventListener(type, fn) {
+      const list = this.listeners.get(type) || [];
+      this.listeners.set(type, list.filter((f) => f !== fn));
+    }
+    dispatchEvent(ev) {
+      const list = this.listeners.get(ev.type) || [];
+      for (const fn of list) fn.call(this, { ...ev, target: this, currentTarget: this });
+      return true;
+    }
+    querySelectorAll(selector) {
+      const tags = selector.split(',').map((s) => s.trim().toUpperCase());
+      const out = [];
+      const walk = (n) => {
+        for (const c of n.children) {
+          if (tags.includes(c.tagName)) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  }
+  const screen = new MiniNode('div');
+  screen.id = 'screen';
+  const docRoot = new MiniNode('document');
+  docRoot.appendChild(screen);
+  const store = new Map();
+  const localStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: (k) => store.delete(k),
+    clear: () => store.clear(),
+  };
+  const document = {
+    documentElement: new MiniNode('html'),
+    createElement: (tag) => new MiniNode(tag),
+    createTextNode: (txt) => { const n = new MiniNode('#text'); n._text = String(txt); return n; },
+    getElementById: (id) => (id === 'screen' ? screen : null),
+    querySelector: () => null,
+    querySelectorAll: (sel) => docRoot.querySelectorAll(sel),
+  };
+  const win = {
+    document,
+    localStorage,
+    location: { origin: 'http://127.0.0.1:47821', href: 'http://127.0.0.1:47821/' },
+    navigator: { userAgent: 'node' },
+    Node: MiniNode,
+    HTMLElement: MiniNode,
+    Event,
+    CustomEvent,
+    MouseEvent: Event,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  return { window: win };
+}
+
 /** Installe un DOM minimal (localStorage + pont natif) puis restaure tout. */
 function boot({ bridge = null, stored = null } = {}) {
-  const dom = new JSDOM('<!doctype html><html><body><div id="screen"></div></body></html>', {
-    url: 'http://127.0.0.1:47821/',
-  });
+  const dom = JSDOM
+    ? new JSDOM('<!doctype html><html><body><div id="screen"></div></body></html>', {
+        url: 'http://127.0.0.1:47821/',
+      })
+    : createMiniDom();
   const saved = {};
   const keys = ['window', 'document', 'navigator', 'localStorage', 'HTMLElement', 'Node', 'Event', 'MouseEvent', 'CustomEvent'];
   for (const key of keys) {

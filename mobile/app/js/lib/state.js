@@ -82,7 +82,18 @@ export function defaultSettings() {
   };
 }
 
-const isBrowser = typeof window !== 'undefined' && typeof window.localStorage !== 'undefined';
+function getStorage() {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) return window.localStorage;
+    if (typeof localStorage !== 'undefined' && localStorage) return localStorage;
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
+const SECRET_KEYS = ['aiApiKey', 'githubToken', 'bridgeToken'];
+const LEGACY_KEYS = ['mashflow.mobile.settings', 'mashflow.settings'];
 
 /** Horodatage d'écriture d'une copie de réglages (0 = inconnu). */
 function savedAtOf(obj) {
@@ -106,9 +117,10 @@ function parseStoredSettings(raw) {
 function persistBoth(settings, savedAt) {
   const stamp = savedAt || Date.now();
   const payload = { ...settings, savedAt: stamp };
-  if (isBrowser) {
+  const storage = getStorage();
+  if (storage) {
     try {
-      window.localStorage.setItem(KEY, JSON.stringify(payload));
+      storage.setItem(KEY, JSON.stringify(payload));
     } catch {
       /* quota / mode privé : le miroir natif prend le relais */
     }
@@ -127,33 +139,63 @@ function persistBoth(settings, savedAt) {
 export function loadSettings() {
   const base = defaultSettings();
   // aucun choix persisté : on suit le thème du système
-  if (isBrowser && typeof window.matchMedia === 'function') {
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
     try {
       if (window.matchMedia('(prefers-color-scheme: light)').matches) base.theme = 'light';
     } catch {
       /* ignore */
     }
   }
-  if (!isBrowser) return base;
+  const storage = getStorage();
+  if (!storage && typeof window === 'undefined') return base;
 
   let fromLocal = null;
-  try {
-    fromLocal = parseStoredSettings(window.localStorage.getItem(KEY));
-  } catch {
-    fromLocal = null;
+  if (storage) {
+    try {
+      fromLocal = parseStoredSettings(storage.getItem(KEY));
+      if (!fromLocal) {
+        for (const legacyKey of LEGACY_KEYS) {
+          const candidate = parseStoredSettings(storage.getItem(legacyKey));
+          if (candidate) {
+            fromLocal = candidate;
+            break;
+          }
+        }
+      }
+    } catch {
+      fromLocal = null;
+    }
   }
   const mirror = readMirror();
   const fromNative = mirror && mirror.settings ? { ...mirror.settings, savedAt: mirror.savedAt } : null;
 
   let chosen = null;
+  let fallback = null;
   if (fromLocal && fromNative) {
-    chosen = savedAtOf(fromLocal) >= savedAtOf(fromNative) ? fromLocal : fromNative;
+    if (savedAtOf(fromLocal) >= savedAtOf(fromNative)) {
+      chosen = fromLocal;
+      fallback = fromNative;
+    } else {
+      chosen = fromNative;
+      fallback = fromLocal;
+    }
   } else {
     chosen = fromLocal || fromNative;
   }
   if (!chosen) return base;
 
-  const clean = sanitizeSettings({ ...base, ...chosen });
+  const merged = { ...base, ...chosen };
+  // Si la copie gagnante n'a jamais été horodatée (savedAt === 0, ex. migration
+  // de schéma ou stockage partiel), on préserve les clés non vides de l'autre copie.
+  if (fallback && savedAtOf(chosen) === 0) {
+    for (const k of SECRET_KEYS) {
+      if ((!merged[k] || !String(merged[k]).trim()) && fallback[k] && String(fallback[k]).trim()) {
+        merged[k] = fallback[k];
+      }
+    }
+  }
+
+  const clean = sanitizeSettings(merged);
 
   // Réparation : les deux copies partagent désormais le même contenu, donc un
   // futur repli de port ou un nettoyage WebView ne peut plus « perdre la clé ».
@@ -232,11 +274,11 @@ export function sanitizeSettings(input) {
  * `savedAt` sert d'arbitre au prochain démarrage (voir `loadSettings`).
  */
 export function saveSettings(settings) {
-  if (!settings || typeof settings !== 'object') return settings;
+  if (!settings || typeof settings !== 'object') return sanitizeSettings({});
   const stamp = Date.now();
-  persistBoth(settings, stamp);
-  const next = { ...settings, savedAt: stamp };
-  return next;
+  const clean = sanitizeSettings({ ...settings, savedAt: stamp });
+  persistBoth(clean, stamp);
+  return clean;
 }
 
 /* ------------------------------------------------- réglages : export/import --- */
@@ -309,9 +351,10 @@ export function patchSettings(patch) {
 const RECENT_KEY = 'mashflow.mobile.recent.v1';
 
 export function loadRecent() {
-  if (!isBrowser) return [];
+  const storage = getStorage();
+  if (!storage) return [];
   try {
-    const raw = window.localStorage.getItem(RECENT_KEY);
+    const raw = storage.getItem(RECENT_KEY);
     const parsed = raw ? JSON.parse(raw) : [];
     return Array.isArray(parsed) ? parsed : [];
   } catch {
@@ -320,11 +363,12 @@ export function loadRecent() {
 }
 
 export function pushRecent(entry) {
-  if (!isBrowser || !entry || !entry.id) return;
+  const storage = getStorage();
+  if (!storage || !entry || !entry.id) return;
   const list = loadRecent().filter((r) => r.id !== entry.id);
   list.unshift(entry);
   try {
-    window.localStorage.setItem(RECENT_KEY, JSON.stringify(list.slice(0, 40)));
+    storage.setItem(RECENT_KEY, JSON.stringify(list.slice(0, 40)));
   } catch {
     /* ignore */
   }
@@ -347,13 +391,14 @@ export function resolveBridgeUrl(settings) {
 /** Stable device id used by the bridge to remember pairings. */
 export function deviceId() {
   const k = 'mashflow.mobile.device.v1';
-  if (!isBrowser) return 'node';
+  const storage = getStorage();
+  if (!storage) return 'node';
   let id = '';
   try {
-    id = window.localStorage.getItem(k) || '';
+    id = storage.getItem(k) || '';
     if (!id) {
       id = `m-${Math.random().toString(36).slice(2, 10)}`;
-      window.localStorage.setItem(k, id);
+      storage.setItem(k, id);
     }
   } catch {
     id = 'm-anon';

@@ -208,7 +208,9 @@ function aiRows(app, silent, s) {
     text: t('settings.aiTest'),
     onclick: async () => {
       if (testBtn.disabled) return;
-      const current = { ...app.settings, aiApiKey: normalizeKey(keyNode.value), aiProvider: provider };
+      const cleanKey = normalizeKey(keyNode.value);
+      silent({ aiApiKey: cleanKey, aiProvider: provider });
+      const current = { ...app.settings, aiApiKey: cleanKey, aiProvider: provider };
       testBtn.disabled = true;
       testBtn.textContent = t('settings.aiTesting');
       status.classList.remove('dim');
@@ -468,7 +470,12 @@ function input(value, placeholder, onChange, opts = {}) {
     autocorrect: 'off',
     spellcheck: 'false',
   });
-  node.addEventListener('change', () => onChange(node.value));
+  const persist = debounce((v) => onChange(v), 180);
+  node.addEventListener('input', () => persist(node.value));
+  node.addEventListener('change', () => {
+    persist.cancel();
+    onChange(node.value);
+  });
   return node;
 }
 
