@@ -230,17 +230,29 @@ impl ThinkStreamState {
 }
 
 fn prepare_messages_for_wire(messages: &[Value], use_deepseek_reasoner: bool) -> Vec<Value> {
+    let last_user_idx = messages
+        .iter()
+        .rposition(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        .unwrap_or(0);
     let mut out: Vec<Value> = Vec::with_capacity(messages.len());
-    for msg in messages {
+    for (idx, msg) in messages.iter().enumerate() {
         let mut m = msg.clone();
         let role = m.get("role").and_then(Value::as_str).unwrap_or("").to_string();
         if use_deepseek_reasoner {
             if role == "assistant" {
-                let rc = m
-                    .get("reasoning_content")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
+                let rc = if idx > last_user_idx {
+                    let raw = m
+                        .get("reasoning_content")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if raw.chars().count() > 2_000 {
+                        raw.chars().take(2_000).collect::<String>()
+                    } else {
+                        raw.to_string()
+                    }
+                } else {
+                    String::new()
+                };
                 m["reasoning_content"] = json!(rc);
                 if m.get("content").is_none() || m["content"].is_null() {
                     m["content"] = json!("");
@@ -415,7 +427,7 @@ pub fn complete_streaming_with_effort(
                 | "deepseek-chat"
                 | "deepseek-reasoner"
         ) {
-        if want_reasoning {
+        if model_lower == "deepseek-reasoner" || effort == "max" {
             "deepseek-reasoner"
         } else {
             "deepseek-chat"

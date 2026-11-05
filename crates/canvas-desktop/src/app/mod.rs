@@ -62,8 +62,8 @@ const INPUT_LINE_H: f32 = 20.0;
 const INPUT_MIN_LINES: f32 = 2.0;
 const INPUT_MAX_LINES: f32 = 9.0;
 /// Fixed part of the conversation composer: workspace chip row (34) + frame margins (28)
-/// + gap above the action row (6) + action row (30).
-const COMPOSER_CHROME_H: f32 = 98.0;
+/// + gap above the action row (6) + action row (30) + breathing room (14).
+const COMPOSER_CHROME_H: f32 = 112.0;
 /// Home composer metrics (16px text, no workspace chip).
 const HOME_INPUT_FONT_SIZE: f32 = 16.0;
 const HOME_INPUT_LINE_H: f32 = 22.0;
@@ -313,6 +313,13 @@ enum Msg {
         cur_dir: String,
         files: Vec<std::path::PathBuf>,
     },
+    /// Auto-updater check result for `https://github.com/MyMasha/mashflow` (`main`).
+    UpdateChecked {
+        manual: bool,
+        result: Result<crate::updater::UpdateCheckResult, String>,
+    },
+    /// Auto-updater download & installation result.
+    UpdateApplied(Result<String, String>),
 }
 
 pub struct DesktopApp {
@@ -506,6 +513,8 @@ pub struct DesktopApp {
     github: crate::github::GitHubSettings,
     /// Token being typed (never stored in a visible field once saved).
     github_token_input: String,
+    /// Second token being typed for a GitHub Organization.
+    github_org_token_input: String,
     github_busy: bool,
     /// `owner/name` chosen in the remote repository picker.
     github_pick_repo: String,
@@ -521,6 +530,8 @@ pub struct DesktopApp {
 
     collapsed_folders: HashSet<String>,
     expanded_folders: HashSet<String>,
+    collapsed_subagents: HashSet<String>,
+    expanded_subagents: HashSet<String>,
     /// Cached project-folder mtimes (10s TTL): the sidebar used to stat every project
     /// directory on every single frame, which stutters with many projects.
     dir_mtime_cache: std::collections::HashMap<String, (Instant, String)>,
@@ -544,6 +555,15 @@ pub struct DesktopApp {
     project_submenu_search: String,
     github_connect_modal_open: bool,
     github_repos_fetched_once: bool,
+    /// Filter tab in the GitHub project submenu: 0 = All, 1 = Private, 2 = Organization, 3 = Public.
+    github_repo_filter: u8,
+    /// Auto-updater persistent settings (`https://github.com/MyMasha/mashflow`, branch `main`).
+    updater: crate::updater::UpdaterSettings,
+    updater_checking: bool,
+    updater_installing: bool,
+    updater_last_check: Option<crate::updater::UpdateCheckResult>,
+    updater_error: Option<String>,
+    updater_last_poll: Instant,
     live_reasoning_expanded: bool,
     collapsed_reasoning: std::collections::HashSet<String>,
     /// Smoothly morphs the composer card from the middle of `Screen::Home` down to the bottom of `Screen::Conversation`.
@@ -560,6 +580,14 @@ pub struct DesktopApp {
     selected_subagent_id: Option<String>,
     /// Filter query for searching across 100+ sub-agents in the sidebar.
     subagents_filter: String,
+    /// Draft text being typed in the sub-agent bottom composer card.
+    subagent_input: String,
+    /// Whether the right-hand `Running`/`Completed` sub-agents list column is open.
+    subagents_list_open: bool,
+    /// Whether all completed sub-agents are shown instead of paginating after 8.
+    subagents_show_all: bool,
+    /// Expanded collapsible blocks (`"user_..."` / `"work_..."`) in the sub-agent chat transcript.
+    expanded_subagent_blocks: std::collections::HashSet<String>,
     /// Conversation id currently being dragged in the left sidebar to move it to a project folder.
     dragging_conversation_id: Option<String>,
     /// Target project workspace hovered during sidebar drag-and-drop (`Some(Some(path))` = project, `Some(None)` = unassigned).
@@ -708,6 +736,7 @@ impl DesktopApp {
             importing_skill: false,
             github: crate::github::load_settings(),
             github_token_input: String::new(),
+            github_org_token_input: String::new(),
             github_busy: false,
             github_pick_repo: String::new(),
             github_remotes: Vec::new(),
@@ -720,6 +749,8 @@ impl DesktopApp {
             screenshot_requested: false,
             collapsed_folders: HashSet::new(),
             expanded_folders: HashSet::new(),
+            collapsed_subagents: HashSet::new(),
+            expanded_subagents: HashSet::new(),
             dir_mtime_cache: std::collections::HashMap::new(),
             explorer_current_dir: String::new(),
             expanded_explorer_dirs: HashSet::new(),
@@ -739,6 +770,13 @@ impl DesktopApp {
             project_submenu_search: String::new(),
             github_connect_modal_open: false,
             github_repos_fetched_once: false,
+            github_repo_filter: 0,
+            updater: crate::updater::load_settings(),
+            updater_checking: false,
+            updater_installing: false,
+            updater_last_check: None,
+            updater_error: None,
+            updater_last_poll: Instant::now(),
             live_reasoning_expanded: false,
             collapsed_reasoning: std::collections::HashSet::new(),
             composer_morph_from: None,
@@ -748,6 +786,10 @@ impl DesktopApp {
             event_spawn_times: std::collections::HashMap::new(),
             selected_subagent_id: None,
             subagents_filter: String::new(),
+            subagent_input: String::new(),
+            subagents_list_open: true,
+            subagents_show_all: false,
+            expanded_subagent_blocks: std::collections::HashSet::new(),
             dragging_conversation_id: None,
             drag_hovered_project: None,
             queued_prompts: std::collections::HashMap::new(),
@@ -1191,11 +1233,11 @@ impl DesktopApp {
         }
         self.github_repos_fetched_once = true;
         self.github_busy = true;
-        let token = self.github.token.clone();
+        let settings = self.github.clone();
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let result = crate::github::list_repos(&token);
+            let result = crate::github::list_all_repos(&settings);
             deliver(&tx, &ctx, Msg::GitHubRepos(result));
         });
     }
@@ -1275,6 +1317,56 @@ impl DesktopApp {
         });
     }
 
+    pub(super) fn trigger_update_check(&mut self, manual: bool) {
+        if self.updater_checking || self.updater_installing {
+            return;
+        }
+        self.updater_checking = true;
+        self.updater_error = None;
+        self.updater_last_poll = Instant::now();
+        let updater_cfg = self.updater.clone();
+        let gh_cfg = self.github.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let result = crate::updater::check_for_update(&updater_cfg, &gh_cfg);
+            deliver(&tx, &ctx, Msg::UpdateChecked { manual, result });
+        });
+    }
+
+    pub(super) fn trigger_apply_update(&mut self) {
+        if self.updater_installing {
+            return;
+        }
+        let Some(info) = self.updater_last_check.clone() else {
+            self.trigger_update_check(true);
+            return;
+        };
+        self.updater_installing = true;
+        self.updater_error = None;
+        self.toast(
+            self.tr(
+                &format!(
+                    "Downloading update {} from {}/{}…",
+                    info.short_sha, info.repo, info.branch
+                ),
+                &format!(
+                    "Téléchargement de la mise à jour {} depuis {}/{}…",
+                    info.short_sha, info.repo, info.branch
+                ),
+            ),
+            false,
+        );
+        let updater_cfg = self.updater.clone();
+        let gh_cfg = self.github.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let result = crate::updater::download_and_apply_update(&info, updater_cfg, &gh_cfg);
+            deliver(&tx, &ctx, Msg::UpdateApplied(result));
+        });
+    }
+
     fn start_initial(&mut self) {
         self.conversations = crate::store::list_conversations();
         self.sync_workspaces();
@@ -1286,6 +1378,9 @@ impl DesktopApp {
         }
         if crate::github::is_configured(&self.github) {
             self.ensure_github_repos_loaded(false);
+        }
+        if self.updater.auto_check {
+            self.trigger_update_check(false);
         }
         self.backend = Backend::Local;
         self.loading = false;
@@ -1401,6 +1496,39 @@ impl DesktopApp {
             Screen::Conversation(id) => self.conversations.iter().find(|c| &c.id == id),
             _ => None,
         }
+    }
+
+    pub(super) fn send_subagent_chat(&mut self, conv_id: String, sub_id: String) {
+        let prompt = self.subagent_input.trim().to_string();
+        if prompt.is_empty() {
+            return;
+        }
+        self.subagent_input.clear();
+        let ws_opt = self
+            .conversations
+            .iter()
+            .find(|c| c.id == conv_id || c.id == sub_id)
+            .and_then(|c| c.normalized_workspace());
+        let workspace = ws_opt
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.is_dir())
+            .unwrap_or_else(|| store::vm_sandbox_dir(&conv_id));
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.engines.insert(sub_id.clone(), cancel.clone());
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        engine::spawn_subagent_followup(
+            conv_id,
+            sub_id,
+            prompt,
+            workspace,
+            self.llm.clone(),
+            self.prefs.clone(),
+            cancel,
+            move |msg| {
+                deliver(&tx, &ctx, Msg::Engine(msg));
+            },
+        );
     }
 
     fn model_name(&self) -> Option<String> {
@@ -1832,6 +1960,14 @@ impl DesktopApp {
                     self.event_spawn_times.entry(ev.id.clone()).or_insert(now);
                 }
                 self.events.extend(parsed);
+                if self.events.len() > 250 {
+                    let drop_n = self.events.len() - 250;
+                    self.events.drain(0..drop_n);
+                    self.events_offset += drop_n;
+                }
+                if self.event_spawn_times.len() > 300 {
+                    self.event_spawn_times.clear();
+                }
 
                 // Re-pairing rebuilds and re-indexes the whole event list. Only the presence of
                 // new observations can change the result, so skip it while the agent is only
@@ -2968,6 +3104,13 @@ try {{ \
     }
 
     fn poll(&mut self) {
+        if self.updater.auto_check
+            && !self.updater_checking
+            && !self.updater_installing
+            && self.updater_last_poll.elapsed() > Duration::from_secs(1800)
+        {
+            self.trigger_update_check(false);
+        }
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Msg::Engine(EngineMsg::Changed(id)) => {
@@ -3148,6 +3291,9 @@ try {{ \
                                 false,
                             );
                             self.ensure_github_repos_loaded(true);
+                            if self.updater.auto_check {
+                                self.trigger_update_check(false);
+                            }
                         }
                         Err(err) => {
                             // A rejected token must not keep pretending to be stored.
@@ -3300,6 +3446,64 @@ try {{ \
                         self.attach_paths(paths);
                     }
                 }
+                Msg::UpdateChecked { manual, result } => {
+                    self.updater_checking = false;
+                    self.updater.last_checked_at = chrono::Utc::now().to_rfc3339();
+                    let _ = crate::updater::save_settings(&self.updater);
+                    match result {
+                        Ok(info) => {
+                            let avail = info.update_available;
+                            let short = info.short_sha.clone();
+                            let msg_line = info.commit_message.clone();
+                            self.updater_error = None;
+                            self.updater_last_check = Some(info);
+                            if avail {
+                                if self.updater.auto_install {
+                                    self.trigger_apply_update();
+                                } else {
+                                    self.toast(
+                                        self.tr(
+                                            &format!("Update available on main ({short}): {msg_line}"),
+                                            &format!("Mise à jour disponible sur main ({short}) : {msg_line}"),
+                                        ),
+                                        false,
+                                    );
+                                }
+                            } else if manual {
+                                self.toast(
+                                    self.tr(
+                                        &format!("MashFlow is up to date (main · {short})."),
+                                        &format!("MashFlow est à jour (main · {short})."),
+                                    ),
+                                    false,
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            self.updater_error = Some(err.clone());
+                            if manual {
+                                self.toast(err, true);
+                            }
+                        }
+                    }
+                }
+                Msg::UpdateApplied(result) => {
+                    self.updater_installing = false;
+                    match result {
+                        Ok(msg) => {
+                            self.updater = crate::updater::load_settings();
+                            if let Some(ref mut last) = self.updater_last_check {
+                                last.update_available = false;
+                            }
+                            self.toast(msg, false);
+                            self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        Err(err) => {
+                            self.updater_error = Some(err.clone());
+                            self.toast(err, true);
+                        }
+                    }
+                }
                 Msg::FilesPickedForExplorer {
                     root_path,
                     cur_dir,
@@ -3391,10 +3595,27 @@ try {{ \
     }
 
     fn visible_conversations(&self) -> Vec<Conversation> {
+        let max_days = self.prefs.sidebar_max_days;
+        let active_id = match &self.screen {
+            Screen::Conversation(id) => Some(id.as_str()),
+            _ => None,
+        };
         self.conversations
             .iter()
             .filter(|c| c.parent_id.is_none())
             .filter(|c| self.prefs.show_archived || !self.prefs.archived.iter().any(|a| a == &c.id))
+            .filter(|c| {
+                if max_days == 0 {
+                    return true;
+                }
+                if active_id == Some(c.id.as_str())
+                    || self.engines.contains_key(&c.id)
+                    || self.prefs.pinned.iter().any(|p| p == &c.id)
+                {
+                    return true;
+                }
+                crate::model::is_within_days(&c.updated_at, max_days)
+            })
             .cloned()
             .collect()
     }
@@ -3754,6 +3975,45 @@ impl eframe::App for DesktopApp {
         let ctx = root.ctx().clone();
         let prev_hovered_image = self.hovered_image_path.take();
 
+        // On Windows 10/11, a maximized borderless window (`with_decorations(false)`) overhangs
+        // the monitor edges by `SM_CXSIZEFRAME + SM_CXPADDEDBORDER` (~7-8px on all 4 sides).
+        // Insetting `root` by that exact OS metric keeps the title bar, left sidebar, bottom
+        // footer/workspace chip, and right panel 100% inside the visible monitor bounds.
+        #[cfg(windows)]
+        let mut maximized_inset_ui: Option<egui::Ui> = {
+            let (maxed, fullscreen) = ctx.input(|i| {
+                (
+                    i.viewport().maximized.unwrap_or(false),
+                    i.viewport().fullscreen.unwrap_or(false),
+                )
+            });
+            if maxed && !fullscreen {
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    GetSystemMetrics, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
+                };
+                let px =
+                    unsafe { GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER) };
+                let pad = ((px as f32) / ctx.pixels_per_point().max(0.5)).clamp(4.0, 12.0);
+                let full_r = root.max_rect();
+                root.painter().rect_filled(full_r, 0.0, BASE);
+                let safe_r = full_r.shrink(pad);
+                let mut child = root.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(safe_r)
+                        .layout(*root.layout()),
+                );
+                child.shrink_clip_rect(safe_r);
+                Some(child)
+            } else {
+                None
+            }
+        };
+        #[cfg(windows)]
+        let root: &mut egui::Ui = match maximized_inset_ui.as_mut() {
+            Some(u) => u,
+            None => root,
+        };
+
         self.draw_resize_zones(&ctx);
         self.draw_titlebar(root);
         let dropped: Vec<std::path::PathBuf> = ctx
@@ -3884,6 +4144,7 @@ impl eframe::App for DesktopApp {
         );
         egui::Panel::left("sidebar")
             .resizable(false)
+            .show_separator_line(false)
             .exact_size(left_w)
             .frame(egui::Frame::NONE.fill(BASE))
             .show(root, |ui| {
@@ -3932,8 +4193,12 @@ impl eframe::App for DesktopApp {
             self.right_panel_tab = RightPanelTab::Browser;
         }
         let right_applicable = matches!(self.screen, Screen::Home | Screen::Conversation(_));
+        let max_allowed_right_w = (root.available_rect_before_wrap().width() - 320.0).max(260.0);
+        if self.context_open && right_applicable {
+            self.right_panel_width = self.right_panel_width.clamp(250.0, max_allowed_right_w);
+        }
         let target_right_w = if self.context_open && right_applicable {
-            self.right_panel_width.clamp(250.0, 720.0)
+            self.right_panel_width.clamp(250.0, max_allowed_right_w)
         } else {
             0.0
         };
@@ -3943,7 +4208,7 @@ impl eframe::App for DesktopApp {
             0.20,
         );
         if right_applicable && (self.context_open || right_anim_w > 2.0) {
-            self.draw_context_panel(root);
+            self.draw_context_panel(root, right_anim_w, max_allowed_right_w);
         }
         if self.git_open && matches!(self.screen, Screen::Conversation(_)) {
             self.draw_git_panel(root);
@@ -4005,7 +4270,7 @@ impl eframe::App for DesktopApp {
             let running_subagents = active_conv_id
                 .as_ref()
                 .map(|id| {
-                    crate::engine::list_subagents(id)
+                    crate::engine::list_subagent_summaries(id)
                         .iter()
                         .filter(|s| s.status == "running")
                         .count()

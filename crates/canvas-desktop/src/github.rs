@@ -70,6 +70,12 @@ pub struct GitHubSettings {
     pub enabled: bool,
     /// Encrypted token (never plain once saved through [`save_settings`]).
     pub token: String,
+    /// Whether a second API key is enabled for a GitHub Organization.
+    #[serde(default)]
+    pub org_enabled: bool,
+    /// Encrypted second token dedicated to a GitHub Organization (never plain on disk).
+    #[serde(default)]
+    pub org_token: String,
     /// Login resolved from the last successful API call (`NovaTool`).
     pub login: String,
     pub repos: Vec<RepoConfig>,
@@ -83,6 +89,8 @@ impl Default for GitHubSettings {
         Self {
             enabled: false,
             token: String::new(),
+            org_enabled: false,
+            org_token: String::new(),
             login: String::new(),
             repos: Vec::new(),
             commit_template: default_template(),
@@ -168,6 +176,12 @@ pub fn load_settings() -> GitHubSettings {
             None => settings.token.clear(),
         }
     }
+    if !settings.org_token.is_empty() {
+        match crate::providers::reveal_secret(&settings.org_token) {
+            Some(plain) => settings.org_token = plain,
+            None => settings.org_token.clear(),
+        }
+    }
     settings
 }
 
@@ -180,6 +194,11 @@ pub fn save_settings(settings: &GitHubSettings) -> Result<(), String> {
     } else if encrypted.token.is_empty() {
         encrypted.token.clear();
     }
+    if !encrypted.org_token.trim().is_empty() {
+        encrypted.org_token = crate::providers::encrypt_secret(encrypted.org_token.trim());
+    } else if encrypted.org_token.is_empty() {
+        encrypted.org_token.clear();
+    }
     let text = serde_json::to_string_pretty(&encrypted)
         .map_err(|error| format!("Sérialisation impossible : {error}"))?;
     let path = settings_path();
@@ -191,6 +210,27 @@ pub fn save_settings(settings: &GitHubSettings) -> Result<(), String> {
 /// True when a usable token is configured. The UI only needs this boolean, never the token.
 pub fn is_configured(settings: &GitHubSettings) -> bool {
     !settings.token.trim().is_empty()
+        || (settings.org_enabled && !settings.org_token.trim().is_empty())
+}
+
+fn candidate_tokens(settings: &GitHubSettings) -> Vec<String> {
+    let mut out = Vec::new();
+    let t1 = settings.token.trim();
+    if !t1.is_empty() {
+        out.push(t1.to_string());
+    }
+    if settings.org_enabled {
+        let t2 = settings.org_token.trim();
+        if !t2.is_empty() && !out.iter().any(|existing| existing == t2) {
+            out.push(t2.to_string());
+        }
+    }
+    out
+}
+
+pub fn redact_settings(text: &str, settings: &GitHubSettings) -> String {
+    let r1 = redact(text, &settings.token);
+    redact(&r1, &settings.org_token)
 }
 
 // ──────────────────────────────── token handling ────────────────────────────────
@@ -304,17 +344,73 @@ pub fn verify_token(token: &str) -> Result<TokenIdentity, String> {
 #[serde(rename_all = "camelCase")]
 pub struct RemoteRepo {
     pub full_name: String,
+    pub owner: String,
     pub default_branch: String,
     pub private: bool,
+    pub is_org: bool,
     pub can_push: bool,
     pub description: String,
     pub updated_at: String,
 }
 
-/// Lists repositories (public and private) the token can reach, sorted from most recent to oldest.
+fn parse_remote_repo(item: &Value, force_org: bool) -> Option<RemoteRepo> {
+    let full_name = item
+        .get("full_name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if full_name.is_empty() {
+        return None;
+    }
+    let owner = item
+        .pointer("/owner/login")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            full_name
+                .split('/')
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        });
+    let is_org = force_org
+        || item
+            .pointer("/owner/type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.eq_ignore_ascii_case("Organization"));
+    let updated_at = item
+        .get("pushed_at")
+        .and_then(Value::as_str)
+        .or_else(|| item.get("updated_at").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_string();
+    Some(RemoteRepo {
+        full_name,
+        owner,
+        default_branch: item
+            .get("default_branch")
+            .and_then(Value::as_str)
+            .unwrap_or("main")
+            .to_string(),
+        private: item.get("private").and_then(Value::as_bool).unwrap_or(false),
+        is_org,
+        can_push: item
+            .pointer("/permissions/push")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        description: item
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        updated_at,
+    })
+}
+
+/// Lists repositories (public, private, and organization) the token can reach, sorted from most recent to oldest.
 pub fn list_repos(token: &str) -> Result<Vec<RemoteRepo>, String> {
     validate_token(token)?;
-    let mut repos = Vec::new();
+    let mut repos: Vec<RemoteRepo> = Vec::new();
     for page in 1..=3 {
         let url = format!(
             "{API}/user/repos?per_page=100&page={page}&visibility=all&affiliation=owner,collaborator,organization_member&sort=updated&direction=desc"
@@ -327,39 +423,14 @@ pub fn list_repos(token: &str) -> Result<Vec<RemoteRepo>, String> {
             break;
         }
         for item in array {
-            let full_name = item
-                .get("full_name")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            if full_name.is_empty() {
-                continue;
+            if let Some(repo) = parse_remote_repo(item, false) {
+                if !repos
+                    .iter()
+                    .any(|r| r.full_name.eq_ignore_ascii_case(&repo.full_name))
+                {
+                    repos.push(repo);
+                }
             }
-            let updated_at = item
-                .get("pushed_at")
-                .and_then(Value::as_str)
-                .or_else(|| item.get("updated_at").and_then(Value::as_str))
-                .unwrap_or("")
-                .to_string();
-            repos.push(RemoteRepo {
-                full_name,
-                default_branch: item
-                    .get("default_branch")
-                    .and_then(Value::as_str)
-                    .unwrap_or("main")
-                    .to_string(),
-                private: item.get("private").and_then(Value::as_bool).unwrap_or(false),
-                can_push: item
-                    .pointer("/permissions/push")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                description: item
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                updated_at,
-            });
         }
         if array.len() < 100 {
             break;
@@ -372,43 +443,47 @@ pub fn list_repos(token: &str) -> Result<Vec<RemoteRepo>, String> {
         if let Ok(value) = get_json(&priv_url, token) {
             if let Some(array) = value.as_array() {
                 for item in array {
-                    let full_name = item
-                        .get("full_name")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    if full_name.is_empty()
-                        || repos
+                    if let Some(mut repo) = parse_remote_repo(item, false) {
+                        repo.private = true;
+                        if !repos
                             .iter()
-                            .any(|r| r.full_name.eq_ignore_ascii_case(&full_name))
-                    {
-                        continue;
+                            .any(|r| r.full_name.eq_ignore_ascii_case(&repo.full_name))
+                        {
+                            repos.push(repo);
+                        }
                     }
-                    let updated_at = item
-                        .get("pushed_at")
-                        .and_then(Value::as_str)
-                        .or_else(|| item.get("updated_at").and_then(Value::as_str))
-                        .unwrap_or("")
-                        .to_string();
-                    repos.push(RemoteRepo {
-                        full_name,
-                        default_branch: item
-                            .get("default_branch")
-                            .and_then(Value::as_str)
-                            .unwrap_or("main")
-                            .to_string(),
-                        private: item.get("private").and_then(Value::as_bool).unwrap_or(true),
-                        can_push: item
-                            .pointer("/permissions/push")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
-                        description: item
-                            .get("description")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        updated_at,
-                    });
+                }
+            }
+        }
+    }
+    // Also fetch repositories from every GitHub Organization visible to this token (`/user/orgs` -> `/orgs/{org}/repos`).
+    if let Ok(orgs_val) = get_json(&format!("{API}/user/orgs?per_page=100"), token) {
+        if let Some(orgs) = orgs_val.as_array() {
+            for org in orgs {
+                let Some(org_login) = org.get("login").and_then(Value::as_str) else {
+                    continue;
+                };
+                if org_login.is_empty() {
+                    continue;
+                }
+                let org_repos_url = format!(
+                    "{API}/orgs/{org_login}/repos?per_page=100&type=all&sort=updated&direction=desc"
+                );
+                if let Ok(org_repos_val) = get_json(&org_repos_url, token) {
+                    if let Some(array) = org_repos_val.as_array() {
+                        for item in array {
+                            if let Some(repo) = parse_remote_repo(item, true) {
+                                if let Some(existing) = repos
+                                    .iter_mut()
+                                    .find(|r| r.full_name.eq_ignore_ascii_case(&repo.full_name))
+                                {
+                                    existing.is_org = true;
+                                } else {
+                                    repos.push(repo);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -419,6 +494,64 @@ pub fn list_repos(token: &str) -> Result<Vec<RemoteRepo>, String> {
             .then_with(|| a.full_name.to_lowercase().cmp(&b.full_name.to_lowercase()))
     });
     Ok(repos)
+}
+
+/// Lists and merges repositories from both the primary token and the optional Organization token.
+pub fn list_all_repos(settings: &GitHubSettings) -> Result<Vec<RemoteRepo>, String> {
+    let mut entries: Vec<(String, bool)> = Vec::new();
+    let t1 = settings.token.trim();
+    if !t1.is_empty() {
+        entries.push((t1.to_string(), false));
+    }
+    if settings.org_enabled {
+        let t2 = settings.org_token.trim();
+        if !t2.is_empty() {
+            entries.push((t2.to_string(), true));
+        }
+    }
+    if entries.is_empty() {
+        return Err("Aucun jeton GitHub configuré.".into());
+    }
+    let mut merged: Vec<RemoteRepo> = Vec::new();
+    let mut last_err: Option<String> = None;
+    for (tok, from_org_key) in &entries {
+        match list_repos(tok) {
+            Ok(list) => {
+                for mut repo in list {
+                    if *from_org_key {
+                        repo.is_org = true;
+                    }
+                    if let Some(existing) = merged
+                        .iter_mut()
+                        .find(|r| r.full_name.eq_ignore_ascii_case(&repo.full_name))
+                    {
+                        existing.can_push = existing.can_push || repo.can_push;
+                        existing.private = existing.private || repo.private;
+                        existing.is_org = existing.is_org || repo.is_org;
+                        if repo.updated_at > existing.updated_at {
+                            existing.updated_at = repo.updated_at;
+                        }
+                    } else {
+                        merged.push(repo);
+                    }
+                }
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+    if merged.is_empty() {
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+    }
+    merged.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.full_name.to_lowercase().cmp(&b.full_name.to_lowercase()))
+    });
+    Ok(merged)
 }
 
 // ──────────────────────────────── git plumbing ────────────────────────────────
@@ -720,8 +853,11 @@ pub fn commit_and_push(
     repo: &RepoConfig,
     message: &str,
 ) -> Result<String, String> {
-    let token = settings.token.trim();
-    validate_token(token)?;
+    let tokens = candidate_tokens(settings);
+    let Some(first_token) = tokens.first() else {
+        return Err("Aucun jeton GitHub configuré.".into());
+    };
+    validate_token(first_token)?;
     if !is_valid_full_name(&repo.full_name) {
         return Err(format!("Dépôt invalide : « {} ».", repo.full_name));
     }
@@ -742,7 +878,7 @@ pub fn commit_and_push(
     }
 
     let (name, email) = resolve_author(repo, settings);
-    let commit = commit_with_identity(&dir, &message, &name, &email, token);
+    let commit = commit_with_identity(&dir, &message, &name, &email, first_token);
     if !commit.success {
         let text = commit.error_text();
         if text.contains("Please tell me who you are")
@@ -764,44 +900,57 @@ pub fn commit_and_push(
     } else {
         repo.branch.trim().to_string()
     };
-    let url = push_url(&repo.full_name, token)?;
-    let push = git(
-        &["push", &url, &format!("HEAD:refs/heads/{branch}")],
-        Some(&dir),
-        Some(token),
-    );
-    if !push.success {
-        return Err(format!(
-            "Commit créé localement mais le push a échoué : {}",
-            push.error_text()
-        ));
+    let mut last_err = String::new();
+    for tok in &tokens {
+        let Ok(url) = push_url(&repo.full_name, tok) else {
+            continue;
+        };
+        let push = git(
+            &["push", &url, &format!("HEAD:refs/heads/{branch}")],
+            Some(&dir),
+            Some(tok),
+        );
+        if push.success {
+            return Ok(format!(
+                "Publication réussie sur {} ({branch}) : {message}",
+                repo.full_name
+            ));
+        }
+        last_err = redact_settings(&push.error_text(), settings);
     }
-    Ok(format!(
-        "Publication réussie sur {} ({branch}) : {message}",
-        repo.full_name
+    Err(format!(
+        "Commit créé localement mais le push a échoué : {last_err}"
     ))
 }
 
 /// `git pull --ff-only` before publishing, so a push is never rejected for being behind.
 pub fn pull(settings: &GitHubSettings, repo: &RepoConfig) -> Result<String, String> {
     let dir = validate_repo_path(&repo.local_path)?;
-    let token = settings.token.trim();
-    validate_token(token)?;
+    let tokens = candidate_tokens(settings);
+    if tokens.is_empty() {
+        return Err("Aucun jeton GitHub configuré.".into());
+    }
     let branch = if repo.branch.trim().is_empty() {
         repo.default_branch.clone()
     } else {
         repo.branch.clone()
     };
-    let url = push_url(&repo.full_name, token)?;
-    let outcome = git(
-        &["pull", "--ff-only", &url, &branch],
-        Some(&dir),
-        Some(token),
-    );
-    if !outcome.success {
-        return Err(format!("Récupération impossible : {}", outcome.error_text()));
+    let mut last_err = String::new();
+    for tok in &tokens {
+        let Ok(url) = push_url(&repo.full_name, tok) else {
+            continue;
+        };
+        let outcome = git(
+            &["pull", "--ff-only", &url, &branch],
+            Some(&dir),
+            Some(tok),
+        );
+        if outcome.success {
+            return Ok("Dépôt mis à jour depuis GitHub.".to_string());
+        }
+        last_err = redact_settings(&outcome.error_text(), settings);
     }
-    Ok("Dépôt mis à jour depuis GitHub.".to_string())
+    Err(format!("Récupération impossible : {last_err}"))
 }
 
 /// Opens an already-cloned GitHub repository on disk or clones it into
@@ -837,16 +986,27 @@ pub fn clone_or_open_repo(
     };
 
     if !target_dir.join(".git").exists() {
-        let token = settings.token.trim();
-        validate_token(token)?;
-        let clone_url = format!("https://x-access-token:{token}@github.com/{full_name}.git");
+        let tokens = candidate_tokens(settings);
+        if tokens.is_empty() {
+            return Err("Aucun jeton GitHub configuré.".into());
+        }
         let target_str = target_dir.to_string_lossy().into_owned();
-        let outcome = git(&["clone", &clone_url, &target_str], None, Some(token));
-        if !outcome.success && !target_dir.join(".git").exists() {
-            return Err(format!(
-                "Échec du clonage de {full_name} : {}",
-                redact(&outcome.error_text(), token)
-            ));
+        let mut cloned = false;
+        let mut last_err = String::new();
+        for tok in &tokens {
+            if validate_token(tok).is_err() {
+                continue;
+            }
+            let clone_url = format!("https://x-access-token:{tok}@github.com/{full_name}.git");
+            let outcome = git(&["clone", &clone_url, &target_str], None, Some(tok));
+            if outcome.success || target_dir.join(".git").exists() {
+                cloned = true;
+                break;
+            }
+            last_err = redact_settings(&outcome.error_text(), settings);
+        }
+        if !cloned {
+            return Err(format!("Échec du clonage de {full_name} : {last_err}"));
         }
         // Strip the token from `.git/config` immediately after cloning.
         let clean_url = format!("https://github.com/{full_name}.git");

@@ -8,6 +8,7 @@ impl DesktopApp {
             self.left_sidebar_width.clamp(170.0, 440.0)
         };
         let rect = ui.max_rect();
+        ui.shrink_clip_rect(rect);
         ui.painter().rect_filled(rect, 0.0, BASE);
         ui.painter().vline(
             rect.right() - 0.5,
@@ -314,6 +315,7 @@ impl DesktopApp {
     }
 
     pub(super) fn draw_onboarding_card(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
+        ui.painter().rect_filled(rect, 0.0, BASE);
         ui.painter()
             .hline(rect.x_range(), rect.top(), egui::Stroke::new(1.0, BORDER));
         let card = egui::Rect::from_min_size(
@@ -557,7 +559,8 @@ impl DesktopApp {
                         }
                     }
                 }
-                self.draw_list(ui, width, list_rect);
+                let inner_w = ui.available_width().min(width);
+                self.draw_list(ui, inner_w, list_rect);
             });
     }
 
@@ -598,6 +601,56 @@ impl DesktopApp {
             MUTED,
         );
 
+        let days_badge_label = if self.prefs.sidebar_max_days == 0 {
+            "∞".to_string()
+        } else {
+            format!("≤{}j", self.prefs.sidebar_max_days)
+        };
+        let badge_rect = egui::Rect::from_center_size(
+            egui::pos2(header_rect.right() - 80.0, header_rect.center().y),
+            egui::vec2(34.0, 20.0),
+        );
+        let badge_resp = ui
+            .interact(badge_rect, egui::Id::new("days-filter-badge"), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(self.tr(
+                "Auto-hide history older than N days (click to change)",
+                "Masquer automatiquement l'historique plus ancien que N jours (cliquer pour modifier)",
+            ));
+        ui.painter().rect_filled(
+            badge_rect,
+            5.0,
+            if badge_resp.hovered() {
+                SURFACE_RAISED
+            } else {
+                SURFACE
+            },
+        );
+        ui.painter().rect_stroke(
+            badge_rect,
+            5.0,
+            egui::Stroke::new(
+                1.0,
+                if self.prefs.sidebar_max_days > 0 {
+                    GOLD.gamma_multiply(0.55)
+                } else {
+                    BORDER
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().text(
+            badge_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            days_badge_label,
+            theme::semibold(10.5),
+            if self.prefs.sidebar_max_days > 0 {
+                GOLD
+            } else {
+                MUTED
+            },
+        );
+
         let filter_rect = egui::Rect::from_center_size(
             egui::pos2(header_rect.right() - 48.0, header_rect.center().y),
             egui::vec2(24.0, 24.0),
@@ -605,7 +658,7 @@ impl DesktopApp {
         let filter_resp = ui
             .interact(filter_rect, egui::Id::new("filter-panel"), egui::Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(self.tr("Sort & layout", "Tri & affichage"));
+            .on_hover_text(self.tr("Sort, projects & date retention", "Tri, projets & rétention par date"));
         if filter_resp.hovered() {
             ui.painter().rect_filled(filter_rect, 5.0, SURFACE_RAISED);
         }
@@ -614,7 +667,7 @@ impl DesktopApp {
             filter_rect,
             if filter_resp.hovered() { TEXT } else { MUTED },
         );
-        if filter_resp.clicked() {
+        if filter_resp.clicked() || badge_resp.clicked() {
             self.popup = Some(Popup::Filter(filter_resp.rect.left_bottom()));
             self.popup_just_opened = true;
         }
@@ -644,12 +697,16 @@ impl DesktopApp {
 
         if self.prefs.grouped {
             let all_projects = self.project_groups();
+            let total_projects_count = all_projects.len();
             let active_ws_norm = self
                 .selected_workspace
                 .as_ref()
                 .map(|w| crate::model::normalize_workspace_path(&w.path).to_lowercase());
-            // Cap the inline sidebar list to Recent (top 3) + Pinned + Active project
-            // so adding many projects never stretches the sidebar to infinity.
+            let max_unpinned_projects = if self.prefs.sidebar_max_projects == 0 {
+                usize::MAX
+            } else {
+                self.prefs.sidebar_max_projects
+            };
             let mut recent_unpinned_count = 0usize;
             let projects: Vec<(String, String, Vec<Conversation>, String)> = all_projects
                 .into_iter()
@@ -660,7 +717,7 @@ impl DesktopApp {
                         .is_some_and(|a| a.eq_ignore_ascii_case(proj_path));
                     if is_pinned || is_active {
                         true
-                    } else if recent_unpinned_count < 3 {
+                    } else if recent_unpinned_count < max_unpinned_projects {
                         recent_unpinned_count += 1;
                         true
                     } else {
@@ -668,6 +725,7 @@ impl DesktopApp {
                     }
                 })
                 .collect();
+            let hidden_projects_count = total_projects_count.saturating_sub(projects.len());
             for (key, label, list, proj_path) in projects {
                 let collapsed = self.collapsed_folders.contains(&key);
                 let proj_pinned = self.is_project_pinned(&proj_path);
@@ -873,6 +931,34 @@ impl DesktopApp {
                 }
             }
 
+            if hidden_projects_count > 0 {
+                let more_proj_rect = egui::Rect::from_min_size(
+                    egui::pos2(ui.cursor().left() + 6.0, ui.cursor().top()),
+                    egui::vec2(width - 12.0, 26.0),
+                );
+                let (_, mp_resp) =
+                    ui.allocate_exact_size(egui::vec2(width, 26.0), egui::Sense::click());
+                let mp_resp = mp_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                if mp_resp.hovered() {
+                    ui.painter().rect_filled(more_proj_rect, 6.0, SURFACE_RAISED);
+                }
+                ui.painter().text(
+                    egui::pos2(more_proj_rect.left() + 28.0, more_proj_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    format!(
+                        "+ {} {}",
+                        hidden_projects_count,
+                        self.tr("more projects…", "autres projets…")
+                    ),
+                    theme::semibold(11.5),
+                    GOLD,
+                );
+                if mp_resp.clicked() {
+                    self.prefs.sidebar_max_projects = 0;
+                    self.save_prefs();
+                }
+            }
+
             // Sidebar quick entries: "This Computer >" and "GitHub >" right below recent projects
             let tc_row_rect = egui::Rect::from_min_size(
                 egui::pos2(ui.cursor().left() + 6.0, ui.cursor().top()),
@@ -1047,7 +1133,7 @@ impl DesktopApp {
                     .conversations
                     .iter()
                     .find(|c| c.id == dragged_id)
-                    .map(|c| ellipsize(&c.title, 28))
+                    .map(|c| ellipsize(&crate::model::clean_display_title(&c.title), 28))
                     .unwrap_or_else(|| "Conversation".to_string());
                 let target_label = match &self.drag_hovered_project {
                     Some(Some(path)) => format!("➔ 📁 {}", crate::model::workspace_label(path)),
@@ -1196,7 +1282,8 @@ impl DesktopApp {
                 row_rect.bottom() - 4.0,
             ),
         );
-        self.draw_truncated(ui, title_rect, &conversation.title, 13.0, title_color);
+        let clean_title = crate::model::clean_display_title(&conversation.title);
+        self.draw_truncated(ui, title_rect, &clean_title, 13.0, title_color);
 
         let is_error = conversation.execution_status.as_deref() == Some("error")
             || conversation.sandbox_status.as_deref() == Some("ERROR");
@@ -1322,96 +1409,254 @@ impl DesktopApp {
         }
 
         // Render spawned sub-agents directly under the conversation in the left sidebar
-        let subagents = crate::engine::list_subagents(&conversation.id);
+        let subagents = crate::engine::list_subagent_summaries(&conversation.id);
         if !subagents.is_empty() {
-            for sub in &subagents {
-                let (sub_outer, sub_resp) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), 24.0),
-                    egui::Sense::click(),
-                );
-                let sub_resp = sub_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                let sub_selected = matches!(&self.screen, Screen::Conversation(cur) if cur == &sub.id)
+            let running_subs = subagents.iter().filter(|s| s.status == "running").count();
+            let done_subs = subagents
+                .iter()
+                .filter(|s| s.status == "finished" || s.status == "done")
+                .count();
+            let any_sub_selected = subagents.iter().any(|sub| {
+                matches!(&self.screen, Screen::Conversation(cur) if cur == &sub.id)
                     || (self.context_open
                         && self.right_panel_tab == RightPanelTab::Subagents
-                        && self.selected_subagent_id.as_deref() == Some(sub.id.as_str()));
-                let sub_rect = egui::Rect::from_min_max(
-                    egui::pos2(sub_outer.left() + 18.0, sub_outer.top() + 1.0),
-                    egui::pos2(sub_outer.right() - 6.0, sub_outer.bottom() - 1.0),
-                );
-                if sub_selected || sub_resp.hovered() {
-                    ui.painter().rect_filled(
-                        sub_rect,
-                        5.0,
-                        if sub_selected {
-                            SURFACE_RAISED
+                        && self.selected_subagent_id.as_deref() == Some(sub.id.as_str()))
+            });
+            // Auto-collapse finished sub-agent swarms on inactive conversations unless user expanded them
+            let group_collapsed = if self.collapsed_subagents.contains(&conversation.id) {
+                true
+            } else if self.expanded_subagents.contains(&conversation.id)
+                || running_subs > 0
+                || active
+                || any_sub_selected
+            {
+                false
+            } else {
+                subagents.len() >= 3 && running_subs == 0
+            };
+
+            // Compact collapsible sub-agents group header pill
+            let (grp_outer, grp_resp) = ui.allocate_exact_size(
+                egui::vec2(width, 22.0),
+                egui::Sense::click(),
+            );
+            let grp_resp = grp_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let grp_rect = egui::Rect::from_min_max(
+                egui::pos2(grp_outer.left() + 18.0, grp_outer.top() + 1.0),
+                egui::pos2(grp_outer.right() - 6.0, grp_outer.bottom() - 1.0),
+            );
+            if grp_resp.hovered() {
+                ui.painter().rect_filled(grp_rect, 4.0, SURFACE);
+            }
+            ui.painter().vline(
+                grp_outer.left() + 13.0,
+                grp_outer.top()..=grp_outer.bottom(),
+                egui::Stroke::new(1.0, BORDER),
+            );
+            theme::chevron(
+                ui.painter(),
+                egui::pos2(grp_rect.left() + 7.0, grp_rect.center().y),
+                6.5,
+                if running_subs > 0 { GOLD } else { MUTED },
+                if group_collapsed {
+                    theme::Chevron::Right
+                } else {
+                    theme::Chevron::Down
+                },
+            );
+            let summary_txt = if running_subs > 0 {
+                format!(
+                    "{} {} · {} {}",
+                    subagents.len(),
+                    self.tr("sub-agents", "sous-agents"),
+                    running_subs,
+                    self.tr("active", "en cours")
+                )
+            } else {
+                format!(
+                    "{} {} · {done_subs} ✓",
+                    subagents.len(),
+                    self.tr("sub-agents", "sous-agents")
+                )
+            };
+            let sum_clip = egui::Rect::from_min_max(
+                egui::pos2(grp_rect.left() + 16.0, grp_rect.top()),
+                egui::pos2(grp_rect.right() - 6.0, grp_rect.bottom()),
+            );
+            self.draw_truncated(
+                ui,
+                sum_clip,
+                &summary_txt,
+                10.8,
+                if running_subs > 0 {
+                    GOLD
+                } else if grp_resp.hovered() {
+                    TEXT_SOFT
+                } else {
+                    MUTED
+                },
+            );
+            if grp_resp.clicked() {
+                if group_collapsed {
+                    self.collapsed_subagents.remove(&conversation.id);
+                    self.expanded_subagents.insert(conversation.id.clone());
+                } else {
+                    self.expanded_subagents.remove(&conversation.id);
+                    self.collapsed_subagents.insert(conversation.id.clone());
+                }
+            }
+
+            if !group_collapsed {
+                let show_all_subs = self.expanded_subagents.contains(&conversation.id);
+                let visible_limit = if show_all_subs {
+                    subagents.len()
+                } else {
+                    subagents.len().min(4)
+                };
+                for sub in subagents.iter().take(visible_limit) {
+                    let (sub_outer, sub_resp) = ui.allocate_exact_size(
+                        egui::vec2(width, 23.0),
+                        egui::Sense::click(),
+                    );
+                    let sub_resp = sub_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let sub_selected =
+                        matches!(&self.screen, Screen::Conversation(cur) if cur == &sub.id)
+                            || (self.context_open
+                                && self.right_panel_tab == RightPanelTab::Subagents
+                                && self.selected_subagent_id.as_deref() == Some(sub.id.as_str()));
+                    let sub_rect = egui::Rect::from_min_max(
+                        egui::pos2(sub_outer.left() + 22.0, sub_outer.top() + 1.0),
+                        egui::pos2(sub_outer.right() - 6.0, sub_outer.bottom() - 1.0),
+                    );
+                    if sub_selected || sub_resp.hovered() {
+                        ui.painter().rect_filled(
+                            sub_rect,
+                            5.0,
+                            if sub_selected {
+                                SURFACE_RAISED
+                            } else {
+                                egui::Color32::from_rgba_unmultiplied(0x1C, 0x1C, 0x1C, 190)
+                            },
+                        );
+                    }
+                    // Vertical branch guide line
+                    ui.painter().vline(
+                        sub_outer.left() + 13.0,
+                        sub_outer.top()..=sub_outer.bottom(),
+                        egui::Stroke::new(1.0, BORDER),
+                    );
+                    let dot_col = if sub.status == "running" {
+                        GOLD
+                    } else if sub.status == "finished" || sub.status == "done" {
+                        GREEN
+                    } else {
+                        RED
+                    };
+                    ui.painter().circle_filled(
+                        egui::pos2(sub_rect.left() + 8.0, sub_rect.center().y),
+                        2.8,
+                        dot_col,
+                    );
+                    let display_name = if sub.name.trim().is_empty() {
+                        &sub.role
+                    } else {
+                        &sub.name
+                    };
+                    let step_short = if sub.status == "finished" || sub.status == "done" {
+                        "✓".to_string()
+                    } else if sub.status == "error" {
+                        "✕".to_string()
+                    } else {
+                        ellipsize(sub.last_step.trim(), 10)
+                    };
+                    let right_status_reserve = if step_short.chars().count() <= 2 {
+                        22.0
+                    } else {
+                        54.0
+                    };
+                    let name_rect = egui::Rect::from_min_max(
+                        egui::pos2(sub_rect.left() + 16.0, sub_rect.top()),
+                        egui::pos2(
+                            (sub_rect.right() - right_status_reserve).max(sub_rect.left() + 36.0),
+                            sub_rect.bottom(),
+                        ),
+                    );
+                    self.draw_truncated(
+                        ui,
+                        name_rect,
+                        display_name,
+                        11.3,
+                        if sub_selected || sub_resp.hovered() {
+                            TEXT
                         } else {
-                            egui::Color32::from_rgba_unmultiplied(0x1C, 0x1C, 0x1C, 190)
+                            TEXT_SOFT
                         },
                     );
-                }
-                // Vertical branch guide line
-                ui.painter().vline(
-                    sub_outer.left() + 13.0,
-                    sub_outer.top()..=sub_outer.bottom(),
-                    egui::Stroke::new(1.0, BORDER),
-                );
-                let dot_col = if sub.status == "running" {
-                    GOLD
-                } else if sub.status == "finished" || sub.status == "done" {
-                    GREEN
-                } else {
-                    RED
-                };
-                ui.painter().circle_filled(
-                    egui::pos2(sub_rect.left() + 8.0, sub_rect.center().y),
-                    2.8,
-                    dot_col,
-                );
-                let display_name = if sub.name.trim().is_empty() {
-                    &sub.role
-                } else {
-                    &sub.name
-                };
-                let name_rect = egui::Rect::from_min_max(
-                    egui::pos2(sub_rect.left() + 16.0, sub_rect.top()),
-                    egui::pos2(sub_rect.right() - 56.0, sub_rect.bottom()),
-                );
-                self.draw_truncated(
-                    ui,
-                    name_rect,
-                    display_name,
-                    11.5,
-                    if sub_selected || sub_resp.hovered() {
-                        TEXT
-                    } else {
-                        TEXT_SOFT
-                    },
-                );
-                let step_short = ellipsize(sub.last_step.trim(), 12);
-                ui.painter().text(
-                    egui::pos2(sub_rect.right() - 4.0, sub_rect.center().y),
-                    egui::Align2::RIGHT_CENTER,
-                    step_short,
-                    egui::FontId::proportional(9.5),
-                    MUTED,
-                );
-                let clicked_sub = sub_resp.clicked();
-                sub_resp.on_hover_text(format!(
-                    "🤖 {}\nRôle : {} [{}]\nAction : {}\n({} messages/actions — cliquer pour ouvrir son chat DeepSeek)",
-                    display_name,
-                    sub.role,
-                    sub.mode,
-                    sub.last_step,
-                    sub.messages.len()
-                ));
-                if clicked_sub {
-                    if !self.conversations.iter().any(|c| c.id == sub.id) {
-                        if let Some(fresh) = store::read_conversation(&sub.id) {
-                            self.conversations.insert(0, fresh);
+                    ui.painter().text(
+                        egui::pos2(sub_rect.right() - 6.0, sub_rect.center().y),
+                        egui::Align2::RIGHT_CENTER,
+                        step_short,
+                        egui::FontId::proportional(9.5),
+                        if sub.status == "finished" || sub.status == "done" {
+                            GREEN
+                        } else if sub.status == "running" {
+                            GOLD
+                        } else {
+                            MUTED
+                        },
+                    );
+                    let clicked_sub = sub_resp.clicked();
+                    sub_resp.on_hover_text(format!(
+                        "🤖 {}\nRôle : {} [{}]\nAction : {}\n({} messages/actions — cliquer pour ouvrir son chat)",
+                        display_name,
+                        sub.role,
+                        sub.mode,
+                        sub.last_step,
+                        sub.message_count
+                    ));
+                    if clicked_sub {
+                        if !self.conversations.iter().any(|c| c.id == sub.id) {
+                            if let Some(fresh) = store::read_conversation(&sub.id) {
+                                self.conversations.insert(0, fresh);
+                            }
                         }
+                        if self.events_for.as_deref() != Some(conversation.id.as_str()) {
+                            self.show_conversation(conversation.id.clone());
+                        }
+                        self.selected_subagent_id = Some(sub.id.clone());
+                        self.right_panel_tab = RightPanelTab::Subagents;
+                        self.right_tab_anim_start = std::time::Instant::now();
+                        if self.right_panel_width < 580.0 {
+                            self.right_panel_width = 620.0;
+                        }
+                        self.set_right_panel_open(true, true);
                     }
-                    self.selected_subagent_id = Some(sub.id.clone());
-                    self.show_conversation(sub.id.clone());
+                }
+                if subagents.len() > 4 && !show_all_subs {
+                    let (more_r, more_resp) = ui.allocate_exact_size(
+                        egui::vec2(width, 20.0),
+                        egui::Sense::click(),
+                    );
+                    let more_resp = more_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    ui.painter().vline(
+                        more_r.left() + 13.0,
+                        more_r.top()..=more_r.bottom(),
+                        egui::Stroke::new(1.0, BORDER),
+                    );
+                    ui.painter().text(
+                        egui::pos2(more_r.left() + 30.0, more_r.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        format!(
+                            "+ {} {}…",
+                            subagents.len() - 4,
+                            self.tr("more sub-agents", "autres sous-agents")
+                        ),
+                        egui::FontId::proportional(10.5),
+                        if more_resp.hovered() { GOLD } else { DIM },
+                    );
+                    if more_resp.clicked() {
+                        self.expanded_subagents.insert(conversation.id.clone());
+                    }
                 }
             }
         }
@@ -1435,6 +1680,7 @@ impl DesktopApp {
     }
 
     pub(super) fn draw_footer(&mut self, ui: &mut egui::Ui, rect: egui::Rect, collapsed: bool) {
+        ui.painter().rect_filled(rect, 0.0, BASE);
         ui.painter()
             .hline(rect.x_range(), rect.top(), egui::Stroke::new(1.0, BORDER));
         let is_settings = matches!(self.screen, Screen::Settings);
@@ -1640,29 +1886,94 @@ impl DesktopApp {
                 });
                 ui.add_space(10.0);
 
-                ui.horizontal(|ui| {
-                    let save_label = self.tr("Save token", "Enregistrer le jeton");
+                let org_cb_label = self.tr(
+                    "Include a GitHub Organization (2nd API key)",
+                    "Inclure une Organisation GitHub (2e clé API)",
+                );
+                if ui
+                    .checkbox(
+                        &mut self.github.org_enabled,
+                        egui::RichText::new(org_cb_label)
+                            .font(theme::semibold(12.0))
+                            .color(TEXT),
+                    )
+                    .changed()
+                {
+                    let _ = crate::github::save_settings(&self.github);
+                }
+
+                if self.github.org_enabled {
+                    ui.add_space(4.0);
                     if ui
-                        .add_enabled(
-                            !self.github_token_input.trim().is_empty(),
-                            egui::Button::new(save_label),
+                        .link(
+                            egui::RichText::new(self.tr(
+                                "↗ Create Organization API Key on GitHub (choose Organization in Resource owner)",
+                                "↗ Créer la 2e clé API pour l'Organisation sur GitHub (Resource owner : Organisation)",
+                            ))
+                            .size(11.5)
+                            .color(GOLD),
                         )
                         .clicked()
                     {
+                        self.ctx.open_url(egui::OpenUrl::new_tab(
+                            "https://github.com/settings/personal-access-tokens/new",
+                        ));
+                    }
+                    ui.add_space(4.0);
+                    let org_hint = self.tr(
+                        "Organization API key (github_pat_… / ghp_…)",
+                        "Clé API de l'Organisation (github_pat_… / ghp_…)",
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.github_org_token_input)
+                            .password(true)
+                            .desired_width(360.0)
+                            .hint_text(org_hint),
+                    );
+                    ui.add_space(8.0);
+                }
+
+                ui.horizontal(|ui| {
+                    let save_label = self.tr("Save token(s)", "Enregistrer la/les clé(s)");
+                    let has_any_input = !self.github_token_input.trim().is_empty()
+                        || (self.github.org_enabled && !self.github_org_token_input.trim().is_empty());
+                    if ui
+                        .add_enabled(has_any_input, egui::Button::new(save_label))
+                        .clicked()
+                    {
                         let token = self.github_token_input.trim().to_string();
-                        match crate::github::validate_token(&token) {
+                        let org_token = self.github_org_token_input.trim().to_string();
+                        let check_res = if !token.is_empty() {
+                            crate::github::validate_token(&token)
+                        } else {
+                            crate::github::validate_token(&org_token)
+                        };
+                        match check_res {
                             Err(err) => self.toast(err, true),
                             Ok(()) => {
-                                self.github.token = token.clone();
+                                if !token.is_empty() {
+                                    self.github.token = token.clone();
+                                    self.github_token_input.clear();
+                                }
+                                if self.github.org_enabled && !org_token.is_empty() {
+                                    self.github.org_token = org_token.clone();
+                                    self.github_org_token_input.clear();
+                                }
                                 self.github.enabled = true;
-                                self.github_token_input.clear();
                                 match crate::github::save_settings(&self.github) {
                                     Ok(()) => {
                                         self.github_busy = true;
+                                        let verify_tok = if !token.is_empty() {
+                                            token
+                                        } else if !org_token.is_empty() {
+                                            org_token
+                                        } else {
+                                            self.github.token.clone()
+                                        };
                                         let tx = self.tx.clone();
                                         let ctx = self.ctx.clone();
                                         std::thread::spawn(move || {
-                                            let result = crate::github::verify_token(&token)
+                                            let result = crate::github::verify_token(&verify_tok)
                                                 .map(|id| (id.login, id.name));
                                             deliver(&tx, &ctx, Msg::GitHubVerified(result));
                                         });
@@ -1678,6 +1989,7 @@ impl DesktopApp {
                             .clicked()
                     {
                         self.github.token.clear();
+                        self.github.org_token.clear();
                         self.github.login.clear();
                         self.github_remotes.clear();
                         self.github_repos_fetched_once = false;
@@ -1700,11 +2012,11 @@ impl DesktopApp {
                             .clicked()
                     {
                         self.github_busy = true;
-                        let token = self.github.token.clone();
+                        let settings = self.github.clone();
                         let tx = self.tx.clone();
                         let ctx = self.ctx.clone();
                         std::thread::spawn(move || {
-                            let result = crate::github::list_repos(&token);
+                            let result = crate::github::list_all_repos(&settings);
                             deliver(&tx, &ctx, Msg::GitHubRepos(result));
                         });
                     }
@@ -1874,10 +2186,14 @@ impl DesktopApp {
                         .show_ui(ui, |ui| {
                             let remotes = self.github_remotes.clone();
                             for repo in &remotes {
-                                let label = if repo.private {
-                                    format!("🔒 {}", repo.full_name)
+                                let label = if repo.is_org && repo.private {
+                                    format!("🏢 🔒 {} [Org · Privé]", repo.full_name)
+                                } else if repo.is_org {
+                                    format!("🏢 🌐 {} [Org · Public]", repo.full_name)
+                                } else if repo.private {
+                                    format!("🔒 {} [Privé]", repo.full_name)
                                 } else {
-                                    format!("🌐 {}", repo.full_name)
+                                    format!("🌐 {} [Public]", repo.full_name)
                                 };
                                 ui.selectable_value(
                                     &mut self.github_pick_repo,
@@ -1993,6 +2309,111 @@ impl DesktopApp {
                     .size(11.0)
                     .color(DIM),
                 );
+            });
+
+        ui.add_space(16.0);
+
+        // ── 4. Auto-Updater (https://github.com/MyMasha/mashflow · branch main) ──
+        egui::Frame::NONE
+            .fill(SURFACE)
+            .stroke(egui::Stroke::new(1.0, BORDER))
+            .corner_radius(10.0)
+            .inner_margin(18.0)
+            .show(ui, |ui| {
+                ui.set_width(max_w - 38.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(self.tr(
+                            "Auto-Updater · MyMasha/mashflow (main)",
+                            "Auto-Updater · MyMasha/mashflow (branche main)",
+                        ))
+                        .font(theme::semibold(14.0))
+                        .color(TEXT),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let mut auto_chk = self.updater.auto_check;
+                        if Self::toggle_switch(ui, &mut auto_chk) {
+                            self.updater.auto_check = auto_chk;
+                            let _ = crate::updater::save_settings(&self.updater);
+                        }
+                        ui.label(
+                            egui::RichText::new(self.tr("Auto-check", "Vérif. auto"))
+                                .size(11.5)
+                                .color(if self.updater.auto_check { GOLD } else { MUTED }),
+                        );
+                    });
+                });
+                ui.add_space(6.0);
+                if self.updater_checking || self.updater_installing {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(13.0).color(GOLD));
+                        ui.label(
+                            egui::RichText::new(if self.updater_installing {
+                                self.tr(
+                                    "Downloading & applying update from MyMasha/mashflow@main…",
+                                    "Téléchargement et installation depuis MyMasha/mashflow@main…",
+                                )
+                            } else {
+                                self.tr(
+                                    "Checking https://github.com/MyMasha/mashflow (main)…",
+                                    "Vérification de https://github.com/MyMasha/mashflow (main)…",
+                                )
+                            })
+                            .size(12.0)
+                            .color(GOLD),
+                        );
+                    });
+                } else if let Some(ref err) = self.updater_error {
+                    ui.label(
+                        egui::RichText::new(format!("⚠ {err}"))
+                            .size(11.5)
+                            .color(RED),
+                    );
+                } else if let Some(ref info) = self.updater_last_check {
+                    ui.label(
+                        egui::RichText::new(if info.update_available {
+                            format!(
+                                "⬆ Mise à jour disponible ({} · {}) : {}",
+                                info.branch, info.short_sha, info.commit_message
+                            )
+                        } else {
+                            format!(
+                                "✓ MashFlow est à jour sur {} (commit {})",
+                                info.branch, info.short_sha
+                            )
+                        })
+                        .size(12.0)
+                        .color(if info.update_available { GOLD } else { GREEN }),
+                    );
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let busy = self.updater_checking || self.updater_installing;
+                    if ui
+                        .add_enabled(
+                            !busy,
+                            egui::Button::new(self.tr(
+                                "↻ Check MyMasha/mashflow (main)",
+                                "↻ Vérifier MyMasha/mashflow (main)",
+                            )),
+                        )
+                        .clicked()
+                    {
+                        self.trigger_update_check(true);
+                    }
+                    if ui
+                        .add_enabled(
+                            !busy && self.updater_last_check.is_some(),
+                            egui::Button::new(self.tr(
+                                "⬆ Update from main",
+                                "⬆ Mettre à jour depuis main",
+                            )),
+                        )
+                        .clicked()
+                    {
+                        self.trigger_apply_update();
+                    }
+                });
             });
 
         if let Some(id) = to_remove {

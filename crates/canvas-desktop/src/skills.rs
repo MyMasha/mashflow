@@ -1075,7 +1075,7 @@ pub fn match_skills_for_prompt(
     ];
 
     for (skill_name, keywords) in keyword_map {
-        if matched.len() >= 5 {
+        if matched.len() >= 2 {
             break;
         }
         if keywords.iter().any(|kw| lower.contains(kw)) {
@@ -1087,6 +1087,7 @@ pub fn match_skills_for_prompt(
         }
     }
 
+    matched.truncate(3);
     matched
 }
 
@@ -1099,6 +1100,7 @@ pub fn adaptive_skills_section(skills: &[Skill], active_names: &[String]) -> Str
     let active_skills: Vec<&Skill> = skills
         .iter()
         .filter(|s| active_names.iter().any(|n| n.eq_ignore_ascii_case(&s.name)))
+        .take(3)
         .collect();
     let inactive_skills: Vec<&Skill> = skills
         .iter()
@@ -1106,28 +1108,50 @@ pub fn adaptive_skills_section(skills: &[Skill], active_names: &[String]) -> Str
         .collect();
 
     if !active_skills.is_empty() {
-        out.push_str("\n\n<active_skills>\nThe following specialized skill playbooks are active for this task. Apply their guidelines:\n");
+        out.push_str("\n\n<active_skills>\nThe following specialized skill playbooks are active for this task:\n");
         for skill in active_skills {
             let dir_note = skill
                 .folder
                 .as_ref()
                 .map(|p| format!("\nSkill directory on disk: {}\n", p.display()))
                 .unwrap_or_default();
+            let raw_body = skill.body.trim();
+            let body_cow = if raw_body.chars().count() > 2_200 {
+                let snippet: String = raw_body.chars().take(2_200).collect();
+                format!(
+                    "{snippet}\n... [skill summary truncated; call `use_skill` with name=\"{}\" if full details are needed]",
+                    skill.name
+                )
+            } else {
+                raw_body.to_string()
+            };
             out.push_str(&format!(
                 "\n### Skill: {} ({}){}\n{}\n",
-                skill.name,
-                skill.description,
-                dir_note,
-                skill.body.trim()
+                skill.name, skill.description, dir_note, body_cow
             ));
         }
         out.push_str("</active_skills>");
     }
 
     if !inactive_skills.is_empty() {
-        out.push_str("\n\n<available_skills_catalog>\nOther available skill playbooks (call `use_skill` only if the task shifts to one of these domains):\n");
-        for skill in inactive_skills {
-            out.push_str(&format!("- `{}`: {}\n", skill.name, skill.description));
+        out.push_str("\n\n<available_skills_catalog>\nOther available skill playbooks (call `use_skill` only if needed):\n");
+        for skill in inactive_skills.iter().take(25) {
+            let desc: String = if skill.description.chars().count() > 90 {
+                let short: String = skill.description.chars().take(90).collect();
+                format!("{short}...")
+            } else {
+                skill.description.clone()
+            };
+            out.push_str(&format!("- `{}`: {}\n", skill.name, desc));
+        }
+        if inactive_skills.len() > 25 {
+            let extra_names: Vec<&str> = inactive_skills
+                .iter()
+                .skip(25)
+                .take(40)
+                .map(|s| s.name.as_str())
+                .collect();
+            out.push_str(&format!("- More skills: {}\n", extra_names.join(", ")));
         }
         out.push_str("</available_skills_catalog>");
     }

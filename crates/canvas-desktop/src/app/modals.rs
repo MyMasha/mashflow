@@ -13,33 +13,146 @@ impl DesktopApp {
                 .fixed_pos(pos)
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
-                    egui::Frame::popup(ui.style()).fill(SURFACE).show(ui, |ui| {
-                        ui.set_width(220.0);
-                        ui.add_space(4.0);
-                        if menu_row(
-                            ui,
-                            &self.i18n.t("CONVERSATION_PANEL$BY_WORKSPACE"),
-                            self.prefs.grouped,
-                        ) {
-                            action = Some(Action::Grouped(true));
-                        }
-                        if menu_row(
-                            ui,
-                            &self.i18n.t("CONVERSATION_PANEL$LAYOUT_RECENT_ACTIVITY"),
-                            !self.prefs.grouped,
-                        ) {
-                            action = Some(Action::Grouped(false));
-                        }
-                        ui.separator();
-                        let mut show_archived = self.prefs.show_archived;
-                        if ui
-                            .checkbox(&mut show_archived, self.i18n.t("COMMON$ARCHIVED"))
-                            .changed()
-                        {
-                            action = Some(Action::ShowArchived(show_archived));
-                        }
-                        ui.add_space(4.0);
-                    });
+                    egui::Frame::popup(ui.style())
+                        .fill(SURFACE)
+                        .stroke(egui::Stroke::new(1.0, BORDER_STRONG))
+                        .corner_radius(10.0)
+                        .inner_margin(10.0)
+                        .show(ui, |ui| {
+                            ui.set_width(256.0);
+                            if menu_row(
+                                ui,
+                                &self.i18n.t("CONVERSATION_PANEL$BY_WORKSPACE"),
+                                self.prefs.grouped,
+                            ) {
+                                action = Some(Action::Grouped(true));
+                            }
+                            if menu_row(
+                                ui,
+                                &self.i18n.t("CONVERSATION_PANEL$LAYOUT_RECENT_ACTIVITY"),
+                                !self.prefs.grouped,
+                            ) {
+                                action = Some(Action::Grouped(false));
+                            }
+
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+
+                            ui.label(
+                                egui::RichText::new(self.tr(
+                                    "Auto-hide history after (days)",
+                                    "Masquer l'historique après (jours)",
+                                ))
+                                .font(theme::semibold(11.5))
+                                .color(TEXT),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                                for (days, label) in [
+                                    (1u32, "1j"),
+                                    (3, "3j"),
+                                    (5, "5j"),
+                                    (7, "7j"),
+                                    (14, "14j"),
+                                    (30, "30j"),
+                                    (0, "∞"),
+                                ] {
+                                    let selected = self.prefs.sidebar_max_days == days;
+                                    let btn = egui::Button::new(
+                                        egui::RichText::new(label)
+                                            .size(11.5)
+                                            .color(if selected { BASE } else { TEXT_SOFT }),
+                                    )
+                                    .fill(if selected { GOLD } else { SURFACE_RAISED })
+                                    .corner_radius(6.0);
+                                    if ui.add(btn).clicked() {
+                                        self.prefs.sidebar_max_days = days;
+                                        self.save_prefs();
+                                    }
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(self.tr("Custom:", "Jours :"))
+                                        .size(11.5)
+                                        .color(MUTED),
+                                );
+                                if ui.small_button("−").clicked() {
+                                    self.prefs.sidebar_max_days =
+                                        self.prefs.sidebar_max_days.saturating_sub(1);
+                                    self.save_prefs();
+                                }
+                                let day_txt = if self.prefs.sidebar_max_days == 0 {
+                                    self.tr("Unlimited", "Illimité")
+                                } else {
+                                    format!(
+                                        "{} {}",
+                                        self.prefs.sidebar_max_days,
+                                        self.tr("day(s)", "jour(s)")
+                                    )
+                                };
+                                ui.label(
+                                    egui::RichText::new(day_txt)
+                                        .font(theme::semibold(12.0))
+                                        .color(GOLD),
+                                );
+                                if ui.small_button("+").clicked() {
+                                    self.prefs.sidebar_max_days =
+                                        (self.prefs.sidebar_max_days + 1).min(365);
+                                    self.save_prefs();
+                                }
+                            });
+
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+
+                            ui.label(
+                                egui::RichText::new(self.tr(
+                                    "Visible projects in sidebar",
+                                    "Projets visibles dans la barre",
+                                ))
+                                .font(theme::semibold(11.5))
+                                .color(TEXT),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                                for (limit, label) in [
+                                    (5usize, "5"),
+                                    (12, "12"),
+                                    (25, "25"),
+                                    (0, "Tous"),
+                                ] {
+                                    let selected = self.prefs.sidebar_max_projects == limit;
+                                    let btn = egui::Button::new(
+                                        egui::RichText::new(label)
+                                            .size(11.5)
+                                            .color(if selected { BASE } else { TEXT_SOFT }),
+                                    )
+                                    .fill(if selected { GOLD } else { SURFACE_RAISED })
+                                    .corner_radius(6.0);
+                                    if ui.add(btn).clicked() {
+                                        self.prefs.sidebar_max_projects = limit;
+                                        self.save_prefs();
+                                    }
+                                }
+                            });
+
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+                            let mut show_archived = self.prefs.show_archived;
+                            if ui
+                                .checkbox(&mut show_archived, self.i18n.t("COMMON$ARCHIVED"))
+                                .changed()
+                            {
+                                action = Some(Action::ShowArchived(show_archived));
+                            }
+                        });
                 }),
             Popup::NewThread(pos) => egui::Area::new(egui::Id::new("new-thread-popup"))
                 .fixed_pos(pos)
@@ -1882,7 +1995,7 @@ impl DesktopApp {
         if let Some(sub) = self.project_submenu {
             let sub_w = match sub {
                 ProjectSubmenu::ThisComputer => 248.0,
-                ProjectSubmenu::GitHub => 268.0,
+                ProjectSubmenu::GitHub => 308.0,
             };
             let target_y = match sub {
                 ProjectSubmenu::ThisComputer => this_computer_row_y - 6.0,
@@ -2202,23 +2315,123 @@ impl DesktopApp {
                                             });
                                             ui.add_space(8.0);
                                         } else {
+                                            let total_count = self.github_remotes.len();
+                                            let priv_count = self
+                                                .github_remotes
+                                                .iter()
+                                                .filter(|r| r.private && !r.is_org)
+                                                .count();
+                                            let org_count = self
+                                                .github_remotes
+                                                .iter()
+                                                .filter(|r| r.is_org)
+                                                .count();
+                                            let pub_count = self
+                                                .github_remotes
+                                                .iter()
+                                                .filter(|r| !r.private && !r.is_org)
+                                                .count();
+
+                                            let org_accent =
+                                                egui::Color32::from_rgb(168, 130, 255);
+                                            let cur_filter = self.github_repo_filter;
+                                            let mut next_filter = cur_filter;
+
+                                            ui.allocate_ui_with_layout(
+                                                egui::vec2(sub_w, 24.0),
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    ui.add_space(8.0);
+                                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                                    let tabs: [(u8, String, egui::Color32); 4] = [
+                                                        (
+                                                            0,
+                                                            format!(
+                                                                "{} ({})",
+                                                                self.tr("All", "Tous"),
+                                                                total_count
+                                                            ),
+                                                            TEXT,
+                                                        ),
+                                                        (
+                                                            1,
+                                                            format!(
+                                                                "{} ({})",
+                                                                self.tr("Private", "Privé"),
+                                                                priv_count
+                                                            ),
+                                                            GOLD,
+                                                        ),
+                                                        (
+                                                            2,
+                                                            format!("Org ({})", org_count),
+                                                            org_accent,
+                                                        ),
+                                                        (
+                                                            3,
+                                                            format!("Public ({})", pub_count),
+                                                            TEXT_SOFT,
+                                                        ),
+                                                    ];
+                                                    for (id, label, accent) in tabs {
+                                                        let selected = cur_filter == id;
+                                                        let fill = if selected {
+                                                            accent.gamma_multiply(0.18)
+                                                        } else {
+                                                            egui::Color32::from_white_alpha(6)
+                                                        };
+                                                        let stroke_col = if selected {
+                                                            accent.gamma_multiply(0.65)
+                                                        } else {
+                                                            BORDER
+                                                        };
+                                                        let text_col = if selected {
+                                                            accent
+                                                        } else {
+                                                            MUTED
+                                                        };
+                                                        let btn = egui::Button::new(
+                                                            egui::RichText::new(label)
+                                                                .size(10.5)
+                                                                .color(text_col),
+                                                        )
+                                                        .fill(fill)
+                                                        .stroke(egui::Stroke::new(1.0, stroke_col))
+                                                        .corner_radius(5.0);
+                                                        if ui.add(btn).clicked() {
+                                                            next_filter = id;
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                            self.github_repo_filter = next_filter;
+                                            ui.add_space(4.0);
+
                                             let sub_q =
                                                 self.project_submenu_search.trim().to_lowercase();
+                                            let active_filter = self.github_repo_filter;
                                             let filtered_repos: Vec<crate::github::RemoteRepo> =
                                                 self.github_remotes
                                                     .iter()
                                                     .filter(|r| {
-                                                        sub_q.is_empty()
-                                                            || r.full_name
-                                                                .to_lowercase()
-                                                                .contains(&sub_q)
+                                                        let matches_tab = match active_filter {
+                                                            1 => r.private && !r.is_org,
+                                                            2 => r.is_org,
+                                                            3 => !r.private && !r.is_org,
+                                                            _ => true,
+                                                        };
+                                                        matches_tab
+                                                            && (sub_q.is_empty()
+                                                                || r.full_name
+                                                                    .to_lowercase()
+                                                                    .contains(&sub_q))
                                                     })
                                                     .cloned()
                                                     .collect();
 
                                             egui::ScrollArea::vertical()
                                                 .id_salt("github-projects-scroll")
-                                                .max_height(280.0)
+                                                .max_height(260.0)
                                                 .auto_shrink([false, true])
                                                 .show(ui, |ui| {
                                                     ui.set_width(sub_w);
@@ -2243,6 +2456,13 @@ impl DesktopApp {
                                                             .split('/')
                                                             .next_back()
                                                             .unwrap_or(&repo.full_name);
+                                                        let display_name = if repo.is_org
+                                                            && !repo.owner.is_empty()
+                                                        {
+                                                            format!("{}/{}", repo.owner, short_name)
+                                                        } else {
+                                                            short_name.to_string()
+                                                        };
                                                         let is_active = self
                                                             .selected_workspace
                                                             .as_ref()
@@ -2270,18 +2490,28 @@ impl DesktopApp {
                                                                 egui::vec2(sub_w, 30.0),
                                                                 egui::Sense::click(),
                                                             );
-                                                        let vis_txt = if repo.private {
-                                                            "Privé"
+                                                        let hover_kind = if repo.is_org && repo.private {
+                                                            format!(
+                                                                "Organisation ({}) · Privé",
+                                                                repo.owner
+                                                            )
+                                                        } else if repo.is_org {
+                                                            format!(
+                                                                "Organisation ({}) · Public",
+                                                                repo.owner
+                                                            )
+                                                        } else if repo.private {
+                                                            "Personnel · Privé".to_string()
                                                         } else {
-                                                            "Public"
+                                                            "Personnel · Public".to_string()
                                                         };
                                                         let resp = resp
                                                             .on_hover_cursor(
                                                                 egui::CursorIcon::PointingHand,
                                                             )
                                                             .on_hover_text(format!(
-                                                                "{} ({})",
-                                                                repo.full_name, vis_txt
+                                                                "{} — {}",
+                                                                repo.full_name, hover_kind
                                                             ));
                                                         let row_inner = row_outer
                                                             .shrink2(egui::vec2(6.0, 1.0));
@@ -2300,28 +2530,105 @@ impl DesktopApp {
                                                                 ),
                                                                 egui::vec2(15.0, 15.0),
                                                             );
+                                                        let folder_col = if repo.is_org {
+                                                            org_accent
+                                                        } else if repo.private {
+                                                            GOLD
+                                                        } else if is_active || resp.hovered() {
+                                                            TEXT
+                                                        } else {
+                                                            TEXT_SOFT
+                                                        };
                                                         theme::folder(
                                                             ui.painter(),
                                                             icon_rect,
-                                                            if is_active || resp.hovered() {
-                                                                TEXT
-                                                            } else {
-                                                                TEXT_SOFT
-                                                            },
+                                                            folder_col,
                                                             false,
                                                         );
-                                                        let right_reserved = if repo.private {
-                                                            68.0
-                                                        } else {
-                                                            52.0
-                                                        };
+
+                                                        // Badge configuration: clearly distinguish ORG vs PRIVÉ vs PUBLIC
+                                                        let (badge_txt, badge_col, show_lock) =
+                                                            if repo.is_org && repo.private {
+                                                                ("ORG", org_accent, true)
+                                                            } else if repo.is_org {
+                                                                ("ORG", org_accent, false)
+                                                            } else if repo.private {
+                                                                ("PRIVÉ", GOLD, true)
+                                                            } else {
+                                                                ("PUBLIC", MUTED, false)
+                                                            };
+
+                                                        let badge_galley =
+                                                            ui.painter().layout_no_wrap(
+                                                                badge_txt.to_string(),
+                                                                theme::semibold(9.5),
+                                                                badge_col,
+                                                            );
+                                                        let lock_extra =
+                                                            if show_lock { 13.0 } else { 0.0 };
+                                                        let badge_w = badge_galley.size().x
+                                                            + 10.0
+                                                            + lock_extra;
+                                                        let badge_h = 16.0;
+                                                        let right_pad =
+                                                            if is_active { 26.0 } else { 8.0 };
+                                                        let badge_rect =
+                                                            egui::Rect::from_min_size(
+                                                                egui::pos2(
+                                                                    row_inner.right()
+                                                                        - right_pad
+                                                                        - badge_w,
+                                                                    row_inner.center().y
+                                                                        - badge_h * 0.5,
+                                                                ),
+                                                                egui::vec2(badge_w, badge_h),
+                                                            );
+                                                        ui.painter().rect(
+                                                            badge_rect,
+                                                            4.0,
+                                                            badge_col.gamma_multiply(0.14),
+                                                            egui::Stroke::new(
+                                                                1.0,
+                                                                badge_col.gamma_multiply(0.45),
+                                                            ),
+                                                            egui::StrokeKind::Inside,
+                                                        );
+                                                        if show_lock {
+                                                            let lock_r =
+                                                                egui::Rect::from_center_size(
+                                                                    egui::pos2(
+                                                                        badge_rect.left() + 8.0,
+                                                                        badge_rect.center().y,
+                                                                    ),
+                                                                    egui::vec2(9.5, 9.5),
+                                                                );
+                                                            theme::lock_icon(
+                                                                ui.painter(),
+                                                                lock_r,
+                                                                badge_col,
+                                                            );
+                                                        }
+                                                        ui.painter().galley(
+                                                            egui::pos2(
+                                                                badge_rect.left()
+                                                                    + 5.0
+                                                                    + lock_extra,
+                                                                badge_rect.center().y
+                                                                    - badge_galley.size().y * 0.5,
+                                                            ),
+                                                            badge_galley,
+                                                            badge_col,
+                                                        );
+
+                                                        let right_reserved =
+                                                            34.0 + badge_w + right_pad + 6.0;
                                                         let name_galley = truncate_text_to_px(
                                                             ui.painter(),
-                                                            short_name,
+                                                            &display_name,
                                                             if is_active {
-                                                                theme::semibold(13.0)
+                                                                theme::semibold(12.5)
                                                             } else {
-                                                                egui::FontId::proportional(13.0)
+                                                                egui::FontId::proportional(12.5)
                                                             },
                                                             if is_active || resp.hovered() {
                                                                 TEXT
@@ -2344,31 +2651,11 @@ impl DesktopApp {
                                                                 TEXT_SOFT
                                                             },
                                                         );
-                                                        if repo.private {
-                                                            let lock_r =
-                                                                egui::Rect::from_center_size(
-                                                                    egui::pos2(
-                                                                        row_inner.right()
-                                                                            - if is_active {
-                                                                                30.0
-                                                                            } else {
-                                                                                14.0
-                                                                            },
-                                                                        row_inner.center().y,
-                                                                    ),
-                                                                    egui::vec2(12.0, 12.0),
-                                                                );
-                                                            theme::lock_icon(
-                                                                ui.painter(),
-                                                                lock_r,
-                                                                MUTED,
-                                                            );
-                                                        }
                                                         if is_active {
                                                             theme::check(
                                                                 ui.painter(),
                                                                 egui::pos2(
-                                                                    row_inner.right() - 14.0,
+                                                                    row_inner.right() - 12.0,
                                                                     row_inner.center().y,
                                                                 ),
                                                                 11.0,
@@ -2381,60 +2668,68 @@ impl DesktopApp {
                                                         }
                                                     }
                                                 });
-                                            if !self.github_remotes.iter().any(|r| r.private) {
-                                                ui.add_space(4.0);
-                                                let sep_y2 = ui.cursor().top();
-                                                ui.painter().hline(
-                                                    ui.max_rect().x_range(),
-                                                    sep_y2,
-                                                    egui::Stroke::new(1.0, BORDER),
+                                            ui.add_space(4.0);
+                                            let sep_y2 = ui.cursor().top();
+                                            ui.painter().hline(
+                                                ui.max_rect().x_range(),
+                                                sep_y2,
+                                                egui::Stroke::new(1.0, BORDER),
+                                            );
+                                            ui.add_space(2.0);
+                                            let (priv_outer, priv_resp) =
+                                                ui.allocate_exact_size(
+                                                    egui::vec2(sub_w, 32.0),
+                                                    egui::Sense::click(),
                                                 );
-                                                ui.add_space(2.0);
-                                                let (priv_outer, priv_resp) =
-                                                    ui.allocate_exact_size(
-                                                        egui::vec2(sub_w, 32.0),
-                                                        egui::Sense::click(),
-                                                    );
-                                                let priv_resp = priv_resp
-                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                    .on_hover_text(self.tr(
-                                                        "Your current token only lists public repositories. Click to generate a token with 'repo' (private repositories) access.",
-                                                        "Votre jeton actuel n'affiche que les dépôts publics. Cliquez pour générer un jeton avec la permission 'repo' (dépôts privés).",
-                                                    ));
-                                                let priv_inner =
-                                                    priv_outer.shrink2(egui::vec2(6.0, 1.0));
-                                                if priv_resp.hovered() {
-                                                    ui.painter().rect_filled(
-                                                        priv_inner,
-                                                        6.0,
-                                                        row_hover_bg,
-                                                    );
-                                                }
-                                                let lock_r = egui::Rect::from_center_size(
-                                                    egui::pos2(
-                                                        priv_inner.left() + 14.0,
-                                                        priv_inner.center().y,
-                                                    ),
-                                                    egui::vec2(12.0, 12.0),
+                                            let priv_resp = priv_resp
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .on_hover_text(self.tr(
+                                                    "Configure personal & Organization GitHub API keys",
+                                                    "Configurer vos clés API GitHub (Compte personnel & Organisation)",
+                                                ));
+                                            let priv_inner =
+                                                priv_outer.shrink2(egui::vec2(6.0, 1.0));
+                                            if priv_resp.hovered() {
+                                                ui.painter().rect_filled(
+                                                    priv_inner,
+                                                    6.0,
+                                                    row_hover_bg,
                                                 );
-                                                theme::lock_icon(ui.painter(), lock_r, GOLD);
-                                                ui.painter().text(
-                                                    egui::pos2(
-                                                        priv_inner.left() + 28.0,
-                                                        priv_inner.center().y,
-                                                    ),
-                                                    egui::Align2::LEFT_CENTER,
-                                                    self.tr(
-                                                        "Enable private repos…",
-                                                        "Activer les dépôts privés…",
-                                                    ),
-                                                    theme::semibold(12.0),
-                                                    GOLD,
-                                                );
-                                                if priv_resp.clicked() {
-                                                    open_github_connect = true;
-                                                    close_menu = true;
-                                                }
+                                            }
+                                            let lock_r = egui::Rect::from_center_size(
+                                                egui::pos2(
+                                                    priv_inner.left() + 14.0,
+                                                    priv_inner.center().y,
+                                                ),
+                                                egui::vec2(12.0, 12.0),
+                                            );
+                                            theme::lock_icon(ui.painter(), lock_r, GOLD);
+                                            let footer_lbl = if !self.github.org_enabled
+                                                || self.github.org_token.trim().is_empty()
+                                            {
+                                                self.tr(
+                                                    "Private repos / Organization key…",
+                                                    "Dépôts privés / Clé Organisation…",
+                                                )
+                                            } else {
+                                                self.tr(
+                                                    "GitHub & Organization keys…",
+                                                    "Clés GitHub & Organisation…",
+                                                )
+                                            };
+                                            ui.painter().text(
+                                                egui::pos2(
+                                                    priv_inner.left() + 28.0,
+                                                    priv_inner.center().y,
+                                                ),
+                                                egui::Align2::LEFT_CENTER,
+                                                footer_lbl,
+                                                theme::semibold(12.0),
+                                                GOLD,
+                                            );
+                                            if priv_resp.clicked() {
+                                                open_github_connect = true;
+                                                close_menu = true;
                                             }
                                         }
                                     }
@@ -2457,6 +2752,7 @@ impl DesktopApp {
         }
         if open_github_connect {
             self.github_token_input = self.github.token.clone();
+            self.github_org_token_input = self.github.org_token.clone();
             self.github_connect_modal_open = true;
         }
         if let Some(repo) = clone_github_repo {
@@ -2534,20 +2830,29 @@ impl DesktopApp {
                         });
                 }
                 ui.add_space(12.0);
+                ui.label(
+                    egui::RichText::new(self.tr(
+                        "1. Personal API Key",
+                        "1. Clé API (Compte personnel)",
+                    ))
+                    .font(theme::semibold(12.0))
+                    .color(TEXT),
+                );
+                ui.add_space(4.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut self.github_token_input)
                         .password(true)
                         .desired_width(f32::INFINITY)
-                        .hint_text("ghp_... (recommandé pour dépôts privés) / github_pat_..."),
+                        .hint_text("ghp_... / github_pat_..."),
                 );
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 if ui
                     .link(
                         egui::RichText::new(self.tr(
                             "↗ Generate a GitHub token with Private Repos pre-checked (scope: repo)",
-                            "↗ Générer un token GitHub avec Dépôts Privés pré-cochés (scope : repo)",
+                            "↗ Générer une clé API GitHub (Dépôts privés pré-cochés — scope : repo)",
                         ))
-                        .size(12.0)
+                        .size(11.5)
                         .color(GOLD),
                     )
                     .clicked()
@@ -2556,23 +2861,104 @@ impl DesktopApp {
                         "https://github.com/settings/tokens/new?scopes=repo&description=MashFlow-Private-Repos",
                     ));
                 }
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                let org_cb_label = self.tr(
+                    "Include a GitHub Organization (2nd API key)",
+                    "Inclure une Organisation GitHub (2e clé API)",
+                );
+                if ui
+                    .checkbox(
+                        &mut self.github.org_enabled,
+                        egui::RichText::new(org_cb_label)
+                            .font(theme::semibold(12.5))
+                            .color(TEXT),
+                    )
+                    .changed()
+                {
+                    let _ = crate::github::save_settings(&self.github);
+                }
+
+                if self.github.org_enabled {
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(self.tr(
+                            "2. Organization API Key (select your Organization as 'Resource owner' when creating a fine-grained token, or use a classic token with repo + read:org)",
+                            "2. Clé API Organisation (sélectionnez votre Organisation dans « Resource owner » + permission Contents : Read & write)",
+                        ))
+                        .size(11.5)
+                        .color(MUTED),
+                    );
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.github_org_token_input)
+                            .password(true)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("github_pat_... (Organisation) / ghp_..."),
+                    );
+                    ui.add_space(6.0);
+                    if ui
+                        .link(
+                            egui::RichText::new(self.tr(
+                                "↗ Create Organization API Key on GitHub (choose Organization in Resource owner)",
+                                "↗ Créer la 2e clé API pour l'Organisation sur GitHub (Resource owner : Organisation)",
+                            ))
+                            .size(11.5)
+                            .color(GOLD),
+                        )
+                        .clicked()
+                    {
+                        ctx.open_url(egui::OpenUrl::new_tab(
+                            "https://github.com/settings/personal-access-tokens/new",
+                        ));
+                    }
+                    ui.add_space(2.0);
+                    if ui
+                        .link(
+                            egui::RichText::new(self.tr(
+                                "↗ Or generate Classic Organization token (scopes: repo, read:org)",
+                                "↗ Ou générer un token classique Organisation (permissions : repo, read:org)",
+                            ))
+                            .size(11.0)
+                            .color(MUTED),
+                        )
+                        .clicked()
+                    {
+                        ctx.open_url(egui::OpenUrl::new_tab(
+                            "https://github.com/settings/tokens/new?scopes=repo,read:org&description=MashFlow-Organization",
+                        ));
+                    }
+                }
+
                 ui.add_space(16.0);
                 ui.horizontal(|ui| {
                     if Self::gold_button(ui, &self.tr("Connect", "Connexion")) {
                         let token = self.github_token_input.trim().to_string();
-                        if token.is_empty() {
+                        let org_token = self.github_org_token_input.trim().to_string();
+                        let has_primary = !token.is_empty();
+                        let has_org = self.github.org_enabled && !org_token.is_empty();
+                        if !has_primary && !has_org {
                             self.toast(
-                                self.tr("Please paste a GitHub token.", "Veuillez coller un token GitHub."),
+                                self.tr("Please paste a GitHub token.", "Veuillez coller au moins une clé API GitHub."),
                                 true,
                             );
                         } else {
-                            self.github.token = token.clone();
+                            if has_primary {
+                                self.github.token = token.clone();
+                            }
+                            if self.github.org_enabled {
+                                self.github.org_token = org_token.clone();
+                            }
                             let _ = crate::github::save_settings(&self.github);
                             self.github_busy = true;
+                            let verify_tok = if has_primary { token } else { org_token };
                             let tx = self.tx.clone();
                             let ctx_clone = self.ctx.clone();
                             std::thread::spawn(move || {
-                                let res = crate::github::verify_token(&token)
+                                let res = crate::github::verify_token(&verify_tok)
                                     .map(|id| (id.login, id.name));
                                 deliver(&tx, &ctx_clone, Msg::GitHubVerified(res));
                             });

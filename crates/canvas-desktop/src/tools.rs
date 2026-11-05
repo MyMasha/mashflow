@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use regex::Regex;
 use serde_json::{json, Value};
 
-const MAX_OUTPUT: usize = 200_000;
+const MAX_OUTPUT: usize = 32_000;
 const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", ".venv", "__pycache__"];
 
 #[derive(Clone, Debug)]
@@ -61,11 +61,19 @@ fn err(text: impl Into<String>) -> ToolResult {
 }
 
 fn clip(text: &str) -> String {
-    if text.chars().count() <= MAX_OUTPUT {
+    let total = text.chars().count();
+    if total <= MAX_OUTPUT {
         return text.to_string();
     }
-    let head: String = text.chars().take(MAX_OUTPUT).collect();
-    format!("{head}\n... [output truncated]")
+    let head_len = 20_000;
+    let tail_len = 10_000;
+    let head: String = text.chars().take(head_len).collect();
+    let tail: String = text
+        .chars()
+        .skip(total.saturating_sub(tail_len))
+        .collect();
+    let omitted = total.saturating_sub(head_len + tail_len);
+    format!("{head}\n... [{omitted} chars omitted for token efficiency] ...\n{tail}")
 }
 
 fn redact_secrets(mut text: String, secrets: &BTreeMap<String, String>) -> String {
@@ -1091,14 +1099,39 @@ fn read_file(args: &Value, cwd: &Path, policy: &ToolPolicy) -> ToolResult {
         Ok(text) => text,
         Err(error) => return err(format!("cannot read {raw}: {error}")),
     };
-    let start = args.get("start_line").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
-    let end = args.get("end_line").and_then(Value::as_u64).map(|n| n as usize);
-    let numbered: Vec<String> = text
-        .lines()
+    let all_lines: Vec<&str> = text.lines().collect();
+    let total_lines = all_lines.len();
+    let start = args
+        .get("start_line")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .max(1) as usize;
+    let explicit_end = args.get("end_line").and_then(Value::as_u64).map(|n| n as usize);
+    let default_max_lines = 400usize;
+    let max_range_lines = 800usize;
+    let effective_end = match explicit_end {
+        Some(e) => e.min(start.saturating_add(max_range_lines - 1)).min(total_lines),
+        None => start.saturating_add(default_max_lines - 1).min(total_lines),
+    };
+    let mut numbered: Vec<String> = all_lines
+        .iter()
         .enumerate()
-        .filter(|(i, _)| i + 1 >= start && end.map_or(true, |end| i + 1 <= end))
-        .map(|(i, line)| format!("{:>6}\t{line}", i + 1))
+        .filter(|(i, _)| i + 1 >= start && i + 1 <= effective_end)
+        .map(|(i, line)| {
+            if line.chars().count() > 500 {
+                let short: String = line.chars().take(500).collect();
+                format!("{:>6}\t{short} ... [line truncated]", i + 1)
+            } else {
+                format!("{:>6}\t{line}", i + 1)
+            }
+        })
         .collect();
+    if effective_end < total_lines {
+        numbered.push(format!(
+            "... [showing lines {start}..{effective_end} of {total_lines} total; pass start_line={} and end_line to read more]",
+            effective_end + 1
+        ));
+    }
     ok(clip(&numbered.join("\n")))
 }
 
@@ -1602,8 +1635,16 @@ fn grep_tool(args: &Value, cwd: &Path, policy: &ToolPolicy) -> ToolResult {
         };
         for (i, line) in text.lines().enumerate() {
             if regex.is_match(line) {
-                hits.push(format!("{rel}:{}: {}", i + 1, line.trim()));
-                if hits.len() >= 300 {
+                let trimmed = line.trim();
+                let snippet = if trimmed.chars().count() > 240 {
+                    let s: String = trimmed.chars().take(240).collect();
+                    format!("{s}...")
+                } else {
+                    trimmed.to_string()
+                };
+                hits.push(format!("{rel}:{}: {snippet}", i + 1));
+                if hits.len() >= 120 {
+                    hits.push("... [truncated at 120 matches; refine pattern or path]".to_string());
                     break 'files;
                 }
             }

@@ -1,2 +1,6 @@
 /target
 /dist
+/*.log
+/*.err
+/*.txt
+/.main-wt

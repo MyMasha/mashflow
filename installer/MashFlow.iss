@@ -7,7 +7,7 @@
 #define AppVersion "1.0.0"
 #define AppPublisher "MashFlow"
 #define AppExe "MashFlow.exe"
-#define AppURL "https://github.com/OpenHands/OpenHands"
+#define AppURL "https://github.com/MyMasha/mashflow"
 #define SrcExe "..\target\release\MashFlow.exe"
 #define SrcIcon "..\assets\public\favicon.ico"
 

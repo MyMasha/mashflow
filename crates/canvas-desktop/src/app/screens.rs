@@ -3223,6 +3223,211 @@ impl DesktopApp {
                                     let _ = std::process::Command::new("explorer").arg(store::data_dir()).spawn();
                                 }
                             });
+
+                        ui.add_space(16.0);
+
+                        // ── Auto-Updater Card (https://github.com/MyMasha/mashflow, branch main) ──
+                        egui::Frame::NONE
+                            .fill(SURFACE)
+                            .stroke(egui::Stroke::new(1.0, BORDER))
+                            .corner_radius(10.0)
+                            .inner_margin(18.0)
+                            .show(ui, |ui| {
+                                ui.set_width(max_w - 38.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(self.tr(
+                                            "Auto-Updater (GitHub · main)",
+                                            "Mises à jour automatiques (Auto-Updater · main)",
+                                        ))
+                                        .font(theme::semibold(14.5))
+                                        .color(TEXT),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .link(
+                                                    egui::RichText::new(
+                                                        "↗ github.com/MyMasha/mashflow (main)",
+                                                    )
+                                                    .size(11.5)
+                                                    .color(GOLD),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.ctx.open_url(egui::OpenUrl::new_tab(
+                                                    "https://github.com/MyMasha/mashflow/tree/main",
+                                                ));
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new(self.tr(
+                                        "Checks https://github.com/MyMasha/mashflow (branch main) and updates MashFlow automatically.",
+                                        "Vérifie le dépôt https://github.com/MyMasha/mashflow (branche main) et met à jour MashFlow en un clic ou automatiquement au démarrage.",
+                                    ))
+                                    .size(12.0)
+                                    .color(MUTED),
+                                );
+                                ui.add_space(10.0);
+
+                                let mut auto_chk = self.updater.auto_check;
+                                ui.horizontal(|ui| {
+                                    if Self::toggle_switch(ui, &mut auto_chk) {
+                                        self.updater.auto_check = auto_chk;
+                                        let _ = crate::updater::save_settings(&self.updater);
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(self.tr(
+                                            "Automatically check for updates on startup (branch main)",
+                                            "Vérifier automatiquement les mises à jour au démarrage (branche main)",
+                                        ))
+                                        .size(13.0)
+                                        .color(TEXT),
+                                    );
+                                });
+                                ui.add_space(6.0);
+                                let mut auto_inst = self.updater.auto_install;
+                                ui.horizontal(|ui| {
+                                    if Self::toggle_switch(ui, &mut auto_inst) {
+                                        self.updater.auto_install = auto_inst;
+                                        let _ = crate::updater::save_settings(&self.updater);
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(self.tr(
+                                            "Automatically install updates and restart when available",
+                                            "Installer et redémarrer automatiquement dès qu'une mise à jour est disponible",
+                                        ))
+                                        .size(13.0)
+                                        .color(TEXT_SOFT),
+                                    );
+                                });
+
+                                ui.add_space(12.0);
+                                if self.updater_checking {
+                                    ui.horizontal(|ui| {
+                                        ui.add(egui::Spinner::new().size(13.0).color(GOLD));
+                                        ui.label(
+                                            egui::RichText::new(self.tr(
+                                                "Checking MyMasha/mashflow (main)…",
+                                                "Vérification de MyMasha/mashflow (branche main)…",
+                                            ))
+                                            .size(12.5)
+                                            .color(GOLD),
+                                        );
+                                    });
+                                } else if self.updater_installing {
+                                    ui.horizontal(|ui| {
+                                        ui.add(egui::Spinner::new().size(13.0).color(GOLD));
+                                        ui.label(
+                                            egui::RichText::new(self.tr(
+                                                "Downloading & installing update from main…",
+                                                "Téléchargement et installation de la mise à jour depuis main…",
+                                            ))
+                                            .size(12.5)
+                                            .color(GOLD),
+                                        );
+                                    });
+                                } else if let Some(ref err) = self.updater_error.clone() {
+                                    ui.label(
+                                        egui::RichText::new(format!("⚠ {err}"))
+                                            .size(12.0)
+                                            .color(RED),
+                                    );
+                                    ui.add_space(4.0);
+                                    if ui
+                                        .small_button(self.tr(
+                                            "Configure GitHub / Organization key →",
+                                            "Configurer la clé API GitHub / Organisation →",
+                                        ))
+                                        .clicked()
+                                    {
+                                        self.settings_section = 9;
+                                    }
+                                } else if let Some(ref info) = self.updater_last_check {
+                                    let status_col = if info.update_available { GOLD } else { GREEN };
+                                    let status_txt = if info.update_available {
+                                        self.tr(
+                                            &format!(
+                                                "⬆ Update available on {}/{} ({}) — {}",
+                                                info.repo, info.branch, info.short_sha, info.commit_message
+                                            ),
+                                            &format!(
+                                                "⬆ Mise à jour disponible sur {}/{} ({}) — {}",
+                                                info.repo, info.branch, info.short_sha, info.commit_message
+                                            ),
+                                        )
+                                    } else {
+                                        self.tr(
+                                            &format!(
+                                                "✓ Up to date with {}/{} (commit {} · {})",
+                                                info.repo, info.branch, info.short_sha, info.commit_message
+                                            ),
+                                            &format!(
+                                                "✓ À jour avec {}/{} (commit {} · {})",
+                                                info.repo, info.branch, info.short_sha, info.commit_message
+                                            ),
+                                        )
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(status_txt)
+                                            .font(theme::semibold(12.5))
+                                            .color(status_col),
+                                    );
+                                }
+
+                                ui.add_space(10.0);
+                                ui.horizontal(|ui| {
+                                    let busy = self.updater_checking || self.updater_installing;
+                                    if ui
+                                        .add_enabled(
+                                            !busy,
+                                            egui::Button::new(self.tr(
+                                                "↻ Check for updates",
+                                                "↻ Vérifier les mises à jour",
+                                            )),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.trigger_update_check(true);
+                                    }
+                                    let has_update = self
+                                        .updater_last_check
+                                        .as_ref()
+                                        .is_some_and(|u| u.update_available);
+                                    let install_lbl = if has_update {
+                                        self.tr(
+                                            "⬆ Update now from main",
+                                            "⬆ Mettre à jour maintenant (main)",
+                                        )
+                                    } else {
+                                        self.tr(
+                                            "⬇ Force reinstall from main",
+                                            "⬇ Forcer la mise à jour depuis main",
+                                        )
+                                    };
+                                    let btn = egui::Button::new(
+                                        egui::RichText::new(install_lbl).color(if has_update {
+                                            BASE
+                                        } else {
+                                            TEXT
+                                        }),
+                                    )
+                                    .fill(if has_update { GOLD } else { SURFACE_RAISED });
+                                    if ui
+                                        .add_enabled(
+                                            !busy && self.updater_last_check.is_some(),
+                                            btn,
+                                        )
+                                        .clicked()
+                                    {
+                                        self.trigger_apply_update();
+                                    }
+                                });
+                            });
                     }
                     7 => {
                         ui.label(

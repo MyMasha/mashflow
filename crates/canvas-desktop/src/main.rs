@@ -19,6 +19,7 @@ mod speech;
 mod store;
 mod theme;
 mod tools;
+mod updater;
 
 use app::DesktopApp;
 use eframe::egui;

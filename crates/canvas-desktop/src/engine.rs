@@ -200,28 +200,23 @@ pub fn reasoning_effort_system_prompt(effort: &str) -> &'static str {
     match crate::llm::normalize_reasoning_effort(effort) {
         "none" => "\
 <reasoning_effort level=\"none\">
-Effort de réflexion : NONE (Pas de réflexion).
-N'émets aucun bloc `<think>...</think>` ni monologue interne. Réponds ou appelle tes outils directement et immédiatement.
+Effort de réflexion : NONE. N'émets aucun bloc `<think>...</think>`. Appelle tes outils ou réponds directement.
 </reasoning_effort>",
         "low" => "\
 <reasoning_effort level=\"low\">
-Effort de réflexion : LOW (Réflexion légère).
-Avant ta réponse ou ton appel d'outil, effectue une courte réflexion ciblée (2 à 3 phrases) sur l'étape immédiate. Si le modèle ne génère pas déjà un champ `reasoning_content` natif séparé, place cette réflexion tout au début entre `<think>` et `</think>`.
+Effort de réflexion : LOW. Reste ultra-concis : n'émets pas de bloc `<think>` avant les appels d'outils simples (`read_file`, `glob`, `grep`, `update_tasks`).
 </reasoning_effort>",
         "medium" => "\
 <reasoning_effort level=\"medium\">
-Effort de réflexion : MEDIUM (Réflexion équilibrée).
-Avant ta réponse ou ton appel d'outil, analyse clairement l'objectif, le contexte pertinent et l'outil ou la solution optimale. Si le modèle ne génère pas déjà un champ `reasoning_content` natif séparé, place cette réflexion tout au début entre `<think>` et `</think>`.
+Effort de réflexion : MEDIUM. Sois efficace en tokens : n'émets pas de long monologue `<think>` avant des lectures de fichiers routinières ; réserve une courte réflexion (`<think>...</think>`, 1 à 3 phrases max) uniquement aux décisions d'architecture ou de débogage.
 </reasoning_effort>",
         "max" => "\
 <reasoning_effort level=\"max\">
-Effort de réflexion : MAX (Meilleure réflexion possible pour ce modèle).
-Avant ta réponse ou ton appel d'outil, mène une réflexion exhaustive et rigoureuse : évalue plusieurs hypothèses, vérifie toutes les contraintes, anticipe les cas limites, la sécurité, la performance et les effets de bord. Si le modèle ne génère pas déjà un champ `reasoning_content` natif séparé, place cette réflexion approfondie tout au début entre `<think>` et `</think>`.
+Effort de réflexion : MAX. Analyse rigoureusement l'architecture, les cas limites et la cause racine avant les étapes complexes. Si le modèle ne génère pas de `reasoning_content` natif, place ta réflexion entre `<think>` et `</think>`.
 </reasoning_effort>",
         _ => "\
 <reasoning_effort level=\"high\">
-Effort de réflexion : HIGH (Réflexion approfondie).
-Avant ta réponse ou ton appel d'outil, raisonne étape par étape sur l'architecture, la cause racine, les cas limites et la vérification. Si le modèle ne génère pas déjà un champ `reasoning_content` natif séparé, place cette réflexion détaillée tout au début entre `<think>` et `</think>`.
+Effort de réflexion : HIGH. Raisonne avec précision sur la cause racine et la vérification, tout en restant concis lors des appels d'outils d'exploration pour économiser les tokens.
 </reasoning_effort>",
     }
 }
@@ -336,7 +331,7 @@ pub fn load_project_memory(workspace: &Path) -> String {
             if let Ok(content) = std::fs::read_to_string(&path) {
                 let trimmed = content.trim();
                 if !trimmed.is_empty() {
-                    let clipped: String = trimmed.chars().take(10_000).collect();
+                    let clipped: String = trimmed.chars().take(3_500).collect();
                     sections.push(format!("### {filename}\n{clipped}"));
                 }
             }
@@ -444,6 +439,19 @@ pub struct SubagentStatus {
     pub messages: Vec<SubagentChatEntry>,
 }
 
+/// Lightweight summary of a sub-agent without cloning its `messages` history on every GUI frame.
+#[derive(Clone, Debug)]
+pub struct SubagentSummary {
+    pub id: String,
+    pub conv_id: String,
+    pub name: String,
+    pub role: String,
+    pub mode: String,
+    pub status: String,
+    pub last_step: String,
+    pub message_count: usize,
+}
+
 const SUBAGENT_NAMES_POOL: &[&str] = &[
     "Camille", "Lucas", "Léa", "Hugo", "Chloé", "Nathan", "Emma", "Gabriel", "Jade", "Arthur",
     "Louise", "Jules", "Alice", "Raphaël", "Lina", "Maël", "Mila", "Louis", "Ambre", "Noah",
@@ -538,9 +546,53 @@ pub fn list_subagents(conv_id: &str) -> Vec<SubagentStatus> {
         .unwrap_or_default()
 }
 
+pub fn list_subagent_summaries(conv_id: &str) -> Vec<SubagentSummary> {
+    subagents_lock()
+        .lock()
+        .map(|mut store| {
+            ensure_conv_subagents_loaded(&mut store, conv_id);
+            store
+                .list
+                .iter()
+                .filter(|s| s.conv_id == conv_id)
+                .map(|s| SubagentSummary {
+                    id: s.id.clone(),
+                    conv_id: s.conv_id.clone(),
+                    name: s.name.clone(),
+                    role: s.role.clone(),
+                    mode: s.mode.clone(),
+                    status: s.status.clone(),
+                    last_step: s.last_step.clone(),
+                    message_count: s.messages.len(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn get_subagent(conv_id: &str, sub_id: &str) -> Option<SubagentStatus> {
+    subagents_lock()
+        .lock()
+        .ok()
+        .and_then(|mut store| {
+            ensure_conv_subagents_loaded(&mut store, conv_id);
+            store
+                .list
+                .iter()
+                .find(|s| s.id == sub_id)
+                .cloned()
+        })
+}
+
 pub fn upsert_subagent(mut status: SubagentStatus) {
     if status.name.trim().is_empty() {
         status.name = default_subagent_name(0, "", &status.role);
+    }
+    for m in &mut status.messages {
+        if m.text.chars().count() > 4_000 {
+            let head: String = m.text.chars().take(4_000).collect();
+            m.text = format!("{head}\n... [truncated]");
+        }
     }
     if let Ok(mut store) = subagents_lock().lock() {
         ensure_conv_subagents_loaded(&mut store, &status.conv_id);
@@ -572,8 +624,16 @@ pub fn record_subagent_event(
             if let Some(step) = last_step {
                 existing.last_step = step;
             }
-            if let Some(e) = entry {
+            if let Some(mut e) = entry {
+                if e.text.chars().count() > 4_000 {
+                    let head: String = e.text.chars().take(4_000).collect();
+                    e.text = format!("{head}\n... [truncated]");
+                }
                 existing.messages.push(e);
+                if existing.messages.len() > 80 {
+                    let drain_n = existing.messages.len() - 80;
+                    existing.messages.drain(1..=drain_n);
+                }
             }
             conv_id_to_save = Some(existing.conv_id.clone());
         }
@@ -588,6 +648,355 @@ pub fn is_subagent_id(id: &str) -> bool {
         .lock()
         .map(|store| store.list.iter().any(|s| s.id == id))
         .unwrap_or(false)
+}
+
+/// Sends a direct follow-up message to an existing sub-agent from the Sub-Agents panel composer
+/// and executes its turn asynchronously in the background.
+pub fn spawn_subagent_followup(
+    conv_id: String,
+    sub_id: String,
+    prompt: String,
+    workspace: PathBuf,
+    config: LlmConfig,
+    prefs: Prefs,
+    cancel: Arc<AtomicBool>,
+    notify: impl Fn(EngineMsg) + Send + Sync + 'static,
+) {
+    let existing = get_subagent(&conv_id, &sub_id);
+    let name = existing
+        .as_ref()
+        .map(|s| s.name.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Sub-Agent".to_string());
+    let role = existing
+        .as_ref()
+        .map(|s| s.role.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Sub-Agent".to_string());
+    let mode = existing
+        .as_ref()
+        .map(|s| s.mode.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "code".to_string());
+    let prior_entries = existing.map(|s| s.messages).unwrap_or_default();
+
+    let _ = store::append_event(
+        &sub_id,
+        json!({
+            "kind": "MessageEvent",
+            "source": "user",
+            "llm_message": {"role": "user", "content": text_block(&prompt)},
+        }),
+    );
+    store::set_status(&sub_id, "running");
+    record_subagent_event(
+        &sub_id,
+        Some("running"),
+        Some("Démarrage...".to_string()),
+        Some(SubagentChatEntry {
+            kind: "user".to_string(),
+            title: "Message from Parent Agent".to_string(),
+            text: prompt.clone(),
+            timestamp: subagent_now_hm(),
+        }),
+    );
+    notify(EngineMsg::Changed(sub_id.clone()));
+    notify(EngineMsg::Changed(conv_id.clone()));
+
+    std::thread::spawn(move || {
+        let workspace = tools::coerce_windows_drive_root(&workspace);
+        let (base_url, api_key, model) = resolve_tier_endpoint(&config, &prefs, "balanced");
+        let sub_provider = crate::providers::provider_for_base_url(&base_url).unwrap_or("");
+        let sub_tool_defs: Vec<Value> = tools::definitions()
+            .into_iter()
+            .filter(|t| {
+                let n = t["function"]["name"].as_str().unwrap_or("");
+                n != "spawn_subagent" && n != "ask_user_question"
+            })
+            .collect();
+
+        let sub_effort = prefs.reasoning_effort.clone();
+        let sys = format!(
+            "You are `{name}`, a specialized autonomous sub-agent (`{role}`) spawned in MashFlow.\n\
+Workspace: {}\n\n{}\n\n{}\n\n\
+Execute the follow-up instruction thoroughly using the available tools, then call `finish` with a concise, high-signal report.",
+            workspace.display(),
+            mode_system_prompt(&mode),
+            reasoning_effort_system_prompt(&sub_effort)
+        );
+        let mut msgs = vec![json!({"role": "system", "content": sys})];
+        for entry in prior_entries.iter().rev().take(12).rev() {
+            match entry.kind.as_str() {
+                "user" => msgs.push(json!({"role": "user", "content": entry.text})),
+                "assistant" => msgs.push(json!({"role": "assistant", "content": entry.text})),
+                _ => {}
+            }
+        }
+        msgs.push(json!({"role": "user", "content": prompt}));
+
+        let mut policy = ToolPolicy::default();
+        policy.extra_folders = store::read_extra_folders(&conv_id)
+            .into_iter()
+            .chain(store::read_extra_folders(&sub_id))
+            .map(PathBuf::from)
+            .collect();
+
+        let mut final_output = String::new();
+        let mut had_err = false;
+        let mut step = 0usize;
+
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                had_err = true;
+                final_output = "[Cancelled]".to_string();
+                record_subagent_event(
+                    &sub_id,
+                    Some("error"),
+                    Some("Interrompu".to_string()),
+                    Some(SubagentChatEntry {
+                        kind: "error".to_string(),
+                        title: "Exécution interrompue".to_string(),
+                        text: final_output.clone(),
+                        timestamp: subagent_now_hm(),
+                    }),
+                );
+                break;
+            }
+            let mut streamed_text = String::new();
+            let mut streamed_reason = String::new();
+            let comp = {
+                let mut on_text = |chunk: &str| {
+                    streamed_text.push_str(chunk);
+                    notify(EngineMsg::Stream(sub_id.clone(), chunk.to_string()));
+                };
+                let mut on_reason = |chunk: &str| {
+                    streamed_reason.push_str(chunk);
+                    notify(EngineMsg::Reasoning(sub_id.clone(), chunk.to_string()));
+                };
+                match llm::complete_streaming_with_effort(
+                    &base_url,
+                    &api_key,
+                    &model,
+                    &msgs,
+                    &sub_tool_defs,
+                    &sub_effort,
+                    &cancel,
+                    &mut on_text,
+                    &mut on_reason,
+                ) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        had_err = true;
+                        final_output = format!("Sub-agent LLM error: {e}");
+                        record_subagent_event(
+                            &sub_id,
+                            Some("error"),
+                            Some("Erreur LLM".to_string()),
+                            Some(SubagentChatEntry {
+                                kind: "error".to_string(),
+                                title: "Erreur LLM".to_string(),
+                                text: final_output.clone(),
+                                timestamp: subagent_now_hm(),
+                            }),
+                        );
+                        break;
+                    }
+                }
+            };
+            if !streamed_text.is_empty() {
+                notify(EngineMsg::Stream(sub_id.clone(), String::new()));
+            }
+            if !streamed_reason.is_empty() {
+                notify(EngineMsg::Reasoning(sub_id.clone(), String::new()));
+            }
+            if let Some(u) = &comp.usage {
+                let served_model = comp
+                    .model
+                    .clone()
+                    .filter(|m| !m.trim().is_empty())
+                    .unwrap_or_else(|| model.clone());
+                store::add_usage_with_model(&conv_id, u, &served_model, sub_provider);
+                store::add_usage_with_model(&sub_id, u, &served_model, sub_provider);
+            }
+            if !comp.reasoning.trim().is_empty() {
+                record_subagent_event(
+                    &sub_id,
+                    Some("running"),
+                    Some("Réflexion...".to_string()),
+                    Some(SubagentChatEntry {
+                        kind: "reasoning".to_string(),
+                        title: "Réflexion".to_string(),
+                        text: comp.reasoning.trim().to_string(),
+                        timestamp: subagent_now_hm(),
+                    }),
+                );
+            }
+            if comp.tool_calls.is_empty() {
+                if !comp.text.trim().is_empty() {
+                    record_subagent_event(
+                        &sub_id,
+                        Some("running"),
+                        Some("Réponse finale...".to_string()),
+                        Some(SubagentChatEntry {
+                            kind: "assistant".to_string(),
+                            title: "Rapport".to_string(),
+                            text: comp.text.trim().to_string(),
+                            timestamp: subagent_now_hm(),
+                        }),
+                    );
+                    let _ = store::append_event(
+                        &sub_id,
+                        json!({
+                            "kind": "MessageEvent",
+                            "source": "agent",
+                            "llm_message": {"role": "assistant", "content": text_block(&comp.text)},
+                        }),
+                    );
+                }
+                final_output = comp.text;
+                break;
+            }
+            let tc_json: Vec<Value> = comp
+                .tool_calls
+                .iter()
+                .enumerate()
+                .map(|(i, tc)| {
+                    let cid = if tc.id.is_empty() {
+                        format!("subf_{step}_{i}")
+                    } else {
+                        tc.id.clone()
+                    };
+                    let args_fixed = if serde_json::from_str::<Value>(&tc.arguments).is_ok() {
+                        tc.arguments.clone()
+                    } else {
+                        llm::repair_truncated_json_arguments(&tc.arguments)
+                    };
+                    json!({
+                        "id": cid,
+                        "type": "function",
+                        "function": {"name": tc.name, "arguments": args_fixed}
+                    })
+                })
+                .collect();
+            msgs.push(json!({
+                "role": "assistant",
+                "content": if comp.text.trim().is_empty() { Value::Null } else { json!(comp.text) },
+                "reasoning_content": comp.reasoning,
+                "tool_calls": tc_json,
+            }));
+
+            let mut finished_now = false;
+            for (i, tc) in comp.tool_calls.iter().enumerate() {
+                let cid = if tc.id.is_empty() {
+                    format!("subf_{step}_{i}")
+                } else {
+                    tc.id.clone()
+                };
+                let fixed_args_str = if serde_json::from_str::<Value>(&tc.arguments).is_ok() {
+                    tc.arguments.clone()
+                } else {
+                    llm::repair_truncated_json_arguments(&tc.arguments)
+                };
+                let parsed =
+                    serde_json::from_str::<Value>(&fixed_args_str).unwrap_or_else(|_| json!({}));
+                if tc.name == "finish" {
+                    final_output = parsed
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&comp.text)
+                        .to_string();
+                    record_subagent_event(
+                        &sub_id,
+                        Some("running"),
+                        Some("Finalisation...".to_string()),
+                        Some(SubagentChatEntry {
+                            kind: "assistant".to_string(),
+                            title: "Conclusion".to_string(),
+                            text: final_output.trim().to_string(),
+                            timestamp: subagent_now_hm(),
+                        }),
+                    );
+                    let _ = store::append_event(
+                        &sub_id,
+                        json!({
+                            "kind": "MessageEvent",
+                            "source": "agent",
+                            "llm_message": {"role": "assistant", "content": text_block(&final_output)},
+                        }),
+                    );
+                    finished_now = true;
+                    break;
+                }
+                record_subagent_event(
+                    &sub_id,
+                    Some("running"),
+                    Some(format!("Outil : {}", tc.name)),
+                    Some(SubagentChatEntry {
+                        kind: "action".to_string(),
+                        title: format!("Outil · {}", tc.name),
+                        text: fixed_args_str.clone(),
+                        timestamp: subagent_now_hm(),
+                    }),
+                );
+                notify(EngineMsg::Changed(sub_id.clone()));
+                notify(EngineMsg::Changed(conv_id.clone()));
+
+                let res = tools::execute_with_policy(
+                    &tc.name,
+                    &parsed,
+                    &workspace,
+                    &cancel,
+                    &policy,
+                );
+                record_subagent_event(
+                    &sub_id,
+                    Some("running"),
+                    Some(format!("Résultat : {}", tc.name)),
+                    Some(SubagentChatEntry {
+                        kind: if res.is_error {
+                            "error".to_string()
+                        } else {
+                            "observation".to_string()
+                        },
+                        title: format!("Résultat · {}", tc.name),
+                        text: res.text.clone(),
+                        timestamp: subagent_now_hm(),
+                    }),
+                );
+                notify(EngineMsg::Changed(sub_id.clone()));
+                notify(EngineMsg::Changed(conv_id.clone()));
+
+                msgs.push(json!({
+                    "role": "tool",
+                    "tool_call_id": cid,
+                    "content": res.text,
+                }));
+            }
+            step += 1;
+            if finished_now || step >= 20 {
+                if !finished_now && final_output.trim().is_empty() {
+                    final_output = comp.text.clone();
+                }
+                break;
+            }
+        }
+
+        let final_status = if had_err { "error" } else { "finished" };
+        store::set_status(&sub_id, final_status);
+        record_subagent_event(
+            &sub_id,
+            Some(final_status),
+            Some(if had_err {
+                "Erreur".to_string()
+            } else {
+                "Terminé ✓".to_string()
+            }),
+            None,
+        );
+        notify(EngineMsg::Changed(sub_id.clone()));
+        notify(EngineMsg::Done(sub_id));
+        notify(EngineMsg::Changed(conv_id));
+    });
 }
 
 fn spawn_subagent_tool_definition() -> Value {
@@ -724,9 +1133,9 @@ pub fn adaptive_system_prompt(
 </environment>\n\n\
 <tool_routing_policy>\n\
 Follow this tool selection hierarchy:\n\
-1. Exploration & Reading: Prefer `glob`, `grep`, and `read_file` over raw shell commands.\n\
+1. Exploration & Reading: Prefer `glob`, `grep`, and `read_file` (with targeted `start_line`/`end_line`) over raw shell commands. Batch multiple tool calls in a single turn whenever possible.\n\
 2. Code Modification: Use `edit_file` for single replacements, `multi_edit` or `apply_patch` for multi-hunk/multi-file atomic edits, and `write_file` when creating new files.\n\
-3. Parallel Sub-Agents (`spawn_subagent`): Use `spawn_subagent` to parallelize independent research, audits, tests, or sub-tasks across as many named sub-agents as needed (no limit: 1 to 100+ concurrent sub-agents).\n\
+3. Parallel Sub-Agents (`spawn_subagent`): Use `spawn_subagent` only when tasks genuinely benefit from parallelization across distinct modules or when requested by the user; do not spawn sub-agents to re-read files you have already inspected directly.\n\
 4. Project Memory (`project_memory`): Use `project_memory` (action: `read` / `learn` / `write`) to persist learned project conventions in `MASHNAIS.md`.",
         mode_system_prompt(&prefs.agent_mode),
         reasoning_effort_system_prompt(&prefs.reasoning_effort),
@@ -988,18 +1397,46 @@ pub fn build_messages_with_options(
         }
     }
 
+    let last_user_idx = messages
+        .iter()
+        .rposition(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        .unwrap_or(0);
+    for (idx, message) in messages.iter_mut().enumerate() {
+        if idx < last_user_idx && message.get("role").and_then(Value::as_str) == Some("assistant") {
+            if let Some(obj) = message.as_object_mut() {
+                obj.remove("reasoning_content");
+            }
+        }
+    }
+
     if condenser_enabled {
-        let keep_tail = keep_full_tail.max(4);
-        let max_chars = old_tool_output_chars.max(200);
-        let boundary = messages.len().saturating_sub(keep_tail);
-        for message in messages.iter_mut().take(boundary) {
+        let keep_tail = keep_full_tail.clamp(4, 10);
+        let max_chars = old_tool_output_chars.clamp(200, 1_500);
+        let msg_len = messages.len();
+        let boundary = msg_len.saturating_sub(keep_tail);
+        let immediate_tail = msg_len.saturating_sub(3);
+        for (idx, message) in messages.iter_mut().enumerate() {
             if message.get("role").and_then(Value::as_str) != Some("tool") {
                 continue;
             }
+            let cap = if idx < boundary {
+                max_chars
+            } else if idx < immediate_tail {
+                12_000
+            } else {
+                32_000
+            };
             if let Some(text) = message.get("content").and_then(Value::as_str) {
-                if text.chars().count() > max_chars {
-                    let head: String = text.chars().take(max_chars).collect();
-                    message["content"] = json!(format!("{head}\n... [older output truncated]"));
+                let total = text.chars().count();
+                if total > cap {
+                    let head_len = (cap * 7) / 10;
+                    let tail_len = cap.saturating_sub(head_len);
+                    let head: String = text.chars().take(head_len).collect();
+                    let tail: String = text.chars().skip(total.saturating_sub(tail_len)).collect();
+                    message["content"] = json!(format!(
+                        "{head}\n... [{} chars compacted] ...\n{tail}",
+                        total.saturating_sub(cap)
+                    ));
                 }
             }
         }
@@ -1887,9 +2324,14 @@ pub fn sync_director_state(
         }
     }
 
-    // 2. Only when a new user message arrived since last analysis, let the LLM Director refine evolving goals & constraints
+    // 2. Only when a new user message arrived AND either a potential conflict exists or critic_enabled is on,
+    // let the LLM Director refine evolving goals & constraints (avoids a redundant LLM call on every normal turn).
     if user_messages.len() != state.last_analyzed_event_count {
-        if let Some((base_url, api_key, model)) = helper_endpoint_for(config, prefs) {
+        let needs_llm_observer = state.active_conflict.is_some()
+            || (prefs.critic_enabled
+                && (!state.prohibitions.is_empty() || !state.forbidden_paths.is_empty()));
+        if needs_llm_observer {
+            if let Some((base_url, api_key, model)) = helper_endpoint_for(config, prefs) {
             let recent_users: Vec<String> = user_messages
                 .iter()
                 .rev()
@@ -1978,6 +2420,7 @@ pub fn sync_director_state(
                         }
                     }
                 }
+            }
             }
         }
         if state.prohibitions.len() > 25 {
@@ -2198,7 +2641,8 @@ pub fn director_audit_before_finish(
     finish_text: &str,
 ) -> Option<String> {
     if !director.enabled
-        || (director.prohibitions.is_empty() && director.obligations.is_empty())
+        || !prefs.critic_enabled
+        || director.prohibitions.is_empty()
         || recent_calls.is_empty()
     {
         return None;
@@ -3057,8 +3501,27 @@ Execute your assigned sub-task thoroughly using the available tools, then call `
                             "content": res.text,
                         }));
                     }
+                    // Compact older tool outputs inside the sub-agent loop to prevent quadratic token growth
+                    let sub_msg_len = msgs.len();
+                    let sub_keep_tail = 4usize;
+                    let sub_boundary = sub_msg_len.saturating_sub(sub_keep_tail);
+                    for (m_idx, m) in msgs.iter_mut().enumerate() {
+                        if m_idx < sub_boundary
+                            && m.get("role").and_then(Value::as_str) == Some("tool")
+                        {
+                            if let Some(txt) = m.get("content").and_then(Value::as_str) {
+                                if txt.chars().count() > 1_200 {
+                                    let head: String = txt.chars().take(1_200).collect();
+                                    m["content"] = json!(format!("{head}\n... [compacted]"));
+                                }
+                            }
+                        }
+                    }
                     step += 1;
-                    if finished_now {
+                    if finished_now || step >= 20 {
+                        if !finished_now && final_output.trim().is_empty() {
+                            final_output = comp.text.clone();
+                        }
                         break;
                     }
                 }
@@ -3098,13 +3561,20 @@ Execute your assigned sub-task thoroughly using the available tools, then call `
         if is_err {
             any_err = true;
         }
+        let trimmed = text.trim();
+        let report_body = if trimmed.chars().count() > 4_000 {
+            let head: String = trimmed.chars().take(4_000).collect();
+            format!("{head}\n... [sub-agent report truncated at 4000 chars]")
+        } else {
+            trimmed.to_string()
+        };
         out.push_str(&format!(
             "\n#### {}. {} ({}) [{}]\n{}\n",
             idx + 1,
             name,
             role,
             if is_err { "ERROR" } else { "OK" },
-            text.trim()
+            report_body
         ));
     }
     tools::ToolResult {
@@ -3144,35 +3614,23 @@ fn task_tool_definition() -> Value {
 fn current_tasks_section(tasks: &[store::TaskItem]) -> String {
     let mut text = String::from(
         "\n\n<task_list_directive>\n\
-La to-do-list affichée à l'utilisateur doit refléter le prompt EN COURS.\n\
-- Au TOUT DÉBUT de chaque nouveau prompt utilisateur, tu DOIS d'abord lire l'état actuel ci-dessous\n\
-  (texte, statut, date d'ajout et date de fin de chaque tâche), puis appeler `update_tasks`\n\
-  avec la liste complète : tu CONSERVES le texte exact des tâches encore valables (sinon leur\n\
-  date d'ajout est perdue), tu marques comme `done` celles qui sont réellement terminées et tu\n\
-  ajoutes les nouvelles tâches du prompt en statut `pending`.\n\
-- Republie ensuite la liste complète à chaque progression (une tâche `in_progress`, puis `done` dès qu'elle est réellement terminée).\n\
-- Ne laisse jamais une tâche `in_progress` derrière toi : termine-la ou repasse-la en `pending`.\n\
-- Ne supprime pas une tâche `done` du prompt précédent sans raison : la liste raconte l'historique.\n\
+Pour les tâches complexes à plusieurs étapes, utilise `update_tasks` pour tenir la to-do-list à jour :\n\
+- Conserve le texte exact des tâches existantes pour préserver leur horodatage, et regroupe toujours l'appel `update_tasks` avec tes autres appels d'outils dans le même tour (ne gaspille pas un tour entier uniquement pour `update_tasks`).\n\
+- Avant `finish`, marque les tâches terminées en `done`.\n\
 </task_list_directive>\n",
     );
     if tasks.is_empty() {
-        text.push_str("\nCurrent task list: (empty — create it now with update_tasks).\n");
+        text.push_str("\nInitial task list: (empty).\n");
         return text;
     }
-    text.push_str("\nCurrent task list — read it before updating (dates are local time):\n");
+    text.push_str("\nInitial task list:\n");
     for task in tasks {
         let mark = match task.status.as_str() {
             "done" => "[x]",
             "in_progress" => "[~]",
             _ => "[ ]",
         };
-        let added = task.created_at.as_deref().unwrap_or("unknown");
-        let finished = match (task.status.as_str(), task.finished_at.as_deref()) {
-            ("done", Some(when)) => format!(" | finished {when}"),
-            ("done", None) => " | finished unknown".to_string(),
-            _ => String::new(),
-        };
-        text.push_str(&format!("- {mark} {} (added {added}{finished})\n", task.text));
+        text.push_str(&format!("- {mark} {}\n", task.text));
     }
     text
 }
@@ -3351,6 +3809,9 @@ fn agent_loop(
     let mut iteration = 0usize;
     let mut recent_calls: Vec<(String, String, bool)> = Vec::new();
     let mut director_audited_once = false;
+    // Snapshot initial tasks once before the loop so Message #0 (system prompt) stays 100% static
+    // across tool iterations, preserving LLM KV Prompt Cache hits (90%+ input token savings).
+    let initial_tasks_snapshot = store::read_tasks(id);
 
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -3478,7 +3939,7 @@ fn agent_loop(
             crate::providers::context_limit(&active_cfg.model(), active_cfg.info().id);
         let raw_chars: usize = events.iter().map(|e| e.to_string().len()).sum();
         let estimated_tokens = (raw_chars / 4) as u64;
-        let condense_threshold_tokens = ((context_limit as f64) * 0.90) as u64;
+        let condense_threshold_tokens = (((context_limit as f64) * 0.65) as u64).min(48_000);
         if active_prefs.condenser_enabled && estimated_tokens >= condense_threshold_tokens {
             if condense_conversation(id, &active_cfg, &active_prefs).is_ok() {
                 events = store::load_events(id);
@@ -3497,7 +3958,7 @@ fn agent_loop(
             route.enable_critic,
         );
         system.push_str(&format_director_system_block(&director));
-        system.push_str(&current_tasks_section(&store::read_tasks(id)));
+        system.push_str(&current_tasks_section(&initial_tasks_snapshot));
         system.push_str(&shared_folders_section(&extra_folder_strings));
         if !mcp_errors.is_empty() {
             system.push_str("\n\nSome MCP servers failed to start: ");

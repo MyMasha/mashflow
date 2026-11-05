@@ -932,40 +932,58 @@ impl DesktopApp {
         );
     }
 
-    pub(super) fn draw_context_panel(&mut self, root: &mut egui::Ui) {
+    pub(super) fn draw_context_panel(
+        &mut self,
+        root: &mut egui::Ui,
+        anim_panel_w: f32,
+        max_allowed_w: f32,
+    ) {
         let limit = self.context_limit();
         let used = self.context_tokens();
         let fraction = (used as f32 / limit as f32).clamp(0.0, 1.0);
         let percent = (fraction * 100.0).round() as u32;
         let mut open = self.context_open;
         let current_conv = self.current_conversation().cloned();
+        let sub_owner_id = current_conv.as_ref().map(|c| {
+            c.parent_id
+                .as_deref()
+                .filter(|p| !p.trim().is_empty())
+                .unwrap_or(c.id.as_str())
+                .to_string()
+        });
         let ws_dir = current_conv
             .as_ref()
             .and_then(|c| c.workspace_working_dir.clone());
 
-        let max_allowed_w = (root.available_width() - 320.0).max(260.0);
+        if self.right_panel_tab == RightPanelTab::Subagents && self.right_panel_width < 560.0 {
+            self.right_panel_width = 600.0_f32.min(max_allowed_w);
+        }
         self.right_panel_width = self.right_panel_width.clamp(250.0, max_allowed_w);
-        let panel_w = self.right_panel_width;
-        let anim_panel_w = root
-            .ctx()
-            .animate_value_with_time(
-                egui::Id::new("right-panel-anim-w"),
-                if self.context_open { panel_w } else { 0.0 },
-                0.20,
-            )
-            .clamp(1.0, panel_w);
+        let panel_w = anim_panel_w.max(240.0);
 
         egui::Panel::right("right-inspector-panel")
             .resizable(false)
+            .show_separator_line(false)
             .exact_size(anim_panel_w)
             .frame(
                 egui::Frame::NONE
                     .fill(egui::Color32::from_rgb(0x10, 0x10, 0x10))
                     .stroke(egui::Stroke::new(1.0, BORDER)),
             )
-            .show(root, |ui| {
-                ui.set_max_width(panel_w);
-                let full_panel_rect = ui.max_rect();
+            .show(root, |outer_ui| {
+                let panel_clip = outer_ui.max_rect();
+                outer_ui.shrink_clip_rect(panel_clip);
+                let full_panel_rect = egui::Rect::from_min_size(
+                    panel_clip.left_top(),
+                    egui::vec2(panel_w, panel_clip.height()),
+                );
+                let mut child_ui = outer_ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(full_panel_rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                child_ui.shrink_clip_rect(panel_clip);
+                let ui = &mut child_ui;
 
                 // ── Top Tab Bar (Codex Browser Tabs `[🌐 Nouvel onglet ×] +` + Contexte / Revue / Fichiers / Terminal) ──
                 let (tab_bar_rect, _) =
@@ -1127,9 +1145,9 @@ impl DesktopApp {
                     egui::Stroke::new(1.0, BORDER),
                 );
 
-                let tab_subagents_count = current_conv
-                    .as_ref()
-                    .map(|c| crate::engine::list_subagents(&c.id).len())
+                let tab_subagents_count = sub_owner_id
+                    .as_deref()
+                    .map(|cid| crate::engine::list_subagent_summaries(cid).len())
                     .unwrap_or(0);
                 let subagents_tab_label = if tab_subagents_count > 0 {
                     format!(
@@ -1146,10 +1164,13 @@ impl DesktopApp {
                     (RightPanelTab::Files, self.tr("Files", "Fichiers")),
                     (RightPanelTab::Terminal, "Terminal".to_string()),
                 ];
+                let right_icons_reserve =
+                    if ws_dir.as_ref().is_some_and(|d| !d.trim().is_empty()) {
+                        58.0
+                    } else {
+                        32.0
+                    };
                 for (tab, label) in tabs {
-                    if cursor_x + 48.0 > tab_bar_rect.right() - 40.0 {
-                        break;
-                    }
                     let active = self.right_panel_tab == tab;
                     let is_ctx_tab = tab == RightPanelTab::Overview;
                     let font = if active {
@@ -1167,6 +1188,9 @@ impl DesktopApp {
                     } else {
                         galley.size().x + 14.0
                     };
+                    if cursor_x + pill_w > tab_bar_rect.right() - right_icons_reserve {
+                        break;
+                    }
                     let pill_rect = egui::Rect::from_min_size(
                         egui::pos2(cursor_x, tab_bar_rect.center().y - 13.0),
                         egui::vec2(pill_w, 26.0),
@@ -2195,51 +2219,18 @@ impl DesktopApp {
                         }
                     }
                     RightPanelTab::Subagents => {
-                        let subagents = current_conv
-                            .as_ref()
-                            .map(|c| crate::engine::list_subagents(&c.id))
+                        let subagents = sub_owner_id
+                            .as_deref()
+                            .map(crate::engine::list_subagent_summaries)
                             .unwrap_or_default();
-                        body_ui.add_space(10.0);
                         let running_count =
                             subagents.iter().filter(|s| s.status == "running").count();
-                        let done_count = subagents
-                            .iter()
-                            .filter(|s| s.status == "finished" || s.status == "done")
-                            .count();
                         if running_count > 0 {
                             body_ui.ctx().request_repaint();
                         }
 
-                        body_ui.horizontal(|ui| {
-                            ui.add_space(14.0);
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "🤖 {} ({})",
-                                    self.tr("Sub-Agents", "Sous-agents"),
-                                    subagents.len()
-                                ))
-                                .font(theme::semibold(13.5))
-                                .color(TEXT),
-                            );
-                            if !subagents.is_empty() {
-                                ui.add_space(6.0);
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "· {} {} · {} {}",
-                                        running_count,
-                                        self.tr("active", "en cours"),
-                                        done_count,
-                                        self.tr("done", "terminés")
-                                    ))
-                                    .size(11.0)
-                                    .color(MUTED),
-                                );
-                            }
-                        });
-                        body_ui.add_space(6.0);
-
                         if subagents.is_empty() {
-                            body_ui.add_space(24.0);
+                            body_ui.add_space(32.0);
                             body_ui.vertical_centered(|ui| {
                                 ui.label(
                                     egui::RichText::new(self.tr(
@@ -2265,290 +2256,1093 @@ impl DesktopApp {
                                 .as_ref()
                                 .is_none_or(|id| !subagents.iter().any(|s| &s.id == id))
                             {
-                                self.selected_subagent_id =
-                                    subagents.last().map(|s| s.id.clone());
+                                self.selected_subagent_id = current_conv
+                                    .as_ref()
+                                    .and_then(|c| {
+                                        subagents
+                                            .iter()
+                                            .find(|s| s.id == c.id)
+                                            .map(|s| s.id.clone())
+                                    })
+                                    .or_else(|| subagents.last().map(|s| s.id.clone()));
                             }
 
-                            if subagents.len() > 3 {
-                                let filter_hint = self.tr(
-                                    "Filter sub-agents by name, role or action...",
-                                    "Filtrer les sous-agents par nom, rôle ou action...",
-                                );
-                                body_ui.horizontal(|ui| {
-                                    ui.add_space(12.0);
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.subagents_filter)
-                                            .desired_width((panel_w - 32.0).max(120.0))
-                                            .hint_text(filter_hint),
-                                    );
-                                });
-                                body_ui.add_space(6.0);
-                            }
+                            let selected_full = sub_owner_id
+                                .as_deref()
+                                .zip(self.selected_subagent_id.as_deref())
+                                .and_then(|(cid, sid)| crate::engine::get_subagent(cid, sid));
 
-                            let q = self.subagents_filter.trim().to_lowercase();
-                            let filtered_subs: Vec<&crate::engine::SubagentStatus> = subagents
-                                .iter()
-                                .filter(|s| {
-                                    q.is_empty()
-                                        || s.name.to_lowercase().contains(&q)
-                                        || s.role.to_lowercase().contains(&q)
-                                        || s.last_step.to_lowercase().contains(&q)
+                            let header_title = selected_full
+                                .as_ref()
+                                .map(|s| {
+                                    let raw = if s.name.trim().is_empty() {
+                                        &s.role
+                                    } else {
+                                        &s.name
+                                    };
+                                    crate::model::clean_display_title(raw)
                                 })
-                                .collect();
+                                .unwrap_or_else(|| self.tr("Sub-Agent", "Sous-agent"));
 
-                            // Top scrollable selector list of sub-agents (supports 100+ sub-agents)
-                            egui::ScrollArea::vertical()
-                                .id_salt("subagents-selector-list")
-                                .max_height(165.0)
-                                .auto_shrink([false, true])
-                                .show(&mut body_ui, |ui| {
-                                    for sub in &filtered_subs {
-                                        let is_sel = self.selected_subagent_id.as_deref()
-                                            == Some(sub.id.as_str());
-                                        let disp_name = if sub.name.trim().is_empty() {
-                                            &sub.role
-                                        } else {
-                                            &sub.name
-                                        };
-                                        ui.horizontal(|ui| {
-                                            ui.add_space(12.0);
-                                            let row_w = (panel_w - 28.0).max(140.0);
-                                            let (r_rect, r_resp) = ui.allocate_exact_size(
-                                                egui::vec2(row_w, 30.0),
-                                                egui::Sense::click(),
-                                            );
-                                            let r_resp = r_resp
-                                                .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                            ui.painter().rect_filled(
-                                                r_rect,
-                                                6.0,
-                                                if is_sel {
-                                                    egui::Color32::from_rgb(0x22, 0x22, 0x22)
-                                                } else if r_resp.hovered() {
-                                                    SURFACE_RAISED
-                                                } else {
-                                                    SURFACE
-                                                },
-                                            );
-                                            ui.painter().rect_stroke(
-                                                r_rect,
-                                                6.0,
-                                                egui::Stroke::new(
-                                                    1.0,
-                                                    if is_sel { GOLD } else { BORDER },
-                                                ),
-                                                egui::StrokeKind::Inside,
-                                            );
-                                            let dot_col = if sub.status == "running" {
-                                                GOLD
-                                            } else if sub.status == "finished"
-                                                || sub.status == "done"
-                                            {
-                                                GREEN
-                                            } else {
-                                                RED
-                                            };
-                                            ui.painter().circle_filled(
-                                                egui::pos2(r_rect.left() + 10.0, r_rect.center().y),
-                                                3.5,
-                                                dot_col,
-                                            );
-                                            let name_clip = egui::Rect::from_min_max(
-                                                egui::pos2(r_rect.left() + 20.0, r_rect.top()),
-                                                egui::pos2(r_rect.right() - 120.0, r_rect.bottom()),
-                                            );
-                                            self.draw_truncated(
-                                                ui,
-                                                name_clip,
-                                                disp_name,
-                                                12.0,
-                                                if is_sel { GOLD } else { TEXT },
-                                            );
-                                            ui.painter().text(
-                                                egui::pos2(r_rect.right() - 8.0, r_rect.center().y),
-                                                egui::Align2::RIGHT_CENTER,
-                                                ellipsize(sub.last_step.trim(), 22),
-                                                egui::FontId::monospace(10.0),
-                                                TEXT_SOFT,
-                                            );
-                                            if r_resp.clicked() {
-                                                self.selected_subagent_id = Some(sub.id.clone());
-                                            }
-                                        });
-                                        ui.add_space(3.0);
-                                    }
-                                });
-
-                            body_ui.add_space(6.0);
+                            // ── 1. Sub-Agent Header Bar (`Title` on left, `Full View` + `☰` toggle on right) ──
+                            let (sub_hdr_rect, _) = body_ui.allocate_exact_size(
+                                egui::vec2(panel_w, 40.0),
+                                egui::Sense::hover(),
+                            );
                             body_ui.painter().hline(
-                                body_ui.max_rect().x_range(),
-                                body_ui.cursor().top(),
+                                sub_hdr_rect.x_range(),
+                                sub_hdr_rect.bottom(),
                                 egui::Stroke::new(1.0, BORDER),
                             );
-                            body_ui.add_space(8.0);
 
-                            // Live Chat & Action Transcript of the selected sub-agent
-                            if let Some(selected) = subagents.iter().find(|s| {
-                                self.selected_subagent_id.as_deref() == Some(s.id.as_str())
-                            }) {
-                                let disp_name = if selected.name.trim().is_empty() {
-                                    &selected.role
-                                } else {
-                                    &selected.name
-                                };
-                                let status_col = if selected.status == "running" {
-                                    GOLD
-                                } else if selected.status == "finished" || selected.status == "done"
-                                {
-                                    GREEN
-                                } else {
-                                    RED
-                                };
-                                body_ui.horizontal(|ui| {
-                                    ui.add_space(14.0);
-                                    ui.label(
-                                        egui::RichText::new(format!("💬 Chat · {disp_name}"))
-                                            .font(theme::semibold(13.0))
-                                            .color(TEXT),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "[{} · {}]",
-                                            selected.mode, selected.last_step
-                                        ))
-                                        .size(10.5)
-                                        .monospace()
-                                        .color(status_col),
-                                    );
-                                });
-                                body_ui.add_space(6.0);
+                            // Right-hand list toggle button (`☰`)
+                            let list_toggle_rect = egui::Rect::from_center_size(
+                                egui::pos2(sub_hdr_rect.right() - 22.0, sub_hdr_rect.center().y),
+                                egui::vec2(28.0, 26.0),
+                            );
+                            let list_toggle_resp = body_ui
+                                .interact(
+                                    list_toggle_rect,
+                                    egui::Id::new("subagents-right-list-toggle"),
+                                    egui::Sense::click(),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(self.tr(
+                                    "Toggle sub-agents list",
+                                    "Afficher / masquer la liste des sous-agents",
+                                ));
+                            if self.subagents_list_open || list_toggle_resp.hovered() {
+                                body_ui.painter().rect_filled(
+                                    list_toggle_rect,
+                                    6.0,
+                                    egui::Color32::from_rgb(0x22, 0x22, 0x26),
+                                );
+                                body_ui.painter().rect_stroke(
+                                    list_toggle_rect,
+                                    6.0,
+                                    egui::Stroke::new(1.0, BORDER_STRONG),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            let lt_c = list_toggle_rect.center();
+                            let lt_col = if self.subagents_list_open || list_toggle_resp.hovered() {
+                                TEXT
+                            } else {
+                                MUTED
+                            };
+                            for dy in [-4.0_f32, 0.0, 4.0] {
+                                body_ui.painter().circle_filled(
+                                    egui::pos2(lt_c.x - 5.5, lt_c.y + dy),
+                                    1.1,
+                                    lt_col,
+                                );
+                                body_ui.painter().hline(
+                                    (lt_c.x - 2.5)..=(lt_c.x + 6.0),
+                                    lt_c.y + dy,
+                                    egui::Stroke::new(1.3, lt_col),
+                                );
+                            }
+                            if list_toggle_resp.clicked() {
+                                self.subagents_list_open = !self.subagents_list_open;
+                            }
 
+                            // `Full View` button just to the left of `☰`
+                            let fv_rect = egui::Rect::from_min_size(
+                                egui::pos2(
+                                    list_toggle_rect.left() - 68.0,
+                                    sub_hdr_rect.center().y - 13.0,
+                                ),
+                                egui::vec2(62.0, 26.0),
+                            );
+                            let fv_resp = body_ui
+                                .interact(
+                                    fv_rect,
+                                    egui::Id::new("subagent-full-view-btn"),
+                                    egui::Sense::click(),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(self.tr(
+                                    "Open sub-agent in main view",
+                                    "Ouvrir ce sous-agent dans la vue principale",
+                                ));
+                            if fv_resp.hovered() {
+                                body_ui.painter().rect_filled(fv_rect, 6.0, SURFACE);
+                            }
+                            body_ui.painter().text(
+                                fv_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "Full View",
+                                theme::semibold(11.8),
+                                if fv_resp.hovered() { TEXT } else { TEXT_SOFT },
+                            );
+                            if fv_resp.clicked() {
+                                if let Some(sel) = selected_full.as_ref() {
+                                    if !self.conversations.iter().any(|c| c.id == sel.id) {
+                                        if let Some(fresh) = store::read_conversation(&sel.id) {
+                                            self.conversations.insert(0, fresh);
+                                        }
+                                    }
+                                    self.show_conversation(sel.id.clone());
+                                }
+                            }
+
+                            // Left title in Sub-Agent Header Bar
+                            let hdr_title_clip = egui::Rect::from_min_max(
+                                egui::pos2(sub_hdr_rect.left() + 16.0, sub_hdr_rect.top()),
+                                egui::pos2(
+                                    (fv_rect.left() - 8.0).max(sub_hdr_rect.left() + 80.0),
+                                    sub_hdr_rect.bottom(),
+                                ),
+                            );
+                            self.draw_truncated(
+                                &mut body_ui,
+                                hdr_title_clip,
+                                &header_title,
+                                13.5,
+                                TEXT,
+                            );
+
+                            // ── 2. Two-Column Split Body (Left: Chat + Composer, Right: Running/Completed List) ──
+                            let split_rect = body_ui.available_rect_before_wrap();
+                            let show_right_list =
+                                self.subagents_list_open && split_rect.width() >= 360.0;
+                            let right_col_w = if show_right_list {
+                                (split_rect.width() * 0.30).clamp(160.0, 198.0)
+                            } else {
+                                0.0
+                            };
+                            let left_col_w = (split_rect.width() - right_col_w).max(160.0);
+                            let left_col_rect = egui::Rect::from_min_size(
+                                split_rect.left_top(),
+                                egui::vec2(left_col_w, split_rect.height()),
+                            );
+                            let right_col_rect = egui::Rect::from_min_size(
+                                egui::pos2(left_col_rect.right(), split_rect.top()),
+                                egui::vec2(right_col_w, split_rect.height()),
+                            );
+                            if show_right_list {
+                                body_ui.painter().vline(
+                                    left_col_rect.right(),
+                                    split_rect.top()..=split_rect.bottom(),
+                                    egui::Stroke::new(1.0, BORDER),
+                                );
+                            }
+
+                            // ── 2A. Left Main Column: Turn-Grouped Transcript + Bottom Composer ──
+                            let composer_area_h = 92.0;
+                            let transcript_h =
+                                (left_col_rect.height() - composer_area_h).max(80.0);
+                            let transcript_rect = egui::Rect::from_min_size(
+                                left_col_rect.left_top(),
+                                egui::vec2(left_col_w, transcript_h),
+                            );
+                            let mut t_ui = body_ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(transcript_rect)
+                                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                            );
+                            t_ui.shrink_clip_rect(transcript_rect);
+
+                            if let Some(selected) = selected_full.as_ref() {
+                                let content_w = (left_col_w - 32.0).max(100.0);
                                 egui::ScrollArea::vertical()
                                     .id_salt(("subagent-live-chat", &selected.id))
                                     .auto_shrink([false, false])
                                     .stick_to_bottom(true)
-                                    .show(&mut body_ui, |ui| {
+                                    .show(&mut t_ui, |ui| {
+                                        ui.set_max_width(left_col_w - 6.0);
+                                        ui.add_space(12.0);
+
                                         if selected.messages.is_empty() {
                                             ui.horizontal(|ui| {
-                                                ui.add_space(14.0);
+                                                ui.add_space(16.0);
                                                 ui.label(
                                                     egui::RichText::new(self.tr(
                                                         "Waiting for sub-agent actions...",
                                                         "En attente des actions du sous-agent...",
                                                     ))
-                                                    .size(11.5)
+                                                    .size(12.0)
                                                     .color(MUTED),
                                                 );
                                             });
                                         }
-                                        for msg in &selected.messages {
-                                            let (badge_col, card_bg, border_col, icon_str) =
-                                                match msg.kind.as_str() {
-                                                    "user" => (
-                                                        ACCENT,
-                                                        egui::Color32::from_rgb(0x18, 0x1E, 0x26),
-                                                        BORDER_STRONG,
-                                                        "🎯",
-                                                    ),
-                                                    "action" => (
-                                                        GOLD,
-                                                        SURFACE_RAISED,
-                                                        BORDER,
-                                                        "🔧",
-                                                    ),
-                                                    "observation" => (
-                                                        GREEN,
-                                                        egui::Color32::from_rgb(0x13, 0x16, 0x14),
-                                                        BORDER,
-                                                        "📋",
-                                                    ),
-                                                    "error" => (
-                                                        RED,
-                                                        egui::Color32::from_rgb(0x24, 0x14, 0x14),
-                                                        RED,
-                                                        "⚠",
-                                                    ),
-                                                    _ => (
-                                                        TEXT,
-                                                        SURFACE,
-                                                        BORDER_STRONG,
-                                                        "🤖",
-                                                    ),
-                                                };
-                                            ui.horizontal(|ui| {
-                                                ui.add_space(12.0);
-                                                egui::Frame::NONE
-                                                    .fill(card_bg)
-                                                    .stroke(egui::Stroke::new(1.0, border_col))
-                                                    .corner_radius(7.0)
-                                                    .inner_margin(9.0)
-                                                    .show(ui, |ui| {
-                                                        ui.set_width(
-                                                            (panel_w - 44.0).max(120.0),
+
+                                        let parse_hms = |ts: &str| -> Option<u64> {
+                                            let mut p = ts.trim().split(':');
+                                            let h: u64 = p.next()?.parse().ok()?;
+                                            let m: u64 = p.next()?.parse().ok()?;
+                                            let s: u64 =
+                                                p.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                                            Some(h * 3600 + m * 60 + s)
+                                        };
+
+                                        let msgs = &selected.messages;
+                                        let mut idx = 0usize;
+                                        while idx < msgs.len() {
+                                            let entry = &msgs[idx];
+                                            if entry.kind == "user" {
+                                                let blk_key =
+                                                    format!("{}:user:{idx}", selected.id);
+                                                let is_exp =
+                                                    self.expanded_subagent_blocks.contains(&blk_key);
+                                                ui.horizontal(|ui| {
+                                                    ui.add_space(16.0);
+                                                    let (row_r, row_resp) = ui.allocate_exact_size(
+                                                        egui::vec2(content_w, 22.0),
+                                                        egui::Sense::click(),
+                                                    );
+                                                    let row_resp = row_resp.on_hover_cursor(
+                                                        egui::CursorIcon::PointingHand,
+                                                    );
+                                                    let col = if row_resp.hovered() || is_exp {
+                                                        TEXT
+                                                    } else {
+                                                        MUTED
+                                                    };
+                                                    let label_txt = "Message from Parent Agent";
+                                                    let font = egui::FontId::proportional(12.5);
+                                                    let galley = ui.painter().layout_no_wrap(
+                                                        label_txt.to_string(),
+                                                        font.clone(),
+                                                        col,
+                                                    );
+                                                    let tw = galley.size().x;
+                                                    ui.painter().text(
+                                                        egui::pos2(row_r.left(), row_r.center().y),
+                                                        egui::Align2::LEFT_CENTER,
+                                                        label_txt,
+                                                        font,
+                                                        col,
+                                                    );
+                                                    let chev_c = egui::pos2(
+                                                        row_r.left() + tw + 9.0,
+                                                        row_r.center().y + 0.5,
+                                                    );
+                                                    let s = egui::Stroke::new(1.3, col);
+                                                    if is_exp {
+                                                        ui.painter().line_segment(
+                                                            [
+                                                                egui::pos2(
+                                                                    chev_c.x - 3.2,
+                                                                    chev_c.y - 1.5,
+                                                                ),
+                                                                egui::pos2(
+                                                                    chev_c.x,
+                                                                    chev_c.y + 1.8,
+                                                                ),
+                                                            ],
+                                                            s,
                                                         );
-                                                        ui.horizontal(|ui| {
-                                                            ui.label(
-                                                                egui::RichText::new(format!(
-                                                                    "{icon_str} {}",
-                                                                    msg.title
-                                                                ))
-                                                                .font(theme::semibold(11.5))
-                                                                .color(badge_col),
-                                                            );
-                                                            if !msg.timestamp.is_empty() {
-                                                                ui.with_layout(
-                                                                    egui::Layout::right_to_left(
-                                                                        egui::Align::Center,
-                                                                    ),
-                                                                    |ui| {
-                                                                        ui.label(
-                                                                            egui::RichText::new(
-                                                                                &msg.timestamp,
-                                                                            )
-                                                                            .size(10.0)
-                                                                            .monospace()
-                                                                            .color(DIM),
-                                                                        );
-                                                                    },
+                                                        ui.painter().line_segment(
+                                                            [
+                                                                egui::pos2(
+                                                                    chev_c.x,
+                                                                    chev_c.y + 1.8,
+                                                                ),
+                                                                egui::pos2(
+                                                                    chev_c.x + 3.2,
+                                                                    chev_c.y - 1.5,
+                                                                ),
+                                                            ],
+                                                            s,
+                                                        );
+                                                    } else {
+                                                        ui.painter().line_segment(
+                                                            [
+                                                                egui::pos2(
+                                                                    chev_c.x - 1.5,
+                                                                    chev_c.y - 3.2,
+                                                                ),
+                                                                egui::pos2(
+                                                                    chev_c.x + 1.8,
+                                                                    chev_c.y,
+                                                                ),
+                                                            ],
+                                                            s,
+                                                        );
+                                                        ui.painter().line_segment(
+                                                            [
+                                                                egui::pos2(
+                                                                    chev_c.x + 1.8,
+                                                                    chev_c.y,
+                                                                ),
+                                                                egui::pos2(
+                                                                    chev_c.x - 1.5,
+                                                                    chev_c.y + 3.2,
+                                                                ),
+                                                            ],
+                                                            s,
+                                                        );
+                                                    }
+                                                    if row_resp.clicked() {
+                                                        if is_exp {
+                                                            self.expanded_subagent_blocks
+                                                                .remove(&blk_key);
+                                                        } else {
+                                                            self.expanded_subagent_blocks
+                                                                .insert(blk_key.clone());
+                                                        }
+                                                    }
+                                                });
+                                                if is_exp && !entry.text.trim().is_empty() {
+                                                    ui.add_space(4.0);
+                                                    ui.horizontal(|ui| {
+                                                        ui.add_space(20.0);
+                                                        egui::Frame::NONE
+                                                            .fill(SURFACE)
+                                                            .stroke(egui::Stroke::new(1.0, BORDER))
+                                                            .corner_radius(6.0)
+                                                            .inner_margin(8.0)
+                                                            .show(ui, |ui| {
+                                                                ui.set_width(
+                                                                    (content_w - 20.0).max(80.0),
                                                                 );
-                                                            }
-                                                        });
-                                                        if !msg.text.trim().is_empty() {
-                                                            ui.add_space(4.0);
-                                                            let is_code_like = msg.kind == "action"
-                                                                || msg.kind == "observation";
-                                                            let display_txt =
-                                                                if msg.kind == "observation"
-                                                                    && msg.text.chars().count()
-                                                                        > 1600
-                                                                {
-                                                                    ellipsize(
-                                                                        msg.text.trim(),
-                                                                        1600,
+                                                                ui.set_max_width(
+                                                                    (content_w - 20.0).max(80.0),
+                                                                );
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        egui::RichText::new(
+                                                                            entry.text.trim(),
+                                                                        )
+                                                                        .size(12.0)
+                                                                        .color(TEXT_SOFT),
                                                                     )
-                                                                } else {
-                                                                    msg.text.trim().to_string()
-                                                                };
-                                                            let rt = egui::RichText::new(
-                                                                display_txt,
-                                                            )
-                                                            .size(11.5)
-                                                            .color(if is_code_like {
-                                                                TEXT_SOFT
-                                                            } else {
-                                                                TEXT
+                                                                    .wrap(),
+                                                                );
                                                             });
-                                                            ui.label(if is_code_like {
-                                                                rt.monospace()
-                                                            } else {
-                                                                rt
-                                                            });
+                                                    });
+                                                }
+                                                ui.add_space(6.0);
+                                                idx += 1;
+                                                continue;
+                                            }
+
+                                            let is_work_step = |m_idx: usize| -> bool {
+                                                let m = &msgs[m_idx];
+                                                matches!(
+                                                    m.kind.as_str(),
+                                                    "reasoning" | "action" | "observation"
+                                                ) || (m.kind == "assistant"
+                                                    && m_idx + 1 < msgs.len()
+                                                    && msgs[m_idx + 1].kind != "user")
+                                            };
+
+                                            if is_work_step(idx) {
+                                                let start_idx = idx;
+                                                let mut end_idx = idx + 1;
+                                                while end_idx < msgs.len() && is_work_step(end_idx)
+                                                {
+                                                    end_idx += 1;
+                                                }
+                                                let start_ts = if start_idx > 0
+                                                    && !msgs[start_idx - 1].timestamp.is_empty()
+                                                {
+                                                    &msgs[start_idx - 1].timestamp
+                                                } else {
+                                                    &msgs[start_idx].timestamp
+                                                };
+                                                let end_ts = msgs[start_idx..end_idx]
+                                                    .iter()
+                                                    .rev()
+                                                    .find(|m| !m.timestamp.is_empty())
+                                                    .map(|m| m.timestamp.as_str())
+                                                    .unwrap_or(start_ts);
+                                                let step_count = end_idx - start_idx;
+                                                let secs = match (
+                                                    parse_hms(start_ts),
+                                                    parse_hms(end_ts),
+                                                ) {
+                                                    (Some(s0), Some(s1)) if s1 > s0 => s1 - s0,
+                                                    _ => (step_count as u64 * 4).max(3),
+                                                };
+                                                let is_tail_running = end_idx == msgs.len()
+                                                    && selected.status == "running";
+                                                let work_label = if is_tail_running {
+                                                    format!("Working... ({})", selected.last_step)
+                                                } else if secs >= 60 && secs % 60 == 0 {
+                                                    format!("Worked for {}m", secs / 60)
+                                                } else if secs >= 60 {
+                                                    format!(
+                                                        "Worked for {}m {}s",
+                                                        secs / 60,
+                                                        secs % 60
+                                                    )
+                                                } else {
+                                                    format!("Worked for {secs}s")
+                                                };
+
+                                                let blk_key = format!(
+                                                    "{}:work:{start_idx}",
+                                                    selected.id
+                                                );
+                                                let is_exp =
+                                                    self.expanded_subagent_blocks.contains(&blk_key);
+                                                ui.horizontal(|ui| {
+                                                    ui.add_space(16.0);
+                                                    let (row_r, row_resp) = ui.allocate_exact_size(
+                                                        egui::vec2(content_w, 22.0),
+                                                        egui::Sense::click(),
+                                                    );
+                                                    let row_resp = row_resp.on_hover_cursor(
+                                                        egui::CursorIcon::PointingHand,
+                                                    );
+                                                    let col = if row_resp.hovered() || is_exp {
+                                                        TEXT
+                                                    } else {
+                                                        MUTED
+                                                    };
+                                                    let font = egui::FontId::proportional(12.5);
+                                                    let galley = ui.painter().layout_no_wrap(
+                                                        work_label.clone(),
+                                                        font.clone(),
+                                                        col,
+                                                    );
+                                                    let tw = galley.size().x;
+                                                    ui.painter().text(
+                                                        egui::pos2(row_r.left(), row_r.center().y),
+                                                        egui::Align2::LEFT_CENTER,
+                                                        &work_label,
+                                                        font,
+                                                        col,
+                                                    );
+                                                    let chev_c = egui::pos2(
+                                                        row_r.left() + tw + 9.0,
+                                                        row_r.center().y + 0.5,
+                                                    );
+                                                    let s = egui::Stroke::new(1.3, col);
+                                                    if is_exp {
+                                                        ui.painter().line_segment(
+                                                            [
+                                                                egui::pos2(
+                                                                    chev_c.x - 3.2,
+                                                                    chev_c.y - 1.5,
+                                                                ),
+                                                                egui::pos2(
+                                                                    chev_c.x,
+                                                                    chev_c.y + 1.8,
+                                                                ),
+                                                            ],
+                                                            s,
+                                                        );
+                                                        ui.painter().line_segment(
+                                                            [
+                                                                egui::pos2(
+                                                                    chev_c.x,
+                                                                    chev_c.y + 1.8,
+                                                                ),
+                                                                egui::pos2(
+                                                                    chev_c.x + 3.2,
+                                                                    chev_c.y - 1.5,
+                                                                ),
+                                                            ],
+                                                            s,
+                                                        );
+                                                    } else {
+                                                        ui.painter().line_segment(
+                                                            [
+                                                                egui::pos2(
+                                                                    chev_c.x - 1.5,
+                                                                    chev_c.y - 3.2,
+                                                                ),
+                                                                egui::pos2(
+                                                                    chev_c.x + 1.8,
+                                                                    chev_c.y,
+                                                                ),
+                                                            ],
+                                                            s,
+                                                        );
+                                                        ui.painter().line_segment(
+                                                            [
+                                                                egui::pos2(
+                                                                    chev_c.x + 1.8,
+                                                                    chev_c.y,
+                                                                ),
+                                                                egui::pos2(
+                                                                    chev_c.x - 1.5,
+                                                                    chev_c.y + 3.2,
+                                                                ),
+                                                            ],
+                                                            s,
+                                                        );
+                                                    }
+                                                    if row_resp.clicked() {
+                                                        if is_exp {
+                                                            self.expanded_subagent_blocks
+                                                                .remove(&blk_key);
+                                                        } else {
+                                                            self.expanded_subagent_blocks
+                                                                .insert(blk_key.clone());
+                                                        }
+                                                    }
+                                                });
+                                                if is_exp {
+                                                    ui.add_space(4.0);
+                                                    for step_msg in &msgs[start_idx..end_idx] {
+                                                        let (s_col, s_icon) =
+                                                            match step_msg.kind.as_str() {
+                                                                "action" => (GOLD, "🔧"),
+                                                                "observation" => (GREEN, "📋"),
+                                                                _ => (MUTED, "💭"),
+                                                            };
+                                                        ui.horizontal(|ui| {
+                                                            ui.add_space(20.0);
+                                                            egui::Frame::NONE
+                                                                .fill(SURFACE)
+                                                                .stroke(egui::Stroke::new(
+                                                                    1.0, BORDER,
+                                                                ))
+                                                                .corner_radius(6.0)
+                                                                .inner_margin(7.0)
+                                                                .show(ui, |ui| {
+                                                                    let step_w = (content_w - 20.0)
+                                                                        .max(80.0);
+                                                                    ui.set_width(step_w);
+                                                                    ui.set_max_width(step_w);
+                                                                    ui.label(
+                                                                        egui::RichText::new(
+                                                                            format!(
+                                                                                "{s_icon} {}",
+                                                                                step_msg.title
+                                                                            ),
+                                                                        )
+                                                                        .font(theme::semibold(11.0))
+                                                                        .color(s_col),
+                                                                    );
+                                                                    if !step_msg
+                                                                        .text
+                                                                        .trim()
+                                                                        .is_empty()
+                                                                    {
+                                                                        let disp = ellipsize(
+                                                                            step_msg.text.trim(),
+                                                                            600,
+                                                                        );
+                                                                        ui.add(
+                                                                            egui::Label::new(
+                                                                                egui::RichText::new(
+                                                                                    disp,
+                                                                                )
+                                                                                .size(11.0)
+                                                                                .monospace()
+                                                                                .color(TEXT_SOFT),
+                                                                            )
+                                                                            .wrap(),
+                                                                        );
+                                                                    }
+                                                                });
+                                                        });
+                                                        ui.add_space(3.0);
+                                                    }
+                                                }
+                                                ui.add_space(8.0);
+                                                idx = end_idx;
+                                                continue;
+                                            }
+
+                                            // Final Assistant Report or Error — rendered directly as clean wrapped Markdown
+                                            if !entry.text.trim().is_empty() {
+                                                ui.horizontal(|ui| {
+                                                    ui.add_space(16.0);
+                                                    ui.vertical(|ui| {
+                                                        ui.set_width(content_w);
+                                                        ui.set_max_width(content_w);
+                                                        if entry.kind == "error" {
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(
+                                                                        entry.text.trim(),
+                                                                    )
+                                                                    .size(12.5)
+                                                                    .color(RED),
+                                                                )
+                                                                .wrap(),
+                                                            );
+                                                        } else {
+                                                            ui.style_mut()
+                                                                .text_styles
+                                                                .insert(
+                                                                    egui::TextStyle::Body,
+                                                                    egui::FontId::proportional(
+                                                                        13.0,
+                                                                    ),
+                                                                );
+                                                            CommonMarkViewer::new()
+                                                                .max_image_width(Some(
+                                                                    (content_w - 16.0).max(80.0)
+                                                                        as usize,
+                                                                ))
+                                                                .show(
+                                                                    ui,
+                                                                    &mut self.markdown_cache,
+                                                                    entry.text.trim(),
+                                                                );
                                                         }
                                                     });
-                                            });
-                                            ui.add_space(6.0);
+                                                });
+                                                ui.add_space(14.0);
+                                            }
+                                            idx += 1;
                                         }
-                                        ui.add_space(14.0);
+
+                                        // Live streaming text if sub-agent is currently generating
+                                        if selected.status == "running" {
+                                            if let Some(live_txt) = self
+                                                .stream_texts
+                                                .get(&selected.id)
+                                                .cloned()
+                                                .filter(|s| !s.trim().is_empty())
+                                            {
+                                                ui.horizontal(|ui| {
+                                                    ui.add_space(16.0);
+                                                    ui.vertical(|ui| {
+                                                        ui.set_width(content_w);
+                                                        ui.set_max_width(content_w);
+                                                        CommonMarkViewer::new()
+                                                            .max_image_width(Some(
+                                                                (content_w - 16.0).max(80.0)
+                                                                    as usize,
+                                                            ))
+                                                            .show(
+                                                                ui,
+                                                                &mut self.markdown_cache,
+                                                                live_txt.trim(),
+                                                            );
+                                                    });
+                                                });
+                                            }
+                                        }
+                                        ui.add_space(12.0);
+                                    });
+
+                                // ── 2B. Bottom Sub-Agent Composer Card (Screenshot 2 1:1) ──
+                                let comp_rect = egui::Rect::from_min_max(
+                                    egui::pos2(
+                                        left_col_rect.left() + 12.0,
+                                        left_col_rect.bottom() - composer_area_h + 6.0,
+                                    ),
+                                    egui::pos2(
+                                        left_col_rect.right() - 12.0,
+                                        left_col_rect.bottom() - 10.0,
+                                    ),
+                                );
+                                body_ui.painter().rect_filled(
+                                    comp_rect,
+                                    12.0,
+                                    egui::Color32::from_rgb(0x15, 0x15, 0x17),
+                                );
+                                body_ui.painter().rect_stroke(
+                                    comp_rect,
+                                    12.0,
+                                    egui::Stroke::new(1.0, BORDER_STRONG),
+                                    egui::StrokeKind::Inside,
+                                );
+
+                                let input_rect = egui::Rect::from_min_max(
+                                    egui::pos2(comp_rect.left() + 12.0, comp_rect.top() + 8.0),
+                                    egui::pos2(comp_rect.right() - 12.0, comp_rect.top() + 38.0),
+                                );
+                                let mut c_ui = body_ui.new_child(
+                                    egui::UiBuilder::new()
+                                        .max_rect(input_rect)
+                                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                                );
+                                let sub_hint = self.tr(
+                                    "Message subagent, @ to mention, / for actions",
+                                    "Message subagent, @ to mention, / for actions",
+                                );
+                                let te_resp = c_ui.add(
+                                    egui::TextEdit::singleline(&mut self.subagent_input)
+                                        .id_salt(("subagent-composer-input", &selected.id))
+                                        .frame(egui::Frame::NONE)
+                                        .desired_width(input_rect.width())
+                                        .font(egui::FontId::proportional(12.5))
+                                        .text_color(TEXT)
+                                        .hint_text(
+                                            egui::RichText::new(sub_hint)
+                                                .size(12.5)
+                                                .color(MUTED),
+                                        ),
+                                );
+                                let enter_send = te_resp.lost_focus()
+                                    && body_ui.input(|i| {
+                                        i.key_pressed(egui::Key::Enter) && !i.modifiers.shift
+                                    });
+
+                                // Bottom toolbar inside composer card: `+`, `👤 <role>`, `🎤`, `→`
+                                let bar_y = comp_rect.bottom() - 17.0;
+                                let plus_btn = egui::Rect::from_center_size(
+                                    egui::pos2(comp_rect.left() + 18.0, bar_y),
+                                    egui::vec2(20.0, 20.0),
+                                );
+                                let plus_r = body_ui
+                                    .interact(
+                                        plus_btn,
+                                        egui::Id::new("subagent-composer-plus"),
+                                        egui::Sense::click(),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                theme::plus(
+                                    body_ui.painter(),
+                                    plus_btn,
+                                    if plus_r.hovered() { TEXT } else { MUTED },
+                                    9.5,
+                                );
+                                if plus_r.clicked() {
+                                    let ctx_c = body_ui.ctx().clone();
+                                    self.open_folder_picker(&ctx_c, true);
+                                }
+
+                                // Sub-agent role badge (`👤 <role>`)
+                                let role_slug = {
+                                    let r = if selected.role.trim().is_empty() {
+                                        "sub-agent"
+                                    } else {
+                                        selected.role.trim()
+                                    };
+                                    ellipsize(&r.to_lowercase().replace(' ', "-"), 22)
+                                };
+                                let p_center = egui::pos2(comp_rect.left() + 38.0, bar_y);
+                                body_ui.painter().circle_stroke(
+                                    egui::pos2(p_center.x, p_center.y - 2.6),
+                                    2.4,
+                                    egui::Stroke::new(1.1, MUTED),
+                                );
+                                body_ui.painter().line_segment(
+                                    [
+                                        egui::pos2(p_center.x - 4.0, p_center.y + 3.8),
+                                        egui::pos2(p_center.x + 4.0, p_center.y + 3.8),
+                                    ],
+                                    egui::Stroke::new(1.1, MUTED),
+                                );
+                                body_ui.painter().text(
+                                    egui::pos2(p_center.x + 9.0, bar_y),
+                                    egui::Align2::LEFT_CENTER,
+                                    role_slug,
+                                    egui::FontId::proportional(11.5),
+                                    MUTED,
+                                );
+
+                                // Mic button (`🎤`)
+                                let mic_btn = egui::Rect::from_center_size(
+                                    egui::pos2(comp_rect.right() - 44.0, bar_y),
+                                    egui::vec2(20.0, 20.0),
+                                );
+                                let mic_r = body_ui
+                                    .interact(
+                                        mic_btn,
+                                        egui::Id::new("subagent-composer-mic"),
+                                        egui::Sense::click(),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                theme::mic(
+                                    body_ui.painter(),
+                                    mic_btn.center(),
+                                    12.0,
+                                    if mic_r.hovered() { TEXT } else { MUTED },
+                                );
+
+                                // Circular Send button (`→`)
+                                let send_btn = egui::Rect::from_center_size(
+                                    egui::pos2(comp_rect.right() - 18.0, bar_y),
+                                    egui::vec2(22.0, 22.0),
+                                );
+                                let send_r = body_ui
+                                    .interact(
+                                        send_btn,
+                                        egui::Id::new("subagent-composer-send"),
+                                        egui::Sense::click(),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                let can_send = !self.subagent_input.trim().is_empty();
+                                body_ui.painter().circle_filled(
+                                    send_btn.center(),
+                                    11.0,
+                                    if can_send {
+                                        TEXT
+                                    } else {
+                                        egui::Color32::from_rgb(0x28, 0x28, 0x2D)
+                                    },
+                                );
+                                let sc = send_btn.center();
+                                let arrow_col = if can_send {
+                                    egui::Color32::from_rgb(0x0E, 0x0E, 0x10)
+                                } else {
+                                    MUTED
+                                };
+                                let arrow_s = egui::Stroke::new(1.4, arrow_col);
+                                body_ui.painter().line_segment(
+                                    [
+                                        egui::pos2(sc.x - 4.2, sc.y),
+                                        egui::pos2(sc.x + 4.0, sc.y),
+                                    ],
+                                    arrow_s,
+                                );
+                                body_ui.painter().line_segment(
+                                    [
+                                        egui::pos2(sc.x + 1.0, sc.y - 3.2),
+                                        egui::pos2(sc.x + 4.2, sc.y),
+                                    ],
+                                    arrow_s,
+                                );
+                                body_ui.painter().line_segment(
+                                    [
+                                        egui::pos2(sc.x + 1.0, sc.y + 3.2),
+                                        egui::pos2(sc.x + 4.2, sc.y),
+                                    ],
+                                    arrow_s,
+                                );
+                                if (enter_send || send_r.clicked()) && can_send {
+                                    if let Some(ref owner_cid) = sub_owner_id {
+                                        self.send_subagent_chat(
+                                            owner_cid.clone(),
+                                            selected.id.clone(),
+                                        );
+                                    }
+                                }
+                            }
+
+                            // ── 2C. Right Column: `Running` / `Completed` Sub-Agents Sidebar List ──
+                            if show_right_list {
+                                let mut r_ui = body_ui.new_child(
+                                    egui::UiBuilder::new()
+                                        .max_rect(right_col_rect)
+                                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                                );
+                                r_ui.shrink_clip_rect(right_col_rect);
+
+                                let running_subs: Vec<&crate::engine::SubagentSummary> = subagents
+                                    .iter()
+                                    .filter(|s| s.status == "running")
+                                    .collect();
+                                let completed_subs: Vec<&crate::engine::SubagentSummary> =
+                                    subagents
+                                        .iter()
+                                        .filter(|s| s.status != "running")
+                                        .rev()
+                                        .collect();
+
+                                egui::ScrollArea::vertical()
+                                    .id_salt("subagents-right-column-scroll")
+                                    .auto_shrink([false, false])
+                                    .show(&mut r_ui, |ui| {
+                                        let row_w = (right_col_w - 14.0).max(90.0);
+
+                                        if !running_subs.is_empty() {
+                                            ui.add_space(10.0);
+                                            ui.horizontal(|ui| {
+                                                ui.add_space(12.0);
+                                                ui.label(
+                                                    egui::RichText::new("Running")
+                                                        .font(theme::semibold(11.5))
+                                                        .color(MUTED),
+                                                );
+                                            });
+                                            ui.add_space(4.0);
+                                            for sub in &running_subs {
+                                                let is_sel = self.selected_subagent_id.as_deref()
+                                                    == Some(sub.id.as_str());
+                                                let disp = crate::model::clean_display_title(
+                                                    if sub.name.trim().is_empty() {
+                                                        &sub.role
+                                                    } else {
+                                                        &sub.name
+                                                    },
+                                                );
+                                                ui.horizontal(|ui| {
+                                                    ui.add_space(6.0);
+                                                    let (r_rect, r_resp) = ui.allocate_exact_size(
+                                                        egui::vec2(row_w, 28.0),
+                                                        egui::Sense::click(),
+                                                    );
+                                                    let r_resp = r_resp.on_hover_cursor(
+                                                        egui::CursorIcon::PointingHand,
+                                                    );
+                                                    if is_sel {
+                                                        ui.painter().rect_filled(
+                                                            r_rect,
+                                                            6.0,
+                                                            egui::Color32::from_rgb(
+                                                                0x22, 0x22, 0x26,
+                                                            ),
+                                                        );
+                                                    } else if r_resp.hovered() {
+                                                        ui.painter()
+                                                            .rect_filled(r_rect, 6.0, SURFACE);
+                                                    }
+                                                    let ic = egui::pos2(
+                                                        r_rect.left() + 12.0,
+                                                        r_rect.center().y,
+                                                    );
+                                                    ui.painter().circle_stroke(
+                                                        ic,
+                                                        5.8,
+                                                        egui::Stroke::new(1.2, GOLD),
+                                                    );
+                                                    ui.painter().circle_filled(ic, 2.2, GOLD);
+                                                    let name_clip = egui::Rect::from_min_max(
+                                                        egui::pos2(
+                                                            r_rect.left() + 24.0,
+                                                            r_rect.top(),
+                                                        ),
+                                                        egui::pos2(
+                                                            r_rect.right() - 6.0,
+                                                            r_rect.bottom(),
+                                                        ),
+                                                    );
+                                                    self.draw_truncated(
+                                                        ui,
+                                                        name_clip,
+                                                        &disp,
+                                                        12.0,
+                                                        if is_sel || r_resp.hovered() {
+                                                            TEXT
+                                                        } else {
+                                                            TEXT_SOFT
+                                                        },
+                                                    );
+                                                    if r_resp.clicked() {
+                                                        self.selected_subagent_id =
+                                                            Some(sub.id.clone());
+                                                    }
+                                                });
+                                                ui.add_space(2.0);
+                                            }
+                                        }
+
+                                        if !completed_subs.is_empty() {
+                                            ui.add_space(10.0);
+                                            ui.horizontal(|ui| {
+                                                ui.add_space(12.0);
+                                                ui.label(
+                                                    egui::RichText::new("Completed")
+                                                        .font(theme::semibold(11.5))
+                                                        .color(MUTED),
+                                                );
+                                            });
+                                            ui.add_space(4.0);
+                                            let limit = if self.subagents_show_all {
+                                                completed_subs.len()
+                                            } else {
+                                                8.min(completed_subs.len())
+                                            };
+                                            for sub in completed_subs.iter().take(limit) {
+                                                let is_sel = self.selected_subagent_id.as_deref()
+                                                    == Some(sub.id.as_str());
+                                                let disp = crate::model::clean_display_title(
+                                                    if sub.name.trim().is_empty() {
+                                                        &sub.role
+                                                    } else {
+                                                        &sub.name
+                                                    },
+                                                );
+                                                ui.horizontal(|ui| {
+                                                    ui.add_space(6.0);
+                                                    let (r_rect, r_resp) = ui.allocate_exact_size(
+                                                        egui::vec2(row_w, 28.0),
+                                                        egui::Sense::click(),
+                                                    );
+                                                    let r_resp = r_resp.on_hover_cursor(
+                                                        egui::CursorIcon::PointingHand,
+                                                    );
+                                                    if is_sel {
+                                                        ui.painter().rect_filled(
+                                                            r_rect,
+                                                            6.0,
+                                                            egui::Color32::from_rgb(
+                                                                0x22, 0x22, 0x26,
+                                                            ),
+                                                        );
+                                                    } else if r_resp.hovered() {
+                                                        ui.painter()
+                                                            .rect_filled(r_rect, 6.0, SURFACE);
+                                                    }
+                                                    let ic = egui::pos2(
+                                                        r_rect.left() + 12.0,
+                                                        r_rect.center().y,
+                                                    );
+                                                    let ic_col = if sub.status == "error" {
+                                                        RED
+                                                    } else if is_sel {
+                                                        TEXT
+                                                    } else {
+                                                        MUTED
+                                                    };
+                                                    ui.painter().circle_stroke(
+                                                        ic,
+                                                        6.0,
+                                                        egui::Stroke::new(1.15, ic_col),
+                                                    );
+                                                    if sub.status == "error" {
+                                                        theme::x(ui.painter(), ic, 3.0, RED);
+                                                    } else {
+                                                        theme::check(ui.painter(), ic, 2.8, ic_col);
+                                                    }
+                                                    let name_clip = egui::Rect::from_min_max(
+                                                        egui::pos2(
+                                                            r_rect.left() + 24.0,
+                                                            r_rect.top(),
+                                                        ),
+                                                        egui::pos2(
+                                                            r_rect.right() - 6.0,
+                                                            r_rect.bottom(),
+                                                        ),
+                                                    );
+                                                    self.draw_truncated(
+                                                        ui,
+                                                        name_clip,
+                                                        &disp,
+                                                        12.0,
+                                                        if is_sel || r_resp.hovered() {
+                                                            TEXT
+                                                        } else {
+                                                            TEXT_SOFT
+                                                        },
+                                                    );
+                                                    if r_resp.clicked() {
+                                                        self.selected_subagent_id =
+                                                            Some(sub.id.clone());
+                                                    }
+                                                });
+                                                ui.add_space(2.0);
+                                            }
+
+                                            if completed_subs.len() > 8 {
+                                                let more_count = completed_subs.len() - 8;
+                                                let more_text = if self.subagents_show_all {
+                                                    "Show fewer\nsubagents".to_string()
+                                                } else {
+                                                    format!("Show {more_count} more\nsubagents")
+                                                };
+                                                ui.add_space(4.0);
+                                                ui.horizontal(|ui| {
+                                                    ui.add_space(12.0);
+                                                    let (m_rect, m_resp) = ui.allocate_exact_size(
+                                                        egui::vec2(row_w - 6.0, 32.0),
+                                                        egui::Sense::click(),
+                                                    );
+                                                    let m_resp = m_resp.on_hover_cursor(
+                                                        egui::CursorIcon::PointingHand,
+                                                    );
+                                                    ui.painter().text(
+                                                        egui::pos2(m_rect.left(), m_rect.top() + 2.0),
+                                                        egui::Align2::LEFT_TOP,
+                                                        more_text,
+                                                        egui::FontId::proportional(11.5),
+                                                        if m_resp.hovered() {
+                                                            TEXT
+                                                        } else {
+                                                            MUTED
+                                                        },
+                                                    );
+                                                    if m_resp.clicked() {
+                                                        self.subagents_show_all =
+                                                            !self.subagents_show_all;
+                                                    }
+                                                });
+                                            }
+                                        }
+                                        ui.add_space(12.0);
                                     });
                             }
                         }

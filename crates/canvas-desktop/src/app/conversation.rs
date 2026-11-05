@@ -141,7 +141,8 @@ impl DesktopApp {
             egui::pos2(header.left() + 58.0, header.top() + 8.0),
             egui::pos2(title_right_limit.max(header.left() + 100.0), header.bottom() - 8.0),
         );
-        self.draw_truncated(ui, title_rect, &conversation.title, 14.0, TEXT);
+        let clean_header_title = crate::model::clean_display_title(&conversation.title);
+        self.draw_truncated(ui, title_rect, &clean_header_title, 14.0, TEXT);
         if let Some(ref pid) = conversation.parent_id {
             let parent_pill_rect = egui::Rect::from_center_size(
                 egui::pos2(header.right() - 210.0, header.center().y),
@@ -2171,9 +2172,9 @@ impl DesktopApp {
         let target_composer_rect = egui::Rect::from_min_size(
             egui::pos2(
                 composer_left,
-                rect.bottom() - base_composer_h + 6.0,
+                rect.bottom() - base_composer_h + 2.0,
             ),
-            egui::vec2(composer_width, base_composer_h - 34.0),
+            egui::vec2(composer_width, base_composer_h - 32.0),
         );
         let composer_rect = if let Some((from_rect, started)) = self.composer_morph_from {
             let raw_t = (started.elapsed().as_secs_f32() / 0.34).clamp(0.0, 1.0);
@@ -2634,7 +2635,7 @@ impl DesktopApp {
         let chip_font = egui::FontId::proportional(11.0);
         let chip_galley = ui.painter().layout_no_wrap(path, chip_font, MUTED);
         let chip_rect = egui::Rect::from_min_size(
-            egui::pos2(composer_rect.left(), composer_rect.bottom() + 2.0),
+            egui::pos2(composer_rect.left(), (rect.bottom() - 23.0).max(composer_rect.bottom() + 4.0)),
             egui::vec2(chip_galley.size().x + 34.0, 22.0),
         );
         ui.painter().rect_filled(chip_rect, 7.0, SURFACE);

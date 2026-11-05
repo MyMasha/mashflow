@@ -1777,6 +1777,82 @@ impl DesktopApp {
                     MUTED,
                 );
 
+                // Live Auto-Updater pill in the title bar when an update is available or installing
+                if self.updater_installing {
+                    let pill_txt = self.tr(
+                        "⏳ Installing update from main…",
+                        "⏳ Installation de la mise à jour (main)…",
+                    );
+                    let gal = ui
+                        .painter()
+                        .layout_no_wrap(pill_txt, theme::semibold(11.0), GOLD);
+                    let pill_r = egui::Rect::from_min_size(
+                        egui::pos2(rect.left() + 86.0, rect.center().y - 10.0),
+                        egui::vec2(gal.size().x + 16.0, 20.0),
+                    );
+                    ui.painter()
+                        .rect_filled(pill_r, 6.0, GOLD.gamma_multiply(0.16));
+                    ui.painter().rect_stroke(
+                        pill_r,
+                        6.0,
+                        egui::Stroke::new(1.0, GOLD.gamma_multiply(0.55)),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().galley(
+                        egui::pos2(pill_r.left() + 8.0, pill_r.center().y - gal.size().y * 0.5),
+                        gal,
+                        GOLD,
+                    );
+                } else if let Some(info) = self
+                    .updater_last_check
+                    .clone()
+                    .filter(|u| u.update_available)
+                {
+                    let pill_txt = self.tr(
+                        &format!("⬆ Update available (main · {}) — Install", info.short_sha),
+                        &format!(
+                            "⬆ Mise à jour disponible (main · {}) — Installer",
+                            info.short_sha
+                        ),
+                    );
+                    let gal = ui
+                        .painter()
+                        .layout_no_wrap(pill_txt, theme::semibold(11.0), GOLD);
+                    let pill_r = egui::Rect::from_min_size(
+                        egui::pos2(rect.left() + 86.0, rect.center().y - 10.0),
+                        egui::vec2(gal.size().x + 16.0, 20.0),
+                    );
+                    let pill_resp = ui
+                        .interact(
+                            pill_r,
+                            egui::Id::new("titlebar-update-pill"),
+                            egui::Sense::click(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(format!(
+                            "https://github.com/{} ({}) — {}\n{}",
+                            info.repo, info.branch, info.short_sha, info.commit_message
+                        ));
+                    let bg_alpha = if pill_resp.hovered() { 0.28 } else { 0.16 };
+                    ui.painter()
+                        .rect_filled(pill_r, 6.0, GOLD.gamma_multiply(bg_alpha));
+                    ui.painter().rect_stroke(
+                        pill_r,
+                        6.0,
+                        egui::Stroke::new(1.0, GOLD),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().galley(
+                        egui::pos2(pill_r.left() + 8.0, pill_r.center().y - gal.size().y * 0.5),
+                        gal,
+                        if pill_resp.hovered() { TEXT } else { GOLD },
+                    );
+                    if pill_resp.clicked() {
+                        self.trigger_apply_update();
+                        return;
+                    }
+                }
+
                 let (maxed, fullscreen) = ctx.input(|i| {
                     (
                         i.viewport().maximized.unwrap_or(false),

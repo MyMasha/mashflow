@@ -49,13 +49,46 @@ pub fn is_internal_sandbox_workspace(path: &str) -> bool {
 pub fn workspace_label(path: &str) -> String {
     let norm = normalize_workspace_path(path);
     if norm.len() == 3 && norm.as_bytes()[0].is_ascii_alphabetic() && norm.as_bytes()[1] == b':' {
-        return norm;
+        let drive = (norm.as_bytes()[0] as char).to_ascii_uppercase();
+        return format!("Disque ({drive}:)");
     }
     norm.split(['/', '\\'])
         .filter(|s| !s.is_empty())
         .next_back()
         .unwrap_or(&norm)
         .to_string()
+}
+
+/// Cleans raw Markdown prefixes/wrappers (`# `, `**`, `__`, `` ` ``, `> `) from conversation titles
+/// so sidebar cards and headers never show raw Markdown syntax like `"**Objectif**"` or `"# Objectif"`.
+pub fn clean_display_title(raw: &str) -> String {
+    let mut s = raw.trim();
+    loop {
+        let prev = s;
+        s = s.trim_start_matches('#').trim_start();
+        if let Some(rest) = s.strip_prefix("> ") {
+            s = rest.trim_start();
+        }
+        if let Some(rest) = s.strip_prefix("- ") {
+            s = rest.trim_start();
+        }
+        for marker in ["***", "**", "__", "*", "_", "`"] {
+            if let Some(rest) = s.strip_prefix(marker) {
+                s = rest.trim_start();
+            }
+            if let Some(rest) = s.strip_suffix(marker) {
+                s = rest.trim_end();
+            }
+        }
+        if s == prev {
+            break;
+        }
+    }
+    if s.is_empty() {
+        raw.trim().to_string()
+    } else {
+        s.to_string()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -145,13 +178,13 @@ fn default_max_iterations() -> usize {
     0
 }
 fn default_keep_tail() -> usize {
-    24
+    8
 }
 fn default_max_tool_chars() -> usize {
-    2_000
+    1_200
 }
 fn default_max_events() -> usize {
-    120
+    60
 }
 fn default_router_provider() -> String {
     "gemini".into()
@@ -184,7 +217,13 @@ fn default_agent_mode() -> String {
     "code".into()
 }
 fn default_reasoning_effort() -> String {
-    "high".into()
+    "medium".into()
+}
+fn default_sidebar_max_days() -> u32 {
+    5
+}
+fn default_sidebar_max_projects() -> usize {
+    12
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -299,6 +338,12 @@ pub struct Prefs {
     /// actually uses the browser.
     #[serde(default)]
     pub right_panel_open: bool,
+    /// Maximum age in days for conversations shown in the left sidebar (`0` = unlimited).
+    #[serde(default = "default_sidebar_max_days")]
+    pub sidebar_max_days: u32,
+    /// Maximum number of unpinned projects shown inline in the left sidebar (`0` = all).
+    #[serde(default = "default_sidebar_max_projects")]
+    pub sidebar_max_projects: usize,
 }
 
 impl Default for Prefs {
@@ -359,6 +404,8 @@ impl Default for Prefs {
             crash_recovery_prompt: String::new(),
             custom_secrets: BTreeMap::new(),
             right_panel_open: false,
+            sidebar_max_days: default_sidebar_max_days(),
+            sidebar_max_projects: default_sidebar_max_projects(),
         }
     }
 }
@@ -387,14 +434,17 @@ impl Prefs {
             prefs.sandbox_vm_v1 = true;
             dirty = true;
         }
-        if prefs.condenser_keep_tail == 0 {
+        if prefs.condenser_keep_tail == 0 || prefs.condenser_keep_tail == 24 {
             prefs.condenser_keep_tail = default_keep_tail();
+            dirty = true;
         }
-        if prefs.condenser_max_tool_chars == 0 {
+        if prefs.condenser_max_tool_chars == 0 || prefs.condenser_max_tool_chars == 2_000 {
             prefs.condenser_max_tool_chars = default_max_tool_chars();
+            dirty = true;
         }
-        if prefs.condenser_max_events == 0 {
+        if prefs.condenser_max_events == 0 || prefs.condenser_max_events == 120 {
             prefs.condenser_max_events = default_max_events();
+            dirty = true;
         }
         if prefs.router_preference.trim().is_empty() {
             prefs.router_preference = default_router_preference();
@@ -561,6 +611,21 @@ pub fn relative_time(iso: &str) -> String {
     } else {
         format!("{}d", seconds / 86_400)
     }
+}
+
+/// Returns `true` when `iso` is within `max_days` from now (or when `max_days == 0`).
+pub fn is_within_days(iso: &str, max_days: u32) -> bool {
+    if max_days == 0 {
+        return true;
+    }
+    let Ok(parsed) = DateTime::parse_from_rfc3339(iso) else {
+        return true;
+    };
+    let max_secs = (max_days as i64) * 86_400;
+    let age_secs = (Utc::now() - parsed.with_timezone(&Utc))
+        .num_seconds()
+        .max(0);
+    age_secs <= max_secs
 }
 
 // ── chat events ──────────────────────────────────────────────────────────────
