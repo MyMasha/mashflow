@@ -1,0 +1,18 @@
+# dépendances de test (jsdom) — jamais livrées
+node_modules/
+package-lock.json
+__pycache__/
+*.pyc
+.DS_Store
+.mashflow/
+
+# sortie de compilation Android (l'APK signé est versionné dans release/)
+android/build/
+android/.gradle/
+release/*.idsig
+release/phone-shot.png
+release/phone-shot-small.png
+release/app-screenshot.png
+release/explore/
+release/*.log
+release/*.log.err

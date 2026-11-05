@@ -1,0 +1,256 @@
+/* ============================================================================
+ * MashFlow Mobile — design tokens
+ * Source of truth: the desktop app (see MashFlow repo):
+ *   style/tailwind.css:84-146      -> --oh-* semantic tokens
+ *   crates/openhands-types/data/color-themes.json -> theme "openhands-neutral"
+ *   crates/canvas-desktop/src/theme.rs:7-20        -> native shell ramp
+ * The default desktop theme is DARK ("openhands-neutral"), so this file ships
+ * the same dark ramp plus a light variant used by Settings > Appearance.
+ *
+ * The grey ramp below is the desktop ramp verbatim and is pinned by
+ * tests/e2e.mjs: do not touch the ramp values. Only the *semantic* mappings
+ * may be adjusted, and only upwards (contrast audit, WCAG 1.4.3 AA).
+ * ========================================================================== */
+
+:root {
+  color-scheme: dark;
+
+  /* grey ramp — theme "openhands-neutral" (desktop default) */
+  --cool-grey-50: #F7F7F7;
+  --cool-grey-100: #ECECEC;
+  --cool-grey-200: #DCDCDC;
+  --cool-grey-300: #BEBEBE;
+  --cool-grey-400: #979797;
+  --cool-grey-500: #737373;
+  --cool-grey-600: #565656;
+  --cool-grey-700: #404040;
+  --cool-grey-800: #313131;
+  --cool-grey-900: #282828;
+  --cool-grey-925: #202020;
+  --cool-grey-950: #181818;
+  --cool-grey-975: #101010;
+
+  /* surfaces (desktop: background / surface / surface-raised / surface-deep) */
+  --background: var(--cool-grey-950);
+  --surface: var(--cool-grey-925);
+  --surface-raised: var(--cool-grey-900);
+  --surface-deep: var(--cool-grey-975);
+  --overlay: var(--cool-grey-925);
+  --sidebar: var(--cool-grey-950);
+  --scrim: rgba(0, 0, 0, .62);
+
+  /* text
+   * --text-dim / --text-subtle are only ever used at 10–13px, so both have to
+   * clear AA 4.5:1 on the *lightest* surface they can land on (#282828):
+   *   --text-subtle #939393 -> 4.80:1 (was cool-grey-600 #565656: 2.42:1 ✗)
+   *   --text-dim    #A1A1A1 -> 5.71:1 (was cool-grey-500 #737373: 3.11:1 ✗)
+   * --text-dim now sits above --muted-foreground (5.05:1); the 10/255 delta is
+   * invisible but both tiers are legible. Hierarchy: subtle < muted < dim <
+   * secondary < foreground. */
+  --foreground: var(--cool-grey-100);
+  --muted-foreground: var(--cool-grey-400);
+  --text-secondary: var(--cool-grey-300);
+  --text-dim: #A1A1A1;
+  --text-subtle: #939393;
+  --contrast: #FFFFFF;
+
+  /* borders */
+  --border: var(--cool-grey-700);
+  --border-subtle: var(--cool-grey-800);
+  --separator: rgba(113, 120, 136, .5);
+  --border-width: 1px;
+  --focus: #FFFFFF;
+
+  /* brand + status (identical in every desktop theme) */
+  --primary: #C9B974;
+  --primary-foreground: var(--cool-grey-950);
+  --logo: #CFB755;
+  --success: #A5E75E;
+  --success-foreground: var(--cool-grey-950);
+  --warning: #C9B974;
+  --warning-foreground: var(--cool-grey-950);
+  --danger: #E76A5E;
+  --danger-foreground: var(--cool-grey-50);
+  --status-success: #1FBD53;
+  --status-error: #FF684E;
+
+  /* soft danger surfaces (agent error card, failed tool output).
+   * Themed tokens: the light theme used to inherit the dark values and render
+   * a "dark card" inside a white app. */
+  --danger-fg: #FFC9C0;            /* 11.73:1 on --danger-bg */
+  --danger-bg: #2A1616;
+
+  /* chevron glyph for <select> (a data: URI is allowed by the CSP img-src) */
+  --chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23A1A1A1' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+
+  /* interaction */
+  --interactive-hover: var(--cool-grey-700);
+  --interactive-hover-low: var(--cool-grey-900);
+  --interactive-active: var(--cool-grey-800);
+  --selection: var(--cool-grey-600);
+  --scrollbar: rgba(151, 151, 151, .30);
+  --scrollbar-hover: rgba(151, 151, 151, .50);
+
+  /* radii — desktop: --oh-radius 8px, bubbles 16, composer 14, cards 10, chips 8 */
+  --radius-field: 8px;
+  --radius-sm: 6px;
+  --radius-card: 10px;
+  --radius-composer: 14px;
+  --radius-bubble: 16px;
+  --radius-pill: 999px;
+  --radius-sheet: 18px;
+
+  /* spacing — desktop --spacing: .25rem */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+  --sp-8: 32px;
+
+  /* typography */
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro", "Segoe UI", Roboto,
+    "Helvetica Neue", "Noto Sans", Arial, sans-serif, "Apple Color Emoji",
+    "Segoe UI Emoji", "Noto Color Emoji";
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+    "Liberation Mono", "Courier New", monospace;
+  --text-xs: 11px;
+  --text-sm: 12.5px;
+  --text-base: 14px;
+  --text-md: 15px;
+  --text-lg: 16px;
+  --text-xl: 20px;
+  --text-2xl: 28px;
+  --label-size: 11px;         /* "Assistant" label in the desktop conversation */
+  --chat-input-size: 16px;    /* desktop: chat input 16px/20px */
+
+  /* layout — desktop constants (app/mod.rs:23-27) */
+  --sidebar-w: 262px;
+  --titlebar-h: 34px;
+  --nav-row-h: 40px;
+  --composer-radius: var(--radius-composer);
+
+  /* floating UI geometry.
+   * The chat composer dock measures 104px on a 411x923 phone (Pixel 9
+   * emulation, dpr 2.625) and the tab bar 58px; .jumpbtn and .toast-stack are
+   * anchored on --dock-offset so they can never sit on top of the send button.
+   * --kb is the virtual-keyboard inset written by main.js from visualViewport
+   * (fallback for browsers that keep `interactive-widget=resizes-visual`). */
+  --tabbar-h: 58px;
+  --dock-h: 104px;
+  --kb: 0px;
+  --dock-offset: calc(var(--tabbar-h) + var(--dock-h) + (var(--safe-bottom) * 2));
+
+  /* motion — desktop animation_time 0.14s */
+  --t-fast: 140ms;
+  --t-med: 220ms;
+  --ease: cubic-bezier(.2, .7, .3, 1);
+
+  /* safe areas (iOS notch / Android gesture bar) */
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+}
+
+/* Light variant: same structure, flipped ramp. Mirrors the desktop theme
+ * switch (attribute based, never a class — see color_themes.rs).
+ * NOTE: this declaration list is MIRRORED verbatim in the
+ * `@media (prefers-color-scheme: light) { :root:not([data-theme]) }` block at
+ * the bottom of this file — keep both in sync (tests/pwa.audit.test.mjs
+ * asserts that they are identical). */
+:root[data-theme="light"] {
+  color-scheme: light;
+  --background: #FAFAFA;
+  --surface: #FFFFFF;
+  --surface-raised: #F1F1F1;
+  --surface-deep: #FFFFFF;
+  --overlay: #FFFFFF;
+  --sidebar: #F5F5F5;
+  --scrim: rgba(0, 0, 0, .35);
+
+  --foreground: #141414;
+  --muted-foreground: #666666;
+  --text-secondary: #3F3F3F;
+  --text-dim: #5F5F5F;             /* 5.65:1 on #F1F1F1 (was #8A8A8A: 3.31:1 ✗) */
+  --text-subtle: #6A6A6A;          /* 4.79:1 on #F1F1F1 (was #A8A8A8: 2.38:1 ✗) */
+  --contrast: #000000;
+
+  --border: #D8D8D8;
+  --border-subtle: #E6E6E6;
+  --separator: rgba(0, 0, 0, .12);
+  --focus: #141414;
+
+  --primary: #7F6A22;              /* 4.66:1 on #F1F1F1 (was #8A7326: 4.08:1 ✗) */
+  --primary-foreground: #FFFFFF;
+  --success: #2F6B10;              /* 5.75:1 on #F1F1F1 */
+  --success-foreground: #FFFFFF;
+  --warning: #7F6A22;
+  --warning-foreground: #FFFFFF;
+  --danger: #B3261E;               /* 5.79:1 on #F1F1F1 */
+  --danger-foreground: #FFFFFF;
+  --status-success: #157F3A;       /* 4.87:1 on #FAFAFA (indicator dot, needs 3:1) */
+  --status-error: #C3311C;         /* 5.33:1 on #FAFAFA */
+  --danger-fg: #7A2318;            /* 8.82:1 on --danger-bg */
+  --danger-bg: #FDECEA;
+
+  --chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%235F5F5F' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+
+  --interactive-hover: #E8E8E8;
+  --interactive-hover-low: #F0F0F0;
+  --interactive-active: #DEDEDE;
+  --selection: #D0D0D0;
+  --scrollbar: rgba(0, 0, 0, .18);
+  --scrollbar-hover: rgba(0, 0, 0, .3);
+}
+
+/* No explicit choice persisted: follow the OS. main.js/state.js must remove
+ * the data-theme attribute (instead of forcing "dark") for this to apply.
+ * MIRROR of the block above — tests/pwa.audit.test.mjs asserts equality. */
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) {
+    color-scheme: light;
+    --background: #FAFAFA;
+    --surface: #FFFFFF;
+    --surface-raised: #F1F1F1;
+    --surface-deep: #FFFFFF;
+    --overlay: #FFFFFF;
+    --sidebar: #F5F5F5;
+    --scrim: rgba(0, 0, 0, .35);
+
+    --foreground: #141414;
+    --muted-foreground: #666666;
+    --text-secondary: #3F3F3F;
+    --text-dim: #5F5F5F;
+    --text-subtle: #6A6A6A;
+    --contrast: #000000;
+
+    --border: #D8D8D8;
+    --border-subtle: #E6E6E6;
+    --separator: rgba(0, 0, 0, .12);
+    --focus: #141414;
+
+    --primary: #7F6A22;
+    --primary-foreground: #FFFFFF;
+    --success: #2F6B10;
+    --success-foreground: #FFFFFF;
+    --warning: #7F6A22;
+    --warning-foreground: #FFFFFF;
+    --danger: #B3261E;
+    --danger-foreground: #FFFFFF;
+    --status-success: #157F3A;
+    --status-error: #C3311C;
+    --danger-fg: #7A2318;
+    --danger-bg: #FDECEA;
+
+    --chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%235F5F5F' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+
+    --interactive-hover: #E8E8E8;
+    --interactive-hover-low: #F0F0F0;
+    --interactive-active: #DEDEDE;
+    --selection: #D0D0D0;
+    --scrollbar: rgba(0, 0, 0, .18);
+    --scrollbar-hover: rgba(0, 0, 0, .3);
+  }
+}

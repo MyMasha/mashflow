@@ -1,0 +1,56 @@
+name: Deploy MashFlow Mobile (PWA)
+
+# Publishes app/ to GitHub Pages so the phone can install the app and keep
+# working in GitHub mode even when the PC is off and the bridge is unreachable.
+
+on:
+  push:
+    branches: [main, mobile]
+    paths:
+      - "app/**"
+      - ".github/workflows/mobile-pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Sanity check the bundle
+        run: |
+          set -e
+          test -f app/index.html
+          test -f app/manifest.webmanifest
+          # `--input-type=module` rendait `require` indisponible : ce garde-fou
+          # échouait à chaque exécution avant même de vérifier quoi que ce soit.
+          node -e "JSON.parse(require('fs').readFileSync('app/manifest.webmanifest','utf8')); console.log('manifest ok')"
+          for f in $(find app/js -name '*.js'); do node --check "$f"; done
+          echo "all modules parse"
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: app
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
