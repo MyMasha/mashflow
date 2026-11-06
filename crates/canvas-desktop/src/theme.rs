@@ -1107,6 +1107,8 @@ pub fn provider_brand_color(provider_id: &str) -> egui::Color32 {
         "claude" => egui::Color32::from_rgb(0xD9, 0x77, 0x57),     // Anthropic Terracotta
         "chatgpt" => egui::Color32::from_rgb(0x10, 0xA3, 0x7F),    // OpenAI / ChatGPT Emerald
         "deepseek" => egui::Color32::from_rgb(0x4D, 0x6B, 0xFE),   // DeepSeek Indigo Blue
+        "kimi" => egui::Color32::from_rgb(0x38, 0xBD, 0xF8),       // Kimi / Moonshot Sky Cyan
+        "mimo" => egui::Color32::from_rgb(0xFF, 0x69, 0x00),       // Xiaomi MiMo Orange
         "openrouter" => egui::Color32::from_rgb(0xA7, 0x8B, 0xFA), // OpenRouter Violet
         "opencode" => egui::Color32::from_rgb(0xE2, 0xA8, 0x4B),   // OpenCode Warm Amber
         "ollama" => egui::Color32::from_rgb(0x9C, 0x9A, 0x92),     // Local Stone
@@ -1119,6 +1121,8 @@ pub fn provider_brand_color(provider_id: &str) -> egui::Color32 {
 /// - `claude`: Anthropic / Claude sunburst spark
 /// - `chatgpt`: OpenAI hexagonal blossom / knot
 /// - `deepseek`: DeepSeek wave + spark
+/// - `kimi`: Moonshot AI crescent moon + star
+/// - `mimo`: Xiaomi MiMo geometric M-arch
 /// - `openrouter`: Routing split arrows
 /// - `ollama`: Local terminal chip
 pub fn provider_icon(
@@ -1190,6 +1194,27 @@ pub fn provider_icon(
                 stroke,
             );
             painter.circle_filled(c + egui::vec2(-s * 0.15, -s * 0.18), 1.5, color);
+        }
+        "kimi" => {
+            // Moonshot AI crescent arc + orbital star dot
+            let mut outer = Vec::new();
+            for step in 0..=14 {
+                let a = -0.70 * PI + (step as f32 / 14.0) * 1.40 * PI;
+                outer.push(c + egui::vec2(-a.cos() * s * 0.88, a.sin() * s * 0.88));
+            }
+            painter.add(egui::Shape::line(outer, stroke));
+            painter.circle_filled(c + egui::vec2(s * 0.48, -s * 0.38), 1.8, color);
+        }
+        "mimo" => {
+            // Xiaomi MiMo geometric M-arch
+            let pts = vec![
+                c + egui::vec2(-s * 0.82, s * 0.68),
+                c + egui::vec2(-s * 0.82, -s * 0.62),
+                c + egui::vec2(0.0, s * 0.18),
+                c + egui::vec2(s * 0.82, -s * 0.62),
+                c + egui::vec2(s * 0.82, s * 0.68),
+            ];
+            painter.add(egui::Shape::line(pts, stroke));
         }
         "openrouter" => {
             // Routing split paths

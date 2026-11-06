@@ -320,6 +320,12 @@ enum Msg {
     },
     /// Auto-updater download & installation result.
     UpdateApplied(Result<String, String>),
+    /// Live API model list fetched from `/v1/models` (or `/v1beta/models` for Gemini).
+    ProviderModelsFetched {
+        provider_id: String,
+        silent: bool,
+        result: Result<(Vec<String>, Option<String>), String>,
+    },
 }
 
 pub struct DesktopApp {
@@ -347,6 +353,8 @@ pub struct DesktopApp {
     settings_draft: LlmConfig,
     connection_status: Option<(bool, String)>,
     testing_connection: bool,
+    /// Providers currently fetching their model list from `/v1/models` in the background.
+    fetching_models_for: std::collections::HashSet<String>,
     /// Which composer currently has an in-flight "Enhance" request (Home or a conversation),
     /// so the result lands in the right field even if the user navigated away meanwhile.
     enhancing_target: Option<EnhanceTarget>,
@@ -727,6 +735,7 @@ impl DesktopApp {
             settings_draft: LlmConfig::default(),
             connection_status: None,
             testing_connection: false,
+            fetching_models_for: std::collections::HashSet::new(),
             enhancing_target: None,
             condensing_context: false,
             new_profile_name: String::new(),
@@ -1565,6 +1574,59 @@ impl DesktopApp {
         });
     }
 
+    pub(super) fn refresh_provider_models(&mut self, provider_id: &str, silent: bool) {
+        let pid = provider_id.trim().to_string();
+        if pid.is_empty() || self.fetching_models_for.contains(&pid) {
+            return;
+        }
+        let mut api_key = if self.settings_provider == pid && !self.settings_api_key.trim().is_empty() {
+            self.settings_api_key.trim().to_string()
+        } else {
+            self.llm
+                .api_key_for(&pid)
+                .or_else(|| self.settings_draft.api_key_for(&pid))
+                .unwrap_or_default()
+        };
+        if api_key.is_empty() {
+            if let Some((detected, _)) = crate::providers::try_detect_cli_or_env_token(&pid) {
+                api_key = detected;
+            }
+        }
+        if api_key.is_empty() && pid != "ollama" && pid != "openrouter" {
+            if silent {
+                return;
+            }
+            self.toast(
+                self.tr(
+                    "Connect or enter an API key first to fetch live models from /v1/models.",
+                    "Connectez votre compte ou saisissez une clé API d'abord pour récupérer les modèles via /v1/models.",
+                ),
+                true,
+            );
+            return;
+        }
+        let base_url = if self.settings_provider == pid && !self.settings_base_url.trim().is_empty() {
+            self.settings_base_url.trim().to_string()
+        } else {
+            self.llm.base_url_for(&pid)
+        };
+        self.fetching_models_for.insert(pid.clone());
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let result = crate::llm::fetch_provider_models(&pid, &base_url, &api_key);
+            deliver(
+                &tx,
+                &ctx,
+                Msg::ProviderModelsFetched {
+                    provider_id: pid,
+                    silent,
+                    result,
+                },
+            );
+        });
+    }
+
     fn start_initial(&mut self) {
         self.conversations = crate::store::list_conversations();
         self.sync_workspaces();
@@ -1579,6 +1641,13 @@ impl DesktopApp {
         }
         if self.updater.auto_check {
             self.trigger_update_check(false);
+        }
+        let active_p = self.llm.active.clone();
+        self.refresh_provider_models(&active_p, true);
+        for p in crate::providers::PROVIDERS {
+            if p.id != active_p && self.llm.api_key_for(p.id).is_some() {
+                self.refresh_provider_models(p.id, true);
+            }
         }
         self.backend = Backend::Local;
         self.loading = false;
@@ -3731,6 +3800,75 @@ try {{ \
                         Err(err) => {
                             self.updater_error = Some(err.clone());
                             self.toast(err, true);
+                        }
+                    }
+                }
+                Msg::ProviderModelsFetched {
+                    provider_id,
+                    silent,
+                    result,
+                } => {
+                    self.fetching_models_for.remove(&provider_id);
+                    match result {
+                        Ok((models, base_override)) => {
+                            if !models.is_empty() {
+                                {
+                                    let entry = self.llm.entry_mut(&provider_id);
+                                    entry.cached_models = models.clone();
+                                    if let Some(ref new_base) = base_override {
+                                        entry.base_url = new_base.clone();
+                                    }
+                                    if entry.model.trim().is_empty()
+                                        || !models.iter().any(|m| m == &entry.model)
+                                    {
+                                        entry.model = models[0].clone();
+                                    }
+                                }
+                                {
+                                    let draft_entry = self.settings_draft.entry_mut(&provider_id);
+                                    draft_entry.cached_models = models.clone();
+                                    if let Some(ref new_base) = base_override {
+                                        draft_entry.base_url = new_base.clone();
+                                    }
+                                    if draft_entry.model.trim().is_empty()
+                                        || !models.iter().any(|m| m == &draft_entry.model)
+                                    {
+                                        draft_entry.model = models[0].clone();
+                                    }
+                                }
+                                if self.settings_provider == provider_id {
+                                    if let Some(ref new_base) = base_override {
+                                        self.settings_base_url = new_base.clone();
+                                    }
+                                    if self.settings_model.trim().is_empty()
+                                        || !models.iter().any(|m| m == &self.settings_model)
+                                    {
+                                        self.settings_model = models[0].clone();
+                                    }
+                                }
+                                let _ = self.llm.save();
+                                if !silent {
+                                    let p_name = crate::providers::provider(&provider_id).label;
+                                    self.toast(
+                                        self.tr(
+                                            &format!(
+                                                "{} models fetched via API ({p_name}) ✓",
+                                                models.len()
+                                            ),
+                                            &format!(
+                                                "{} modèles récupérés via l'API ({p_name}) ✓",
+                                                models.len()
+                                            ),
+                                        ),
+                                        false,
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if !silent {
+                                self.toast(err, true);
+                            }
                         }
                     }
                 }

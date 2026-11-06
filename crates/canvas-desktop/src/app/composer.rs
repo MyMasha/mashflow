@@ -96,7 +96,7 @@ impl DesktopApp {
                     .get(p.id)
                     .is_some_and(|e| !e.api_key.trim().is_empty())
                     || p.id == "ollama";
-                for &m in providers::popular_models(p.id) {
+                for m in self.llm.available_models(p.id) {
                     let full_spec = format!("{}:{}", p.id, m);
                     if !filter.is_empty()
                         && !m.to_ascii_lowercase().contains(filter)
@@ -872,6 +872,14 @@ impl DesktopApp {
                 self.mode_menu_open = None;
                 self.effort_menu_open = None;
                 self.model_menu_open = Some(pill_rect.left_top());
+                if self
+                    .llm
+                    .providers
+                    .get(&active_prov_id)
+                    .is_none_or(|e| e.cached_models.is_empty())
+                {
+                    self.refresh_provider_models(&active_prov_id, true);
+                }
             }
         }
         let open_t = ui.ctx().animate_bool_with_time(
@@ -884,10 +892,12 @@ impl DesktopApp {
             let popup_pos = egui::pos2(pill_rect.left(), pill_rect.top() - 8.0 + slide_y);
             let mut close_popup = false;
             let mut open_full_settings = false;
+            let mut trigger_api_refresh = false;
             let mut chosen_model: Option<(String, String)> = None;
             let mut switch_prov_only: Option<&'static str> = None;
             let active_prov = self.llm.active.clone();
             let active_model = self.llm.model();
+            let is_fetching = self.fetching_models_for.contains(&active_prov);
 
             let area = egui::Area::new(egui::Id::new(("model-selector-popup", id_salt)))
                 .pivot(egui::Align2::LEFT_BOTTOM)
@@ -902,19 +912,19 @@ impl DesktopApp {
                         .corner_radius(10.0)
                         .inner_margin(10.0)
                         .show(pui, |pui| {
-                            pui.set_width(292.0);
+                            pui.set_width(312.0);
                             pui.label(
                                 egui::RichText::new(self.tr(
-                                    "Providers (Google, Anthropic, OpenAI…)",
-                                    "Fournisseurs (Google, Anthropic, OpenAI…)",
+                                    "Providers (Gemini, Claude, GPT, DeepSeek, Kimi, MiMo…)",
+                                    "Fournisseurs (Gemini, Claude, GPT, DeepSeek, Kimi, MiMo…)",
                                 ))
                                 .font(theme::semibold(10.5))
                                 .color(DIM),
                             );
                             pui.add_space(4.0);
                             // Quick provider icon bar
-                            pui.horizontal(|pui| {
-                                pui.spacing_mut().item_spacing.x = 5.0;
+                            pui.horizontal_wrapped(|pui| {
+                                pui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                                 for info in providers::PROVIDERS {
                                     let is_p = info.id == active_prov;
                                     let has_key = self
@@ -924,7 +934,7 @@ impl DesktopApp {
                                         .is_some_and(|e| !e.api_key.trim().is_empty())
                                         || info.id == "ollama";
                                     let (ir, i_resp) = pui.allocate_exact_size(
-                                        egui::vec2(44.0, 32.0),
+                                        egui::vec2(35.0, 30.0),
                                         egui::Sense::click(),
                                     );
                                     let i_resp = i_resp
@@ -961,11 +971,11 @@ impl DesktopApp {
                                         pui.painter(),
                                         info.id,
                                         ir.center(),
-                                        14.0,
+                                        13.5,
                                         brand_col,
                                     );
                                     pui.painter().circle_filled(
-                                        egui::pos2(ir.right() - 6.0, ir.top() + 6.0),
+                                        egui::pos2(ir.right() - 5.5, ir.top() + 5.5),
                                         2.5,
                                         if has_key {
                                             SUCCESS
@@ -980,17 +990,53 @@ impl DesktopApp {
                             });
 
                             pui.add_space(6.0);
-                            pui.label(
-                                egui::RichText::new(self.tr("Select Model", "Sélectionner le modèle IA"))
+                            pui.horizontal(|pui| {
+                                pui.label(
+                                    egui::RichText::new(self.tr(
+                                        "Select Model",
+                                        "Sélectionner le modèle IA",
+                                    ))
                                     .font(theme::semibold(10.5))
                                     .color(DIM),
-                            );
+                                );
+                                pui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |pui| {
+                                        if is_fetching {
+                                            pui.add(egui::Spinner::new().size(11.0).color(GOLD));
+                                            pui.label(
+                                                egui::RichText::new("API…")
+                                                    .size(10.5)
+                                                    .color(GOLD),
+                                            );
+                                            pui.ctx()
+                                                .request_repaint_after(Duration::from_millis(80));
+                                        } else if pui
+                                            .small_button(
+                                                egui::RichText::new(self.tr(
+                                                    "↻ Fetch API",
+                                                    "↻ Actualiser API",
+                                                ))
+                                                .size(10.5)
+                                                .color(GOLD),
+                                            )
+                                            .on_hover_text(self.tr(
+                                                "Fetch live model list from provider API (/v1/models)",
+                                                "Récupérer la liste des modèles en direct via l'API (/v1/models)",
+                                            ))
+                                            .clicked()
+                                        {
+                                            trigger_api_refresh = true;
+                                        }
+                                    },
+                                );
+                            });
                             pui.add_space(3.0);
                             let mut models: Vec<(String, String, String)> = Vec::new();
-                            for &m in providers::popular_models(&active_prov) {
+                            for m in self.llm.available_models(&active_prov) {
                                 models.push((
                                     active_prov.clone(),
-                                    m.to_string(),
+                                    m,
                                     self.llm.info().label.to_string(),
                                 ));
                             }
@@ -1005,61 +1051,67 @@ impl DesktopApp {
                                     .is_some_and(|e| !e.api_key.trim().is_empty())
                                     || p.id == "ollama";
                                 if has_key {
-                                    for &m in providers::popular_models(p.id).iter().take(2) {
+                                    for m in self.llm.available_models(p.id).into_iter().take(2) {
                                         models.push((
                                             p.id.to_string(),
-                                            m.to_string(),
+                                            m,
                                             p.label.to_string(),
                                         ));
                                     }
                                 }
                             }
-                            for (p_id, m_name, p_label) in models {
-                                let is_sel = p_id == active_prov && m_name == active_model;
-                                let (r, r_resp) = pui.allocate_exact_size(
-                                    egui::vec2(272.0, 28.0),
-                                    egui::Sense::click(),
-                                );
-                                let r_resp = r_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                                if is_sel {
-                                    pui.painter().rect_filled(
-                                        r,
-                                        6.0,
-                                        egui::Color32::from_rgb(0x23, 0x21, 0x1F),
-                                    );
-                                } else if r_resp.hovered() {
-                                    pui.painter().rect_filled(r, 6.0, SURFACE_RAISED);
-                                }
-                                theme::provider_icon(
-                                    pui.painter(),
-                                    &p_id,
-                                    egui::pos2(r.left() + 13.0, r.center().y),
-                                    12.0,
-                                    theme::provider_brand_color(&p_id),
-                                );
-                                pui.painter().text(
-                                    egui::pos2(r.left() + 26.0, r.center().y),
-                                    egui::Align2::LEFT_CENTER,
-                                    ellipsize(&m_name, 25),
-                                    if is_sel {
-                                        theme::semibold(12.0)
-                                    } else {
-                                        egui::FontId::proportional(12.0)
-                                    },
-                                    if is_sel { TEXT } else { TEXT_SOFT },
-                                );
-                                pui.painter().text(
-                                    egui::pos2(r.right() - 8.0, r.center().y),
-                                    egui::Align2::RIGHT_CENTER,
-                                    if is_sel { "✓" } else { &p_label },
-                                    egui::FontId::proportional(10.5),
-                                    if is_sel { GOLD } else { MUTED },
-                                );
-                                if r_resp.clicked() {
-                                    chosen_model = Some((p_id, m_name));
-                                    close_popup = true;
-                                }
-                            }
+                            egui::ScrollArea::vertical()
+                                .id_salt(("model-pop-scroll", id_salt))
+                                .max_height(240.0)
+                                .show(pui, |pui| {
+                                    for (p_id, m_name, p_label) in models {
+                                        let is_sel = p_id == active_prov && m_name == active_model;
+                                        let (r, r_resp) = pui.allocate_exact_size(
+                                            egui::vec2(290.0, 28.0),
+                                            egui::Sense::click(),
+                                        );
+                                        let r_resp =
+                                            r_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        if is_sel {
+                                            pui.painter().rect_filled(
+                                                r,
+                                                6.0,
+                                                egui::Color32::from_rgb(0x23, 0x21, 0x1F),
+                                            );
+                                        } else if r_resp.hovered() {
+                                            pui.painter().rect_filled(r, 6.0, SURFACE_RAISED);
+                                        }
+                                        theme::provider_icon(
+                                            pui.painter(),
+                                            &p_id,
+                                            egui::pos2(r.left() + 13.0, r.center().y),
+                                            12.0,
+                                            theme::provider_brand_color(&p_id),
+                                        );
+                                        pui.painter().text(
+                                            egui::pos2(r.left() + 26.0, r.center().y),
+                                            egui::Align2::LEFT_CENTER,
+                                            ellipsize(&m_name, 28),
+                                            if is_sel {
+                                                theme::semibold(12.0)
+                                            } else {
+                                                egui::FontId::proportional(12.0)
+                                            },
+                                            if is_sel { TEXT } else { TEXT_SOFT },
+                                        );
+                                        pui.painter().text(
+                                            egui::pos2(r.right() - 8.0, r.center().y),
+                                            egui::Align2::RIGHT_CENTER,
+                                            if is_sel { "✓" } else { &p_label },
+                                            egui::FontId::proportional(10.5),
+                                            if is_sel { GOLD } else { MUTED },
+                                        );
+                                        if r_resp.clicked() {
+                                            chosen_model = Some((p_id, m_name));
+                                            close_popup = true;
+                                        }
+                                    }
+                                });
                             pui.add_space(4.0);
                             pui.separator();
                             pui.add_space(2.0);
@@ -1094,6 +1146,9 @@ impl DesktopApp {
             if click_outside || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
                 close_popup = true;
             }
+            if trigger_api_refresh {
+                self.refresh_provider_models(&active_prov, false);
+            }
             if let Some(p_id) = switch_prov_only {
                 self.llm.active = p_id.to_string();
                 let default_m = providers::provider(p_id).default_model.to_string();
@@ -1112,6 +1167,7 @@ impl DesktopApp {
                 self.llm.save();
                 self.record_model_on_open_conversation(&m);
                 self.invalidate_context_tokens();
+                self.refresh_provider_models(p_id, true);
             }
             if let Some((p_id, m_name)) = chosen_model {
                 self.llm.active = p_id.clone();

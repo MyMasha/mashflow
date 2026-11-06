@@ -1595,9 +1595,10 @@ impl DesktopApp {
                             self.settings_model.trim().to_string()
                         };
                         entry.base_url = self.settings_base_url.trim().to_string();
-                        self.settings_draft.active = current;
+                        self.settings_draft.active = current.clone();
                         self.llm = self.settings_draft.clone();
                         self.llm.save();
+                        self.refresh_provider_models(&current, true);
                         close = true;
                         self.toast(
                             self.tr("Setup complete!", "Configuration terminée !"),

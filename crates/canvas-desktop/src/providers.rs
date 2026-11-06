@@ -42,9 +42,23 @@ pub const PROVIDERS: &[ProviderInfo] = &[
     ProviderInfo {
         id: "deepseek",
         label: "DeepSeek",
-        base_url: "https://api.deepseek.com",
+        base_url: "https://api.deepseek.com/v1",
         default_model: "deepseek-chat",
         env_key: "DEEPSEEK_API_KEY",
+    },
+    ProviderInfo {
+        id: "kimi",
+        label: "Kimi (Moonshot AI)",
+        base_url: "https://api.moonshot.ai/v1",
+        default_model: "kimi-k2-0711-preview",
+        env_key: "MOONSHOT_API_KEY",
+    },
+    ProviderInfo {
+        id: "mimo",
+        label: "MiMo (Xiaomi)",
+        base_url: "https://api.xiaomimimo.com/v1",
+        default_model: "mimo-7b-rl",
+        env_key: "MIMO_API_KEY",
     },
     ProviderInfo {
         id: "openrouter",
@@ -82,31 +96,40 @@ pub fn provider(id: &str) -> &'static ProviderInfo {
 }
 
 /// Official web sign-in / key creation link for each provider icon card.
+/// Returns `(auth_url, label_fr)`.
 pub fn provider_auth_url(id: &str) -> (&'static str, &'static str) {
     match id {
         "gemini" => (
-            "Compte Google (Google AI Studio)",
             "https://aistudio.google.com/apikey",
+            "Se connecter via Compte Google (AI Studio)",
         ),
         "claude" => (
-            "Compte Anthropic / Claude Code",
             "https://console.anthropic.com/settings/keys",
+            "Se connecter via Anthropic / Claude Code",
         ),
         "chatgpt" => (
-            "Compte OpenAI / ChatGPT",
             "https://platform.openai.com/api-keys",
+            "Se connecter via Compte OpenAI (ChatGPT)",
         ),
         "deepseek" => (
-            "Compte DeepSeek",
             "https://platform.deepseek.com/api_keys",
+            "Se connecter via Compte DeepSeek",
+        ),
+        "kimi" => (
+            "https://platform.moonshot.ai/console/api-keys",
+            "Se connecter via Moonshot AI (Kimi Global / CN)",
+        ),
+        "mimo" => (
+            "https://api.xiaomimimo.com",
+            "Se connecter via Xiaomi MiMo",
         ),
         "openrouter" => (
-            "Compte OpenRouter (Google / GitHub)",
             "https://openrouter.ai/keys",
+            "Se connecter via OpenRouter (Google / GitHub)",
         ),
-        "opencode" => ("Compte OpenCode", "https://opencode.ai"),
-        "ollama" => ("Ollama Local", "https://ollama.com/download"),
-        _ => ("Portail Fournisseur", "https://openrouter.ai/keys"),
+        "opencode" => ("https://opencode.ai", "Se connecter via OpenCode"),
+        "ollama" => ("https://ollama.com/download", "Installer Ollama Local"),
+        _ => ("https://openrouter.ai/keys", "Portail Fournisseur"),
     }
 }
 
@@ -118,6 +141,22 @@ pub fn try_detect_cli_or_env_token(id: &str) -> Option<(String, String)> {
         let trimmed = val.trim().to_string();
         if !trimmed.is_empty() {
             return Some((trimmed, format!("variable {}", info.env_key)));
+        }
+    }
+    if id == "kimi" {
+        if let Ok(val) = std::env::var("KIMI_API_KEY") {
+            let t = val.trim().to_string();
+            if !t.is_empty() {
+                return Some((t, "variable KIMI_API_KEY".to_string()));
+            }
+        }
+    }
+    if id == "mimo" {
+        if let Ok(val) = std::env::var("XIAOMI_API_KEY") {
+            let t = val.trim().to_string();
+            if !t.is_empty() {
+                return Some((t, "variable XIAOMI_API_KEY".to_string()));
+            }
         }
     }
     let home = std::env::var_os("USERPROFILE")
@@ -224,10 +263,21 @@ pub fn popular_models(id: &str) -> &'static [&'static str] {
             "claude-3-5-haiku-latest",
         ],
         "deepseek" => &[
-            "deepseek-v4.1",
-            "deepseek-flash",
             "deepseek-chat",
             "deepseek-reasoner",
+            "deepseek-v4.1",
+            "deepseek-flash",
+        ],
+        "kimi" => &[
+            "kimi-k2-0711-preview",
+            "kimi-latest",
+            "moonshot-v1-auto",
+            "moonshot-v1-128k",
+        ],
+        "mimo" => &[
+            "mimo-7b-rl",
+            "mimo-7b-sft",
+            "mimo-vl-7b-rl",
         ],
         "gemini" => &[
             "gemini-2.5-pro",
@@ -265,6 +315,8 @@ pub struct ProviderEntry {
     pub model: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub base_url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cached_models: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -284,6 +336,7 @@ impl Default for LlmConfig {
                     api_key: String::new(),
                     model: info.default_model.to_string(),
                     base_url: String::new(),
+                    cached_models: Vec::new(),
                 },
             );
         }
@@ -348,6 +401,7 @@ impl LlmConfig {
                     api_key: String::new(),
                     model: info.default_model.to_string(),
                     base_url: String::new(),
+                    cached_models: Vec::new(),
                 }
             });
             if entry.model.trim().is_empty() {
@@ -389,7 +443,23 @@ impl LlmConfig {
                 api_key: String::new(),
                 model: default_model,
                 base_url: String::new(),
+                cached_models: Vec::new(),
             })
+    }
+
+    /// Returns the dynamically fetched API model list (`cached_models`) if available,
+    /// otherwise falls back to `popular_models(id)`.
+    pub fn available_models(&self, id: &str) -> Vec<String> {
+        let info = provider(id);
+        if let Some(entry) = self.providers.get(info.id) {
+            if !entry.cached_models.is_empty() {
+                return entry.cached_models.clone();
+            }
+        }
+        popular_models(info.id)
+            .iter()
+            .map(|&s| s.to_string())
+            .collect()
     }
 
     pub fn api_key(&self) -> Option<String> {
@@ -459,6 +529,9 @@ pub fn context_limit(model: &str, provider: &str) -> u64 {
         ("deepseek-flash", 1_048_576),
         ("deepseek-v4", 1_048_576),
         ("deepseek", 128_000),
+        ("kimi", 131_072),
+        ("moonshot", 131_072),
+        ("mimo", 131_072),
         ("gemini-1.5", 1_048_576),
         ("gemini", 1_048_576),
         ("gpt-4.1", 1_047_576),

@@ -1186,9 +1186,375 @@ fn parse_completion(value: &Value) -> Result<Completion, String> {
     })
 }
 
+/// Fetches the live model list from a provider's `/v1/models` (or `/v1beta/models`) API endpoint:
+/// - Claude (Anthropic): `GET https://api.anthropic.com/v1/models`
+/// - GPT (OpenAI):       `GET https://api.openai.com/v1/models`
+/// - Gemini (Google):    `GET https://generativelanguage.googleapis.com/v1beta/models` (with fallback to `/v1beta/openai/models`)
+/// - DeepSeek:           `GET https://api.deepseek.com/v1/models`
+/// - Kimi (Moonshot AI): `GET https://api.moonshot.ai/v1/models` + automatic fallback `GET https://api.moonshot.cn/v1/models`
+/// - MiMo (Xiaomi):      `GET https://api.xiaomimimo.com/v1/models`
+///
+/// Returns `(models, resolved_base_url_override)` where `resolved_base_url_override` is `Some`
+/// when Kimi automatically switched between Global (`.ai`) and China (`.cn`) endpoints.
+pub fn fetch_provider_models(
+    provider_id: &str,
+    base_url: &str,
+    api_key: &str,
+) -> Result<(Vec<String>, Option<String>), String> {
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let trimmed_base = base_url.trim().trim_end_matches('/');
+    let trimmed_key = api_key.trim();
+
+    let mut endpoints: Vec<(String, Option<String>)> = match provider_id {
+        "claude" => vec![("https://api.anthropic.com/v1/models".to_string(), None)],
+        "chatgpt" => vec![("https://api.openai.com/v1/models".to_string(), None)],
+        "gemini" => vec![
+            (
+                "https://generativelanguage.googleapis.com/v1beta/models".to_string(),
+                None,
+            ),
+            (
+                "https://generativelanguage.googleapis.com/v1beta/openai/models".to_string(),
+                None,
+            ),
+        ],
+        "deepseek" => vec![
+            ("https://api.deepseek.com/v1/models".to_string(), None),
+            ("https://api.deepseek.com/models".to_string(), None),
+        ],
+        "kimi" => {
+            if trimmed_base.contains("moonshot.cn") {
+                vec![
+                    (
+                        "https://api.moonshot.cn/v1/models".to_string(),
+                        Some("https://api.moonshot.cn/v1".to_string()),
+                    ),
+                    (
+                        "https://api.moonshot.ai/v1/models".to_string(),
+                        Some("https://api.moonshot.ai/v1".to_string()),
+                    ),
+                ]
+            } else {
+                vec![
+                    (
+                        "https://api.moonshot.ai/v1/models".to_string(),
+                        Some("https://api.moonshot.ai/v1".to_string()),
+                    ),
+                    (
+                        "https://api.moonshot.cn/v1/models".to_string(),
+                        Some("https://api.moonshot.cn/v1".to_string()),
+                    ),
+                ]
+            }
+        }
+        "mimo" => vec![("https://api.xiaomimimo.com/v1/models".to_string(), None)],
+        "openrouter" => vec![("https://openrouter.ai/api/v1/models".to_string(), None)],
+        "ollama" => {
+            let primary = if trimmed_base.is_empty() {
+                "http://127.0.0.1:11434/v1/models".to_string()
+            } else {
+                format!("{trimmed_base}/models")
+            };
+            let host = trimmed_base
+                .strip_suffix("/v1")
+                .unwrap_or("http://127.0.0.1:11434");
+            vec![(primary, None), (format!("{host}/api/tags"), None)]
+        }
+        _ => {
+            if !trimmed_base.is_empty() {
+                vec![(format!("{trimmed_base}/models"), None)]
+            } else {
+                return Err("Aucune URL d'API configurée pour ce fournisseur".to_string());
+            }
+        }
+    };
+
+    // If the user configured a custom base_url for a standard provider, try `{trimmed_base}/models` first
+    if !trimmed_base.is_empty() {
+        let custom_models_url = format!("{trimmed_base}/models");
+        if !endpoints.iter().any(|(u, _)| u.eq_ignore_ascii_case(&custom_models_url))
+            && provider_id != "gemini"
+        {
+            endpoints.insert(0, (custom_models_url, None));
+        }
+    }
+
+    let mut last_err = "Impossible de récupérer la liste des modèles".to_string();
+
+    for (raw_url, base_override) in endpoints {
+        let is_google_v1beta = raw_url.contains("generativelanguage.googleapis.com/v1beta/models");
+        let is_anthropic = raw_url.contains("api.anthropic.com");
+
+        let url = if is_google_v1beta && !trimmed_key.is_empty() && !raw_url.contains("?key=") {
+            format!("{raw_url}?key={trimmed_key}")
+        } else {
+            raw_url.clone()
+        };
+
+        let mut req = client
+            .get(&url)
+            .header("Accept", "application/json")
+            .header("User-Agent", "MashFlow-Desktop/1.0");
+
+        if !trimmed_key.is_empty() && trimmed_key != "ollama" {
+            if is_google_v1beta {
+                req = req.header("x-goog-api-key", trimmed_key);
+            } else if is_anthropic {
+                req = req
+                    .header("x-api-key", trimmed_key)
+                    .header("anthropic-version", "2023-06-01")
+                    .bearer_auth(trimmed_key);
+            } else {
+                req = req.bearer_auth(trimmed_key);
+            }
+        }
+
+        match req.send() {
+            Ok(resp) => {
+                let status = resp.status();
+                let body_text = resp.text().unwrap_or_default();
+                if !status.is_success() {
+                    last_err = error_text(status, &body_text);
+                    continue;
+                }
+                let Ok(value) = serde_json::from_str::<Value>(&body_text) else {
+                    last_err = "Réponse JSON invalide depuis /models".to_string();
+                    continue;
+                };
+                let models = parse_models_response(provider_id, &value);
+                if !models.is_empty() {
+                    return Ok((models, base_override));
+                }
+                last_err = "Aucun modèle compatible trouvé dans la réponse API".to_string();
+            }
+            Err(e) => {
+                last_err = e.to_string();
+            }
+        }
+    }
+
+    Err(last_err)
+}
+
+/// Parses the JSON payload from `/v1/models`, `/v1beta/models` (Gemini), or `/api/tags` (Ollama)
+/// into a clean, deduplicated, chat-ready list of model IDs.
+pub fn parse_models_response(provider_id: &str, value: &Value) -> Vec<String> {
+    let mut raw_ids: Vec<String> = Vec::new();
+
+    // 1. Standard OpenAI / Anthropic / DeepSeek / Kimi / MiMo / OpenRouter `{ "data": [ { "id": "..." } ] }`
+    if let Some(arr) = value.get("data").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(id_str) = item
+                .get("id")
+                .or_else(|| item.get("name"))
+                .and_then(Value::as_str)
+            {
+                let clean = id_str
+                    .trim()
+                    .strip_prefix("models/")
+                    .unwrap_or(id_str.trim())
+                    .to_string();
+                if !clean.is_empty() {
+                    raw_ids.push(clean);
+                }
+            }
+        }
+    }
+
+    // 2. Google Gemini `/v1beta/models` (`{ "models": [ { "name": "models/gemini-2.5-pro", "supportedGenerationMethods": [...] } ] }`)
+    //    or Ollama `/api/tags` (`{ "models": [ { "name": "qwen2.5-coder:14b" } ] }`)
+    if let Some(arr) = value.get("models").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(methods) = item
+                .get("supportedGenerationMethods")
+                .and_then(Value::as_array)
+            {
+                let supports_generate = methods
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|m| m == "generateContent" || m == "streamGenerateContent");
+                if !methods.is_empty() && !supports_generate {
+                    continue;
+                }
+            }
+            if let Some(name_str) = item
+                .get("name")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+            {
+                let clean = name_str
+                    .trim()
+                    .strip_prefix("models/")
+                    .unwrap_or(name_str.trim())
+                    .to_string();
+                if !clean.is_empty() {
+                    raw_ids.push(clean);
+                }
+            }
+        }
+    }
+
+    // Filter out non-chat / utility models (embeddings, TTS, Whisper, moderation, image/video gen)
+    let skip_substrings = [
+        "embedding",
+        "whisper",
+        "tts-",
+        "-tts",
+        "dall-e",
+        "moderation",
+        "babbage",
+        "davinci",
+        "curie",
+        "ada-",
+        "aqa",
+        "imagen",
+        "veo-",
+        "sora",
+        "transcribe",
+        "realtime",
+        "audio-preview",
+        "search-preview",
+        "computer-use",
+    ];
+
+    let mut filtered: Vec<String> = Vec::new();
+    for id in raw_ids {
+        let lower = id.to_ascii_lowercase();
+        if skip_substrings.iter().any(|needle| lower.contains(needle)) {
+            continue;
+        }
+        if provider_id == "chatgpt" {
+            // Keep chat/reasoning families for OpenAI
+            let is_chat = lower.starts_with("gpt-")
+                || lower.starts_with("chatgpt-")
+                || lower.starts_with("o1")
+                || lower.starts_with("o3")
+                || lower.starts_with("o4")
+                || lower.starts_with("codex");
+            if !is_chat {
+                continue;
+            }
+        }
+        if !filtered.iter().any(|existing| existing.eq_ignore_ascii_case(&id)) {
+            filtered.push(id);
+        }
+    }
+
+    // Prioritize popular/flagship models at the top while keeping every model returned by the API
+    let popular = crate::providers::popular_models(provider_id);
+    filtered.sort_by(|a, b| {
+        let pos_a = popular
+            .iter()
+            .position(|&p| p.eq_ignore_ascii_case(a))
+            .unwrap_or(usize::MAX);
+        let pos_b = popular
+            .iter()
+            .position(|&p| p.eq_ignore_ascii_case(b))
+            .unwrap_or(usize::MAX);
+        pos_a.cmp(&pos_b).then_with(|| a.cmp(b))
+    });
+
+    filtered
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_all_six_provider_models_api_formats() {
+        // 1. Claude (Anthropic): https://api.anthropic.com/v1/models
+        let claude_json = json!({
+            "data": [
+                {"id": "claude-sonnet-4-5", "type": "model"},
+                {"id": "claude-opus-4-5", "type": "model"},
+                {"id": "claude-3-7-sonnet-20250219", "type": "model"}
+            ]
+        });
+        let claude_models = parse_models_response("claude", &claude_json);
+        assert_eq!(
+            claude_models,
+            vec![
+                "claude-sonnet-4-5",
+                "claude-opus-4-5",
+                "claude-3-7-sonnet-20250219"
+            ]
+        );
+
+        // 2. GPT (OpenAI): https://api.openai.com/v1/models (filters out whisper/embeddings)
+        let openai_json = json!({
+            "object": "list",
+            "data": [
+                {"id": "whisper-1", "object": "model"},
+                {"id": "text-embedding-3-large", "object": "model"},
+                {"id": "gpt-4.1", "object": "model"},
+                {"id": "o3", "object": "model"}
+            ]
+        });
+        let openai_models = parse_models_response("chatgpt", &openai_json);
+        assert_eq!(openai_models, vec!["gpt-4.1", "o3"]);
+
+        // 3. Gemini (Google): https://generativelanguage.googleapis.com/v1beta/models
+        let gemini_json = json!({
+            "models": [
+                {
+                    "name": "models/text-embedding-004",
+                    "supportedGenerationMethods": ["embedContent"]
+                },
+                {
+                    "name": "models/gemini-2.5-pro",
+                    "supportedGenerationMethods": ["generateContent", "countTokens"]
+                },
+                {
+                    "name": "models/gemini-2.5-flash",
+                    "supportedGenerationMethods": ["generateContent"]
+                }
+            ]
+        });
+        let gemini_models = parse_models_response("gemini", &gemini_json);
+        assert_eq!(gemini_models, vec!["gemini-2.5-pro", "gemini-2.5-flash"]);
+
+        // 4. DeepSeek: https://api.deepseek.com/v1/models
+        let deepseek_json = json!({
+            "data": [
+                {"id": "deepseek-chat"},
+                {"id": "deepseek-reasoner"}
+            ]
+        });
+        assert_eq!(
+            parse_models_response("deepseek", &deepseek_json),
+            vec!["deepseek-chat", "deepseek-reasoner"]
+        );
+
+        // 5. Kimi (Moonshot AI): https://api.moonshot.ai/v1/models & https://api.moonshot.cn/v1/models
+        let kimi_json = json!({
+            "data": [
+                {"id": "kimi-k2-0711-preview"},
+                {"id": "moonshot-v1-128k"}
+            ]
+        });
+        assert_eq!(
+            parse_models_response("kimi", &kimi_json),
+            vec!["kimi-k2-0711-preview", "moonshot-v1-128k"]
+        );
+
+        // 6. MiMo (Xiaomi): https://api.xiaomimimo.com/v1/models
+        let mimo_json = json!({
+            "data": [
+                {"id": "mimo-7b-rl"},
+                {"id": "mimo-vl-7b-rl"}
+            ]
+        });
+        assert_eq!(
+            parse_models_response("mimo", &mimo_json),
+            vec!["mimo-7b-rl", "mimo-vl-7b-rl"]
+        );
+    }
 
     #[test]
     fn splits_streamed_think_tags_into_reasoning_and_text() {

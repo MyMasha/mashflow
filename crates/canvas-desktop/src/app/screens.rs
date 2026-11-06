@@ -1664,8 +1664,8 @@ impl DesktopApp {
                                 ui.add_space(4.0);
                                 ui.label(
                                     egui::RichText::new(self.tr(
-                                        "Connect via provider icon (Google, Anthropic / Claude Code, OpenAI…)",
-                                        "Connexion rapide par fournisseur (Google, Anthropic / Claude Code, ChatGPT…)",
+                                        "Connect via provider icon (Google, Anthropic / Claude Code, OpenAI, DeepSeek, Kimi, MiMo…)",
+                                        "Connexion rapide par fournisseur (Google, Anthropic / Claude Code, OpenAI, DeepSeek, Kimi, MiMo…)",
                                     ))
                                     .font(theme::semibold(12.0))
                                     .color(MUTED),
@@ -1687,6 +1687,8 @@ impl DesktopApp {
                                             "claude" => "Claude",
                                             "chatgpt" => "ChatGPT",
                                             "deepseek" => "DeepSeek",
+                                            "kimi" => "Kimi",
+                                            "mimo" => "MiMo",
                                             "openrouter" => "OpenRouter",
                                             "ollama" => "Ollama",
                                             _ => info.label,
@@ -1696,11 +1698,13 @@ impl DesktopApp {
                                             "claude" => "Anthropic / CLI",
                                             "chatgpt" => "OpenAI",
                                             "deepseek" => "DeepSeek",
+                                            "kimi" => "Moonshot AI",
+                                            "mimo" => "Xiaomi",
                                             "openrouter" => "Multi-LLM",
                                             "ollama" => "Local",
                                             _ => "API",
                                         };
-                                        let card_w = ((content_w - 40.0) / 6.0).clamp(84.0, 118.0);
+                                        let card_w = ((content_w - 24.0) / 4.0).clamp(110.0, 174.0);
                                         let (card_r, card_resp) = ui.allocate_exact_size(
                                             egui::vec2(card_w, 56.0),
                                             egui::Sense::click(),
@@ -1827,6 +1831,7 @@ impl DesktopApp {
                                         self.llm.entry_mut(p_id).api_key.clone();
                                     self.settings_draft = self.llm.clone();
                                     self.sync_active_model_to_conversation();
+                                    self.refresh_provider_models(p_id, true);
                                 }
                                 ui.add_space(10.0);
                                 ui.painter().hline(
@@ -1896,6 +1901,14 @@ impl DesktopApp {
                                         self.model_menu_open = None;
                                     } else {
                                         self.model_menu_open = Some(b1.left_bottom());
+                                        if self
+                                            .llm
+                                            .providers
+                                            .get(&active_prov_id)
+                                            .is_none_or(|e| e.cached_models.is_empty())
+                                        {
+                                            self.refresh_provider_models(&active_prov_id, true);
+                                        }
                                     }
                                 }
                                 ui.painter().hline(
@@ -1908,7 +1921,10 @@ impl DesktopApp {
                                 if model_popup_open {
                                     let popup_pos = egui::pos2(b1.left(), b1.bottom() + 6.0);
                                     let mut close_popup = false;
+                                    let mut trigger_api_refresh = false;
                                     let mut chosen: Option<(String, String)> = None;
+                                    let cur_p = self.llm.active.clone();
+                                    let is_fetching = self.fetching_models_for.contains(&cur_p);
                                     let area = egui::Area::new(egui::Id::new("settings-model-popover"))
                                         .order(egui::Order::Foreground)
                                         .fixed_pos(popup_pos)
@@ -1967,64 +1983,98 @@ impl DesktopApp {
                                                     });
 
                                                     pui.add_space(10.0);
-                                                    pui.label(
-                                                        egui::RichText::new(self.tr(
-                                                            "Suggested Models",
-                                                            "Modèles disponibles",
-                                                        ))
-                                                        .font(theme::semibold(11.0))
-                                                        .color(DIM),
-                                                    );
-                                                    pui.add_space(4.0);
-                                                    let cur_p = self.llm.active.clone();
-                                                    let cur_m = self.llm.model();
-                                                    for &m in providers::popular_models(&cur_p) {
-                                                        let is_m = cur_m == m;
-                                                        let (mr, m_resp) = pui.allocate_exact_size(
-                                                            egui::vec2(box_w - 24.0, 28.0),
-                                                            egui::Sense::click(),
+                                                    pui.horizontal(|pui| {
+                                                        pui.label(
+                                                            egui::RichText::new(self.tr(
+                                                                "Available Models (API)",
+                                                                "Modèles disponibles (API)",
+                                                            ))
+                                                            .font(theme::semibold(11.0))
+                                                            .color(DIM),
                                                         );
-                                                        let m_resp = m_resp.on_hover_cursor(
-                                                            egui::CursorIcon::PointingHand,
-                                                        );
-                                                        if is_m {
-                                                            pui.painter().rect_filled(
-                                                                mr,
-                                                                6.0,
-                                                                egui::Color32::from_rgb(0x22, 0x22, 0x20),
-                                                            );
-                                                        } else if m_resp.hovered() {
-                                                            pui.painter().rect_filled(
-                                                                mr,
-                                                                6.0,
-                                                                egui::Color32::from_rgb(0x1E, 0x1E, 0x1C),
-                                                            );
-                                                        }
-                                                        pui.painter().text(
-                                                            egui::pos2(mr.left() + 10.0, mr.center().y),
-                                                            egui::Align2::LEFT_CENTER,
-                                                            m,
-                                                            if is_m {
-                                                                theme::semibold(12.0)
-                                                            } else {
-                                                                egui::FontId::proportional(12.0)
+                                                        pui.with_layout(
+                                                            egui::Layout::right_to_left(egui::Align::Center),
+                                                            |pui| {
+                                                                if is_fetching {
+                                                                    pui.add(
+                                                                        egui::Spinner::new()
+                                                                            .size(11.0)
+                                                                            .color(GOLD),
+                                                                    );
+                                                                    pui.ctx().request_repaint_after(
+                                                                        Duration::from_millis(80),
+                                                                    );
+                                                                } else if pui
+                                                                    .small_button(
+                                                                        egui::RichText::new(self.tr(
+                                                                            "↻ Fetch /v1/models",
+                                                                            "↻ Actualiser /v1/models",
+                                                                        ))
+                                                                        .size(10.5)
+                                                                        .color(GOLD),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    trigger_api_refresh = true;
+                                                                }
                                                             },
-                                                            if is_m { TEXT } else { TEXT_SOFT },
                                                         );
-                                                        if is_m {
-                                                            pui.painter().text(
-                                                                egui::pos2(mr.right() - 10.0, mr.center().y),
-                                                                egui::Align2::RIGHT_CENTER,
-                                                                "✓",
-                                                                egui::FontId::proportional(12.0),
-                                                                GOLD,
-                                                            );
-                                                        }
-                                                        if m_resp.clicked() {
-                                                            chosen = Some((cur_p.clone(), m.to_string()));
-                                                            close_popup = true;
-                                                        }
-                                                    }
+                                                    });
+                                                    pui.add_space(4.0);
+                                                    let cur_m = self.llm.model();
+                                                    let avail_models = self.llm.available_models(&cur_p);
+                                                    egui::ScrollArea::vertical()
+                                                        .id_salt("settings-model-pop-scroll")
+                                                        .max_height(220.0)
+                                                        .show(pui, |pui| {
+                                                            for m in &avail_models {
+                                                                let is_m = &cur_m == m;
+                                                                let (mr, m_resp) = pui.allocate_exact_size(
+                                                                    egui::vec2(box_w - 32.0, 28.0),
+                                                                    egui::Sense::click(),
+                                                                );
+                                                                let m_resp = m_resp.on_hover_cursor(
+                                                                    egui::CursorIcon::PointingHand,
+                                                                );
+                                                                if is_m {
+                                                                    pui.painter().rect_filled(
+                                                                        mr,
+                                                                        6.0,
+                                                                        egui::Color32::from_rgb(0x22, 0x22, 0x20),
+                                                                    );
+                                                                } else if m_resp.hovered() {
+                                                                    pui.painter().rect_filled(
+                                                                        mr,
+                                                                        6.0,
+                                                                        egui::Color32::from_rgb(0x1E, 0x1E, 0x1C),
+                                                                    );
+                                                                }
+                                                                pui.painter().text(
+                                                                    egui::pos2(mr.left() + 10.0, mr.center().y),
+                                                                    egui::Align2::LEFT_CENTER,
+                                                                    crate::model::truncate(m, 32),
+                                                                    if is_m {
+                                                                        theme::semibold(12.0)
+                                                                    } else {
+                                                                        egui::FontId::proportional(12.0)
+                                                                    },
+                                                                    if is_m { TEXT } else { TEXT_SOFT },
+                                                                );
+                                                                if is_m {
+                                                                    pui.painter().text(
+                                                                        egui::pos2(mr.right() - 10.0, mr.center().y),
+                                                                        egui::Align2::RIGHT_CENTER,
+                                                                        "✓",
+                                                                        egui::FontId::proportional(12.0),
+                                                                        GOLD,
+                                                                    );
+                                                                }
+                                                                if m_resp.clicked() {
+                                                                    chosen = Some((cur_p.clone(), m.clone()));
+                                                                    close_popup = true;
+                                                                }
+                                                            }
+                                                        });
 
                                                     pui.add_space(8.0);
                                                     pui.label(
@@ -2067,7 +2117,11 @@ impl DesktopApp {
                                     {
                                         close_popup = true;
                                     }
+                                    if trigger_api_refresh {
+                                        self.refresh_provider_models(&cur_p, false);
+                                    }
                                     if let Some((p_id, m_name)) = chosen {
+                                        let switched_prov = self.llm.active != p_id;
                                         self.llm.active = p_id.clone();
                                         self.llm.entry_mut(&p_id).model = m_name.clone();
                                         self.llm.save();
@@ -2076,6 +2130,9 @@ impl DesktopApp {
                                         self.settings_api_key =
                                             self.llm.entry_mut(&p_id).api_key.clone();
                                         self.sync_active_model_to_conversation();
+                                        if switched_prov {
+                                            self.refresh_provider_models(&p_id, true);
+                                        }
                                     }
                                     if close_popup {
                                         self.model_menu_open = None;
@@ -2211,17 +2268,21 @@ impl DesktopApp {
                                     self.llm.save();
                                     self.settings_draft = self.llm.clone();
                                 }
+                                if key_resp.lost_focus() && !self.settings_api_key.trim().is_empty() {
+                                    let active_p = self.llm.active.clone();
+                                    self.refresh_provider_models(&active_p, true);
+                                }
 
-                                // 1-click Account Login Link & CLI Auto-Import buttons
+                                // 1-click Account Login Link, CLI Auto-Import & API Model Fetch buttons
                                 let active_p = self.llm.active.clone();
                                 let (auth_url, auth_label_fr) =
                                     providers::provider_auth_url(&active_p);
                                 ui.add_space(6.0);
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
                                     // Web Account Sign-in / API Key Page button
                                     let (btn_r, btn_resp) = ui.allocate_exact_size(
-                                        egui::vec2(290.0, 32.0),
+                                        egui::vec2(265.0, 32.0),
                                         egui::Sense::click(),
                                     );
                                     let btn_resp = btn_resp
@@ -2256,7 +2317,7 @@ impl DesktopApp {
                                     ui.painter().text(
                                         egui::pos2(btn_r.left() + 30.0, btn_r.center().y),
                                         egui::Align2::LEFT_CENTER,
-                                        crate::model::truncate(auth_label_fr, 34),
+                                        crate::model::truncate(auth_label_fr, 31),
                                         theme::semibold(11.5),
                                         TEXT,
                                     );
@@ -2279,7 +2340,7 @@ impl DesktopApp {
 
                                     // Auto-detect from local CLI (~/.claude, ~/.gemini, ~/.codex) or Env
                                     let (cli_r, cli_resp) = ui.allocate_exact_size(
-                                        egui::vec2(215.0, 32.0),
+                                        egui::vec2(190.0, 32.0),
                                         egui::Sense::click(),
                                     );
                                     let cli_resp = cli_resp
@@ -2331,6 +2392,7 @@ impl DesktopApp {
                                                 format!("Clé importée depuis {source} ✓"),
                                                 false,
                                             );
+                                            self.refresh_provider_models(&active_p, false);
                                         } else {
                                             open_external_url(auth_url);
                                             self.toast(
@@ -2341,6 +2403,66 @@ impl DesktopApp {
                                                 false,
                                             );
                                         }
+                                    }
+
+                                    // Fetch live models via API (/v1/models or /v1beta/models)
+                                    let is_fetching_api = self.fetching_models_for.contains(&active_p);
+                                    let (api_r, api_resp) = ui.allocate_exact_size(
+                                        egui::vec2(205.0, 32.0),
+                                        egui::Sense::click(),
+                                    );
+                                    let api_resp = api_resp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(self.tr(
+                                            "Fetch live models from the provider's /v1/models API endpoint",
+                                            "Récupérer la liste des modèles en direct via l'API (/v1/models ou /v1beta/models)",
+                                        ));
+                                    ui.painter().rect_filled(
+                                        api_r,
+                                        7.0,
+                                        if api_resp.hovered() {
+                                            egui::Color32::from_rgb(0x25, 0x23, 0x20)
+                                        } else {
+                                            box_bg
+                                        },
+                                    );
+                                    ui.painter().rect_stroke(
+                                        api_r,
+                                        7.0,
+                                        egui::Stroke::new(
+                                            1.0,
+                                            if api_resp.hovered() || is_fetching_api {
+                                                GOLD
+                                            } else {
+                                                box_border
+                                            },
+                                        ),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    theme::refresh_icon(
+                                        ui.painter(),
+                                        egui::Rect::from_center_size(
+                                            egui::pos2(api_r.left() + 16.0, api_r.center().y),
+                                            egui::vec2(12.0, 12.0),
+                                        ),
+                                        GOLD,
+                                    );
+                                    ui.painter().text(
+                                        egui::pos2(api_r.left() + 30.0, api_r.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        if is_fetching_api {
+                                            self.tr("Fetching /v1/models…", "Récupération API…")
+                                        } else {
+                                            self.tr(
+                                                "Fetch Models (/v1/models)",
+                                                "Récupérer modèles (API)",
+                                            )
+                                        },
+                                        theme::semibold(11.5),
+                                        GOLD,
+                                    );
+                                    if api_resp.clicked() && !is_fetching_api {
+                                        self.refresh_provider_models(&active_p, false);
                                     }
                                 });
                             }
