@@ -290,10 +290,11 @@ impl DesktopApp {
             ui.allocate_exact_size(egui::vec2(width, 32.0), egui::Sense::hover());
 
         let font = theme::semibold(12.5);
+        let ws_display = truncate_str_to_px(ui.painter(), &active_ws_label, font.clone(), 196.0);
         let galley = ui
             .painter()
-            .layout_no_wrap(active_ws_label.clone(), font, TEXT);
-        let pill_w = (galley.size().x + 52.0).clamp(150.0, 260.0);
+            .layout_no_wrap(ws_display, font, TEXT);
+        let pill_w = (galley.size().x + 52.0).clamp(142.0, 248.0);
         let ws_hdr_rect = egui::Rect::from_min_size(
             bottom_row_rect.left_top(),
             egui::vec2(pill_w, 30.0),
@@ -306,9 +307,13 @@ impl DesktopApp {
                 egui::Sense::click(),
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(self.tr(
-                "Choose active project folder (This PC or GitHub)",
-                "Choisir le dossier de projet (This PC ou GitHub)",
+            .on_hover_text(format!(
+                "{}\n{}",
+                self.tr(
+                    "Choose active project folder (This PC or GitHub)",
+                    "Choisir le dossier de projet (This PC ou GitHub)",
+                ),
+                active_ws_path_display
             ));
         let is_menu_open = self.project_menu_open.is_some();
         let ws_hovered = ws_hdr_resp.hovered() || is_menu_open;
@@ -357,15 +362,28 @@ impl DesktopApp {
                 self.project_menu_open = None;
                 self.project_submenu = None;
             } else {
+                self.branch_menu_open = None;
                 self.open_project_menu(folder_pill_anchor, None);
             }
         }
 
-        // Branch Selector Pill (`⑂  main  ▾`) next to Folder Pill
+        // Branch Selector Pill (`[ git_branch_icon  <branch>  ▾ ]`) next to Folder Pill
+        let br_font = egui::FontId::monospace(12.0);
+        let raw_branch = if self.active_git_branch.trim().is_empty() {
+            "main"
+        } else {
+            self.active_git_branch.trim()
+        };
+        let br_display = truncate_str_to_px(ui.painter(), raw_branch, br_font.clone(), 124.0);
+        let br_galley = ui
+            .painter()
+            .layout_no_wrap(br_display, br_font.clone(), TEXT_SOFT);
+        let br_w = (br_galley.size().x + 48.0).clamp(88.0, 176.0);
         let br_rect = egui::Rect::from_min_size(
             egui::pos2(ws_hdr_rect.right() + 8.0, bottom_row_rect.top()),
-            egui::vec2(88.0, 30.0),
+            egui::vec2(br_w, 30.0),
         );
+        let br_anchor = br_rect.left_bottom() + egui::vec2(0.0, 6.0);
         let br_resp = ui
             .interact(
                 br_rect,
@@ -373,14 +391,20 @@ impl DesktopApp {
                 egui::Sense::click(),
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(self.tr(
-                "Git branch & File Explorer",
-                "Branche Git & Explorateur de fichiers",
+            .on_hover_text(format!(
+                "{} : {}",
+                self.tr(
+                    "Switch or create Git branch",
+                    "Changer ou créer une branche Git du projet"
+                ),
+                raw_branch
             ));
+        let is_br_open = self.branch_menu_open.is_some();
+        let br_hovered = br_resp.hovered() || is_br_open;
         ui.painter().rect_filled(
             br_rect,
             8.0,
-            if br_resp.hovered() {
+            if br_hovered {
                 SURFACE_RAISED
             } else {
                 egui::Color32::from_rgb(0x18, 0x18, 0x16)
@@ -389,52 +413,83 @@ impl DesktopApp {
         ui.painter().rect_stroke(
             br_rect,
             8.0,
-            egui::Stroke::new(1.0, BORDER),
+            egui::Stroke::new(1.0, if br_hovered { GOLD } else { BORDER }),
             egui::StrokeKind::Inside,
         );
-        ui.painter().text(
-            egui::pos2(br_rect.left() + 12.0, br_rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            "⑂  main",
-            egui::FontId::monospace(12.0),
-            TEXT_SOFT,
+        let br_icon_rect = egui::Rect::from_center_size(
+            egui::pos2(br_rect.left() + 14.0, br_rect.center().y),
+            egui::vec2(13.0, 13.0),
+        );
+        theme::git_branch_icon(
+            ui.painter(),
+            br_icon_rect,
+            if br_hovered { GOLD } else { TEXT_SOFT },
+        );
+        ui.painter().galley(
+            egui::pos2(
+                br_rect.left() + 26.0,
+                br_rect.center().y - br_galley.size().y / 2.0,
+            ),
+            br_galley,
+            if br_hovered { TEXT } else { TEXT_SOFT },
         );
         ui.painter().text(
             egui::pos2(br_rect.right() - 12.0, br_rect.center().y),
             egui::Align2::CENTER_CENTER,
             "▾",
             egui::FontId::proportional(10.0),
-            MUTED,
+            if br_hovered { GOLD } else { MUTED },
         );
         if br_resp.clicked() {
-            self.set_right_panel_open(true, true);
-            self.right_panel_tab = RightPanelTab::Files;
+            if self.branch_menu_open.is_some() {
+                self.branch_menu_open = None;
+            } else {
+                self.project_menu_open = None;
+                self.project_submenu = None;
+                self.refresh_project_branches();
+                self.branch_menu_search.clear();
+                self.branch_menu_open = Some(br_anchor);
+                self.branch_menu_just_opened = true;
+            }
         }
 
-        // Subtle path & GitHub status on the right of the bottom row
-        let path_short = ellipsize(&active_ws_path_display, 34);
-        ui.painter().text(
-            egui::pos2(br_rect.right() + 12.0, ws_hdr_rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            path_short,
-            egui::FontId::monospace(11.0),
-            DIM,
-        );
+        // Subtle path & GitHub status on the right of the bottom row (pixel-clipped so it never overlaps)
         let sync_txt = self.tr("GitHub synced  ", "GitHub synchronisé  ");
         let check_galley = ui
             .painter()
             .layout_no_wrap("✓".to_string(), theme::semibold(11.5), GREEN);
+        let sync_galley = ui.painter().layout_no_wrap(
+            sync_txt,
+            egui::FontId::proportional(11.5),
+            MUTED,
+        );
         let check_x = bottom_row_rect.right() - 4.0 - check_galley.size().x;
+        let sync_left_x = check_x - sync_galley.size().x;
+        let avail_path_w = (sync_left_x - (br_rect.right() + 20.0)).max(0.0);
+        if avail_path_w > 48.0 {
+            let path_font = egui::FontId::monospace(11.0);
+            let path_short = truncate_str_to_px(
+                ui.painter(),
+                &active_ws_path_display,
+                path_font.clone(),
+                avail_path_w,
+            );
+            ui.painter().text(
+                egui::pos2(br_rect.right() + 12.0, ws_hdr_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                path_short,
+                path_font,
+                DIM,
+            );
+        }
         ui.painter().galley(
             egui::pos2(check_x, ws_hdr_rect.center().y - check_galley.size().y / 2.0),
             check_galley,
             GREEN,
         );
-        ui.painter().text(
-            egui::pos2(check_x, ws_hdr_rect.center().y),
-            egui::Align2::RIGHT_CENTER,
-            sync_txt,
-            egui::FontId::proportional(11.5),
+        ui.painter().galley(
+            egui::pos2(sync_left_x, ws_hdr_rect.center().y - sync_galley.size().y / 2.0),
+            sync_galley,
             MUTED,
         );
 

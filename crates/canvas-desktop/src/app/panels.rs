@@ -3651,36 +3651,84 @@ impl DesktopApp {
                 self.explorer_error = None;
             }
 
-            if ui
-                .add(
-                    egui::Button::new(egui::RichText::new("🏠").size(12.0).color(TEXT_SOFT))
-                        .fill(SURFACE)
-                        .corner_radius(6.0),
-                )
-                .on_hover_text(self.tr("Project root", "Racine du projet"))
-                .clicked()
-            {
+            // Root (Home) button with vector home_icon
+            let (home_rect, home_resp) =
+                ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
+            let home_resp = home_resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(self.tr("Project root", "Racine du projet"));
+            ui.painter().rect_filled(
+                home_rect,
+                6.0,
+                if home_resp.hovered() {
+                    SURFACE_RAISED
+                } else {
+                    SURFACE
+                },
+            );
+            ui.painter().rect_stroke(
+                home_rect,
+                6.0,
+                egui::Stroke::new(1.0, if home_resp.hovered() { BORDER_STRONG } else { BORDER }),
+                egui::StrokeKind::Inside,
+            );
+            theme::home_icon(
+                ui.painter(),
+                egui::Rect::from_center_size(home_rect.center(), egui::vec2(14.0, 14.0)),
+                if home_resp.hovered() { GOLD } else { TEXT_SOFT },
+            );
+            if home_resp.clicked() {
                 self.explorer_current_dir.clear();
                 self.explorer_error = None;
             }
 
-            if ui
-                .add(
-                    egui::Button::new(
-                        egui::RichText::new(self.tr("⬆ Upload", "⬆ Importer"))
-                            .size(11.5)
-                            .color(GOLD),
-                    )
-                    .fill(SURFACE)
-                    .stroke(egui::Stroke::new(1.0, BORDER_STRONG))
-                    .corner_radius(6.0),
-                )
+            // Upload / Import button with vector upload_icon
+            let up_lbl = self.tr("Upload", "Importer");
+            let up_galley = ui
+                .painter()
+                .layout_no_wrap(up_lbl, theme::semibold(11.5), GOLD);
+            let (up_rect, up_resp) = ui.allocate_exact_size(
+                egui::vec2(up_galley.size().x + 32.0, 26.0),
+                egui::Sense::click(),
+            );
+            let up_resp = up_resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(self.tr(
                     "Import 1 or multiple files into the current folder (or drag & drop from OS)",
                     "Importer 1 ou plusieurs fichiers dans le dossier courant (ou glisser-déposer depuis l'OS)",
-                ))
-                .clicked()
-            {
+                ));
+            ui.painter().rect_filled(
+                up_rect,
+                6.0,
+                if up_resp.hovered() {
+                    SURFACE_RAISED
+                } else {
+                    SURFACE
+                },
+            );
+            ui.painter().rect_stroke(
+                up_rect,
+                6.0,
+                egui::Stroke::new(1.0, if up_resp.hovered() { GOLD } else { BORDER_STRONG }),
+                egui::StrokeKind::Inside,
+            );
+            theme::upload_icon(
+                ui.painter(),
+                egui::Rect::from_center_size(
+                    egui::pos2(up_rect.left() + 13.0, up_rect.center().y),
+                    egui::vec2(13.0, 13.0),
+                ),
+                GOLD,
+            );
+            ui.painter().galley(
+                egui::pos2(
+                    up_rect.left() + 23.0,
+                    up_rect.center().y - up_galley.size().y / 2.0,
+                ),
+                up_galley,
+                GOLD,
+            );
+            if up_resp.clicked() {
                 let title = self.tr(
                     "Select file(s) to upload",
                     "Sélectionner le(s) fichier(s) à importer",
@@ -3705,39 +3753,93 @@ impl DesktopApp {
                 });
             }
 
-            if ui
-                .add(
-                    egui::Button::new(egui::RichText::new("+📄").size(11.5).color(TEXT_SOFT))
-                        .fill(SURFACE)
-                        .corner_radius(6.0),
-                )
-                .on_hover_text(self.tr("New file", "Nouveau fichier"))
-                .clicked()
-            {
+            // New File button with vector file_plus_icon
+            let (nf_rect, nf_resp) =
+                ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
+            let nf_resp = nf_resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(self.tr("New file", "Nouveau fichier"));
+            ui.painter().rect_filled(
+                nf_rect,
+                6.0,
+                if nf_resp.hovered() {
+                    SURFACE_RAISED
+                } else {
+                    SURFACE
+                },
+            );
+            ui.painter().rect_stroke(
+                nf_rect,
+                6.0,
+                egui::Stroke::new(1.0, if nf_resp.hovered() { BORDER_STRONG } else { BORDER }),
+                egui::StrokeKind::Inside,
+            );
+            theme::file_plus_icon(
+                ui.painter(),
+                egui::Rect::from_center_size(nf_rect.center(), egui::vec2(14.0, 14.0)),
+                if nf_resp.hovered() { GOLD } else { TEXT_SOFT },
+            );
+            if nf_resp.clicked() {
                 self.explorer_new_item_mode = Some((false, String::new()));
             }
 
-            if ui
-                .add(
-                    egui::Button::new(egui::RichText::new("+📁").size(11.5).color(TEXT_SOFT))
-                        .fill(SURFACE)
-                        .corner_radius(6.0),
-                )
-                .on_hover_text(self.tr("New folder", "Nouveau dossier"))
-                .clicked()
-            {
+            // New Folder button with vector folder_plus
+            let (nd_rect, nd_resp) =
+                ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
+            let nd_resp = nd_resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(self.tr("New folder", "Nouveau dossier"));
+            ui.painter().rect_filled(
+                nd_rect,
+                6.0,
+                if nd_resp.hovered() {
+                    SURFACE_RAISED
+                } else {
+                    SURFACE
+                },
+            );
+            ui.painter().rect_stroke(
+                nd_rect,
+                6.0,
+                egui::Stroke::new(1.0, if nd_resp.hovered() { BORDER_STRONG } else { BORDER }),
+                egui::StrokeKind::Inside,
+            );
+            theme::folder_plus(
+                ui.painter(),
+                egui::Rect::from_center_size(nd_rect.center(), egui::vec2(14.0, 14.0)),
+                if nd_resp.hovered() { GOLD } else { TEXT_SOFT },
+            );
+            if nd_resp.clicked() {
                 self.explorer_new_item_mode = Some((true, String::new()));
             }
 
-            if ui
-                .add(
-                    egui::Button::new(egui::RichText::new("↻").size(12.5).color(TEXT_SOFT))
-                        .fill(SURFACE)
-                        .corner_radius(6.0),
-                )
-                .on_hover_text(self.tr("Refresh explorer", "Rafraîchir l'explorateur"))
-                .clicked()
-            {
+            // Refresh button with vector refresh_icon
+            let (rf_rect, rf_resp) =
+                ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
+            let rf_resp = rf_resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(self.tr("Refresh explorer", "Rafraîchir l'explorateur"));
+            ui.painter().rect_filled(
+                rf_rect,
+                6.0,
+                if rf_resp.hovered() {
+                    SURFACE_RAISED
+                } else {
+                    SURFACE
+                },
+            );
+            ui.painter().rect_stroke(
+                rf_rect,
+                6.0,
+                egui::Stroke::new(1.0, if rf_resp.hovered() { BORDER_STRONG } else { BORDER }),
+                egui::StrokeKind::Inside,
+            );
+            theme::refresh_icon(
+                ui.painter(),
+                egui::Rect::from_center_size(rf_rect.center(), egui::vec2(14.0, 14.0)),
+                if rf_resp.hovered() { GOLD } else { TEXT_SOFT },
+            );
+            if rf_resp.clicked() {
                 self.explorer_error = None;
                 if let Some(prev) = self.explorer_preview.as_ref().map(|p| p.rel_path.clone()) {
                     self.open_explorer_preview(&root_path, &prev);
@@ -3745,22 +3847,69 @@ impl DesktopApp {
             }
         });
 
-        // ── 2. Interactive Breadcrumb (Fil d'Ariane) — Never shows raw OS paths ──
+        // ── 2. Interactive Breadcrumb (Fil d'Ariane) — Custom vector pill (never orange-on-orange!) ──
         body_ui.add_space(6.0);
         body_ui.horizontal_wrapped(|ui| {
             ui.add_space(10.0);
             ui.spacing_mut().item_spacing.x = 4.0;
             let root_active = self.explorer_current_dir.is_empty();
-            if ui
-                .selectable_label(
-                    root_active,
-                    egui::RichText::new(format!("📁 {workspace_name}"))
-                        .size(11.5)
-                        .color(if root_active { GOLD } else { TEXT_SOFT }),
-                )
-                .on_hover_text(self.tr("Project root", "Racine du projet"))
-                .clicked()
-            {
+            let bc_font = theme::semibold(11.5);
+            let ws_trunc =
+                truncate_str_to_px(ui.painter(), &workspace_name, bc_font.clone(), 160.0);
+            let ws_gal = ui.painter().layout_no_wrap(
+                ws_trunc,
+                bc_font,
+                if root_active { TEXT } else { TEXT_SOFT },
+            );
+            let (root_bc_rect, root_bc_resp) = ui.allocate_exact_size(
+                egui::vec2(ws_gal.size().x + 30.0, 23.0),
+                egui::Sense::click(),
+            );
+            let root_bc_resp = root_bc_resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(self.tr("Project root", "Racine du projet"));
+            ui.painter().rect_filled(
+                root_bc_rect,
+                6.0,
+                if root_active || root_bc_resp.hovered() {
+                    SURFACE_RAISED
+                } else {
+                    SURFACE
+                },
+            );
+            ui.painter().rect_stroke(
+                root_bc_rect,
+                6.0,
+                egui::Stroke::new(
+                    1.0,
+                    if root_active {
+                        GOLD
+                    } else if root_bc_resp.hovered() {
+                        BORDER_STRONG
+                    } else {
+                        BORDER
+                    },
+                ),
+                egui::StrokeKind::Inside,
+            );
+            theme::folder(
+                ui.painter(),
+                egui::Rect::from_center_size(
+                    egui::pos2(root_bc_rect.left() + 12.0, root_bc_rect.center().y),
+                    egui::vec2(12.5, 12.5),
+                ),
+                if root_active { GOLD } else { TEXT_SOFT },
+                false,
+            );
+            ui.painter().galley(
+                egui::pos2(
+                    root_bc_rect.left() + 22.0,
+                    root_bc_rect.center().y - ws_gal.size().y / 2.0,
+                ),
+                ws_gal,
+                if root_active { TEXT } else { TEXT_SOFT },
+            );
+            if root_bc_resp.clicked() {
                 self.explorer_current_dir.clear();
             }
             if !self.explorer_current_dir.is_empty() {
@@ -3779,15 +3928,41 @@ impl DesktopApp {
                     ui.label(egui::RichText::new("/").size(11.0).color(DIM));
                     let is_last = idx + 1 == parts.len();
                     let target_rel = accum.clone();
-                    if ui
-                        .selectable_label(
-                            is_last,
-                            egui::RichText::new(seg)
-                                .size(11.5)
-                                .color(if is_last { GOLD } else { TEXT_SOFT }),
-                        )
-                        .clicked()
-                    {
+                    let seg_font = if is_last {
+                        theme::semibold(11.5)
+                    } else {
+                        egui::FontId::proportional(11.5)
+                    };
+                    let seg_trunc =
+                        truncate_str_to_px(ui.painter(), seg, seg_font.clone(), 120.0);
+                    let seg_gal = ui.painter().layout_no_wrap(
+                        seg_trunc,
+                        seg_font,
+                        if is_last { TEXT } else { TEXT_SOFT },
+                    );
+                    let (seg_rect, seg_resp) = ui.allocate_exact_size(
+                        egui::vec2(seg_gal.size().x + 14.0, 23.0),
+                        egui::Sense::click(),
+                    );
+                    let seg_resp = seg_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if is_last || seg_resp.hovered() {
+                        ui.painter().rect_filled(seg_rect, 6.0, SURFACE_RAISED);
+                        ui.painter().rect_stroke(
+                            seg_rect,
+                            6.0,
+                            egui::Stroke::new(1.0, if is_last { GOLD } else { BORDER_STRONG }),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    ui.painter().galley(
+                        egui::pos2(
+                            seg_rect.left() + 7.0,
+                            seg_rect.center().y - seg_gal.size().y / 2.0,
+                        ),
+                        seg_gal,
+                        if is_last { TEXT } else { TEXT_SOFT },
+                    );
+                    if seg_resp.clicked() {
                         self.explorer_current_dir = target_rel;
                     }
                 }
@@ -3807,7 +3982,9 @@ impl DesktopApp {
                 .show(ui, |ui| {
                     ui.set_width(filter_w - 16.0);
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("🔍").size(11.5).color(MUTED));
+                        let (srch_r, _) =
+                            ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                        theme::search(ui.painter(), srch_r.center(), 13.0, MUTED);
                         ui.add_space(4.0);
                         let hint = self.tr(
                             "Filter files by name or path...",
@@ -3846,11 +4023,13 @@ impl DesktopApp {
                     .inner_margin(egui::Margin::symmetric(8, 5))
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.label(
-                            egui::RichText::new(if is_folder { "📁+" } else { "📄+" })
-                                .size(11.5)
-                                .color(GOLD),
-                        );
+                        let (ni_r, _) =
+                            ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                        if is_folder {
+                            theme::folder_plus(ui.painter(), ni_r, GOLD);
+                        } else {
+                            theme::file_plus_icon(ui.painter(), ni_r, GOLD);
+                        }
                         let hint = if is_folder {
                             self.tr("Folder name...", "Nom du dossier...")
                         } else {
@@ -4047,8 +4226,8 @@ impl DesktopApp {
                             ui.label(
                                 egui::RichText::new(if self.explorer_filter.trim().is_empty() {
                                     self.tr(
-                                        "This folder is empty. Drag & drop files here or click ⬆ Upload.",
-                                        "Ce dossier est vide. Glissez-déposez des fichiers ici ou cliquez sur ⬆ Importer.",
+                                        "This folder is empty. Drag & drop files here or click Upload.",
+                                        "Ce dossier est vide. Glissez-déposez des fichiers ici ou cliquez sur Importer.",
                                     )
                                 } else {
                                     self.tr(
@@ -4128,32 +4307,55 @@ impl DesktopApp {
                             if entry.is_dir {
                                 let expanded = self.expanded_explorer_dirs.contains(&entry.rel_path)
                                     || !self.explorer_filter.trim().is_empty();
-                                let chev = if expanded { "▾" } else { "▸" };
-                                ui.painter().text(
+                                theme::chevron(
+                                    ui.painter(),
                                     egui::pos2(
-                                        inner_rect.left() + indent + 1.5 * hov_t,
+                                        inner_rect.left() + indent + 4.0 + 1.5 * hov_t,
                                         inner_rect.center().y,
                                     ),
-                                    egui::Align2::LEFT_CENTER,
-                                    format!("{chev} 📁"),
-                                    egui::FontId::proportional(11.5),
+                                    6.5,
+                                    if is_hov || expanded { GOLD } else { MUTED },
+                                    if expanded {
+                                        theme::Chevron::Down
+                                    } else {
+                                        theme::Chevron::Right
+                                    },
+                                );
+                                theme::folder(
+                                    ui.painter(),
+                                    egui::Rect::from_center_size(
+                                        egui::pos2(
+                                            inner_rect.left() + indent + 18.0 + 1.5 * hov_t,
+                                            inner_rect.center().y,
+                                        ),
+                                        egui::vec2(13.0, 13.0),
+                                    ),
                                     GOLD,
+                                    expanded,
                                 );
                                 let name_x = inner_rect.left() + indent + 30.0 + 2.0 * hov_t;
-                                let max_chars = ((inner_rect.width() - indent - 130.0) / 6.8)
-                                    .clamp(10.0, 50.0) as usize;
+                                let right_reserve = if is_hov { 68.0 } else { 76.0 };
+                                let max_name_w =
+                                    (inner_rect.right() - right_reserve - name_x).max(48.0);
+                                let dir_font = theme::semibold(12.0);
+                                let dir_name_trunc = truncate_str_to_px(
+                                    ui.painter(),
+                                    &entry.name,
+                                    dir_font.clone(),
+                                    max_name_w,
+                                );
                                 ui.painter().text(
                                     egui::pos2(name_x, inner_rect.center().y),
                                     egui::Align2::LEFT_CENTER,
-                                    ellipsize(&entry.name, max_chars),
-                                    theme::semibold(12.0),
+                                    dir_name_trunc,
+                                    dir_font,
                                     TEXT,
                                 );
                                 // Right side: modified time or open button on hover
                                 if is_hov {
                                     let open_rect = egui::Rect::from_center_size(
-                                        egui::pos2(inner_rect.right() - 42.0, inner_rect.center().y),
-                                        egui::vec2(48.0, 20.0),
+                                        egui::pos2(inner_rect.right() - 32.0, inner_rect.center().y),
+                                        egui::vec2(52.0, 20.0),
                                     );
                                     let open_resp = ui
                                         .interact(
@@ -4190,7 +4392,7 @@ impl DesktopApp {
                                 } else if row_resp.clicked() {
                                     toggle_expand_target = Some(entry.rel_path.clone());
                                 }
-                                row_resp.on_hover_text(format!("📁 {}", entry.rel_path));
+                                row_resp.on_hover_text(&entry.rel_path);
                             } else {
                                 let (_, badge, badge_col) = classify_explorer_file(&entry.name);
                                 let badge_rect = egui::Rect::from_min_size(
@@ -4219,13 +4421,21 @@ impl DesktopApp {
                                 );
 
                                 let name_x = badge_rect.right() + 7.0 + 0.5 * hov_t;
-                                let max_chars = ((inner_rect.width() - indent - 155.0) / 6.8)
-                                    .clamp(10.0, 52.0) as usize;
+                                let right_reserve = if is_hov { 78.0 } else { 104.0 };
+                                let max_name_w =
+                                    (inner_rect.right() - right_reserve - name_x).max(48.0);
+                                let file_font = egui::FontId::proportional(12.0);
+                                let file_name_trunc = truncate_str_to_px(
+                                    ui.painter(),
+                                    &entry.name,
+                                    file_font.clone(),
+                                    max_name_w,
+                                );
                                 ui.painter().text(
                                     egui::pos2(name_x, inner_rect.center().y),
                                     egui::Align2::LEFT_CENTER,
-                                    ellipsize(&entry.name, max_chars),
-                                    egui::FontId::proportional(12.0),
+                                    file_name_trunc,
+                                    file_font,
                                     if selected {
                                         GOLD
                                     } else {
@@ -4273,20 +4483,32 @@ impl DesktopApp {
                                             egui::Sense::click(),
                                         )
                                         .on_hover_text(self.tr("Delete file", "Supprimer le fichier"));
-                                    for (r, lbl, col) in [
-                                        (at_rect, "@", GOLD),
-                                        (ins_rect, "📥", TEXT_SOFT),
-                                        (del_rect, "🗑", RED),
-                                    ] {
+                                    for r in [at_rect, ins_rect, del_rect] {
                                         ui.painter().rect_filled(r, 4.0, SURFACE);
-                                        ui.painter().text(
-                                            r.center(),
-                                            egui::Align2::CENTER_CENTER,
-                                            lbl,
-                                            egui::FontId::proportional(10.5),
-                                            col,
-                                        );
                                     }
+                                    ui.painter().text(
+                                        at_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "@",
+                                        theme::semibold(10.5),
+                                        GOLD,
+                                    );
+                                    theme::upload_icon(
+                                        ui.painter(),
+                                        egui::Rect::from_center_size(
+                                            ins_rect.center(),
+                                            egui::vec2(12.0, 12.0),
+                                        ),
+                                        TEXT_SOFT,
+                                    );
+                                    theme::trash_icon(
+                                        ui.painter(),
+                                        egui::Rect::from_center_size(
+                                            del_rect.center(),
+                                            egui::vec2(12.0, 12.0),
+                                        ),
+                                        RED,
+                                    );
                                     if at_resp.clicked() {
                                         mention_target = Some(entry.rel_path.clone());
                                     } else if ins_resp.clicked() {
@@ -4349,11 +4571,18 @@ impl DesktopApp {
                             .corner_radius(6.0)
                             .inner_margin(egui::Margin::symmetric(8, 4))
                             .show(ui, |ui| {
-                                ui.label(
-                                    egui::RichText::new(format!("📄 {drag_src}"))
-                                        .size(11.0)
-                                        .color(TEXT),
-                                );
+                                ui.horizontal(|ui| {
+                                    let (dr_r, _) = ui.allocate_exact_size(
+                                        egui::vec2(12.0, 12.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    theme::doc_icon(ui.painter(), dr_r.center(), 12.0, GOLD);
+                                    ui.label(
+                                        egui::RichText::new(drag_src)
+                                            .size(11.0)
+                                            .color(TEXT),
+                                    );
+                                });
                             });
                     });
             }
@@ -4494,7 +4723,7 @@ impl DesktopApp {
 
                 if preview.kind == ExplorerFileKind::Markdown {
                     let md_lbl = if preview.raw_markdown {
-                        self.tr("👁 Rendered", "👁 Rendu")
+                        self.tr("Rendered", "Rendu")
                     } else {
                         self.tr("<> Raw", "<> Source")
                     };
@@ -4523,7 +4752,7 @@ impl DesktopApp {
 
                 if ui
                     .button(
-                        egui::RichText::new(self.tr("📥 Insert", "📥 Insérer"))
+                        egui::RichText::new(self.tr("+ Insert", "+ Insérer"))
                             .size(11.0)
                             .color(TEXT_SOFT),
                     )
@@ -4554,7 +4783,7 @@ impl DesktopApp {
 
                 if ui
                     .button(
-                        egui::RichText::new(self.tr("📋 Copy", "📋 Copier"))
+                        egui::RichText::new(self.tr("Copy", "Copier"))
                             .size(11.0)
                             .color(TEXT_SOFT),
                     )
@@ -4690,7 +4919,7 @@ impl DesktopApp {
                                         .show(ui, |ui| {
                                             ui.label(
                                                 egui::RichText::new(format!(
-                                                    "📕 Document PDF (~{page_estimate} page(s))"
+                                                    "[PDF] Document PDF (~{page_estimate} page(s))"
                                                 ))
                                                 .font(theme::semibold(12.5))
                                                 .color(TEXT),

@@ -553,6 +553,12 @@ pub struct DesktopApp {
     project_menu_search: String,
     project_submenu: Option<ProjectSubmenu>,
     project_submenu_search: String,
+    branch_menu_open: Option<egui::Pos2>,
+    branch_menu_just_opened: bool,
+    branch_menu_search: String,
+    active_git_branch: String,
+    project_git_branches: Vec<String>,
+    branch_last_workspace: Option<String>,
     github_connect_modal_open: bool,
     github_repos_fetched_once: bool,
     /// Filter tab in the GitHub project submenu: 0 = All, 1 = Private, 2 = Organization, 3 = Public.
@@ -768,6 +774,12 @@ impl DesktopApp {
             project_menu_search: String::new(),
             project_submenu: None,
             project_submenu_search: String::new(),
+            branch_menu_open: None,
+            branch_menu_just_opened: false,
+            branch_menu_search: String::new(),
+            active_git_branch: "main".to_string(),
+            project_git_branches: vec!["main".to_string()],
+            branch_last_workspace: None,
             github_connect_modal_open: false,
             github_repos_fetched_once: false,
             github_repo_filter: 0,
@@ -856,6 +868,163 @@ impl DesktopApp {
             app.onboarding_open = true;
         }
         app
+    }
+
+    pub(super) fn current_project_dir(&self) -> Option<String> {
+        if let Screen::Conversation(ref id) = self.screen {
+            if let Some(conv) = self.conversations.iter().find(|c| &c.id == id) {
+                if let Some(ref w) = conv.selected_repository {
+                    let t = w.trim();
+                    if !t.is_empty() && !crate::model::is_internal_sandbox_workspace(t) {
+                        return Some(t.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(ref w) = self.selected_workspace {
+            let t = w.path.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+        if let Some(first) = self
+            .workspaces
+            .iter()
+            .find(|w| !crate::model::is_internal_sandbox_workspace(&w.path))
+        {
+            return Some(first.path.clone());
+        }
+        std::env::current_dir()
+            .ok()
+            .map(|p| p.to_string_lossy().to_string())
+    }
+
+    pub(super) fn sync_git_branch_if_needed(&mut self) {
+        let cur = self.current_project_dir();
+        if cur != self.branch_last_workspace {
+            self.branch_last_workspace = cur;
+            self.refresh_project_branches();
+        }
+    }
+
+    pub(super) fn refresh_project_branches(&mut self) {
+        let Some(dir) = self.current_project_dir() else {
+            self.active_git_branch = "main".to_string();
+            self.project_git_branches = vec!["main".to_string()];
+            return;
+        };
+        let path = std::path::Path::new(&dir);
+        if !path.is_dir() {
+            return;
+        }
+        let mut head_cmd = std::process::Command::new("git");
+        head_cmd
+            .current_dir(path)
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .stdin(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            head_cmd.creation_flags(0x0800_0000);
+        }
+        if let Ok(out) = head_cmd.output() {
+            if out.status.success() {
+                let b = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !b.is_empty() && b != "HEAD" {
+                    self.active_git_branch = b;
+                }
+            }
+        }
+        let mut list_cmd = std::process::Command::new("git");
+        list_cmd
+            .current_dir(path)
+            .args(["branch", "-a", "--format=%(refname:short)"])
+            .stdin(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            list_cmd.creation_flags(0x0800_0000);
+        }
+        let mut branches: Vec<String> = Vec::new();
+        if let Ok(out) = list_cmd.output() {
+            if out.status.success() {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let raw = line.trim();
+                    if raw.is_empty() || raw.contains("HEAD") || raw == "origin" {
+                        continue;
+                    }
+                    let clean = raw.strip_prefix("origin/").unwrap_or(raw).trim().to_string();
+                    if !clean.is_empty() && !branches.iter().any(|b| b == &clean) {
+                        branches.push(clean);
+                    }
+                }
+            }
+        }
+        if !self.active_git_branch.is_empty()
+            && !branches.iter().any(|b| b == &self.active_git_branch)
+        {
+            branches.insert(0, self.active_git_branch.clone());
+        }
+        if branches.is_empty() {
+            branches.push("main".to_string());
+        }
+        self.project_git_branches = branches;
+    }
+
+    pub(super) fn switch_or_create_git_branch(&mut self, branch: &str, create: bool) {
+        let target = branch.trim();
+        if target.is_empty() {
+            return;
+        }
+        let Some(dir) = self.current_project_dir() else {
+            self.active_git_branch = target.to_string();
+            return;
+        };
+        let path = std::path::Path::new(&dir);
+        if !path.is_dir() {
+            self.active_git_branch = target.to_string();
+            return;
+        }
+        let mut cmd = std::process::Command::new("git");
+        cmd.current_dir(path).stdin(std::process::Stdio::null());
+        if create {
+            cmd.args(["checkout", "-b", target]);
+        } else {
+            cmd.args(["checkout", target]);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        match cmd.output() {
+            Ok(out) if out.status.success() => {
+                self.active_git_branch = target.to_string();
+                self.refresh_project_branches();
+                self.toast(format!("Branche active : {target}"), false);
+            }
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                if err.contains("not a git repository") {
+                    self.active_git_branch = target.to_string();
+                    if !self.project_git_branches.iter().any(|b| b == target) {
+                        self.project_git_branches.push(target.to_string());
+                    }
+                    self.toast(format!("Branche sélectionnée : {target}"), false);
+                } else {
+                    self.toast(
+                        format!(
+                            "Impossible de basculer sur {target} : {}",
+                            err.lines().next().unwrap_or("erreur git")
+                        ),
+                        true,
+                    );
+                }
+            }
+            Err(e) => {
+                self.toast(format!("Erreur Git : {e}"), true);
+            }
+        }
     }
 
     fn t(&self, key: &str) -> String {
@@ -3993,6 +4162,63 @@ fn truncate_text_to_px(
     best
 }
 
+pub(super) fn truncate_str_to_px(
+    painter: &egui::Painter,
+    text: &str,
+    font: egui::FontId,
+    max_width: f32,
+) -> String {
+    let available = max_width.max(0.0);
+    let clean: String = text.lines().next().unwrap_or(text).to_string();
+    let full = painter.layout_no_wrap(clean.clone(), font.clone(), egui::Color32::WHITE);
+    if full.size().x <= available {
+        return clean;
+    }
+    let chars: Vec<char> = clean.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    let mut best = "…".to_string();
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let candidate = if mid == 0 {
+            "…".to_string()
+        } else {
+            let prefix: String = chars[..mid].iter().collect();
+            format!("{}…", prefix.trim_end())
+        };
+        let gal = painter.layout_no_wrap(candidate.clone(), font.clone(), egui::Color32::WHITE);
+        if gal.size().x <= available {
+            best = candidate;
+            lo = mid + 1;
+        } else {
+            if mid == 0 {
+                break;
+            }
+            hi = mid - 1;
+        }
+    }
+    best
+}
+
+pub(super) fn open_external_url(url: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .creation_flags(0x0800_0000)
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
 fn ellipsize(text: &str, max: usize) -> String {
 
     if text.chars().count() <= max {
@@ -4292,6 +4518,7 @@ impl eframe::App for DesktopApp {
                         ui.add_space(slide_y);
                     }
                 }
+                self.sync_git_branch_if_needed();
                 match self.screen.clone() {
                     Screen::Home => self.draw_home(ui),
                     Screen::History => self.draw_history(ui),
@@ -4303,6 +4530,7 @@ impl eframe::App for DesktopApp {
             });
         self.draw_popups(&ctx);
         self.draw_project_selector_menu(&ctx);
+        self.draw_branch_selector_menu(&ctx);
         self.draw_github_connect_modal(&ctx);
         self.draw_dialogs(&ctx);
         self.draw_folder_path_dialog(&ctx);

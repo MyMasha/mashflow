@@ -1660,9 +1660,184 @@ impl DesktopApp {
 
                         match self.settings_section {
                             0 => {
+                                // ── Row 0: Connexion par fournisseur (Icônes) ────────────────
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(self.tr(
+                                        "Connect via provider icon (Google, Anthropic / Claude Code, OpenAI…)",
+                                        "Connexion rapide par fournisseur (Google, Anthropic / Claude Code, ChatGPT…)",
+                                    ))
+                                    .font(theme::semibold(12.0))
+                                    .color(MUTED),
+                                );
+                                ui.add_space(8.0);
+                                let mut switch_to_provider: Option<(&'static str, bool)> = None;
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                                    for info in providers::PROVIDERS {
+                                        let is_active = self.llm.active == info.id;
+                                        let has_key = self
+                                            .llm
+                                            .providers
+                                            .get(info.id)
+                                            .is_some_and(|e| !e.api_key.trim().is_empty())
+                                            || info.id == "ollama";
+                                        let short_title = match info.id {
+                                            "gemini" => "Gemini",
+                                            "claude" => "Claude",
+                                            "chatgpt" => "ChatGPT",
+                                            "deepseek" => "DeepSeek",
+                                            "openrouter" => "OpenRouter",
+                                            "ollama" => "Ollama",
+                                            _ => info.label,
+                                        };
+                                        let account_sub = match info.id {
+                                            "gemini" => "Google",
+                                            "claude" => "Anthropic / CLI",
+                                            "chatgpt" => "OpenAI",
+                                            "deepseek" => "DeepSeek",
+                                            "openrouter" => "Multi-LLM",
+                                            "ollama" => "Local",
+                                            _ => "API",
+                                        };
+                                        let card_w = ((content_w - 40.0) / 6.0).clamp(84.0, 118.0);
+                                        let (card_r, card_resp) = ui.allocate_exact_size(
+                                            egui::vec2(card_w, 56.0),
+                                            egui::Sense::click(),
+                                        );
+                                        let card_resp = card_resp
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(format!(
+                                                "{} — {}",
+                                                info.label,
+                                                if has_key {
+                                                    self.tr("Connected", "Connecté")
+                                                } else {
+                                                    self.tr(
+                                                        "Click to select or connect",
+                                                        "Cliquer pour sélectionner ou connecter",
+                                                    )
+                                                }
+                                            ));
+                                        let brand_col = theme::provider_brand_color(info.id);
+                                        ui.painter().rect_filled(
+                                            card_r,
+                                            9.0,
+                                            if is_active {
+                                                egui::Color32::from_rgb(0x23, 0x20, 0x1D)
+                                            } else if card_resp.hovered() {
+                                                egui::Color32::from_rgb(0x20, 0x20, 0x1E)
+                                            } else {
+                                                box_bg
+                                            },
+                                        );
+                                        ui.painter().rect_stroke(
+                                            card_r,
+                                            9.0,
+                                            egui::Stroke::new(
+                                                if is_active { 1.5 } else { 1.0 },
+                                                if is_active {
+                                                    GOLD
+                                                } else if card_resp.hovered() {
+                                                    brand_col
+                                                } else {
+                                                    box_border
+                                                },
+                                            ),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        // Connected status dot on top-right
+                                        let dot_col = if has_key {
+                                            SUCCESS
+                                        } else {
+                                            egui::Color32::from_rgb(0x45, 0x44, 0x40)
+                                        };
+                                        ui.painter().circle_filled(
+                                            egui::pos2(card_r.right() - 9.0, card_r.top() + 9.0),
+                                            3.0,
+                                            dot_col,
+                                        );
+                                        // Vector provider logo on left
+                                        let icon_center = egui::pos2(
+                                            card_r.left() + 18.0,
+                                            card_r.center().y,
+                                        );
+                                        ui.painter().circle_filled(
+                                            icon_center,
+                                            12.0,
+                                            egui::Color32::from_rgba_unmultiplied(
+                                                brand_col.r(),
+                                                brand_col.g(),
+                                                brand_col.b(),
+                                                26,
+                                            ),
+                                        );
+                                        theme::provider_icon(
+                                            ui.painter(),
+                                            info.id,
+                                            icon_center,
+                                            14.0,
+                                            brand_col,
+                                        );
+                                        ui.painter().text(
+                                            egui::pos2(card_r.left() + 35.0, card_r.center().y - 6.5),
+                                            egui::Align2::LEFT_CENTER,
+                                            short_title,
+                                            theme::semibold(11.5),
+                                            if is_active { TEXT } else { TEXT_SOFT },
+                                        );
+                                        ui.painter().text(
+                                            egui::pos2(card_r.left() + 35.0, card_r.center().y + 7.5),
+                                            egui::Align2::LEFT_CENTER,
+                                            account_sub,
+                                            egui::FontId::proportional(9.5),
+                                            if is_active { GOLD } else { DIM },
+                                        );
+                                        if card_resp.clicked() {
+                                            switch_to_provider = Some((info.id, has_key));
+                                        }
+                                    }
+                                });
+                                if let Some((p_id, had_key)) = switch_to_provider {
+                                    self.llm.active = p_id.to_string();
+                                    let default_m = providers::provider(p_id).default_model.to_string();
+                                    let m = {
+                                        let e = self.llm.entry_mut(p_id);
+                                        if e.model.trim().is_empty() {
+                                            e.model = default_m.clone();
+                                        }
+                                        e.model.clone()
+                                    };
+                                    // Auto-detect CLI/env token if empty
+                                    if !had_key {
+                                        if let Some((token, source)) =
+                                            providers::try_detect_cli_or_env_token(p_id)
+                                        {
+                                            self.llm.entry_mut(p_id).api_key = token;
+                                            self.toast(
+                                                format!("Connexion automatique réussie via {source} ✓"),
+                                                false,
+                                            );
+                                        }
+                                    }
+                                    self.llm.save();
+                                    self.settings_provider = p_id.to_string();
+                                    self.settings_model = m;
+                                    self.settings_api_key =
+                                        self.llm.entry_mut(p_id).api_key.clone();
+                                    self.settings_draft = self.llm.clone();
+                                    self.sync_active_model_to_conversation();
+                                }
+                                ui.add_space(10.0);
+                                ui.painter().hline(
+                                    ui.max_rect().x_range(),
+                                    ui.cursor().top(),
+                                    egui::Stroke::new(1.0, sep_col),
+                                );
+
                                 // ── Row 1: Fournisseur & Modèle ─────────────────────────────
                                 let (r1, _) = ui.allocate_exact_size(
-                                    egui::vec2(content_w, 68.0),
+                                    egui::vec2(content_w, 64.0),
                                     egui::Sense::hover(),
                                 );
                                 ui.painter().text(
@@ -1698,13 +1873,21 @@ impl DesktopApp {
                                     ),
                                     egui::StrokeKind::Inside,
                                 );
+                                let active_prov_id = self.llm.active.clone();
+                                theme::provider_icon(
+                                    ui.painter(),
+                                    &active_prov_id,
+                                    egui::pos2(b1.left() + 18.0, b1.center().y),
+                                    14.0,
+                                    theme::provider_brand_color(&active_prov_id),
+                                );
                                 let prov_label = self.llm.info().label;
                                 let model_name = self.llm.model();
                                 let display_str = format!("{prov_label}  ({model_name})");
                                 ui.painter().text(
-                                    egui::pos2(b1.left() + 14.0, b1.center().y),
+                                    egui::pos2(b1.left() + 34.0, b1.center().y),
                                     egui::Align2::LEFT_CENTER,
-                                    crate::model::truncate(&display_str, 34),
+                                    crate::model::truncate(&display_str, 31),
                                     egui::FontId::proportional(13.0),
                                     TEXT,
                                 );
@@ -1901,7 +2084,7 @@ impl DesktopApp {
 
                                 // ── Row 2: Niveau d'effort par défaut ──────────────────────
                                 let (r2, _) = ui.allocate_exact_size(
-                                    egui::vec2(content_w, 76.0),
+                                    egui::vec2(content_w, 64.0),
                                     egui::Sense::hover(),
                                 );
                                 ui.painter().text(
@@ -1979,15 +2162,15 @@ impl DesktopApp {
                                     egui::Stroke::new(1.0, sep_col),
                                 );
 
-                                // ── Row 3: Clé API ─────────────────────────────────────────
+                                // ── Row 3: Clé API + Connexion Compte / CLI ────────────────
                                 let (r3, _) = ui.allocate_exact_size(
-                                    egui::vec2(content_w, 76.0),
+                                    egui::vec2(content_w, 68.0),
                                     egui::Sense::hover(),
                                 );
                                 ui.painter().text(
                                     egui::pos2(r3.left(), r3.center().y),
                                     egui::Align2::LEFT_CENTER,
-                                    self.tr("API Key", "Clé API"),
+                                    self.tr("API Key / Account", "Clé API & Connexion"),
                                     theme::semibold(13.5),
                                     TEXT,
                                 );
@@ -2015,9 +2198,9 @@ impl DesktopApp {
                                         .font(egui::FontId::monospace(12.5))
                                         .text_color(TEXT)
                                         .hint_text(
-                                            egui::RichText::new("AIzaSy••••••••••••••••92K")
+                                            egui::RichText::new("AIzaSy•••••••• / sk-ant-••••••••")
                                                 .monospace()
-                                                .size(12.5)
+                                                .size(12.0)
                                                 .color(DIM),
                                         ),
                                 );
@@ -2028,6 +2211,138 @@ impl DesktopApp {
                                     self.llm.save();
                                     self.settings_draft = self.llm.clone();
                                 }
+
+                                // 1-click Account Login Link & CLI Auto-Import buttons
+                                let active_p = self.llm.active.clone();
+                                let (auth_url, auth_label_fr) =
+                                    providers::provider_auth_url(&active_p);
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    // Web Account Sign-in / API Key Page button
+                                    let (btn_r, btn_resp) = ui.allocate_exact_size(
+                                        egui::vec2(290.0, 32.0),
+                                        egui::Sense::click(),
+                                    );
+                                    let btn_resp = btn_resp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(auth_url);
+                                    let brand_col = theme::provider_brand_color(&active_p);
+                                    ui.painter().rect_filled(
+                                        btn_r,
+                                        7.0,
+                                        if btn_resp.hovered() {
+                                            egui::Color32::from_rgb(0x25, 0x23, 0x20)
+                                        } else {
+                                            box_bg
+                                        },
+                                    );
+                                    ui.painter().rect_stroke(
+                                        btn_r,
+                                        7.0,
+                                        egui::Stroke::new(
+                                            1.0,
+                                            if btn_resp.hovered() { GOLD } else { box_border },
+                                        ),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    theme::provider_icon(
+                                        ui.painter(),
+                                        &active_p,
+                                        egui::pos2(btn_r.left() + 16.0, btn_r.center().y),
+                                        13.0,
+                                        brand_col,
+                                    );
+                                    ui.painter().text(
+                                        egui::pos2(btn_r.left() + 30.0, btn_r.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        crate::model::truncate(auth_label_fr, 34),
+                                        theme::semibold(11.5),
+                                        TEXT,
+                                    );
+                                    theme::external_link_icon(
+                                        ui.painter(),
+                                        egui::pos2(btn_r.right() - 14.0, btn_r.center().y),
+                                        11.0,
+                                        GOLD,
+                                    );
+                                    if btn_resp.clicked() {
+                                        open_external_url(auth_url);
+                                        self.toast(
+                                            format!(
+                                                "Ouverture de {} dans le navigateur…",
+                                                auth_label_fr
+                                            ),
+                                            false,
+                                        );
+                                    }
+
+                                    // Auto-detect from local CLI (~/.claude, ~/.gemini, ~/.codex) or Env
+                                    let (cli_r, cli_resp) = ui.allocate_exact_size(
+                                        egui::vec2(215.0, 32.0),
+                                        egui::Sense::click(),
+                                    );
+                                    let cli_resp = cli_resp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(self.tr(
+                                            "Auto-import credentials from Claude Code (~/.claude), Gemini CLI (~/.gemini), Codex (~/.codex), or environment variables",
+                                            "Importer automatiquement depuis Claude Code (~/.claude), Gemini CLI (~/.gemini), Codex (~/.codex) ou les variables d'environnement",
+                                        ));
+                                    ui.painter().rect_filled(
+                                        cli_r,
+                                        7.0,
+                                        if cli_resp.hovered() {
+                                            egui::Color32::from_rgb(0x25, 0x23, 0x20)
+                                        } else {
+                                            box_bg
+                                        },
+                                    );
+                                    ui.painter().rect_stroke(
+                                        cli_r,
+                                        7.0,
+                                        egui::Stroke::new(
+                                            1.0,
+                                            if cli_resp.hovered() { GOLD } else { box_border },
+                                        ),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    theme::terminal(
+                                        ui.painter(),
+                                        egui::pos2(cli_r.left() + 16.0, cli_r.center().y),
+                                        12.0,
+                                        TEXT_SOFT,
+                                    );
+                                    ui.painter().text(
+                                        egui::pos2(cli_r.left() + 30.0, cli_r.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        self.tr("Detect CLI / Env Key", "Détecter clé CLI / Env"),
+                                        egui::FontId::proportional(11.5),
+                                        TEXT_SOFT,
+                                    );
+                                    if cli_resp.clicked() {
+                                        if let Some((token, source)) =
+                                            providers::try_detect_cli_or_env_token(&active_p)
+                                        {
+                                            self.settings_api_key = token.clone();
+                                            self.llm.entry_mut(&active_p).api_key = token;
+                                            self.llm.save();
+                                            self.settings_draft = self.llm.clone();
+                                            self.toast(
+                                                format!("Clé importée depuis {source} ✓"),
+                                                false,
+                                            );
+                                        } else {
+                                            open_external_url(auth_url);
+                                            self.toast(
+                                                self.tr(
+                                                    "No local CLI key found — opening sign-in page in browser",
+                                                    "Aucune clé CLI locale détectée — ouverture de la page de connexion",
+                                                ),
+                                                false,
+                                            );
+                                        }
+                                    }
+                                });
                             }
                             1 => {
                                 // ── Onglet GitHub (même structure sobre à 3 lignes) ─────────

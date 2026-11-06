@@ -514,6 +514,11 @@ pub fn complete_streaming_with_effort(
             let mut req = req_client.post(&req_url);
             if !req_key.is_empty() {
                 req = req.bearer_auth(&req_key);
+                if req_url.to_ascii_lowercase().contains("api.anthropic.com") {
+                    req = req
+                        .header("x-api-key", &req_key)
+                        .header("anthropic-version", "2023-06-01");
+                }
             }
             let mut response = match req.json(&req_body).send() {
                 Ok(resp) => resp,
@@ -815,7 +820,13 @@ pub fn test_connection(base_url: &str, api_key: &str, model: &str) -> Result<u12
     let started = Instant::now();
     let mut req = client.post(&url);
     if !api_key.trim().is_empty() {
-        req = req.bearer_auth(api_key.trim());
+        let trimmed = api_key.trim();
+        req = req.bearer_auth(trimmed);
+        if url.to_ascii_lowercase().contains("api.anthropic.com") {
+            req = req
+                .header("x-api-key", trimmed)
+                .header("anthropic-version", "2023-06-01");
+        }
     }
     let response = req.json(&body).send().map_err(|e| e.to_string())?;
     let status = response.status();
@@ -846,7 +857,13 @@ fn chat_completion_request(
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let mut req = client.post(&url);
     if !api_key.trim().is_empty() {
-        req = req.bearer_auth(api_key.trim());
+        let trimmed = api_key.trim();
+        req = req.bearer_auth(trimmed);
+        if url.to_ascii_lowercase().contains("api.anthropic.com") {
+            req = req
+                .header("x-api-key", trimmed)
+                .header("anthropic-version", "2023-06-01");
+        }
     }
     let response = req.json(body).send().map_err(|e| e.to_string())?;
     let status = response.status();

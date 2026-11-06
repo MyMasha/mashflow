@@ -14,6 +14,7 @@ pub const TEXT_SOFT: egui::Color32 = egui::Color32::from_rgb(0xA8, 0xA6, 0x9E);
 pub const MUTED: egui::Color32 = egui::Color32::from_rgb(0x8E, 0x8C, 0x84);
 pub const DIM: egui::Color32 = egui::Color32::from_rgb(0x6E, 0x6D, 0x66);
 pub const GREEN: egui::Color32 = egui::Color32::from_rgb(0x5A, 0x9E, 0x6F);
+pub const SUCCESS: egui::Color32 = GREEN;
 pub const RED: egui::Color32 = egui::Color32::from_rgb(0xC9, 0x63, 0x5B);
 pub const BLUE: egui::Color32 = egui::Color32::from_rgb(0xD9, 0x77, 0x57);
 pub const ACCENT: egui::Color32 = egui::Color32::from_rgb(0xEC, 0xEA, 0xE4);
@@ -251,29 +252,41 @@ pub fn check(painter: &egui::Painter, center: egui::Pos2, size: f32, color: egui
 }
 
 pub fn folder(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32, open: bool) {
-    let stroke = egui::Stroke::new(1.5, color);
-    let r = rect.shrink(rect.width() * 0.12);
-    let body = if open {
-        egui::Rect::from_min_max(
-            r.left_top() + egui::vec2(0.0, r.height() * 0.18),
-            r.right_bottom(),
-        )
-    } else {
-        r
-    };
-    painter.rect_stroke(body, 2.0, stroke, egui::StrokeKind::Inside);
-    let tab = egui::Rect::from_min_size(
-        r.left_top(),
-        egui::vec2(r.width() * 0.42, r.height() * 0.24),
-    );
-    painter.rect_stroke(tab, 2.0, stroke, egui::StrokeKind::Inside);
+    let stroke = egui::Stroke::new(1.45, color);
+    let r = rect.shrink2(egui::vec2(rect.width() * 0.10, rect.height() * 0.14));
+    let l = r.left();
+    let rt = r.right();
+    let t = r.top();
+    let b = r.bottom();
+    let tab_w = r.width() * 0.38;
+    let tab_h = r.height() * 0.22;
+    let shoulder = r.width() * 0.10;
+    // Single continuous folder outline with top-left tab and angled shoulder (no inner box overlap)
+    let pts = vec![
+        egui::pos2(l, t + tab_h),
+        egui::pos2(l, t),
+        egui::pos2(l + tab_w, t),
+        egui::pos2(l + tab_w + shoulder, t + tab_h),
+        egui::pos2(rt, t + tab_h),
+        egui::pos2(rt, b),
+        egui::pos2(l, b),
+        egui::pos2(l, t + tab_h),
+    ];
+    painter.add(egui::Shape::line(pts, stroke));
+    if open {
+        let flap_y = t + tab_h + r.height() * 0.24;
+        painter.line_segment(
+            [egui::pos2(l + 1.0, flap_y), egui::pos2(rt - 1.0, flap_y)],
+            egui::Stroke::new(1.15, color),
+        );
+    }
 }
 
 pub fn folder_plus(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
     folder(painter, rect, color, false);
-    let c = rect.center() + egui::vec2(rect.width() * 0.18, rect.height() * 0.16);
-    let s = rect.width() * 0.16;
-    let stroke = egui::Stroke::new(1.6, color);
+    let c = rect.center() + egui::vec2(0.0, rect.height() * 0.08);
+    let s = rect.width() * 0.15;
+    let stroke = egui::Stroke::new(1.45, color);
     painter.line_segment([c - egui::vec2(s, 0.0), c + egui::vec2(s, 0.0)], stroke);
     painter.line_segment([c - egui::vec2(0.0, s), c + egui::vec2(0.0, s)], stroke);
 }
@@ -821,4 +834,380 @@ pub fn shield_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, color
     );
 }
 
+/// Crisp Git branch icon (two commit nodes on main stem + branched node on right).
+pub fn git_branch_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let stroke = egui::Stroke::new(1.4, color);
+    let c = rect.center();
+    let s = rect.width().min(rect.height()) / 14.0;
+    let top_l = c + egui::vec2(-2.6 * s, -3.8 * s);
+    let bot_l = c + egui::vec2(-2.6 * s, 3.8 * s);
+    let top_r = c + egui::vec2(2.8 * s, -1.8 * s);
+    let r = 1.7 * s;
+    painter.circle_stroke(top_l, r, stroke);
+    painter.circle_stroke(bot_l, r, stroke);
+    painter.circle_stroke(top_r, r, stroke);
+    painter.line_segment(
+        [
+            egui::pos2(top_l.x, top_l.y + r),
+            egui::pos2(bot_l.x, bot_l.y - r),
+        ],
+        stroke,
+    );
+    let curve = vec![
+        egui::pos2(top_r.x, top_r.y + r),
+        egui::pos2(top_r.x, c.y + 0.8 * s),
+        egui::pos2(bot_l.x, c.y + 1.4 * s),
+    ];
+    painter.add(egui::Shape::line(curve, stroke));
+}
 
+/// Crisp Home / Workspace root icon (pitched roof + house walls).
+pub fn home_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let stroke = egui::Stroke::new(1.45, color);
+    let r = rect.shrink(rect.width() * 0.14);
+    let c = r.center();
+    let roof = vec![
+        egui::pos2(r.left(), c.y - r.height() * 0.04),
+        egui::pos2(c.x, r.top()),
+        egui::pos2(r.right(), c.y - r.height() * 0.04),
+    ];
+    painter.add(egui::Shape::line(roof, stroke));
+    let w_inset = r.width() * 0.14;
+    let walls = vec![
+        egui::pos2(r.left() + w_inset, c.y - r.height() * 0.10),
+        egui::pos2(r.left() + w_inset, r.bottom()),
+        egui::pos2(r.right() - w_inset, r.bottom()),
+        egui::pos2(r.right() - w_inset, c.y - r.height() * 0.10),
+    ];
+    painter.add(egui::Shape::line(walls, stroke));
+}
+
+/// Crisp Upload / Import icon (upward arrow + tray).
+pub fn upload_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let stroke = egui::Stroke::new(1.45, color);
+    let r = rect.shrink(rect.width() * 0.16);
+    let c = r.center();
+    // Arrow shaft
+    let top_y = r.top();
+    let shaft_bot = c.y + r.height() * 0.18;
+    painter.line_segment([egui::pos2(c.x, shaft_bot), egui::pos2(c.x, top_y)], stroke);
+    let aw = r.width() * 0.28;
+    let ah = r.height() * 0.26;
+    painter.add(egui::Shape::line(
+        vec![
+            egui::pos2(c.x - aw, top_y + ah),
+            egui::pos2(c.x, top_y),
+            egui::pos2(c.x + aw, top_y + ah),
+        ],
+        stroke,
+    ));
+    // Tray at bottom
+    let tray_top = r.bottom() - r.height() * 0.24;
+    painter.add(egui::Shape::line(
+        vec![
+            egui::pos2(r.left(), tray_top),
+            egui::pos2(r.left(), r.bottom()),
+            egui::pos2(r.right(), r.bottom()),
+            egui::pos2(r.right(), tray_top),
+        ],
+        stroke,
+    ));
+}
+
+/// Crisp Download / Export icon (downward arrow + tray).
+pub fn download_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let stroke = egui::Stroke::new(1.45, color);
+    let r = rect.shrink(rect.width() * 0.16);
+    let c = r.center();
+    let top_y = r.top();
+    let bot_y = c.y + r.height() * 0.18;
+    painter.line_segment([egui::pos2(c.x, top_y), egui::pos2(c.x, bot_y)], stroke);
+    let aw = r.width() * 0.28;
+    let ah = r.height() * 0.26;
+    painter.add(egui::Shape::line(
+        vec![
+            egui::pos2(c.x - aw, bot_y - ah),
+            egui::pos2(c.x, bot_y),
+            egui::pos2(c.x + aw, bot_y - ah),
+        ],
+        stroke,
+    ));
+    let tray_top = r.bottom() - r.height() * 0.24;
+    painter.add(egui::Shape::line(
+        vec![
+            egui::pos2(r.left(), tray_top),
+            egui::pos2(r.left(), r.bottom()),
+            egui::pos2(r.right(), r.bottom()),
+            egui::pos2(r.right(), tray_top),
+        ],
+        stroke,
+    ));
+}
+
+/// Crisp File + Plus icon (`+📄` replacement).
+pub fn file_plus_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    doc_icon(painter, rect.center(), rect.width().min(rect.height()), color);
+    let c = rect.center() + egui::vec2(0.0, rect.height() * 0.08);
+    let s = rect.width() * 0.14;
+    let stroke = egui::Stroke::new(1.4, color);
+    painter.line_segment([c - egui::vec2(s, 0.0), c + egui::vec2(s, 0.0)], stroke);
+    painter.line_segment([c - egui::vec2(0.0, s), c + egui::vec2(0.0, s)], stroke);
+}
+
+/// Crisp Trash / Delete icon (`🗑` replacement).
+pub fn trash_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let stroke = egui::Stroke::new(1.4, color);
+    let r = rect.shrink(rect.width() * 0.18);
+    let lid_y = r.top() + r.height() * 0.20;
+    painter.line_segment([egui::pos2(r.left(), lid_y), egui::pos2(r.right(), lid_y)], stroke);
+    let hw = r.width() * 0.22;
+    painter.line_segment(
+        [
+            egui::pos2(r.center().x - hw, r.top()),
+            egui::pos2(r.center().x + hw, r.top()),
+        ],
+        stroke,
+    );
+    let bw = r.width() * 0.10;
+    let body = vec![
+        egui::pos2(r.left() + bw, lid_y),
+        egui::pos2(r.left() + bw * 1.4, r.bottom()),
+        egui::pos2(r.right() - bw * 1.4, r.bottom()),
+        egui::pos2(r.right() - bw, lid_y),
+    ];
+    painter.add(egui::Shape::line(body, stroke));
+}
+
+/// Crisp Refresh / Reload circular arrow icon.
+pub fn refresh_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let stroke = egui::Stroke::new(1.45, color);
+    let center = rect.center();
+    let radius = rect.width().min(rect.height()) * 0.34;
+    let mut points = Vec::new();
+    for step in 0..=18 {
+        let angle = -0.35 + (step as f32 / 18.0) * 1.55 * PI;
+        points.push(egui::pos2(
+            center.x + radius * angle.cos(),
+            center.y + radius * angle.sin(),
+        ));
+    }
+    painter.add(egui::Shape::line(points, stroke));
+    if let Some(&tip) = [egui::pos2(
+        center.x + radius * (-0.35f32).cos(),
+        center.y + radius * (-0.35f32).sin(),
+    )]
+    .first()
+    {
+        let s = rect.width() * 0.18;
+        painter.line_segment([tip, tip + egui::vec2(-s, -s * 0.2)], stroke);
+        painter.line_segment([tip, tip + egui::vec2(-s * 0.15, s)], stroke);
+    }
+}
+
+/// Crisp Organization / Building vector icon (`🏢` replacement).
+pub fn building_org_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let stroke = egui::Stroke::new(1.3, color);
+    let r = rect.shrink(rect.width() * 0.14);
+    let main_b = egui::Rect::from_min_max(
+        r.left_top(),
+        egui::pos2(r.left() + r.width() * 0.62, r.bottom()),
+    );
+    painter.rect_stroke(main_b, 1.2, stroke, egui::StrokeKind::Inside);
+    let side_b = egui::Rect::from_min_max(
+        egui::pos2(main_b.right() - 1.0, r.top() + r.height() * 0.32),
+        r.right_bottom(),
+    );
+    painter.rect_stroke(side_b, 1.2, stroke, egui::StrokeKind::Inside);
+    for wy in [0.28f32, 0.54] {
+        let y = r.top() + r.height() * wy;
+        painter.line_segment(
+            [
+                egui::pos2(main_b.left() + 2.2, y),
+                egui::pos2(main_b.right() - 2.2, y),
+            ],
+            egui::Stroke::new(1.1, color),
+        );
+    }
+}
+
+/// Crisp Personal Account / User vector icon (`👤` replacement).
+pub fn user_account_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let stroke = egui::Stroke::new(1.35, color);
+    let c = rect.center();
+    let s = rect.width().min(rect.height());
+    painter.circle_stroke(egui::pos2(c.x, c.y - s * 0.16), s * 0.18, stroke);
+    let w = s * 0.34;
+    let top_y = c.y + s * 0.08;
+    let bot_y = c.y + s * 0.36;
+    painter.add(egui::Shape::line(
+        vec![
+            egui::pos2(c.x - w, bot_y),
+            egui::pos2(c.x - w * 0.75, top_y),
+            egui::pos2(c.x + w * 0.75, top_y),
+            egui::pos2(c.x + w, bot_y),
+        ],
+        stroke,
+    ));
+}
+
+/// Crisp Camera / Screenshot vector icon (`📸` replacement).
+pub fn camera_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let stroke = egui::Stroke::new(1.35, color);
+    let r = rect.shrink2(egui::vec2(rect.width() * 0.12, rect.height() * 0.22));
+    painter.rect_stroke(r, 2.0, stroke, egui::StrokeKind::Inside);
+    painter.circle_stroke(r.center(), r.height() * 0.28, stroke);
+}
+
+/// Crisp Cursor / Click vector icon (`🖱` replacement).
+pub fn cursor_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let stroke = egui::Stroke::new(1.35, color);
+    let c = rect.center();
+    let s = rect.width().min(rect.height()) * 0.36;
+    let pts = vec![
+        c + egui::vec2(-s * 0.7, -s),
+        c + egui::vec2(-s * 0.7, s * 0.75),
+        c + egui::vec2(-s * 0.1, s * 0.30),
+        c + egui::vec2(s * 0.65, s * 0.30),
+        c + egui::vec2(-s * 0.7, -s),
+    ];
+    painter.add(egui::Shape::line(pts, stroke));
+}
+
+/// Crisp External Link (`↗`) icon for account sign-in buttons.
+pub fn external_link_icon(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    size: f32,
+    color: egui::Color32,
+) {
+    let rect = egui::Rect::from_center_size(center, egui::vec2(size, size));
+    let stroke = egui::Stroke::new(1.45, color);
+    let r = rect.shrink(rect.width() * 0.20);
+    painter.line_segment([r.left_bottom(), r.right_top()], stroke);
+    let aw = r.width() * 0.55;
+    painter.add(egui::Shape::line(
+        vec![
+            egui::pos2(r.right() - aw, r.top()),
+            r.right_top(),
+            egui::pos2(r.right(), r.top() + aw),
+        ],
+        stroke,
+    ));
+}
+
+/// Crisp Terminal (`>_`) vector icon.
+pub fn terminal(painter: &egui::Painter, center: egui::Pos2, size: f32, color: egui::Color32) {
+    terminal_icon(painter, center, size, color);
+}
+
+/// Brand accent color for a provider icon badge.
+pub fn provider_brand_color(provider_id: &str) -> egui::Color32 {
+    match provider_id {
+        "gemini" => egui::Color32::from_rgb(0x66, 0x9D, 0xF6),     // Google / Gemini Blue
+        "claude" => egui::Color32::from_rgb(0xD9, 0x77, 0x57),     // Anthropic Terracotta
+        "chatgpt" => egui::Color32::from_rgb(0x10, 0xA3, 0x7F),    // OpenAI / ChatGPT Emerald
+        "deepseek" => egui::Color32::from_rgb(0x4D, 0x6B, 0xFE),   // DeepSeek Indigo Blue
+        "openrouter" => egui::Color32::from_rgb(0xA7, 0x8B, 0xFA), // OpenRouter Violet
+        "opencode" => egui::Color32::from_rgb(0xE2, 0xA8, 0x4B),   // OpenCode Warm Amber
+        "ollama" => egui::Color32::from_rgb(0x9C, 0x9A, 0x92),     // Local Stone
+        _ => GOLD,
+    }
+}
+
+/// Vector brand icon for each AI provider:
+/// - `gemini`: 4-point Gemini sparkle star / Google G
+/// - `claude`: Anthropic / Claude sunburst spark
+/// - `chatgpt`: OpenAI hexagonal blossom / knot
+/// - `deepseek`: DeepSeek wave + spark
+/// - `openrouter`: Routing split arrows
+/// - `ollama`: Local terminal chip
+pub fn provider_icon(
+    painter: &egui::Painter,
+    provider_id: &str,
+    center: egui::Pos2,
+    size: f32,
+    color: egui::Color32,
+) {
+    let rect = egui::Rect::from_center_size(center, egui::vec2(size, size));
+    let c = rect.center();
+    let s = rect.width().min(rect.height()) * 0.40;
+    let stroke = egui::Stroke::new(1.5, color);
+    match provider_id {
+        "gemini" => {
+            // 4-point curved Gemini star
+            let inner = s * 0.28;
+            let pts = vec![
+                egui::pos2(c.x, c.y - s),
+                egui::pos2(c.x + inner, c.y - inner),
+                egui::pos2(c.x + s, c.y),
+                egui::pos2(c.x + inner, c.y + inner),
+                egui::pos2(c.x, c.y + s),
+                egui::pos2(c.x - inner, c.y + inner),
+                egui::pos2(c.x - s, c.y),
+                egui::pos2(c.x - inner, c.y - inner),
+                egui::pos2(c.x, c.y - s),
+            ];
+            painter.add(egui::Shape::line(pts, stroke));
+        }
+        "claude" => {
+            // Anthropic Claude 8-ray sunburst spark
+            for i in 0..8 {
+                let angle = (i as f32) * (PI / 4.0) + 0.2;
+                let r_in = s * 0.22;
+                let r_out = if i % 2 == 0 { s * 0.96 } else { s * 0.72 };
+                painter.line_segment(
+                    [
+                        c + egui::vec2(angle.cos() * r_in, angle.sin() * r_in),
+                        c + egui::vec2(angle.cos() * r_out, angle.sin() * r_out),
+                    ],
+                    egui::Stroke::new(1.55, color),
+                );
+            }
+        }
+        "chatgpt" => {
+            // OpenAI hexagonal knot
+            let mut hex = Vec::with_capacity(7);
+            for i in 0..=6 {
+                let a = (i as f32) * (PI / 3.0) - PI / 6.0;
+                hex.push(c + egui::vec2(a.cos() * s * 0.92, a.sin() * s * 0.92));
+            }
+            painter.add(egui::Shape::line(hex, stroke));
+            painter.circle_stroke(c, s * 0.38, egui::Stroke::new(1.3, color));
+        }
+        "deepseek" => {
+            // DeepSeek crest: sleek whale/wave arc + eye spark
+            let mut arc = Vec::new();
+            for step in 0..=16 {
+                let a = -0.85 * PI + (step as f32 / 16.0) * 1.45 * PI;
+                arc.push(c + egui::vec2(a.cos() * s * 0.88, a.sin() * s * 0.88));
+            }
+            painter.add(egui::Shape::line(arc, stroke));
+            painter.line_segment(
+                [
+                    c + egui::vec2(-s * 0.35, s * 0.10),
+                    c + egui::vec2(s * 0.65, -s * 0.45),
+                ],
+                stroke,
+            );
+            painter.circle_filled(c + egui::vec2(-s * 0.15, -s * 0.18), 1.5, color);
+        }
+        "openrouter" => {
+            // Routing split paths
+            let left = c + egui::vec2(-s * 0.85, 0.0);
+            let mid = c + egui::vec2(-s * 0.10, 0.0);
+            let top_r = c + egui::vec2(s * 0.80, -s * 0.60);
+            let bot_r = c + egui::vec2(s * 0.80, s * 0.60);
+            painter.line_segment([left, mid], stroke);
+            painter.line_segment([mid, top_r], stroke);
+            painter.line_segment([mid, bot_r], stroke);
+            painter.circle_filled(top_r, 1.6, color);
+            painter.circle_filled(bot_r, 1.6, color);
+        }
+        "ollama" => {
+            terminal_icon(painter, c, rect.width().min(rect.height()), color);
+        }
+        _ => {
+            layers_icon(painter, c, rect.width().min(rect.height()), color);
+        }
+    }
+}

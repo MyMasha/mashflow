@@ -806,18 +806,19 @@ impl DesktopApp {
         let display_model = ellipsize(&raw_model, 26);
         let font = theme::semibold(12.0);
         let is_open = self.model_menu_open.is_some();
+        let active_prov_id = self.llm.active.clone();
         let gal = ui.painter().layout_no_wrap(display_model, font, TEXT);
         let pill_rect = egui::Rect::from_min_size(
             egui::pos2(left_x, center_y - 14.0),
-            egui::vec2(gal.size().x + 34.0, 28.0),
+            egui::vec2(gal.size().x + 50.0, 28.0),
         );
         let pill_id = egui::Id::new(id_salt);
         let resp = ui
             .interact(pill_rect, pill_id, egui::Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(self.tr(
-                "Click to switch AI model",
-                "Cliquer pour changer de modèle IA",
+                "Click to switch AI model or provider",
+                "Cliquer pour changer de modèle ou de fournisseur IA",
             ));
         let active_or_hover = resp.hovered() || is_open;
         ui.painter().rect_filled(
@@ -842,9 +843,16 @@ impl DesktopApp {
             ),
             egui::StrokeKind::Inside,
         );
+        theme::provider_icon(
+            ui.painter(),
+            &active_prov_id,
+            egui::pos2(pill_rect.left() + 14.0, pill_rect.center().y),
+            12.5,
+            theme::provider_brand_color(&active_prov_id),
+        );
         ui.painter().galley(
             egui::pos2(
-                pill_rect.left() + 10.0,
+                pill_rect.left() + 25.0,
                 pill_rect.center().y - gal.size().y / 2.0,
             ),
             gal,
@@ -877,6 +885,7 @@ impl DesktopApp {
             let mut close_popup = false;
             let mut open_full_settings = false;
             let mut chosen_model: Option<(String, String)> = None;
+            let mut switch_prov_only: Option<&'static str> = None;
             let active_prov = self.llm.active.clone();
             let active_model = self.llm.model();
 
@@ -893,13 +902,90 @@ impl DesktopApp {
                         .corner_radius(10.0)
                         .inner_margin(10.0)
                         .show(pui, |pui| {
-                            pui.set_width(280.0);
+                            pui.set_width(292.0);
                             pui.label(
-                                egui::RichText::new(self.tr("Select Model", "Sélectionner le modèle IA"))
-                                    .font(theme::semibold(11.0))
-                                    .color(DIM),
+                                egui::RichText::new(self.tr(
+                                    "Providers (Google, Anthropic, OpenAI…)",
+                                    "Fournisseurs (Google, Anthropic, OpenAI…)",
+                                ))
+                                .font(theme::semibold(10.5))
+                                .color(DIM),
                             );
                             pui.add_space(4.0);
+                            // Quick provider icon bar
+                            pui.horizontal(|pui| {
+                                pui.spacing_mut().item_spacing.x = 5.0;
+                                for info in providers::PROVIDERS {
+                                    let is_p = info.id == active_prov;
+                                    let has_key = self
+                                        .llm
+                                        .providers
+                                        .get(info.id)
+                                        .is_some_and(|e| !e.api_key.trim().is_empty())
+                                        || info.id == "ollama";
+                                    let (ir, i_resp) = pui.allocate_exact_size(
+                                        egui::vec2(44.0, 32.0),
+                                        egui::Sense::click(),
+                                    );
+                                    let i_resp = i_resp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(info.label);
+                                    let brand_col = theme::provider_brand_color(info.id);
+                                    pui.painter().rect_filled(
+                                        ir,
+                                        6.0,
+                                        if is_p {
+                                            egui::Color32::from_rgb(0x25, 0x22, 0x1F)
+                                        } else if i_resp.hovered() {
+                                            SURFACE_RAISED
+                                        } else {
+                                            egui::Color32::from_rgb(0x18, 0x18, 0x16)
+                                        },
+                                    );
+                                    pui.painter().rect_stroke(
+                                        ir,
+                                        6.0,
+                                        egui::Stroke::new(
+                                            1.0,
+                                            if is_p {
+                                                GOLD
+                                            } else if i_resp.hovered() {
+                                                brand_col
+                                            } else {
+                                                BORDER
+                                            },
+                                        ),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    theme::provider_icon(
+                                        pui.painter(),
+                                        info.id,
+                                        ir.center(),
+                                        14.0,
+                                        brand_col,
+                                    );
+                                    pui.painter().circle_filled(
+                                        egui::pos2(ir.right() - 6.0, ir.top() + 6.0),
+                                        2.5,
+                                        if has_key {
+                                            SUCCESS
+                                        } else {
+                                            egui::Color32::from_rgb(0x45, 0x44, 0x40)
+                                        },
+                                    );
+                                    if i_resp.clicked() {
+                                        switch_prov_only = Some(info.id);
+                                    }
+                                }
+                            });
+
+                            pui.add_space(6.0);
+                            pui.label(
+                                egui::RichText::new(self.tr("Select Model", "Sélectionner le modèle IA"))
+                                    .font(theme::semibold(10.5))
+                                    .color(DIM),
+                            );
+                            pui.add_space(3.0);
                             let mut models: Vec<(String, String, String)> = Vec::new();
                             for &m in providers::popular_models(&active_prov) {
                                 models.push((
@@ -919,7 +1005,7 @@ impl DesktopApp {
                                     .is_some_and(|e| !e.api_key.trim().is_empty())
                                     || p.id == "ollama";
                                 if has_key {
-                                    for &m in providers::popular_models(p.id).iter().take(3) {
+                                    for &m in providers::popular_models(p.id).iter().take(2) {
                                         models.push((
                                             p.id.to_string(),
                                             m.to_string(),
@@ -931,7 +1017,7 @@ impl DesktopApp {
                             for (p_id, m_name, p_label) in models {
                                 let is_sel = p_id == active_prov && m_name == active_model;
                                 let (r, r_resp) = pui.allocate_exact_size(
-                                    egui::vec2(260.0, 28.0),
+                                    egui::vec2(272.0, 28.0),
                                     egui::Sense::click(),
                                 );
                                 let r_resp = r_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -944,10 +1030,17 @@ impl DesktopApp {
                                 } else if r_resp.hovered() {
                                     pui.painter().rect_filled(r, 6.0, SURFACE_RAISED);
                                 }
+                                theme::provider_icon(
+                                    pui.painter(),
+                                    &p_id,
+                                    egui::pos2(r.left() + 13.0, r.center().y),
+                                    12.0,
+                                    theme::provider_brand_color(&p_id),
+                                );
                                 pui.painter().text(
-                                    egui::pos2(r.left() + 8.0, r.center().y),
+                                    egui::pos2(r.left() + 26.0, r.center().y),
                                     egui::Align2::LEFT_CENTER,
-                                    ellipsize(&m_name, 26),
+                                    ellipsize(&m_name, 25),
                                     if is_sel {
                                         theme::semibold(12.0)
                                     } else {
@@ -970,6 +1063,13 @@ impl DesktopApp {
                             pui.add_space(4.0);
                             pui.separator();
                             pui.add_space(2.0);
+                            let (auth_url, auth_label_fr) =
+                                providers::provider_auth_url(&active_prov);
+                            if menu_row(pui, auth_label_fr, false) {
+                                open_external_url(auth_url);
+                                open_full_settings = true;
+                                close_popup = true;
+                            }
                             if menu_row(
                                 pui,
                                 &self.tr(
@@ -993,6 +1093,25 @@ impl DesktopApp {
             });
             if click_outside || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
                 close_popup = true;
+            }
+            if let Some(p_id) = switch_prov_only {
+                self.llm.active = p_id.to_string();
+                let default_m = providers::provider(p_id).default_model.to_string();
+                let m = {
+                    let e = self.llm.entry_mut(p_id);
+                    if e.model.trim().is_empty() {
+                        e.model = default_m;
+                    }
+                    e.model.clone()
+                };
+                if self.llm.entry_mut(p_id).api_key.trim().is_empty() {
+                    if let Some((token, _)) = providers::try_detect_cli_or_env_token(p_id) {
+                        self.llm.entry_mut(p_id).api_key = token;
+                    }
+                }
+                self.llm.save();
+                self.record_model_on_open_conversation(&m);
+                self.invalidate_context_tokens();
             }
             if let Some((p_id, m_name)) = chosen_model {
                 self.llm.active = p_id.clone();

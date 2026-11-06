@@ -2471,32 +2471,118 @@ impl DesktopApp {
                 }
             });
 
-        let path = conversation
+        let raw_path = conversation
             .workspace_working_dir
             .clone()
             .filter(|path| !path.trim().is_empty())
+            .or_else(|| self.current_project_dir())
             .unwrap_or_else(|| self.tr("No workspace selected", "Aucun espace de travail"));
-        let path = ellipsize(&path, 90);
         let chip_font = egui::FontId::proportional(11.0);
-        let chip_galley = ui.painter().layout_no_wrap(path, chip_font, MUTED);
+        let max_chip_w = (composer_rect.width() - 160.0).clamp(120.0, 420.0);
+        let path_trunc = truncate_str_to_px(ui.painter(), &raw_path, chip_font.clone(), max_chip_w);
+        let chip_galley = ui.painter().layout_no_wrap(path_trunc, chip_font, MUTED);
+        let chip_y = (rect.bottom() - 23.0).max(composer_rect.bottom() + 4.0);
         let chip_rect = egui::Rect::from_min_size(
-            egui::pos2(composer_rect.left(), (rect.bottom() - 23.0).max(composer_rect.bottom() + 4.0)),
+            egui::pos2(composer_rect.left(), chip_y),
             egui::vec2(chip_galley.size().x + 34.0, 22.0),
         );
-        ui.painter().rect_filled(chip_rect, 7.0, SURFACE);
+        let chip_resp = ui
+            .interact(
+                chip_rect,
+                egui::Id::new("conv-bottom-folder-chip"),
+                egui::Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(&raw_path);
+        ui.painter().rect_filled(
+            chip_rect,
+            7.0,
+            if chip_resp.hovered() { SURFACE_RAISED } else { SURFACE },
+        );
         theme::folder(
             ui.painter(),
             egui::Rect::from_center_size(
                 egui::pos2(chip_rect.left() + 12.0, chip_rect.center().y),
                 egui::vec2(12.0, 12.0),
             ),
-            MUTED,
+            if chip_resp.hovered() { GOLD } else { MUTED },
             false,
         );
         ui.painter().galley(
             egui::pos2(chip_rect.left() + 22.0, chip_rect.center().y - chip_galley.size().y / 2.0),
             chip_galley,
-            MUTED,
+            if chip_resp.hovered() { TEXT } else { MUTED },
         );
+        if chip_resp.clicked() {
+            let anchor = egui::pos2(chip_rect.left(), (chip_rect.top() - 290.0).max(48.0));
+            if self.project_menu_open.is_some() {
+                self.project_menu_open = None;
+                self.project_submenu = None;
+            } else {
+                self.branch_menu_open = None;
+                self.open_project_menu(anchor, None);
+            }
+        }
+
+        // Branch pill next to workspace chip in conversation footer
+        let raw_branch = if self.active_git_branch.trim().is_empty() {
+            "main"
+        } else {
+            self.active_git_branch.trim()
+        };
+        let br_font = egui::FontId::monospace(11.0);
+        let br_trunc = truncate_str_to_px(ui.painter(), raw_branch, br_font.clone(), 110.0);
+        let br_gal = ui.painter().layout_no_wrap(br_trunc, br_font, TEXT_SOFT);
+        let br_rect = egui::Rect::from_min_size(
+            egui::pos2(chip_rect.right() + 6.0, chip_y),
+            egui::vec2((br_gal.size().x + 42.0).clamp(76.0, 160.0), 22.0),
+        );
+        let br_resp = ui
+            .interact(
+                br_rect,
+                egui::Id::new("conv-bottom-branch-chip"),
+                egui::Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(format!("Branche Git : {raw_branch}"));
+        let br_hov = br_resp.hovered() || self.branch_menu_open.is_some();
+        ui.painter().rect_filled(
+            br_rect,
+            7.0,
+            if br_hov { SURFACE_RAISED } else { SURFACE },
+        );
+        theme::git_branch_icon(
+            ui.painter(),
+            egui::Rect::from_center_size(
+                egui::pos2(br_rect.left() + 12.0, br_rect.center().y),
+                egui::vec2(11.5, 11.5),
+            ),
+            if br_hov { GOLD } else { MUTED },
+        );
+        ui.painter().galley(
+            egui::pos2(br_rect.left() + 22.0, br_rect.center().y - br_gal.size().y / 2.0),
+            br_gal,
+            if br_hov { TEXT } else { MUTED },
+        );
+        ui.painter().text(
+            egui::pos2(br_rect.right() - 10.0, br_rect.center().y),
+            egui::Align2::CENTER_CENTER,
+            "▾",
+            egui::FontId::proportional(9.5),
+            if br_hov { GOLD } else { MUTED },
+        );
+        if br_resp.clicked() {
+            if self.branch_menu_open.is_some() {
+                self.branch_menu_open = None;
+            } else {
+                self.project_menu_open = None;
+                self.project_submenu = None;
+                self.refresh_project_branches();
+                self.branch_menu_search.clear();
+                let anchor = egui::pos2(br_rect.left(), (br_rect.top() - 240.0).max(48.0));
+                self.branch_menu_open = Some(anchor);
+                self.branch_menu_just_opened = true;
+            }
+        }
     }
 }

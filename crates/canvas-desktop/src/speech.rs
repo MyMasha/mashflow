@@ -1,18 +1,29 @@
 //! Windows Speech-to-Text engine with real-time streaming hypotheses,
 //! manual stop/cancel support, configurable timeouts, and automatic offline SAPI fallback.
 
+#[cfg(windows)]
 use std::io::{BufRead, BufReader};
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
+#[cfg(windows)]
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+#[cfg(windows)]
+use std::sync::atomic::Ordering;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+#[cfg(windows)]
+use std::sync::Mutex;
+#[cfg(windows)]
 use std::time::Duration;
 
+#[cfg(windows)]
 use windows::Foundation::{TimeSpan, TypedEventHandler};
+#[cfg(windows)]
 use windows::Media::SpeechRecognition::{
     SpeechRecognitionHypothesisGeneratedEventArgs, SpeechRecognitionResultStatus, SpeechRecognizer,
 };
 
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 #[derive(Clone, Debug)]
@@ -25,6 +36,7 @@ pub enum SpeechUpdate {
 
 /// Runs speech recognition on the current thread, streaming live partial updates via `on_update`
 /// and stopping cleanly when `cancel` is set to `true` or when the user finishes speaking.
+#[cfg(windows)]
 pub fn listen_streaming(
     cancel: Arc<AtomicBool>,
     lang: &str,
@@ -55,12 +67,26 @@ pub fn listen_streaming(
     }
 }
 
+#[cfg(not(windows))]
+pub fn listen_streaming(
+    _cancel: Arc<AtomicBool>,
+    _lang: &str,
+    on_update: impl Fn(SpeechUpdate) + Send + Sync + 'static,
+) {
+    on_update(SpeechUpdate::Finished(Err(
+        "speech recognition requires Windows".into(),
+    )));
+}
+
+#[cfg(windows)]
 fn to_timespan(dur: Duration) -> TimeSpan {
     // 1 TimeSpan tick = 100 nanoseconds
     TimeSpan {
         Duration: (dur.as_nanos() / 100) as i64,
     }
 }
+
+#[cfg(windows)]
 
 fn listen_winrt(
     cancel: &Arc<AtomicBool>,
@@ -267,6 +293,7 @@ fn listen_winrt(
 
 /// Offline SAPI fallback using Windows `System.Speech.Recognition.SpeechRecognitionEngine`
 /// when WinRT online speech privacy policy is disabled.
+#[cfg(windows)]
 fn listen_sapi_fallback(
     cancel: &Arc<AtomicBool>,
     lang: &str,

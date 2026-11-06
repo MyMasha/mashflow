@@ -19,11 +19,25 @@ pub struct ProviderInfo {
 
 pub const PROVIDERS: &[ProviderInfo] = &[
     ProviderInfo {
-        id: "openrouter",
-        label: "OpenRouter",
-        base_url: "https://openrouter.ai/api/v1",
-        default_model: "deepseek/deepseek-chat",
-        env_key: "OPENROUTER_API_KEY",
+        id: "gemini",
+        label: "Gemini (Google)",
+        base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+        default_model: "gemini-2.5-flash",
+        env_key: "GEMINI_API_KEY",
+    },
+    ProviderInfo {
+        id: "claude",
+        label: "Claude (Anthropic)",
+        base_url: "https://api.anthropic.com/v1",
+        default_model: "claude-sonnet-4-5",
+        env_key: "ANTHROPIC_API_KEY",
+    },
+    ProviderInfo {
+        id: "chatgpt",
+        label: "ChatGPT (OpenAI)",
+        base_url: "https://api.openai.com/v1",
+        default_model: "gpt-4.1",
+        env_key: "OPENAI_API_KEY",
     },
     ProviderInfo {
         id: "deepseek",
@@ -33,18 +47,11 @@ pub const PROVIDERS: &[ProviderInfo] = &[
         env_key: "DEEPSEEK_API_KEY",
     },
     ProviderInfo {
-        id: "gemini",
-        label: "Gemini",
-        base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
-        default_model: "gemini-2.5-flash",
-        env_key: "GEMINI_API_KEY",
-    },
-    ProviderInfo {
-        id: "chatgpt",
-        label: "ChatGPT (OpenAI)",
-        base_url: "https://api.openai.com/v1",
-        default_model: "gpt-4.1",
-        env_key: "OPENAI_API_KEY",
+        id: "openrouter",
+        label: "OpenRouter",
+        base_url: "https://openrouter.ai/api/v1",
+        default_model: "deepseek/deepseek-chat",
+        env_key: "OPENROUTER_API_KEY",
     },
     ProviderInfo {
         id: "opencode",
@@ -66,7 +73,134 @@ pub fn provider(id: &str) -> &'static ProviderInfo {
     PROVIDERS
         .iter()
         .find(|p| p.id == id)
-        .unwrap_or(&PROVIDERS[1])
+        .unwrap_or_else(|| {
+            PROVIDERS
+                .iter()
+                .find(|p| p.id == "deepseek")
+                .unwrap_or(&PROVIDERS[0])
+        })
+}
+
+/// Official web sign-in / key creation link for each provider icon card.
+pub fn provider_auth_url(id: &str) -> (&'static str, &'static str) {
+    match id {
+        "gemini" => (
+            "Compte Google (Google AI Studio)",
+            "https://aistudio.google.com/apikey",
+        ),
+        "claude" => (
+            "Compte Anthropic / Claude Code",
+            "https://console.anthropic.com/settings/keys",
+        ),
+        "chatgpt" => (
+            "Compte OpenAI / ChatGPT",
+            "https://platform.openai.com/api-keys",
+        ),
+        "deepseek" => (
+            "Compte DeepSeek",
+            "https://platform.deepseek.com/api_keys",
+        ),
+        "openrouter" => (
+            "Compte OpenRouter (Google / GitHub)",
+            "https://openrouter.ai/keys",
+        ),
+        "opencode" => ("Compte OpenCode", "https://opencode.ai"),
+        "ollama" => ("Ollama Local", "https://ollama.com/download"),
+        _ => ("Portail Fournisseur", "https://openrouter.ai/keys"),
+    }
+}
+
+/// Detects an API key or CLI session token from environment variables or local CLI configs
+/// (`~/.claude/`, `~/.codex/`, `~/.gemini/`). Returns `(key, source_description)`.
+pub fn try_detect_cli_or_env_token(id: &str) -> Option<(String, String)> {
+    let info = provider(id);
+    if let Ok(val) = std::env::var(info.env_key) {
+        let trimmed = val.trim().to_string();
+        if !trimmed.is_empty() {
+            return Some((trimmed, format!("variable {}", info.env_key)));
+        }
+    }
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(std::path::PathBuf::from)?;
+    match id {
+        "claude" => {
+            if let Ok(val) = std::env::var("CLAUDE_API_KEY") {
+                let t = val.trim().to_string();
+                if !t.is_empty() {
+                    return Some((t, "variable CLAUDE_API_KEY".to_string()));
+                }
+            }
+            for rel in [
+                ".claude/.credentials.json",
+                ".claude/credentials.json",
+                ".claude/config.json",
+                ".anthropic/config.json",
+            ] {
+                let p = home.join(rel);
+                if let Ok(text) = fs::read_to_string(&p) {
+                    if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                        for ptr in [
+                            "/apiKey",
+                            "/api_key",
+                            "/primaryApiKey",
+                            "/claudeAiOauth/accessToken",
+                            "/oauthToken",
+                        ] {
+                            if let Some(tok) = v.pointer(ptr).and_then(Value::as_str) {
+                                let t = tok.trim();
+                                if !t.is_empty() {
+                                    return Some((t.to_string(), format!("Claude Code ({rel})")));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "gemini" => {
+            if let Ok(val) = std::env::var("GOOGLE_API_KEY") {
+                let t = val.trim().to_string();
+                if !t.is_empty() {
+                    return Some((t, "variable GOOGLE_API_KEY".to_string()));
+                }
+            }
+            for rel in [".gemini/settings.json", ".config/gemini/config.json"] {
+                let p = home.join(rel);
+                if let Ok(text) = fs::read_to_string(&p) {
+                    if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                        for ptr in ["/apiKey", "/api_key", "/geminiApiKey"] {
+                            if let Some(tok) = v.pointer(ptr).and_then(Value::as_str) {
+                                let t = tok.trim();
+                                if !t.is_empty() {
+                                    return Some((t.to_string(), format!("Gemini CLI ({rel})")));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "chatgpt" => {
+            for rel in [".codex/auth.json", ".config/openai/auth.json"] {
+                let p = home.join(rel);
+                if let Ok(text) = fs::read_to_string(&p) {
+                    if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                        for ptr in ["/OPENAI_API_KEY", "/api_key", "/apiKey", "/tokens/access_token"] {
+                            if let Some(tok) = v.pointer(ptr).and_then(Value::as_str) {
+                                let t = tok.trim();
+                                if !t.is_empty() {
+                                    return Some((t.to_string(), format!("Codex CLI ({rel})")));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    None
 }
 
 pub fn popular_models(id: &str) -> &'static [&'static str] {
@@ -82,6 +216,12 @@ pub fn popular_models(id: &str) -> &'static [&'static str] {
             "openai/gpt-5",
             "openai/gpt-4.1",
             "qwen/qwen3-coder",
+        ],
+        "claude" => &[
+            "claude-sonnet-4-5",
+            "claude-opus-4-5",
+            "claude-3-7-sonnet-latest",
+            "claude-3-5-haiku-latest",
         ],
         "deepseek" => &[
             "deepseek-v4.1",
@@ -263,12 +403,7 @@ impl LlmConfig {
             .get(info.id)
             .map(|entry| entry.api_key.trim().to_string())
             .filter(|key| !key.is_empty() && !key.starts_with(FERNET_PREFIX))
-            .or_else(|| {
-                std::env::var(info.env_key)
-                    .ok()
-                    .map(|key| key.trim().to_string())
-                    .filter(|key| !key.is_empty())
-            });
+            .or_else(|| try_detect_cli_or_env_token(info.id).map(|(k, _)| k));
         if configured.is_some() {
             return configured;
         }
@@ -286,9 +421,7 @@ impl LlmConfig {
         self.providers
             .get(info.id)
             .is_some_and(|e| !e.api_key.trim().is_empty())
-            || std::env::var(info.env_key)
-                .ok()
-                .is_some_and(|k| !k.trim().is_empty())
+            || try_detect_cli_or_env_token(info.id).is_some()
     }
 
     pub fn model(&self) -> String {
@@ -347,6 +480,7 @@ pub fn context_limit(model: &str, provider: &str) -> u64 {
     }
     match provider {
         "gemini" => 1_048_576,
+        "claude" => 200_000,
         "chatgpt" => 1_047_576,
         "openrouter" => 200_000,
         "opencode" => 262_144,
@@ -538,7 +672,7 @@ pub fn model_rates(model: &str, provider: &str) -> (f64, f64, f64) {
         }
     }
     // Unknown proprietary model: keep a conservative estimate rather than "free".
-    if provider == "chatgpt" || provider == "gemini" || provider == "openrouter" {
+    if provider == "chatgpt" || provider == "claude" || provider == "gemini" || provider == "openrouter" {
         (0.50, 0.12, 1.50)
     } else {
         (0.25, 0.06, 0.80)
@@ -568,6 +702,7 @@ pub fn provider_for_base_url(base_url: &str) -> Option<&'static str> {
         ("openrouter", "openrouter"),
         ("deepseek", "deepseek"),
         ("generativelanguage", "gemini"),
+        ("anthropic.com", "claude"),
         ("openai.com", "chatgpt"),
         ("opencode", "opencode"),
         ("11434", "ollama"),
