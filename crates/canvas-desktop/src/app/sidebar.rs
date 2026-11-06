@@ -861,7 +861,7 @@ impl DesktopApp {
         ui.painter().text(
             egui::pos2(row_rect.right() - 10.0, row_rect.center().y),
             egui::Align2::RIGHT_CENTER,
-            "v1.0.8",
+            "v1.0.9",
             egui::FontId::monospace(11.0),
             DIM,
         );
