@@ -139,6 +139,7 @@ fn parse_user_skill(path: &Path) -> Option<Skill> {
     if text.starts_with("---") {
         let mut lines = text.lines();
         let _ = lines.next();
+        let mut in_multiline_desc = false;
         for line in lines {
             if line.trim() == "---" {
                 body = text
@@ -149,20 +150,50 @@ fn parse_user_skill(path: &Path) -> Option<Skill> {
                     .unwrap_or_else(|| text.clone());
                 break;
             }
+            if in_multiline_desc {
+                if line.starts_with(' ') || line.starts_with('\t') {
+                    let trimmed = line.trim().trim_matches(['"', '\'']);
+                    if !trimmed.is_empty() {
+                        if !description.is_empty() {
+                            description.push(' ');
+                        }
+                        description.push_str(trimmed);
+                    }
+                    continue;
+                } else if line.trim().is_empty() {
+                    continue;
+                } else {
+                    in_multiline_desc = false;
+                }
+            }
             if let Some(value) = line.strip_prefix("name:") {
                 let v = value.trim().trim_matches(['"', '\'']);
                 if !v.is_empty() {
                     name = v.to_string();
                 }
             } else if let Some(value) = line.strip_prefix("description:") {
-                description = value.trim().trim_matches(['"', '\'']).to_string();
+                let v = value.trim().trim_matches(['"', '\'']).trim();
+                if v.is_empty() || matches!(v, ">" | ">-" | ">+" | "|" | "|-" | "|+") {
+                    description.clear();
+                    in_multiline_desc = true;
+                } else {
+                    description = v.to_string();
+                    in_multiline_desc = true;
+                }
             }
         }
     }
-    if description.is_empty() {
+    if description.is_empty() || matches!(description.trim(), ">" | ">-" | "|" | "|-") {
         description = body
             .lines()
-            .find(|line| !line.trim().is_empty())
+            .map(str::trim)
+            .find(|line| {
+                !line.is_empty()
+                    && !line.starts_with('#')
+                    && !line.starts_with("```")
+                    && !line.starts_with("---")
+            })
+            .or_else(|| body.lines().find(|line| !line.trim().is_empty()))
             .unwrap_or("")
             .trim_start_matches('#')
             .trim()
@@ -178,6 +209,15 @@ fn parse_user_skill(path: &Path) -> Option<Skill> {
         source,
         folder,
     })
+}
+
+static SKILLS_CACHE: std::sync::Mutex<Option<(std::time::Instant, String, Vec<Skill>)>> =
+    std::sync::Mutex::new(None);
+
+pub fn invalidate_skills_cache() {
+    if let Ok(mut guard) = SKILLS_CACHE.lock() {
+        *guard = None;
+    }
 }
 
 fn collect_skills_from_dir(root: &Path, source_override: Option<&str>, out: &mut Vec<Skill>) {
@@ -234,6 +274,50 @@ pub fn load_dynamic(
     workspace: Option<&Path>,
     extra_folders: &[String],
     disabled_skills: &[String],
+    disabled_plugins: &[String],
+) -> Vec<Skill> {
+    let cache_key = format!(
+        "{:?}|{:?}|{:?}",
+        workspace.map(|p| p.to_string_lossy().into_owned()),
+        extra_folders,
+        disabled_plugins
+    );
+    let base_skills: Vec<Skill> = {
+        let cached = SKILLS_CACHE.lock().ok().and_then(|guard| {
+            guard.as_ref().and_then(|(ts, key, list)| {
+                if key == &cache_key && ts.elapsed() < std::time::Duration::from_secs(4) {
+                    Some(list.clone())
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some(list) = cached {
+            list
+        } else {
+            let loaded = load_dynamic_uncached(workspace, extra_folders, disabled_plugins);
+            if let Ok(mut guard) = SKILLS_CACHE.lock() {
+                *guard = Some((std::time::Instant::now(), cache_key, loaded.clone()));
+            }
+            loaded
+        }
+    };
+    if disabled_skills.is_empty() {
+        return base_skills;
+    }
+    base_skills
+        .into_iter()
+        .filter(|skill| {
+            !disabled_skills
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(&skill.name))
+        })
+        .collect()
+}
+
+fn load_dynamic_uncached(
+    workspace: Option<&Path>,
+    extra_folders: &[String],
     disabled_plugins: &[String],
 ) -> Vec<Skill> {
     let mut skills: Vec<Skill> = BUILTIN
@@ -331,13 +415,6 @@ pub fn load_dynamic(
         }
     }
 
-    if !disabled_skills.is_empty() {
-        skills.retain(|skill| {
-            !disabled_skills
-                .iter()
-                .any(|d| d.eq_ignore_ascii_case(&skill.name))
-        });
-    }
     skills
 }
 
@@ -438,6 +515,7 @@ pub fn import_into_roots(
         std::fs::create_dir_all(&dest_dir).map_err(|e| e.to_string())?;
         std::fs::copy(src, dest_dir.join("SKILL.md")).map_err(|e| e.to_string())?;
         imported.push(slug);
+        invalidate_skills_cache();
         return Ok(imported);
     }
 
@@ -630,6 +708,7 @@ pub fn import_into_roots(
     if imported.is_empty() {
         Err("Aucun skill (SKILL.md, CLAUDE.md, AGENTS.md, GEMINI.md) trouvé dans ce dossier.".into())
     } else {
+        invalidate_skills_cache();
         Ok(imported)
     }
 }
@@ -850,6 +929,7 @@ fn import_single_remote_markdown(url: &str, name_hint: Option<&str>) -> Result<V
     let dest_dir = store::data_dir().join("skills").join(&slug);
     std::fs::create_dir_all(&dest_dir).map_err(|e| e.to_string())?;
     std::fs::write(dest_dir.join("SKILL.md"), &text).map_err(|e| e.to_string())?;
+    invalidate_skills_cache();
     Ok(vec![slug])
 }
 
@@ -877,7 +957,9 @@ pub fn save_user_skill(name: &str, description: &str, body: &str) -> Result<(), 
         description.trim().replace('\n', " "),
         body.trim()
     );
-    std::fs::write(dir.join("SKILL.md"), content).map_err(|e| e.to_string())
+    std::fs::write(dir.join("SKILL.md"), content).map_err(|e| e.to_string())?;
+    invalidate_skills_cache();
+    Ok(())
 }
 
 pub fn delete_user_skill(name: &str) -> Result<(), String> {
@@ -929,6 +1011,7 @@ pub fn delete_user_skill(name: &str) -> Result<(), String> {
         }
     }
     if removed_any {
+        invalidate_skills_cache();
         Ok(())
     } else {
         Err("Skill not found.".into())

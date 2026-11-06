@@ -56,10 +56,13 @@ impl DesktopApp {
             .id_salt("history-scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                let avail_w = ui.available_width();
+                let content_w = (avail_w - 96.0).clamp(360.0, 920.0);
+                let left_pad = ((avail_w - content_w) * 0.5).max(24.0);
+
                 ui.add_space(54.0);
                 ui.horizontal(|ui| {
-                    ui.add_space(80.0);
-                    let content_w = (ui.available_width() - 80.0).min(1040.0).max(360.0);
+                    ui.add_space(left_pad);
                     ui.vertical(|ui| {
                         ui.set_width(content_w);
 
@@ -144,8 +147,9 @@ impl DesktopApp {
                         );
                         ui.add_space(8.0);
                         let sep_y = ui.cursor().top();
+                        let col_left = ui.cursor().left();
                         ui.painter().hline(
-                            ui.max_rect().left()..=(ui.max_rect().left() + content_w),
+                            col_left..=(col_left + content_w),
                             sep_y,
                             egui::Stroke::new(1.0, BORDER),
                         );
@@ -215,27 +219,25 @@ impl DesktopApp {
                                 );
                             }
 
-                            let title_txt = if conv.title.trim().is_empty() {
+                            let cleaned_title = crate::model::clean_display_title(&conv.title);
+                            let title_txt = if cleaned_title.trim().is_empty() {
                                 self.tr("Untitled", "Sans titre")
                             } else {
-                                conv.title.clone()
+                                cleaned_title
                             };
-                            ui.painter().text(
-                                egui::pos2(row_rect.left() + 6.0, row_rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                crate::model::truncate(&title_txt, 68),
-                                egui::FontId::proportional(13.5),
-                                TEXT,
+                            let ws_x =
+                                (row_rect.left() + content_w * 0.72).max(row_rect.left() + 260.0);
+                            let title_rect = egui::Rect::from_min_max(
+                                egui::pos2(row_rect.left() + 6.0, row_rect.top() + 8.0),
+                                egui::pos2(ws_x - 16.0, row_rect.bottom() - 8.0),
                             );
+                            self.draw_truncated(ui, title_rect, &title_txt, 13.5, TEXT);
 
-                            let ws_x = (row_rect.left() + content_w * 0.72).max(row_rect.left() + 260.0);
-                            ui.painter().text(
-                                egui::pos2(ws_x, row_rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                crate::model::truncate(&proj_label, 28),
-                                egui::FontId::proportional(12.5),
-                                DIM,
+                            let ws_rect = egui::Rect::from_min_max(
+                                egui::pos2(ws_x, row_rect.top() + 8.0),
+                                egui::pos2(row_rect.right() - 78.0, row_rect.bottom() - 8.0),
                             );
+                            self.draw_truncated(ui, ws_rect, &proj_label, 12.5, DIM);
 
                             let time_right = if row_resp.hovered() || del_resp.hovered() {
                                 row_rect.right() - 32.0
@@ -251,11 +253,10 @@ impl DesktopApp {
                             );
 
                             if row_resp.hovered() || del_resp.hovered() {
-                                ui.painter().text(
+                                theme::x(
+                                    ui.painter(),
                                     del_rect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    "✕",
-                                    egui::FontId::proportional(11.5),
+                                    7.5,
                                     if del_resp.hovered() { RED } else { MUTED },
                                 );
                             }
@@ -286,11 +287,6 @@ impl DesktopApp {
     }
 
     pub(super) fn draw_customize(&mut self, ui: &mut egui::Ui) {
-        let body = self.page_header(ui, &self.tr("Customizations", "Personnalisations"));
-        let mut body_ui = self.page_body(ui, body);
-        let width = (body_ui.available_width() - 64.0).min(860.0).max(320.0);
-        let padding = ((body_ui.available_width() - width) / 2.0).max(0.0);
-        let card_inner_w = (width - 36.0).max(240.0);
         let mut tool_toggles: Vec<(String, bool)> = Vec::new();
         let mut skill_toggles: Vec<(String, bool)> = Vec::new();
         let mut plugin_toggles: Vec<(String, bool)> = Vec::new();
@@ -302,127 +298,218 @@ impl DesktopApp {
             .or_else(|| self.selected_workspace.as_ref().map(|w| w.path.clone()))
             .map(std::path::PathBuf::from);
 
+        let all_skills = crate::skills::load_dynamic(
+            active_ws_for_skills.as_deref(),
+            &self.extra_folders,
+            &[],
+            &self.prefs.disabled_plugins,
+        );
+        let tools_defs = crate::tools::definitions();
+        let mut mcp_config =
+            crate::mcp::McpConfig::load_with_plugins(&self.prefs.disabled_plugins);
+        let mut mcp_changed = false;
+        let plugins_list = store::installed_folder("plugins");
+        let extensions_list = store::installed_folder("extensions");
+        let total_plugins = 1 + plugins_list.len() + extensions_list.len();
+
+        let tab_id = egui::Id::new("customize-active-tab");
+        let filter_id = egui::Id::new("customize-skill-filter");
+        let gh_open_id = egui::Id::new("customize-gh-open");
+        let search_id = egui::Id::new("customize-search-query");
+
+        let mut active_tab: usize = ui
+            .ctx()
+            .data_mut(|d| d.get_temp::<usize>(tab_id).unwrap_or(0));
+        let mut skill_filter: u8 = ui
+            .ctx()
+            .data_mut(|d| d.get_temp::<u8>(filter_id).unwrap_or(0));
+        let mut gh_import_open: bool = ui
+            .ctx()
+            .data_mut(|d| d.get_temp::<bool>(gh_open_id).unwrap_or(false));
+        let mut search_query: String = ui
+            .ctx()
+            .data_mut(|d| d.get_temp::<String>(search_id).unwrap_or_default());
+
+        let box_bg = egui::Color32::from_rgb(0x1C, 0x1C, 0x1A);
+        let box_border = egui::Color32::from_rgb(0x2A, 0x2A, 0x27);
+        let card_bg = egui::Color32::from_rgb(0x18, 0x18, 0x16);
+        let card_bg_hov = egui::Color32::from_rgb(0x1E, 0x1E, 0x1C);
+        let card_border = egui::Color32::from_rgb(0x24, 0x24, 0x22);
+
         egui::ScrollArea::vertical()
             .id_salt("customize-scroll")
             .auto_shrink([false, false])
-            .show(&mut body_ui, |ui| {
-                ui.add_space(20.0);
+            .show(ui, |ui| {
+                let avail_w = ui.available_width();
+                let content_w = (avail_w - 96.0).clamp(360.0, 880.0);
+                let left_pad = ((avail_w - content_w) * 0.5).max(24.0);
+
+                ui.add_space(54.0);
                 ui.horizontal(|ui| {
-                    ui.add_space(padding);
+                    ui.add_space(left_pad);
                     ui.vertical(|ui| {
-                        ui.set_max_width(width);
+                        ui.set_width(content_w);
 
-                        // ── Active AI Model & Hot-Reload Status Banner ──
-                        egui::Frame::NONE
-                            .fill(egui::Color32::from_rgb(0x14, 0x16, 0x14))
-                            .stroke(egui::Stroke::new(1.0, BORDER_STRONG))
-                            .corner_radius(10.0)
-                            .inner_margin(14.0)
-                            .show(ui, |ui| {
-                                ui.set_max_width(card_inner_w);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.0;
-                                    let active_provider_label = self.llm.info().label;
-                                    let active_model_name = self.llm.model();
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "🤖 {} : {} ({})",
-                                            self.tr("Active AI", "IA Active"),
-                                            active_provider_label,
-                                            active_model_name
-                                        ))
-                                        .font(theme::semibold(13.5))
-                                        .color(GOLD),
-                                    );
-                                    if self.llm.active != "deepseek" {
-                                        if ui
-                                            .small_button(
-                                                egui::RichText::new(self.tr(
-                                                    "⚡ Switch to DeepSeek",
-                                                    "⚡ Basculer sur DeepSeek",
-                                                ))
-                                                .color(GREEN),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.llm.active = "deepseek".to_string();
-                                            if self.llm.entry_mut("deepseek").model.trim().is_empty()
-                                            {
-                                                self.llm.entry_mut("deepseek").model =
-                                                    "deepseek-chat".to_string();
-                                            }
-                                            self.llm.save();
-                                            self.sync_active_model_to_conversation();
-                                            self.toast(
-                                                self.tr(
-                                                    "Active provider switched to DeepSeek.",
-                                                    "Modèle actif basculé sur DeepSeek.",
-                                                ),
-                                                false,
-                                            );
-                                        }
-                                    } else {
-                                        for ds_m in ["deepseek-chat", "deepseek-reasoner"] {
-                                            let is_cur = active_model_name == ds_m;
-                                            if ui
-                                                .selectable_label(
-                                                    is_cur,
-                                                    egui::RichText::new(ds_m)
-                                                        .size(11.0)
-                                                        .monospace(),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.llm.entry_mut("deepseek").model =
-                                                    ds_m.to_string();
-                                                self.llm.save();
-                                                self.sync_active_model_to_conversation();
-                                            }
-                                        }
-                                    }
-                                    ui.label(
-                                        egui::RichText::new(self.tr(
-                                            "— All enabled Skills, MCP Servers, and Plugins below are injected live into your active model.",
-                                            "— Tous les Skills, Serveurs MCP et Plugins activés ci-dessous sont injectés à chaud dans votre IA.",
-                                        ))
-                                        .size(12.0)
-                                        .color(TEXT_SOFT),
-                                    );
-                                });
-                            });
-                        ui.add_space(14.0);
-
-                        // ── SECTION 1: Compétences (Skills) + Import GitHub / Dossier (Claude / Codex / Gemini) ──
-                        egui::Frame::NONE
-                            .fill(SURFACE)
-                            .stroke(egui::Stroke::new(1.0, BORDER))
-                            .corner_radius(12.0)
-                            .inner_margin(18.0)
-                            .show(ui, |ui| {
-                                ui.set_max_width(card_inner_w);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.0;
-                                    ui.label(
-                                        egui::RichText::new(self.tr(
-                                            "Skills (Claude · Codex · Gemini)",
-                                            "Compétences / Skills (Claude · Codex · Gemini)",
-                                        ))
-                                        .font(theme::semibold(16.0))
+                        // ── Header: Title + Subtitle on left, Action buttons on right ──
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    egui::RichText::new(self.tr("Extensions", "Extensions"))
+                                        .font(theme::semibold(20.0))
                                         .color(TEXT),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(self.tr(
+                                        "Manage agent skills, MCP tool servers, native tools, and plugins.",
+                                        "Compétences (Skills), serveurs MCP, outils natifs et plugins de l'agent.",
+                                    ))
+                                    .size(13.0)
+                                    .color(MUTED),
+                                );
+                            });
+
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+
+                                    // Primary CTA: "+ Créer un skill"
+                                    let create_label = self.tr("+ New skill", "+ Créer un skill");
+                                    let create_font = theme::semibold(12.0);
+                                    let create_gal = ui.painter().layout_no_wrap(
+                                        create_label.clone(),
+                                        create_font.clone(),
+                                        egui::Color32::from_rgb(0x14, 0x14, 0x13),
                                     );
-                                    if Self::gold_button(
-                                        ui,
-                                        &self.tr("+ Create skill", "+ Créer un skill"),
-                                    ) {
+                                    let (c_rect, c_resp) = ui.allocate_exact_size(
+                                        egui::vec2(create_gal.size().x + 24.0, 32.0),
+                                        egui::Sense::click(),
+                                    );
+                                    let c_resp =
+                                        c_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    ui.painter().rect_filled(
+                                        c_rect,
+                                        7.0,
+                                        if c_resp.hovered() {
+                                            GOLD.gamma_multiply(1.08)
+                                        } else {
+                                            GOLD
+                                        },
+                                    );
+                                    ui.painter().text(
+                                        c_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        &create_label,
+                                        create_font,
+                                        egui::Color32::from_rgb(0x14, 0x14, 0x13),
+                                    );
+                                    if c_resp.clicked() {
+                                        active_tab = 0;
                                         self.skill_dialog_open = !self.skill_dialog_open;
                                     }
-                                    if ui
-                                        .button(self.tr(
-                                            "📁 Import folder (.skills / Claude / Codex / Gemini)",
-                                            "📁 Importer un dossier (.skills / Claude / Codex / Gemini)",
-                                        ))
-                                        .clicked()
-                                    {
+
+                                    // Secondary CTA: "Importer GitHub"
+                                    let gh_label = self.tr("Import GitHub", "Importer GitHub");
+                                    let gh_font = egui::FontId::proportional(12.0);
+                                    let gh_gal = ui.painter().layout_no_wrap(
+                                        gh_label.clone(),
+                                        gh_font.clone(),
+                                        TEXT_SOFT,
+                                    );
+                                    let (gh_rect, gh_resp) = ui.allocate_exact_size(
+                                        egui::vec2(gh_gal.size().x + 24.0, 32.0),
+                                        egui::Sense::click(),
+                                    );
+                                    let gh_resp =
+                                        gh_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    ui.painter().rect_filled(
+                                        gh_rect,
+                                        7.0,
+                                        if gh_import_open || gh_resp.hovered() {
+                                            egui::Color32::from_rgb(0x23, 0x22, 0x1F)
+                                        } else {
+                                            box_bg
+                                        },
+                                    );
+                                    ui.painter().rect_stroke(
+                                        gh_rect,
+                                        7.0,
+                                        egui::Stroke::new(
+                                            1.0,
+                                            if gh_import_open || gh_resp.hovered() {
+                                                GOLD
+                                            } else {
+                                                box_border
+                                            },
+                                        ),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    ui.painter().text(
+                                        gh_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        &gh_label,
+                                        gh_font,
+                                        if gh_import_open || gh_resp.hovered() {
+                                            TEXT
+                                        } else {
+                                            TEXT_SOFT
+                                        },
+                                    );
+                                    if gh_resp.clicked() {
+                                        active_tab = 0;
+                                        gh_import_open = !gh_import_open;
+                                    }
+
+                                    // Secondary CTA: "Importer dossier…"
+                                    let imp_label = self.tr("Import folder…", "Importer dossier…");
+                                    let imp_font = egui::FontId::proportional(12.0);
+                                    let imp_gal = ui.painter().layout_no_wrap(
+                                        imp_label.clone(),
+                                        imp_font.clone(),
+                                        TEXT_SOFT,
+                                    );
+                                    let (imp_rect, imp_resp) = ui.allocate_exact_size(
+                                        egui::vec2(imp_gal.size().x + 38.0, 32.0),
+                                        egui::Sense::click(),
+                                    );
+                                    let imp_resp =
+                                        imp_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    ui.painter().rect_filled(
+                                        imp_rect,
+                                        7.0,
+                                        if imp_resp.hovered() {
+                                            egui::Color32::from_rgb(0x22, 0x22, 0x20)
+                                        } else {
+                                            box_bg
+                                        },
+                                    );
+                                    ui.painter().rect_stroke(
+                                        imp_rect,
+                                        7.0,
+                                        egui::Stroke::new(
+                                            1.0,
+                                            if imp_resp.hovered() { GOLD } else { box_border },
+                                        ),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    theme::folder(
+                                        ui.painter(),
+                                        egui::Rect::from_center_size(
+                                            egui::pos2(imp_rect.left() + 15.0, imp_rect.center().y),
+                                            egui::vec2(12.0, 12.0),
+                                        ),
+                                        if imp_resp.hovered() { TEXT } else { MUTED },
+                                        false,
+                                    );
+                                    ui.painter().text(
+                                        egui::pos2(imp_rect.left() + 27.0, imp_rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        &imp_label,
+                                        imp_font,
+                                        if imp_resp.hovered() { TEXT } else { TEXT_SOFT },
+                                    );
+                                    if imp_resp.clicked() {
                                         let title = self.tr(
                                             "Choose a skills folder to import",
                                             "Choisir un dossier de skills à importer",
@@ -440,192 +527,303 @@ impl DesktopApp {
                                             }
                                         });
                                     }
-                                    if ui
-                                        .button(self.tr("📂 Open folder", "📂 Ouvrir le dossier"))
-                                        .clicked()
-                                    {
-                                        let dir = store::data_dir().join("skills");
-                                        let _ = std::fs::create_dir_all(&dir);
-                                        let _ =
-                                            std::process::Command::new("explorer").arg(dir).spawn();
-                                    }
-                                });
-                                ui.add_space(6.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(self.tr(
-                                            "Import any skill playbook from a GitHub link (Claude SKILL.md / CLAUDE.md, OpenAI Codex AGENTS.md + scripts/, or Google Gemini SKILL.md / GEMINI.md) or from a local folder.",
-                                            "Importez n'importe quel skill depuis un lien GitHub (Claude SKILL.md / CLAUDE.md, OpenAI Codex AGENTS.md + scripts/, ou Google Gemini SKILL.md / GEMINI.md) ou depuis un dossier local.",
-                                        ))
-                                        .size(12.5)
-                                        .color(MUTED),
-                                    )
-                                    .wrap(),
-                                );
+                                },
+                            );
+                        });
 
-                                ui.add_space(12.0);
-                                // GitHub Import Box
-                                egui::Frame::NONE
-                                    .fill(egui::Color32::from_rgb(0x13, 0x13, 0x13))
-                                    .stroke(egui::Stroke::new(1.0, BORDER_STRONG))
-                                    .corner_radius(8.0)
-                                    .inner_margin(12.0)
-                                    .show(ui, |ui| {
-                                        ui.set_max_width((card_inner_w - 24.0).max(200.0));
-                                        ui.label(
-                                            egui::RichText::new(self.tr(
-                                                "🔗 Import from GitHub URL (Claude, Codex, or Gemini skill repository / subfolder / SKILL.md)",
-                                                "🔗 Importer depuis un lien GitHub (Dépôt, sous-dossier ou fichier SKILL.md Claude / Codex / Gemini)",
-                                            ))
-                                            .font(theme::semibold(12.5))
-                                            .color(GOLD),
-                                        );
-                                        ui.add_space(6.0);
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 8.0;
-                                            let input_w = (ui.available_width() - 175.0).max(140.0);
-                                            let resp = ui.add(
-                                                egui::TextEdit::singleline(&mut self.skill_github_url)
-                                                    .desired_width(input_w)
-                                                    .hint_text("https://github.com/anthropics/skills/tree/main/skills/..."),
-                                            );
-                                            let enter_pressed = resp.lost_focus()
-                                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                            let btn_label = if self.importing_skill {
-                                                self.tr("Importing...", "Importation...")
-                                            } else {
-                                                self.tr("⬇ Import GitHub", "⬇ Importer GitHub")
-                                            };
-                                            let btn = ui.add_enabled(
-                                                !self.importing_skill
-                                                    && !self.skill_github_url.trim().is_empty(),
-                                                egui::Button::new(
-                                                    egui::RichText::new(btn_label)
-                                                        .font(theme::semibold(12.0))
-                                                        .color(BASE),
-                                                )
-                                                .fill(GOLD)
-                                                .corner_radius(6.0),
-                                            );
-                                            if (btn.clicked() || enter_pressed)
-                                                && !self.importing_skill
-                                                && !self.skill_github_url.trim().is_empty()
-                                            {
-                                                self.importing_skill = true;
-                                                let url = self.skill_github_url.trim().to_string();
-                                                let tx = self.tx.clone();
-                                                let ctx = self.ctx.clone();
-                                                std::thread::spawn(move || {
-                                                    let res =
-                                                        crate::skills::import_from_github(&url);
-                                                    deliver(&tx, &ctx, Msg::SkillImported(res));
-                                                });
-                                            }
-                                        });
-                                        ui.add_space(6.0);
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.add_space(24.0);
+
+                        // ── Horizontal Underline Tabs (matching Paramètres) ──
+                        let tabs = [
+                            (
+                                0usize,
+                                format!("Skills ({})", all_skills.len()),
+                            ),
+                            (
+                                1usize,
+                                format!(
+                                    "{} ({})",
+                                    self.tr("MCP Servers", "Serveurs MCP"),
+                                    mcp_config.servers.len()
+                                ),
+                            ),
+                            (
+                                2usize,
+                                format!(
+                                    "{} ({})",
+                                    self.tr("Native Tools", "Outils natifs"),
+                                    tools_defs.len()
+                                ),
+                            ),
+                            (
+                                3usize,
+                                format!("Plugins ({total_plugins})"),
+                            ),
+                        ];
+                        let (tabs_rect, _) = ui.allocate_exact_size(
+                            egui::vec2(content_w, 30.0),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().hline(
+                            tabs_rect.x_range(),
+                            tabs_rect.bottom(),
+                            egui::Stroke::new(1.0, BORDER),
+                        );
+
+                        let mut tab_x = tabs_rect.left();
+                        let mut active_u_x = tabs_rect.left();
+                        let mut active_u_w = 64.0;
+                        for (idx, label) in tabs {
+                            let active = active_tab == idx;
+                            let font = if active {
+                                theme::semibold(13.0)
+                            } else {
+                                egui::FontId::proportional(13.0)
+                            };
+                            let galley = ui.painter().layout_no_wrap(
+                                label.clone(),
+                                font.clone(),
+                                if active { TEXT } else { MUTED },
+                            );
+                            let tab_w = galley.size().x + 4.0;
+                            let item_rect = egui::Rect::from_min_max(
+                                egui::pos2(tab_x, tabs_rect.top()),
+                                egui::pos2(tab_x + tab_w, tabs_rect.bottom()),
+                            );
+                            let resp = ui
+                                .interact(
+                                    item_rect.expand2(egui::vec2(6.0, 2.0)),
+                                    egui::Id::new(("customize-tab", idx)),
+                                    egui::Sense::click(),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let col = if active || resp.hovered() { TEXT } else { MUTED };
+                            ui.painter().text(
+                                egui::pos2(tab_x, tabs_rect.top() + 10.0),
+                                egui::Align2::LEFT_CENTER,
+                                &label,
+                                font,
+                                col,
+                            );
+                            if active {
+                                active_u_x = tab_x;
+                                active_u_w = galley.size().x;
+                            }
+                            if resp.clicked() {
+                                active_tab = idx;
+                            }
+                            tab_x += tab_w + 28.0;
+                        }
+                        let anim_u_x = ui.ctx().animate_value_with_time(
+                            egui::Id::new("customize-tab-u-x"),
+                            active_u_x,
+                            0.18,
+                        );
+                        let anim_u_w = ui.ctx().animate_value_with_time(
+                            egui::Id::new("customize-tab-u-w"),
+                            active_u_w,
+                            0.18,
+                        );
+                        ui.painter().hline(
+                            anim_u_x..=(anim_u_x + anim_u_w),
+                            tabs_rect.bottom() - 1.0,
+                            egui::Stroke::new(2.0, GOLD),
+                        );
+
+                        ui.add_space(18.0);
+
+                        match active_tab {
+                            0 => {
+                                // ── Optional Collapsible GitHub Import Drawer ──
+                                if gh_import_open || self.importing_skill {
+                                    egui::Frame::NONE
+                                        .fill(card_bg)
+                                        .stroke(egui::Stroke::new(1.0, box_border))
+                                        .corner_radius(10.0)
+                                        .inner_margin(14.0)
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(content_w - 28.0);
+                                            ui.set_max_width(content_w - 28.0);
                                             ui.label(
                                                 egui::RichText::new(self.tr(
-                                                    "Quick GitHub packs:",
-                                                    "Packs GitHub en 1 clic :",
+                                                    "Import from GitHub URL (Repository, subfolder or SKILL.md / CLAUDE.md / AGENTS.md)",
+                                                    "Importer depuis un lien GitHub (Dépôt, sous-dossier ou SKILL.md / CLAUDE.md / AGENTS.md)",
                                                 ))
-                                                .size(11.5)
-                                                .color(MUTED),
+                                                .font(theme::semibold(12.5))
+                                                .color(TEXT),
                                             );
-                                            for (pack_label, pack_url) in [
-                                                (
-                                                    "⚡ + Co-op Anything (cranebeaker/coop-anything · 14 Skills + MCP + Plugin)",
-                                                    "https://github.com/cranebeaker/coop-anything",
-                                                ),
-                                                (
-                                                    "+ Anthropic Official Skills",
-                                                    "https://github.com/anthropics/skills",
-                                                ),
-                                            ] {
-                                                let pack_btn = ui.add_enabled(
-                                                    !self.importing_skill,
-                                                    egui::Button::new(
-                                                        egui::RichText::new(pack_label)
-                                                            .size(11.5)
-                                                            .color(GOLD),
+                                            ui.add_space(8.0);
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                let input_w =
+                                                    (ui.available_width() - 150.0).max(160.0);
+                                                let resp = ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.skill_github_url,
                                                     )
-                                                    .fill(SURFACE_RAISED)
-                                                    .stroke(egui::Stroke::new(1.0, BORDER_STRONG))
+                                                    .desired_width(input_w)
+                                                    .hint_text(
+                                                        "https://github.com/anthropics/skills",
+                                                    ),
+                                                );
+                                                let enter_pressed = resp.lost_focus()
+                                                    && ui.input(|i| {
+                                                        i.key_pressed(egui::Key::Enter)
+                                                    });
+                                                let btn_label = if self.importing_skill {
+                                                    self.tr("Importing…", "Importation…")
+                                                } else {
+                                                    self.tr("Import GitHub", "Importer")
+                                                };
+                                                let btn = ui.add_enabled(
+                                                    !self.importing_skill
+                                                        && !self
+                                                            .skill_github_url
+                                                            .trim()
+                                                            .is_empty(),
+                                                    egui::Button::new(
+                                                        egui::RichText::new(btn_label)
+                                                            .font(theme::semibold(12.0))
+                                                            .color(BASE),
+                                                    )
+                                                    .fill(GOLD)
                                                     .corner_radius(6.0),
                                                 );
-                                                if pack_btn.clicked() && !self.importing_skill {
-                                                    self.skill_github_url = pack_url.to_string();
+                                                if (btn.clicked() || enter_pressed)
+                                                    && !self.importing_skill
+                                                    && !self.skill_github_url.trim().is_empty()
+                                                {
                                                     self.importing_skill = true;
-                                                    let url = pack_url.to_string();
+                                                    let url =
+                                                        self.skill_github_url.trim().to_string();
                                                     let tx = self.tx.clone();
                                                     let ctx = self.ctx.clone();
                                                     std::thread::spawn(move || {
                                                         let res =
-                                                            crate::skills::import_from_github(&url);
-                                                        deliver(&tx, &ctx, Msg::SkillImported(res));
+                                                            crate::skills::import_from_github(
+                                                                &url,
+                                                            );
+                                                        deliver(
+                                                            &tx,
+                                                            &ctx,
+                                                            Msg::SkillImported(res),
+                                                        );
                                                     });
                                                 }
-                                            }
+                                            });
+                                            ui.add_space(8.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                ui.label(
+                                                    egui::RichText::new(self.tr(
+                                                        "Quick packs:",
+                                                        "Packs rapides :",
+                                                    ))
+                                                    .size(11.5)
+                                                    .color(DIM),
+                                                );
+                                                for (pack_label, pack_url) in [
+                                                    (
+                                                        "+ Anthropic Official Skills",
+                                                        "https://github.com/anthropics/skills",
+                                                    ),
+                                                    (
+                                                        "+ Co-op Anything (14 Skills + MCP)",
+                                                        "https://github.com/cranebeaker/coop-anything",
+                                                    ),
+                                                ] {
+                                                    let pack_btn = ui.add_enabled(
+                                                        !self.importing_skill,
+                                                        egui::Button::new(
+                                                            egui::RichText::new(pack_label)
+                                                                .size(11.5)
+                                                                .color(GOLD),
+                                                        )
+                                                        .fill(box_bg)
+                                                        .stroke(egui::Stroke::new(1.0, box_border))
+                                                        .corner_radius(6.0),
+                                                    );
+                                                    if pack_btn.clicked() && !self.importing_skill {
+                                                        self.skill_github_url =
+                                                            pack_url.to_string();
+                                                        self.importing_skill = true;
+                                                        let url = pack_url.to_string();
+                                                        let tx = self.tx.clone();
+                                                        let ctx = self.ctx.clone();
+                                                        std::thread::spawn(move || {
+                                                            let res =
+                                                                crate::skills::import_from_github(
+                                                                    &url,
+                                                                );
+                                                            deliver(
+                                                                &tx,
+                                                                &ctx,
+                                                                Msg::SkillImported(res),
+                                                            );
+                                                        });
+                                                    }
+                                                }
+                                            });
                                         });
-                                    });
-
-                                if self.skill_dialog_open {
                                     ui.add_space(12.0);
+                                }
+
+                                // ── Optional Collapsible Create Skill Drawer ──
+                                if self.skill_dialog_open {
                                     egui::Frame::NONE
-                                        .fill(SURFACE_RAISED)
-                                        .stroke(egui::Stroke::new(1.0, BORDER_STRONG))
-                                        .corner_radius(8.0)
-                                        .inner_margin(12.0)
+                                        .fill(card_bg)
+                                        .stroke(egui::Stroke::new(1.0, box_border))
+                                        .corner_radius(10.0)
+                                        .inner_margin(14.0)
                                         .show(ui, |ui| {
-                                            ui.set_max_width((card_inner_w - 24.0).max(200.0));
+                                            ui.set_min_width(content_w - 28.0);
+                                            ui.set_max_width(content_w - 28.0);
                                             ui.label(
                                                 egui::RichText::new(self.tr(
-                                                    "Skill name",
-                                                    "Nom de la compétence",
+                                                    "Create a custom skill",
+                                                    "Nouvelle compétence personnalisée",
                                                 ))
-                                                .size(12.0)
-                                                .color(MUTED),
-                                            );
-                                            ui.add(
-                                                egui::TextEdit::singleline(&mut self.new_skill_name)
-                                                    .desired_width(f32::INFINITY)
-                                                    .hint_text("ex: rust-security-audit"),
-                                            );
-                                            ui.add_space(6.0);
-                                            ui.label(
-                                                egui::RichText::new(self.tr(
-                                                    "Short description",
-                                                    "Description courte",
-                                                ))
-                                                .size(12.0)
-                                                .color(MUTED),
-                                            );
-                                            let desc_hint = self.tr(
-                                                "When should the agent use this skill?",
-                                                "Quand l'agent doit-il utiliser cette compétence ?",
-                                            );
-                                            ui.add(
-                                                egui::TextEdit::singleline(&mut self.new_skill_desc)
-                                                    .desired_width(f32::INFINITY)
-                                                    .hint_text(desc_hint),
-                                            );
-                                            ui.add_space(6.0);
-                                            ui.label(
-                                                egui::RichText::new(self.tr(
-                                                    "Instructions (Markdown)",
-                                                    "Instructions (Markdown)",
-                                                ))
-                                                .size(12.0)
-                                                .color(MUTED),
-                                            );
-                                            ui.add(
-                                                egui::TextEdit::multiline(&mut self.new_skill_body)
-                                                    .desired_rows(5)
-                                                    .desired_width(f32::INFINITY)
-                                                    .hint_text("# Steps\n1. Inspect...\n2. Verify..."),
+                                                .font(theme::semibold(13.5))
+                                                .color(TEXT),
                                             );
                                             ui.add_space(8.0);
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 10.0;
+                                                let half_w = (content_w - 42.0) * 0.38;
+                                                let desc_w = (content_w - 42.0) * 0.62;
+                                                let hint_name = self.tr(
+                                                    "Name (e.g. security-review)",
+                                                    "Nom (ex: audit-securite)",
+                                                );
+                                                let hint_desc = self.tr(
+                                                    "Short description of when to use it…",
+                                                    "Description courte d'utilisation…",
+                                                );
+                                                ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.new_skill_name,
+                                                    )
+                                                    .desired_width(half_w)
+                                                    .hint_text(hint_name),
+                                                );
+                                                ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.new_skill_desc,
+                                                    )
+                                                    .desired_width(desc_w)
+                                                    .hint_text(hint_desc),
+                                                );
+                                            });
+                                            ui.add_space(8.0);
+                                            ui.add(
+                                                egui::TextEdit::multiline(&mut self.new_skill_body)
+                                                    .desired_rows(4)
+                                                    .desired_width(f32::INFINITY)
+                                                    .hint_text(
+                                                        "# Instructions\n1. Inspecter...\n2. Vérifier...",
+                                                    ),
+                                            );
+                                            ui.add_space(10.0);
                                             ui.horizontal(|ui| {
                                                 ui.spacing_mut().item_spacing.x = 8.0;
                                                 if Self::gold_button(
@@ -661,241 +859,455 @@ impl DesktopApp {
                                                 }
                                             });
                                         });
+                                    ui.add_space(12.0);
                                 }
+
+                                // ── Search Bar + Filter Pills (Tous | Personnalisés | Intégrés | Actifs) ──
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let filter_bar_w = 278.0f32.min(content_w * 0.44);
+                                    let search_w = (content_w - filter_bar_w - 8.0).max(160.0);
+                                    let (s_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(search_w, 36.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(s_rect, 8.0, box_bg);
+                                    ui.painter().rect_stroke(
+                                        s_rect,
+                                        8.0,
+                                        egui::Stroke::new(1.0, box_border),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    let mut s_ui = ui.new_child(
+                                        egui::UiBuilder::new()
+                                            .max_rect(s_rect.shrink2(egui::vec2(12.0, 6.0)))
+                                            .layout(egui::Layout::left_to_right(
+                                                egui::Align::Center,
+                                            )),
+                                    );
+                                    s_ui.add(
+                                        egui::TextEdit::singleline(&mut search_query)
+                                            .frame(egui::Frame::NONE)
+                                            .desired_width(search_w - 24.0)
+                                            .font(egui::FontId::proportional(12.5))
+                                            .text_color(TEXT)
+                                            .hint_text(
+                                                egui::RichText::new(self.tr(
+                                                    "Search a skill by name or description…",
+                                                    "Rechercher un skill par nom ou description…",
+                                                ))
+                                                .size(12.5)
+                                                .color(DIM),
+                                            ),
+                                    );
+
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            // Open local skills directory button
+                                            let (open_dir_r, open_dir_resp) = ui
+                                                .allocate_exact_size(
+                                                    egui::vec2(34.0, 32.0),
+                                                    egui::Sense::click(),
+                                                );
+                                            let open_dir_resp = open_dir_resp
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .on_hover_text(self.tr(
+                                                    "Open skills folder",
+                                                    "Ouvrir le dossier des skills",
+                                                ));
+                                            ui.painter().rect_filled(
+                                                open_dir_r,
+                                                6.0,
+                                                if open_dir_resp.hovered() {
+                                                    card_bg_hov
+                                                } else {
+                                                    box_bg
+                                                },
+                                            );
+                                            ui.painter().rect_stroke(
+                                                open_dir_r,
+                                                6.0,
+                                                egui::Stroke::new(1.0, box_border),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            theme::folder(
+                                                ui.painter(),
+                                                egui::Rect::from_center_size(
+                                                    open_dir_r.center(),
+                                                    egui::vec2(12.5, 12.5),
+                                                ),
+                                                if open_dir_resp.hovered() {
+                                                    TEXT
+                                                } else {
+                                                    MUTED
+                                                },
+                                                false,
+                                            );
+                                            if open_dir_resp.clicked() {
+                                                let dir = store::data_dir().join("skills");
+                                                let _ = std::fs::create_dir_all(&dir);
+                                                let _ = std::process::Command::new("explorer")
+                                                    .arg(dir)
+                                                    .spawn();
+                                            }
+
+                                            for (f_idx, f_label) in [
+                                                (3u8, self.tr("Enabled", "Actifs")),
+                                                (2u8, self.tr("Built-in", "Intégrés")),
+                                                (1u8, self.tr("Custom", "Perso")),
+                                                (0u8, self.tr("All", "Tous")),
+                                            ] {
+                                                let is_f = skill_filter == f_idx;
+                                                let f_font = if is_f {
+                                                    theme::semibold(11.5)
+                                                } else {
+                                                    egui::FontId::proportional(11.5)
+                                                };
+                                                let gal = ui.painter().layout_no_wrap(
+                                                    f_label.clone(),
+                                                    f_font.clone(),
+                                                    if is_f { TEXT } else { MUTED },
+                                                );
+                                                let (p_rect, p_resp) = ui.allocate_exact_size(
+                                                    egui::vec2(gal.size().x + 18.0, 32.0),
+                                                    egui::Sense::click(),
+                                                );
+                                                let p_resp = p_resp.on_hover_cursor(
+                                                    egui::CursorIcon::PointingHand,
+                                                );
+                                                ui.painter().rect_filled(
+                                                    p_rect,
+                                                    6.0,
+                                                    if is_f {
+                                                        egui::Color32::from_rgb(0x25, 0x24, 0x21)
+                                                    } else if p_resp.hovered() {
+                                                        card_bg_hov
+                                                    } else {
+                                                        box_bg
+                                                    },
+                                                );
+                                                ui.painter().rect_stroke(
+                                                    p_rect,
+                                                    6.0,
+                                                    egui::Stroke::new(
+                                                        1.0,
+                                                        if is_f { GOLD } else { box_border },
+                                                    ),
+                                                    egui::StrokeKind::Inside,
+                                                );
+                                                ui.painter().text(
+                                                    p_rect.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    &f_label,
+                                                    f_font,
+                                                    if is_f { TEXT } else { MUTED },
+                                                );
+                                                if p_resp.clicked() {
+                                                    skill_filter = f_idx;
+                                                }
+                                            }
+                                        },
+                                    );
+                                });
 
                                 ui.add_space(14.0);
-                                let all_skills = crate::skills::load_dynamic(
-                                    active_ws_for_skills.as_deref(),
-                                    &self.extra_folders,
-                                    &[],
-                                    &self.prefs.disabled_plugins,
-                                );
-                                for skill in all_skills {
+
+                                let q = search_query.trim().to_lowercase();
+                                let filtered_skills: Vec<&crate::skills::Skill> = all_skills
+                                    .iter()
+                                    .filter(|s| {
+                                        let enabled = !self.prefs.disabled_skills.contains(&s.name);
+                                        match skill_filter {
+                                            1 if s.builtin => return false,
+                                            2 if !s.builtin => return false,
+                                            3 if !enabled => return false,
+                                            _ => {}
+                                        }
+                                        if !q.is_empty() {
+                                            let in_name = s.name.to_lowercase().contains(&q);
+                                            let in_desc = s.description.to_lowercase().contains(&q);
+                                            let in_src = s.source.to_lowercase().contains(&q);
+                                            if !in_name && !in_desc && !in_src {
+                                                return false;
+                                            }
+                                        }
+                                        true
+                                    })
+                                    .collect();
+
+                                if filtered_skills.is_empty() {
+                                    ui.add_space(20.0);
+                                    ui.label(
+                                        egui::RichText::new(self.tr(
+                                            "No matching skills found.",
+                                            "Aucune compétence ne correspond à ce filtre.",
+                                        ))
+                                        .size(13.0)
+                                        .color(MUTED),
+                                    );
+                                }
+
+                                // ── Uniform Full-Width Skill Cards (every card has exact width `content_w`) ──
+                                for skill in filtered_skills {
                                     let mut enabled =
                                         !self.prefs.disabled_skills.contains(&skill.name);
-                                    egui::Frame::NONE
-                                        .fill(egui::Color32::from_rgb(0x14, 0x14, 0x14))
-                                        .stroke(egui::Stroke::new(
-                                            1.0,
-                                            egui::Color32::from_rgb(0x26, 0x26, 0x26),
-                                        ))
-                                        .corner_radius(8.0)
-                                        .inner_margin(12.0)
-                                        .show(ui, |ui| {
-                                            let row_max_w = (card_inner_w - 26.0).max(200.0);
-                                            ui.set_max_width(row_max_w);
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 10.0;
-                                                if Self::toggle_switch(ui, &mut enabled) {
-                                                    skill_toggles
-                                                        .push((skill.name.clone(), enabled));
-                                                }
-                                                ui.label(
-                                                    egui::RichText::new(&skill.name)
-                                                        .font(theme::semibold(13.5))
-                                                        .color(TEXT),
-                                                );
-                                                let (badge_txt, badge_col) = if skill.builtin {
-                                                    (self.tr("BUILT-IN", "INTÉGRÉ"), GOLD)
-                                                } else if skill.source == "codex" {
-                                                    ("CODEX".to_string(), GREEN)
-                                                } else if skill.source == "claude" {
-                                                    (
-                                                        "CLAUDE".to_string(),
-                                                        egui::Color32::from_rgb(0xE2, 0x9B, 0x82),
-                                                    )
-                                                } else if skill.source == "gemini" {
-                                                    ("GEMINI".to_string(), BLUE)
-                                                } else if skill.source.starts_with("plugin:") {
-                                                    (skill.source.to_uppercase(), GOLD)
-                                                } else if skill.source == "workspace" {
-                                                    (self.tr("WORKSPACE", "PROJET"), BLUE)
-                                                } else {
-                                                    (
-                                                        self.tr(
-                                                            "CLAUDE / CODEX / GEMINI",
-                                                            "PERSONNALISÉ",
-                                                        ),
-                                                        GREEN,
-                                                    )
-                                                };
-                                                egui::Frame::NONE
-                                                    .fill(SURFACE_RAISED)
-                                                    .stroke(egui::Stroke::new(1.0, BORDER))
-                                                    .corner_radius(4.0)
-                                                    .inner_margin(egui::Margin::symmetric(6, 2))
-                                                    .show(ui, |ui| {
-                                                        ui.label(
-                                                            egui::RichText::new(badge_txt)
-                                                                .size(10.0)
-                                                                .color(badge_col),
-                                                        );
-                                                    });
+                                    let (card_rect, card_resp) = ui.allocate_exact_size(
+                                        egui::vec2(content_w, 66.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    let card_hovered = ui.rect_contains_pointer(card_rect)
+                                        || card_resp.hovered();
 
-                                                if !skill.builtin {
-                                                    ui.with_layout(
-                                                        egui::Layout::right_to_left(
-                                                            egui::Align::Center,
-                                                        ),
-                                                        |ui| {
-                                                            ui.spacing_mut().item_spacing.x = 6.0;
-                                                            if ui
-                                                                .small_button(
-                                                                    egui::RichText::new(self.tr(
-                                                                        "Delete",
-                                                                        "Supprimer",
-                                                                    ))
-                                                                    .color(RED),
-                                                                )
-                                                                .clicked()
-                                                            {
-                                                                delete_skill =
-                                                                    Some(skill.name.clone());
-                                                            }
-                                                            if let Some(ref folder) = skill.folder {
-                                                                if ui
-                                                                    .small_button(self.tr(
-                                                                        "📁 Folder",
-                                                                        "📁 Dossier",
-                                                                    ))
-                                                                    .on_hover_text(
-                                                                        folder
-                                                                            .display()
-                                                                            .to_string(),
-                                                                    )
-                                                                    .clicked()
-                                                                {
-                                                                    let _ = std::process::Command::new("explorer")
-                                                                        .arg(folder)
-                                                                        .spawn();
-                                                                }
-                                                            }
-                                                        },
-                                                    );
-                                                }
-                                            });
-                                            ui.add_space(6.0);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(&skill.description)
-                                                        .size(12.5)
-                                                        .color(TEXT_SOFT),
-                                                )
-                                                .wrap(),
+                                    ui.painter().rect_filled(
+                                        card_rect,
+                                        8.0,
+                                        if card_hovered { card_bg_hov } else { card_bg },
+                                    );
+                                    ui.painter().rect_stroke(
+                                        card_rect,
+                                        8.0,
+                                        egui::Stroke::new(
+                                            1.0,
+                                            if card_hovered {
+                                                egui::Color32::from_rgb(0x2E, 0x2E, 0x2B)
+                                            } else {
+                                                card_border
+                                            },
+                                        ),
+                                        egui::StrokeKind::Inside,
+                                    );
+
+                                    // Left Toggle Switch
+                                    let toggle_rect = egui::Rect::from_center_size(
+                                        egui::pos2(card_rect.left() + 30.0, card_rect.center().y),
+                                        egui::vec2(34.0, 18.0),
+                                    );
+                                    let toggle_resp = ui
+                                        .interact(
+                                            toggle_rect,
+                                            egui::Id::new(("skill-tog", &skill.name)),
+                                            egui::Sense::click(),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    if toggle_resp.clicked() {
+                                        enabled = !enabled;
+                                        skill_toggles.push((skill.name.clone(), enabled));
+                                    }
+                                    let tog_fill = if enabled {
+                                        GOLD
+                                    } else {
+                                        egui::Color32::from_rgb(0x32, 0x32, 0x2F)
+                                    };
+                                    ui.painter().rect_filled(toggle_rect, 9.0, tog_fill);
+                                    let knob_x = if enabled {
+                                        toggle_rect.right() - 9.0
+                                    } else {
+                                        toggle_rect.left() + 9.0
+                                    };
+                                    ui.painter().circle_filled(
+                                        egui::pos2(knob_x, toggle_rect.center().y),
+                                        7.0,
+                                        if enabled {
+                                            egui::Color32::from_rgb(0x14, 0x14, 0x13)
+                                        } else {
+                                            MUTED
+                                        },
+                                    );
+
+                                    // Right action buttons for non-builtin skills (Folder icon + Delete)
+                                    let mut right_reserved = 16.0;
+                                    if !skill.builtin {
+                                        let del_rect = egui::Rect::from_center_size(
+                                            egui::pos2(
+                                                card_rect.right() - 26.0,
+                                                card_rect.center().y,
+                                            ),
+                                            egui::vec2(28.0, 28.0),
+                                        );
+                                        let del_resp = ui
+                                            .interact(
+                                                del_rect,
+                                                egui::Id::new(("skill-del", &skill.name)),
+                                                egui::Sense::click(),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(self.tr(
+                                                "Delete skill",
+                                                "Supprimer cette compétence",
+                                            ));
+                                        if del_resp.hovered() {
+                                            ui.painter().rect_filled(
+                                                del_rect,
+                                                6.0,
+                                                RED.gamma_multiply(0.16),
                                             );
-                                        });
+                                        }
+                                        theme::x(
+                                            ui.painter(),
+                                            del_rect.center(),
+                                            7.5,
+                                            if del_resp.hovered() { RED } else { MUTED },
+                                        );
+                                        if del_resp.clicked() {
+                                            delete_skill = Some(skill.name.clone());
+                                        }
+                                        right_reserved += 34.0;
+
+                                        if let Some(ref folder) = skill.folder {
+                                            let fld_rect = egui::Rect::from_center_size(
+                                                egui::pos2(
+                                                    card_rect.right() - 58.0,
+                                                    card_rect.center().y,
+                                                ),
+                                                egui::vec2(28.0, 28.0),
+                                            );
+                                            let fld_resp = ui
+                                                .interact(
+                                                    fld_rect,
+                                                    egui::Id::new(("skill-fld", &skill.name)),
+                                                    egui::Sense::click(),
+                                                )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .on_hover_text(folder.display().to_string());
+                                            if fld_resp.hovered() {
+                                                ui.painter()
+                                                    .rect_filled(fld_rect, 6.0, box_bg);
+                                            }
+                                            theme::folder(
+                                                ui.painter(),
+                                                egui::Rect::from_center_size(
+                                                    fld_rect.center(),
+                                                    egui::vec2(12.0, 12.0),
+                                                ),
+                                                if fld_resp.hovered() { TEXT } else { MUTED },
+                                                false,
+                                            );
+                                            if fld_resp.clicked() {
+                                                let _ = std::process::Command::new("explorer")
+                                                    .arg(folder)
+                                                    .spawn();
+                                            }
+                                            right_reserved += 32.0;
+                                        }
+                                    }
+
+                                    // Skill Name + Subtle Source Pill
+                                    let text_left = card_rect.left() + 60.0;
+                                    let name_font = theme::semibold(13.5);
+                                    let name_col = if enabled { TEXT } else { MUTED };
+                                    let name_gal = ui.painter().layout_no_wrap(
+                                        skill.name.clone(),
+                                        name_font.clone(),
+                                        name_col,
+                                    );
+                                    let name_y = card_rect.top() + 21.0;
+                                    ui.painter().text(
+                                        egui::pos2(text_left, name_y),
+                                        egui::Align2::LEFT_CENTER,
+                                        &skill.name,
+                                        name_font,
+                                        name_col,
+                                    );
+
+                                    let (badge_txt, badge_col) = if skill.builtin {
+                                        (self.tr("Built-in", "Intégré"), DIM)
+                                    } else if skill.source == "codex" {
+                                        ("Codex".to_string(), GREEN)
+                                    } else if skill.source == "claude" {
+                                        (
+                                            "Claude".to_string(),
+                                            egui::Color32::from_rgb(0xD9, 0x77, 0x57),
+                                        )
+                                    } else if skill.source == "gemini" {
+                                        ("Gemini".to_string(), BLUE)
+                                    } else if skill.source == "workspace" {
+                                        (self.tr("Project", "Projet"), BLUE)
+                                    } else {
+                                        (self.tr("Custom", "Perso"), TEXT_SOFT)
+                                    };
+                                    let badge_font = egui::FontId::proportional(10.5);
+                                    let badge_gal = ui.painter().layout_no_wrap(
+                                        badge_txt.clone(),
+                                        badge_font.clone(),
+                                        badge_col,
+                                    );
+                                    let badge_rect = egui::Rect::from_min_size(
+                                        egui::pos2(
+                                            text_left + name_gal.size().x + 10.0,
+                                            name_y - 9.0,
+                                        ),
+                                        egui::vec2(badge_gal.size().x + 12.0, 18.0),
+                                    );
+                                    if badge_rect.right() < card_rect.right() - right_reserved {
+                                        ui.painter().rect_filled(badge_rect, 4.0, box_bg);
+                                        ui.painter().rect_stroke(
+                                            badge_rect,
+                                            4.0,
+                                            egui::Stroke::new(1.0, box_border),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        ui.painter().text(
+                                            badge_rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            &badge_txt,
+                                            badge_font,
+                                            badge_col,
+                                        );
+                                    }
+
+                                    // Clean 1-line truncated description
+                                    let desc_rect = egui::Rect::from_min_max(
+                                        egui::pos2(text_left, card_rect.top() + 34.0),
+                                        egui::pos2(
+                                            card_rect.right() - right_reserved,
+                                            card_rect.bottom() - 8.0,
+                                        ),
+                                    );
+                                    let clean_desc = skill
+                                        .description
+                                        .trim()
+                                        .trim_start_matches('>')
+                                        .trim_start_matches('|')
+                                        .trim();
+                                    let desc_to_show = if clean_desc.is_empty() {
+                                        self.tr(
+                                            "Markdown instructions injected when relevant.",
+                                            "Instructions Markdown injectées automatiquement au besoin.",
+                                        )
+                                    } else {
+                                        clean_desc.to_string()
+                                    };
+                                    self.draw_truncated(
+                                        ui,
+                                        desc_rect,
+                                        &desc_to_show,
+                                        12.0,
+                                        if enabled { TEXT_SOFT } else { DIM },
+                                    );
+
                                     ui.add_space(8.0);
                                 }
-                            });
-
-                        ui.add_space(18.0);
-
-                        // ── SECTION 2: Outils intégrés de l'agent ──
-                        egui::Frame::NONE
-                            .fill(SURFACE)
-                            .stroke(egui::Stroke::new(1.0, BORDER))
-                            .corner_radius(12.0)
-                            .inner_margin(18.0)
-                            .show(ui, |ui| {
-                                ui.set_max_width(card_inner_w);
-                                ui.label(
-                                    egui::RichText::new(self.tr(
-                                        "Built-in Agent Tools",
-                                        "Outils intégrés de l'agent",
-                                    ))
-                                    .font(theme::semibold(16.0))
-                                    .color(TEXT),
-                                );
-                                ui.add_space(4.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(self.tr(
-                                            "Enable or disable native tools available to the agent during conversations.",
-                                            "Activez ou désactivez les outils natifs mis à disposition de l'agent.",
-                                        ))
-                                        .size(12.5)
-                                        .color(MUTED),
-                                    )
-                                    .wrap(),
-                                );
-                                ui.add_space(12.0);
-                                for tool in crate::tools::definitions() {
-                                    let name = tool["function"]["name"]
-                                        .as_str()
-                                        .unwrap_or("")
-                                        .to_string();
-                                    let description =
-                                        tool["function"]["description"].as_str().unwrap_or("");
-                                    let locked = name == "finish";
-                                    let mut enabled =
-                                        locked || !self.prefs.disabled_tools.contains(&name);
-                                    egui::Frame::NONE
-                                        .fill(egui::Color32::from_rgb(0x14, 0x14, 0x14))
-                                        .stroke(egui::Stroke::new(
-                                            1.0,
-                                            egui::Color32::from_rgb(0x26, 0x26, 0x26),
-                                        ))
-                                        .corner_radius(8.0)
-                                        .inner_margin(10.0)
-                                        .show(ui, |ui| {
-                                            ui.set_max_width((card_inner_w - 22.0).max(200.0));
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 10.0;
-                                                if locked {
-                                                    let mut on = true;
-                                                    let _ = Self::toggle_switch(ui, &mut on);
-                                                } else if Self::toggle_switch(ui, &mut enabled) {
-                                                    tool_toggles.push((name.clone(), enabled));
-                                                }
-                                                ui.label(
-                                                    egui::RichText::new(&name)
-                                                        .font(theme::semibold(13.0))
-                                                        .color(GOLD),
-                                                );
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(description)
-                                                            .size(12.0)
-                                                            .color(TEXT_SOFT),
-                                                    )
-                                                    .wrap(),
-                                                );
-                                            });
-                                        });
-                                    ui.add_space(6.0);
-                                }
-                            });
-
-                        ui.add_space(18.0);
-
-                        // ── SECTION 3: Serveurs MCP (Model Context Protocol) ──
-                        egui::Frame::NONE
-                            .fill(SURFACE)
-                            .stroke(egui::Stroke::new(1.0, BORDER))
-                            .corner_radius(12.0)
-                            .inner_margin(18.0)
-                            .show(ui, |ui| {
-                                ui.set_max_width(card_inner_w);
-                                let mut mcp_config =
-                                    crate::mcp::McpConfig::load_with_plugins(&self.prefs.disabled_plugins);
-                                let mut mcp_changed = false;
-
+                            }
+                            1 => {
+                                // ── TAB 1: Serveurs MCP (Model Context Protocol) ──
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         egui::RichText::new(self.tr(
-                                            "MCP Tool Servers (Model Context Protocol)",
-                                            "Serveurs d'outils MCP (Model Context Protocol)",
+                                            "Connect Stdio, SSE, or HTTP Model Context Protocol servers (`mcp.json`).",
+                                            "Connectez des serveurs Model Context Protocol (Stdio, SSE ou HTTP) rechargés à chaud.",
                                         ))
-                                        .font(theme::semibold(16.0))
-                                        .color(TEXT),
+                                        .size(12.5)
+                                        .color(MUTED),
                                     );
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             if ui
                                                 .button(self.tr(
-                                                    "📂 Open mcp.json",
-                                                    "📂 Ouvrir mcp.json",
+                                                    "Open mcp.json",
+                                                    "Ouvrir mcp.json",
                                                 ))
                                                 .clicked()
                                             {
@@ -910,27 +1322,110 @@ impl DesktopApp {
                                         },
                                     );
                                 });
-                                ui.add_space(4.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(self.tr(
-                                            "MCP servers (Stdio, SSE & Streamable HTTP, plus plugin-bundled `.mcp.json` servers like `coop-anything`) hot-reload into DeepSeek and all active models without restarting.",
-                                            "Les serveurs MCP (Stdio, SSE & Streamable HTTP, ainsi que les serveurs `.mcp.json` des plugins comme `coop-anything`) se rechargent à chaud dans DeepSeek et votre IA sans relancer l'application.",
-                                        ))
-                                        .size(12.5)
-                                        .color(MUTED),
-                                    )
-                                    .wrap(),
-                                );
                                 ui.add_space(12.0);
+
+                                // Clean full-width Add MCP bar
+                                egui::Frame::NONE
+                                    .fill(card_bg)
+                                    .stroke(egui::Stroke::new(1.0, box_border))
+                                    .corner_radius(8.0)
+                                    .inner_margin(12.0)
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(content_w - 24.0);
+                                        ui.set_max_width(content_w - 24.0);
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            let w_name = 150.0;
+                                            let w_cmd = 200.0;
+                                            let w_args =
+                                                (content_w - 24.0 - w_name - w_cmd - 135.0)
+                                                    .max(120.0);
+                                            let hint_srv = self.tr("Server name", "Nom du serveur");
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut self.new_mcp_name)
+                                                    .desired_width(w_name)
+                                                    .hint_text(hint_srv),
+                                            );
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.new_mcp_command,
+                                                )
+                                                .desired_width(w_cmd)
+                                                .hint_text("npx / uvx / python / https://..."),
+                                            );
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut self.new_mcp_args)
+                                                    .desired_width(w_args)
+                                                    .hint_text("args ou JSON {\"mcpServers\": ...}"),
+                                            );
+                                            if Self::gold_button(
+                                                ui,
+                                                &self.tr("+ Add", "+ Ajouter"),
+                                            ) {
+                                                let name = self.new_mcp_name.trim().to_string();
+                                                let cmd = self.new_mcp_command.trim().to_string();
+                                                let raw_args =
+                                                    self.new_mcp_args.trim().to_string();
+                                                let json_or_url = if cmd.starts_with('{')
+                                                    || cmd.starts_with("http://")
+                                                    || cmd.starts_with("https://")
+                                                {
+                                                    Some(cmd.as_str())
+                                                } else if raw_args.starts_with('{')
+                                                    || raw_args.starts_with("http://")
+                                                    || raw_args.starts_with("https://")
+                                                {
+                                                    Some(raw_args.as_str())
+                                                } else {
+                                                    None
+                                                };
+                                                if let Some(snippet) = json_or_url {
+                                                    match mcp_config
+                                                        .import_json_or_url(&name, snippet)
+                                                    {
+                                                        Ok(_) => {
+                                                            self.new_mcp_name.clear();
+                                                            self.new_mcp_command.clear();
+                                                            self.new_mcp_args.clear();
+                                                            mcp_changed = true;
+                                                        }
+                                                        Err(err) => self.toast(err, true),
+                                                    }
+                                                } else if !name.is_empty() && !cmd.is_empty() {
+                                                    let args: Vec<String> = raw_args
+                                                        .split_whitespace()
+                                                        .map(|s| s.to_string())
+                                                        .collect();
+                                                    mcp_config.servers.insert(
+                                                        name,
+                                                        crate::mcp::ServerConfig {
+                                                            command: cmd,
+                                                            args,
+                                                            url: None,
+                                                            headers:
+                                                                std::collections::BTreeMap::new(),
+                                                            env: std::collections::BTreeMap::new(),
+                                                            enabled: true,
+                                                        },
+                                                    );
+                                                    self.new_mcp_name.clear();
+                                                    self.new_mcp_command.clear();
+                                                    self.new_mcp_args.clear();
+                                                    mcp_changed = true;
+                                                }
+                                            }
+                                        });
+                                    });
+
+                                ui.add_space(14.0);
 
                                 if mcp_config.servers.is_empty() {
                                     ui.label(
                                         egui::RichText::new(self.tr(
-                                            "No MCP server configured yet. Add one below or import a plugin/skill repository containing `.mcp.json`.",
-                                            "Aucun serveur MCP configuré. Ajoutez-en un ci-dessous ou importez un dépôt contenant `.mcp.json`.",
+                                            "No MCP server configured yet.",
+                                            "Aucun serveur MCP configuré pour le moment.",
                                         ))
-                                        .size(12.5)
+                                        .size(13.0)
                                         .color(MUTED),
                                     );
                                 } else {
@@ -939,70 +1434,125 @@ impl DesktopApp {
                                     let mut to_remove: Option<String> = None;
                                     for srv_name in srv_names {
                                         if let Some(srv) = mcp_config.servers.get_mut(&srv_name) {
-                                            egui::Frame::NONE
-                                                .fill(egui::Color32::from_rgb(0x14, 0x14, 0x14))
-                                                .stroke(egui::Stroke::new(
-                                                    1.0,
-                                                    egui::Color32::from_rgb(0x26, 0x26, 0x26),
-                                                ))
-                                                .corner_radius(8.0)
-                                                .inner_margin(10.0)
-                                                .show(ui, |ui| {
-                                                    ui.set_max_width(
-                                                        (card_inner_w - 22.0).max(200.0),
-                                                    );
-                                                    ui.horizontal_wrapped(|ui| {
-                                                        ui.spacing_mut().item_spacing.x = 10.0;
-                                                        if Self::toggle_switch(
-                                                            ui,
-                                                            &mut srv.enabled,
-                                                        ) {
-                                                            mcp_changed = true;
-                                                        }
-                                                        ui.label(
-                                                            egui::RichText::new(&srv_name)
-                                                                .font(theme::semibold(13.0))
-                                                                .color(GOLD),
-                                                        );
-                                                        ui.label(
-                                                            egui::RichText::new(
-                                                                srv.display_target(),
-                                                            )
-                                                            .size(11.5)
-                                                            .monospace()
-                                                            .color(
-                                                                if srv.effective_url().is_some() {
-                                                                    GREEN
-                                                                } else {
-                                                                    TEXT_SOFT
-                                                                },
-                                                            ),
-                                                        );
-                                                        ui.with_layout(
-                                                            egui::Layout::right_to_left(
-                                                                egui::Align::Center,
-                                                            ),
-                                                            |ui| {
-                                                                if ui
-                                                                    .small_button(
-                                                                        egui::RichText::new(
-                                                                            self.tr(
-                                                                                "Delete",
-                                                                                "Supprimer",
-                                                                            ),
-                                                                        )
-                                                                        .color(RED),
-                                                                    )
-                                                                    .clicked()
-                                                                {
-                                                                    to_remove =
-                                                                        Some(srv_name.clone());
-                                                                }
-                                                            },
-                                                        );
-                                                    });
-                                                });
-                                            ui.add_space(6.0);
+                                            let (row_rect, row_resp) = ui.allocate_exact_size(
+                                                egui::vec2(content_w, 56.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            let hovered = ui.rect_contains_pointer(row_rect)
+                                                || row_resp.hovered();
+                                            ui.painter().rect_filled(
+                                                row_rect,
+                                                8.0,
+                                                if hovered { card_bg_hov } else { card_bg },
+                                            );
+                                            ui.painter().rect_stroke(
+                                                row_rect,
+                                                8.0,
+                                                egui::Stroke::new(1.0, card_border),
+                                                egui::StrokeKind::Inside,
+                                            );
+
+                                            let toggle_rect = egui::Rect::from_center_size(
+                                                egui::pos2(
+                                                    row_rect.left() + 30.0,
+                                                    row_rect.center().y,
+                                                ),
+                                                egui::vec2(34.0, 18.0),
+                                            );
+                                            let toggle_resp = ui
+                                                .interact(
+                                                    toggle_rect,
+                                                    egui::Id::new(("mcp-tog", &srv_name)),
+                                                    egui::Sense::click(),
+                                                )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                            if toggle_resp.clicked() {
+                                                srv.enabled = !srv.enabled;
+                                                mcp_changed = true;
+                                            }
+                                            ui.painter().rect_filled(
+                                                toggle_rect,
+                                                9.0,
+                                                if srv.enabled {
+                                                    GOLD
+                                                } else {
+                                                    egui::Color32::from_rgb(0x32, 0x32, 0x2F)
+                                                },
+                                            );
+                                            let knob_x = if srv.enabled {
+                                                toggle_rect.right() - 9.0
+                                            } else {
+                                                toggle_rect.left() + 9.0
+                                            };
+                                            ui.painter().circle_filled(
+                                                egui::pos2(knob_x, toggle_rect.center().y),
+                                                7.0,
+                                                if srv.enabled {
+                                                    egui::Color32::from_rgb(0x14, 0x14, 0x13)
+                                                } else {
+                                                    MUTED
+                                                },
+                                            );
+
+                                            ui.painter().text(
+                                                egui::pos2(
+                                                    row_rect.left() + 60.0,
+                                                    row_rect.top() + 19.0,
+                                                ),
+                                                egui::Align2::LEFT_CENTER,
+                                                &srv_name,
+                                                theme::semibold(13.5),
+                                                TEXT,
+                                            );
+                                            let target_rect = egui::Rect::from_min_max(
+                                                egui::pos2(
+                                                    row_rect.left() + 60.0,
+                                                    row_rect.top() + 30.0,
+                                                ),
+                                                egui::pos2(
+                                                    row_rect.right() - 48.0,
+                                                    row_rect.bottom() - 6.0,
+                                                ),
+                                            );
+                                            self.draw_truncated(
+                                                ui,
+                                                target_rect,
+                                                &srv.display_target(),
+                                                11.5,
+                                                DIM,
+                                            );
+
+                                            let del_rect = egui::Rect::from_center_size(
+                                                egui::pos2(
+                                                    row_rect.right() - 26.0,
+                                                    row_rect.center().y,
+                                                ),
+                                                egui::vec2(28.0, 28.0),
+                                            );
+                                            let del_resp = ui
+                                                .interact(
+                                                    del_rect,
+                                                    egui::Id::new(("mcp-del", &srv_name)),
+                                                    egui::Sense::click(),
+                                                )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                            if del_resp.hovered() {
+                                                ui.painter().rect_filled(
+                                                    del_rect,
+                                                    6.0,
+                                                    RED.gamma_multiply(0.16),
+                                                );
+                                            }
+                                            theme::x(
+                                                ui.painter(),
+                                                del_rect.center(),
+                                                7.5,
+                                                if del_resp.hovered() { RED } else { MUTED },
+                                            );
+                                            if del_resp.clicked() {
+                                                to_remove = Some(srv_name.clone());
+                                            }
+                                            ui.add_space(8.0);
                                         }
                                     }
                                     if let Some(rem) = to_remove {
@@ -1011,78 +1561,6 @@ impl DesktopApp {
                                     }
                                 }
 
-                                ui.add_space(10.0);
-                                let mcp_name_hint =
-                                    self.tr("Name (e.g. coop-anything)", "Nom (ex: coop-anything)");
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.0;
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.new_mcp_name)
-                                            .desired_width(130.0)
-                                            .hint_text(mcp_name_hint),
-                                    );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.new_mcp_command)
-                                            .desired_width(170.0)
-                                            .hint_text("python / npx / uvx / https://..."),
-                                    );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.new_mcp_args)
-                                            .desired_width(240.0)
-                                            .hint_text("args ou JSON {\"mcpServers\": ...}"),
-                                    );
-                                    if Self::gold_button(ui, &self.tr("+ Add MCP", "+ Ajouter MCP"))
-                                    {
-                                        let name = self.new_mcp_name.trim().to_string();
-                                        let cmd = self.new_mcp_command.trim().to_string();
-                                        let raw_args = self.new_mcp_args.trim().to_string();
-                                        let json_or_url = if cmd.starts_with('{')
-                                            || cmd.starts_with("http://")
-                                            || cmd.starts_with("https://")
-                                        {
-                                            Some(cmd.as_str())
-                                        } else if raw_args.starts_with('{')
-                                            || raw_args.starts_with("http://")
-                                            || raw_args.starts_with("https://")
-                                        {
-                                            Some(raw_args.as_str())
-                                        } else {
-                                            None
-                                        };
-                                        if let Some(snippet) = json_or_url {
-                                            match mcp_config.import_json_or_url(&name, snippet) {
-                                                Ok(_) => {
-                                                    self.new_mcp_name.clear();
-                                                    self.new_mcp_command.clear();
-                                                    self.new_mcp_args.clear();
-                                                    mcp_changed = true;
-                                                }
-                                                Err(err) => self.toast(err, true),
-                                            }
-                                        } else if !name.is_empty() && !cmd.is_empty() {
-                                            let args: Vec<String> = raw_args
-                                                .split_whitespace()
-                                                .map(|s| s.to_string())
-                                                .collect();
-                                            mcp_config.servers.insert(
-                                                name,
-                                                crate::mcp::ServerConfig {
-                                                    command: cmd,
-                                                    args,
-                                                    url: None,
-                                                    headers: std::collections::BTreeMap::new(),
-                                                    env: std::collections::BTreeMap::new(),
-                                                    enabled: true,
-                                                },
-                                            );
-                                            self.new_mcp_name.clear();
-                                            self.new_mcp_command.clear();
-                                            self.new_mcp_args.clear();
-                                            mcp_changed = true;
-                                        }
-                                    }
-                                });
-
                                 if mcp_changed {
                                     if let Err(err) = mcp_config.save() {
                                         self.toast(err, true);
@@ -1090,203 +1568,352 @@ impl DesktopApp {
                                         self.toast(
                                             self.tr(
                                                 "MCP config saved (live reloaded).",
-                                                "Configuration MCP enregistrée (rechargée à chaud).",
+                                                "Configuration MCP enregistrée.",
                                             ),
                                             false,
                                         );
                                     }
                                 }
-                            });
+                            }
+                            2 => {
+                                // ── TAB 2: Outils natifs de l'agent ──
+                                ui.label(
+                                    egui::RichText::new(self.tr(
+                                        "Enable or disable built-in tools available to the agent during conversations.",
+                                        "Activez ou désactivez les outils natifs mis à disposition de l'agent.",
+                                    ))
+                                    .size(12.5)
+                                    .color(MUTED),
+                                );
+                                ui.add_space(12.0);
 
-                        ui.add_space(18.0);
-                        for (folder, label) in [
-                            ("plugins", self.tr("Plugins", "Plugins")),
-                            (
-                                "extensions",
-                                self.tr("Apps & Extensions", "Applications & Extensions"),
-                            ),
-                        ] {
-                            egui::Frame::NONE
-                                .fill(SURFACE)
-                                .stroke(egui::Stroke::new(1.0, BORDER))
-                                .corner_radius(12.0)
-                                .inner_margin(18.0)
-                                .show(ui, |ui| {
-                                    ui.set_max_width(card_inner_w);
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(label)
-                                                .font(theme::semibold(15.0))
-                                                .color(TEXT),
+                                for tool in tools_defs {
+                                    let name = tool["function"]["name"]
+                                        .as_str()
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let description =
+                                        tool["function"]["description"].as_str().unwrap_or("");
+                                    let locked = name == "finish";
+                                    let mut enabled =
+                                        locked || !self.prefs.disabled_tools.contains(&name);
+
+                                    let (row_rect, row_resp) = ui.allocate_exact_size(
+                                        egui::vec2(content_w, 60.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    let hovered =
+                                        ui.rect_contains_pointer(row_rect) || row_resp.hovered();
+                                    ui.painter().rect_filled(
+                                        row_rect,
+                                        8.0,
+                                        if hovered { card_bg_hov } else { card_bg },
+                                    );
+                                    ui.painter().rect_stroke(
+                                        row_rect,
+                                        8.0,
+                                        egui::Stroke::new(1.0, card_border),
+                                        egui::StrokeKind::Inside,
+                                    );
+
+                                    let toggle_rect = egui::Rect::from_center_size(
+                                        egui::pos2(row_rect.left() + 30.0, row_rect.center().y),
+                                        egui::vec2(34.0, 18.0),
+                                    );
+                                    let toggle_resp = ui
+                                        .interact(
+                                            toggle_rect,
+                                            egui::Id::new(("tool-tog", &name)),
+                                            egui::Sense::click(),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    if !locked && toggle_resp.clicked() {
+                                        enabled = !enabled;
+                                        tool_toggles.push((name.clone(), enabled));
+                                    }
+                                    ui.painter().rect_filled(
+                                        toggle_rect,
+                                        9.0,
+                                        if enabled {
+                                            GOLD
+                                        } else {
+                                            egui::Color32::from_rgb(0x32, 0x32, 0x2F)
+                                        },
+                                    );
+                                    let knob_x = if enabled {
+                                        toggle_rect.right() - 9.0
+                                    } else {
+                                        toggle_rect.left() + 9.0
+                                    };
+                                    ui.painter().circle_filled(
+                                        egui::pos2(knob_x, toggle_rect.center().y),
+                                        7.0,
+                                        if enabled {
+                                            egui::Color32::from_rgb(0x14, 0x14, 0x13)
+                                        } else {
+                                            MUTED
+                                        },
+                                    );
+
+                                    ui.painter().text(
+                                        egui::pos2(row_rect.left() + 60.0, row_rect.top() + 20.0),
+                                        egui::Align2::LEFT_CENTER,
+                                        &name,
+                                        egui::FontId::monospace(13.0),
+                                        if enabled { TEXT } else { MUTED },
+                                    );
+                                    let desc_rect = egui::Rect::from_min_max(
+                                        egui::pos2(row_rect.left() + 60.0, row_rect.top() + 32.0),
+                                        egui::pos2(
+                                            row_rect.right() - 16.0,
+                                            row_rect.bottom() - 6.0,
+                                        ),
+                                    );
+                                    self.draw_truncated(
+                                        ui,
+                                        desc_rect,
+                                        description,
+                                        12.0,
+                                        if enabled { TEXT_SOFT } else { DIM },
+                                    );
+                                    ui.add_space(8.0);
+                                }
+                            }
+                            _ => {
+                                // ── TAB 3: Plugins & Extensions ──
+                                // Built-in GitHub plugin card
+                                let mut gh_enabled = self.github.enabled;
+                                let (gh_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(content_w, 62.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect_filled(gh_rect, 8.0, card_bg);
+                                ui.painter().rect_stroke(
+                                    gh_rect,
+                                    8.0,
+                                    egui::Stroke::new(1.0, card_border),
+                                    egui::StrokeKind::Inside,
+                                );
+                                let gh_tog_rect = egui::Rect::from_center_size(
+                                    egui::pos2(gh_rect.left() + 30.0, gh_rect.center().y),
+                                    egui::vec2(34.0, 18.0),
+                                );
+                                let gh_tog_resp = ui
+                                    .interact(
+                                        gh_tog_rect,
+                                        egui::Id::new("plugin-gh-tog"),
+                                        egui::Sense::click(),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if gh_tog_resp.clicked() {
+                                    gh_enabled = !gh_enabled;
+                                    github_plugin_toggle = Some(gh_enabled);
+                                }
+                                ui.painter().rect_filled(
+                                    gh_tog_rect,
+                                    9.0,
+                                    if gh_enabled {
+                                        GOLD
+                                    } else {
+                                        egui::Color32::from_rgb(0x32, 0x32, 0x2F)
+                                    },
+                                );
+                                let gh_knob = if gh_enabled {
+                                    gh_tog_rect.right() - 9.0
+                                } else {
+                                    gh_tog_rect.left() + 9.0
+                                };
+                                ui.painter().circle_filled(
+                                    egui::pos2(gh_knob, gh_tog_rect.center().y),
+                                    7.0,
+                                    if gh_enabled {
+                                        egui::Color32::from_rgb(0x14, 0x14, 0x13)
+                                    } else {
+                                        MUTED
+                                    },
+                                );
+                                ui.painter().text(
+                                    egui::pos2(gh_rect.left() + 60.0, gh_rect.top() + 20.0),
+                                    egui::Align2::LEFT_CENTER,
+                                    "GitHub",
+                                    theme::semibold(13.5),
+                                    TEXT,
+                                );
+                                ui.painter().text(
+                                    egui::pos2(gh_rect.left() + 60.0, gh_rect.top() + 41.0),
+                                    egui::Align2::LEFT_CENTER,
+                                    self.tr(
+                                        "Built-in GitHub repository & pull request integration.",
+                                        "Intégration native des dépôts, branches et pull requests GitHub.",
+                                    ),
+                                    egui::FontId::proportional(12.0),
+                                    TEXT_SOFT,
+                                );
+                                let cfg_rect = egui::Rect::from_center_size(
+                                    egui::pos2(gh_rect.right() - 56.0, gh_rect.center().y),
+                                    egui::vec2(88.0, 28.0),
+                                );
+                                let cfg_resp = ui
+                                    .interact(
+                                        cfg_rect,
+                                        egui::Id::new("plugin-gh-cfg"),
+                                        egui::Sense::click(),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                ui.painter().rect_filled(
+                                    cfg_rect,
+                                    6.0,
+                                    if cfg_resp.hovered() { card_bg_hov } else { box_bg },
+                                );
+                                ui.painter().rect_stroke(
+                                    cfg_rect,
+                                    6.0,
+                                    egui::Stroke::new(
+                                        1.0,
+                                        if cfg_resp.hovered() { GOLD } else { box_border },
+                                    ),
+                                    egui::StrokeKind::Inside,
+                                );
+                                ui.painter().text(
+                                    cfg_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    self.tr("Configure", "Configurer"),
+                                    egui::FontId::proportional(12.0),
+                                    TEXT,
+                                );
+                                if cfg_resp.clicked() {
+                                    self.open_settings();
+                                    self.settings_section = 1;
+                                }
+
+                                ui.add_space(10.0);
+
+                                for (folder, list) in [
+                                    ("plugins", &plugins_list),
+                                    ("extensions", &extensions_list),
+                                ] {
+                                    for item in list {
+                                        let item_dir = store::data_dir().join(folder).join(item);
+                                        let mut enabled = !self
+                                            .prefs
+                                            .disabled_plugins
+                                            .iter()
+                                            .any(|p| p.eq_ignore_ascii_case(item));
+                                        let (p_rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(content_w, 58.0),
+                                            egui::Sense::hover(),
                                         );
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if ui
-                                                    .button(self.tr(
-                                                        "Open folder",
-                                                        "Ouvrir le dossier",
-                                                    ))
-                                                    .clicked()
-                                                {
-                                                    let dir = store::data_dir().join(folder);
-                                                    let _ = std::fs::create_dir_all(&dir);
-                                                    let _ = std::process::Command::new("explorer")
-                                                        .arg(dir)
-                                                        .spawn();
-                                                }
+                                        ui.painter().rect_filled(p_rect, 8.0, card_bg);
+                                        ui.painter().rect_stroke(
+                                            p_rect,
+                                            8.0,
+                                            egui::Stroke::new(1.0, card_border),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        let p_tog = egui::Rect::from_center_size(
+                                            egui::pos2(p_rect.left() + 30.0, p_rect.center().y),
+                                            egui::vec2(34.0, 18.0),
+                                        );
+                                        let p_tog_resp = ui
+                                            .interact(
+                                                p_tog,
+                                                egui::Id::new(("plg-tog", item)),
+                                                egui::Sense::click(),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        if p_tog_resp.clicked() {
+                                            enabled = !enabled;
+                                            plugin_toggles.push((item.clone(), enabled));
+                                        }
+                                        ui.painter().rect_filled(
+                                            p_tog,
+                                            9.0,
+                                            if enabled {
+                                                GOLD
+                                            } else {
+                                                egui::Color32::from_rgb(0x32, 0x32, 0x2F)
                                             },
                                         );
-                                    });
-                                    ui.add_space(8.0);
-                                    if folder == "plugins" {
-                                        let mut gh_enabled = self.github.enabled;
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 10.0;
-                                            if Self::toggle_switch(ui, &mut gh_enabled) {
-                                                github_plugin_toggle = Some(gh_enabled);
-                                            }
-                                            ui.label(
-                                                egui::RichText::new("github (Built-in Plugin)")
-                                                    .font(theme::semibold(13.0))
-                                                    .color(GOLD),
-                                            );
-                                            if ui
-                                                .small_button(self.tr("Configure", "Configurer"))
-                                                .clicked()
-                                            {
-                                                self.open_settings();
-                                                self.settings_section = 9;
-                                            }
-                                        });
-                                        ui.add_space(6.0);
-                                    }
-                                    let items = store::installed_folder(folder);
-                                    if items.is_empty() {
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "{}  {}",
-                                                self.tr(
-                                                    "Drop packages (with SKILL.md or mcp.json) into:",
-                                                    "Placez vos paquets (avec SKILL.md ou mcp.json) dans :"
-                                                ),
-                                                store::data_dir().join(folder).display()
-                                            ))
-                                            .size(12.0)
-                                            .color(MUTED),
+                                        let knob_x = if enabled {
+                                            p_tog.right() - 9.0
+                                        } else {
+                                            p_tog.left() + 9.0
+                                        };
+                                        ui.painter().circle_filled(
+                                            egui::pos2(knob_x, p_tog.center().y),
+                                            7.0,
+                                            if enabled {
+                                                egui::Color32::from_rgb(0x14, 0x14, 0x13)
+                                            } else {
+                                                MUTED
+                                            },
                                         );
-                                    } else {
-                                        for item in items {
-                                            let item_dir = store::data_dir().join(folder).join(&item);
-                                            let has_mcp = item_dir.join(".mcp.json").is_file()
-                                                || item_dir.join("mcp.json").is_file()
-                                                || item_dir.join("plugin.json").is_file();
-                                            let has_playbook = item_dir.join("AGENTS.md").is_file()
-                                                || item_dir.join("CLAUDE.md").is_file()
-                                                || item_dir.join("SKILL.md").is_file();
-                                            let has_subskills = item_dir.join(".agents/skills").is_dir()
-                                                || item_dir.join(".claude/skills").is_dir()
-                                                || item_dir.join("skills").is_dir();
-                                            let mut enabled = !self
-                                                .prefs
-                                                .disabled_plugins
-                                                .iter()
-                                                .any(|p| p.eq_ignore_ascii_case(&item));
-                                            egui::Frame::NONE
-                                                .fill(egui::Color32::from_rgb(0x14, 0x14, 0x14))
-                                                .stroke(egui::Stroke::new(
-                                                    1.0,
-                                                    egui::Color32::from_rgb(0x26, 0x26, 0x26),
-                                                ))
-                                                .corner_radius(8.0)
-                                                .inner_margin(10.0)
-                                                .show(ui, |ui| {
-                                                    ui.set_max_width(
-                                                        (card_inner_w - 22.0).max(200.0),
-                                                    );
-                                                    ui.horizontal_wrapped(|ui| {
-                                                        ui.spacing_mut().item_spacing.x = 8.0;
-                                                        if Self::toggle_switch(ui, &mut enabled) {
-                                                            plugin_toggles
-                                                                .push((item.clone(), enabled));
-                                                        }
-                                                        ui.label(
-                                                            egui::RichText::new(&item)
-                                                                .font(theme::semibold(13.0))
-                                                                .color(TEXT),
-                                                        );
-                                                        if has_mcp {
-                                                            egui::Frame::NONE
-                                                                .fill(SURFACE_RAISED)
-                                                                .stroke(egui::Stroke::new(1.0, BORDER))
-                                                                .corner_radius(4.0)
-                                                                .inner_margin(egui::Margin::symmetric(6, 2))
-                                                                .show(ui, |ui| {
-                                                                    ui.label(
-                                                                        egui::RichText::new("MCP SERVER")
-                                                                            .size(10.0)
-                                                                            .color(GOLD),
-                                                                    );
-                                                                });
-                                                        }
-                                                        if has_playbook {
-                                                            egui::Frame::NONE
-                                                                .fill(SURFACE_RAISED)
-                                                                .stroke(egui::Stroke::new(1.0, BORDER))
-                                                                .corner_radius(4.0)
-                                                                .inner_margin(egui::Margin::symmetric(6, 2))
-                                                                .show(ui, |ui| {
-                                                                    ui.label(
-                                                                        egui::RichText::new("PLAYBOOK")
-                                                                            .size(10.0)
-                                                                            .color(GREEN),
-                                                                    );
-                                                                });
-                                                        }
-                                                        if has_subskills {
-                                                            egui::Frame::NONE
-                                                                .fill(SURFACE_RAISED)
-                                                                .stroke(egui::Stroke::new(1.0, BORDER))
-                                                                .corner_radius(4.0)
-                                                                .inner_margin(egui::Margin::symmetric(6, 2))
-                                                                .show(ui, |ui| {
-                                                                    ui.label(
-                                                                        egui::RichText::new("SUB-SKILLS")
-                                                                            .size(10.0)
-                                                                            .color(BLUE),
-                                                                    );
-                                                                });
-                                                        }
-                                                        ui.with_layout(
-                                                            egui::Layout::right_to_left(
-                                                                egui::Align::Center,
-                                                            ),
-                                                            |ui| {
-                                                                if ui
-                                                                    .small_button(self.tr(
-                                                                        "📁 Folder",
-                                                                        "📁 Dossier",
-                                                                    ))
-                                                                    .clicked()
-                                                                {
-                                                                    let _ = std::process::Command::new("explorer")
-                                                                        .arg(&item_dir)
-                                                                        .spawn();
-                                                                }
-                                                            },
-                                                        );
-                                                    });
-                                                });
-                                            ui.add_space(6.0);
+                                        ui.painter().text(
+                                            egui::pos2(p_rect.left() + 60.0, p_rect.top() + 20.0),
+                                            egui::Align2::LEFT_CENTER,
+                                            item,
+                                            theme::semibold(13.5),
+                                            TEXT,
+                                        );
+                                        let path_rect = egui::Rect::from_min_max(
+                                            egui::pos2(p_rect.left() + 60.0, p_rect.top() + 32.0),
+                                            egui::pos2(
+                                                p_rect.right() - 52.0,
+                                                p_rect.bottom() - 6.0,
+                                            ),
+                                        );
+                                        self.draw_truncated(
+                                            ui,
+                                            path_rect,
+                                            &item_dir.display().to_string(),
+                                            11.5,
+                                            DIM,
+                                        );
+                                        let fld_rect = egui::Rect::from_center_size(
+                                            egui::pos2(
+                                                p_rect.right() - 26.0,
+                                                p_rect.center().y,
+                                            ),
+                                            egui::vec2(28.0, 28.0),
+                                        );
+                                        let fld_resp = ui
+                                            .interact(
+                                                fld_rect,
+                                                egui::Id::new(("plg-fld", item)),
+                                                egui::Sense::click(),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        theme::folder(
+                                            ui.painter(),
+                                            egui::Rect::from_center_size(
+                                                fld_rect.center(),
+                                                egui::vec2(12.0, 12.0),
+                                            ),
+                                            if fld_resp.hovered() { TEXT } else { MUTED },
+                                            false,
+                                        );
+                                        if fld_resp.clicked() {
+                                            let _ = std::process::Command::new("explorer")
+                                                .arg(&item_dir)
+                                                .spawn();
                                         }
+                                        ui.add_space(8.0);
                                     }
-                                });
-                            ui.add_space(14.0);
+                                }
+                            }
                         }
-                        ui.add_space(24.0);
+
+                        ui.add_space(36.0);
                     });
                 });
             });
+
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(tab_id, active_tab);
+            d.insert_temp(filter_id, skill_filter);
+            d.insert_temp(gh_open_id, gh_import_open);
+            d.insert_temp(search_id, search_query);
+        });
 
         if let Some(gh_on) = github_plugin_toggle {
             self.github.enabled = gh_on;
@@ -1305,6 +1932,7 @@ impl DesktopApp {
             {
                 self.prefs.disabled_plugins.push(name);
             }
+            crate::skills::invalidate_skills_cache();
             self.save_prefs();
         }
         for (name, enabled) in tool_toggles {
@@ -1334,70 +1962,144 @@ impl DesktopApp {
 
     pub(super) fn draw_automations(&mut self, ui: &mut egui::Ui) {
         self.refresh_automations();
-        let body = self.page_header(ui, "Automate");
-        let mut body_ui = self.page_body(ui, body);
-        let width = (body_ui.available_width() - 80.0).min(760.0).max(280.0);
-        let padding = ((body_ui.available_width() - width) / 2.0).max(0.0);
         let mut run: Option<String> = None;
         let mut remove: Option<String> = None;
         let mut toggle: Option<(String, bool)> = None;
         let mut create = false;
-        egui::ScrollArea::vertical().id_salt("automations-scroll").show(&mut body_ui, |ui| {
-            ui.add_space(20.0);
-            ui.horizontal(|ui| {
-                ui.add_space(padding);
-                ui.vertical(|ui| {
-                    ui.set_width(width);
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(self.tr("Automations", "Automatisations")).font(theme::semibold(14.0)).color(TEXT));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button(self.tr("New automation", "Nouvelle automatisation")).clicked() {
-                                create = true;
-                            }
+        let card_bg = egui::Color32::from_rgb(0x18, 0x18, 0x16);
+        let card_border = egui::Color32::from_rgb(0x24, 0x24, 0x22);
+
+        egui::ScrollArea::vertical()
+            .id_salt("automations-scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let avail_w = ui.available_width();
+                let content_w = (avail_w - 96.0).clamp(360.0, 860.0);
+                let left_pad = ((avail_w - content_w) * 0.5).max(24.0);
+
+                ui.add_space(54.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(left_pad);
+                    ui.vertical(|ui| {
+                        ui.set_width(content_w);
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    egui::RichText::new(
+                                        self.tr("Automations", "Automatisations"),
+                                    )
+                                    .font(theme::semibold(20.0))
+                                    .color(TEXT),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(self.tr(
+                                        "Save recurring prompts and launch them in one click.",
+                                        "Enregistrez des instructions récurrentes pour les lancer en un clic.",
+                                    ))
+                                    .size(13.0)
+                                    .color(MUTED),
+                                );
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let btn = egui::Button::new(
+                                        egui::RichText::new(self.tr(
+                                            "+ New automation",
+                                            "+ Nouvelle automatisation",
+                                        ))
+                                        .font(theme::semibold(12.0))
+                                        .color(egui::Color32::from_rgb(0x14, 0x14, 0x13)),
+                                    )
+                                    .fill(GOLD)
+                                    .corner_radius(7.0);
+                                    if ui.add(btn).clicked() {
+                                        create = true;
+                                    }
+                                },
+                            );
                         });
-                    });
-                    ui.add_space(10.0);
-                    if self.automations.is_empty() {
-                        ui.label(
-                            egui::RichText::new(self.tr(
-                                "No automations yet. Create one to run a saved prompt as a conversation.",
-                                "Aucune automatisation. Creez-en une pour lancer un prompt enregistre.",
-                            ))
-                            .size(12.5)
-                            .color(MUTED),
+                        ui.add_space(24.0);
+                        let sep_y = ui.cursor().top();
+                        let col_left = ui.cursor().left();
+                        ui.painter().hline(
+                            col_left..=(col_left + content_w),
+                            sep_y,
+                            egui::Stroke::new(1.0, BORDER),
                         );
-                    }
-                    for automation in self.automations.clone() {
-                        ui.add_space(8.0);
-                        egui::Frame::NONE
-                            .fill(SURFACE)
-                            .corner_radius(8.0)
-                            .inner_margin(12.0)
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new(&automation.name).size(13.5).color(TEXT));
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if ui.button(self.tr("Delete", "Supprimer")).clicked() {
-                                            remove = Some(automation.id.clone());
-                                        }
-                                        if ui.button(self.tr("Run", "Lancer")).clicked() {
-                                            run = Some(automation.prompt.clone());
-                                        }
+                        ui.add_space(16.0);
+
+                        if self.automations.is_empty() {
+                            ui.label(
+                                egui::RichText::new(self.tr(
+                                    "No automations yet. Create one to run a saved prompt as a conversation.",
+                                    "Aucune automatisation enregistrée.",
+                                ))
+                                .size(13.0)
+                                .color(MUTED),
+                            );
+                        }
+                        for automation in self.automations.clone() {
+                            egui::Frame::NONE
+                                .fill(card_bg)
+                                .stroke(egui::Stroke::new(1.0, card_border))
+                                .corner_radius(8.0)
+                                .inner_margin(14.0)
+                                .show(ui, |ui| {
+                                    ui.set_min_width(content_w - 28.0);
+                                    ui.set_max_width(content_w - 28.0);
+                                    ui.horizontal(|ui| {
                                         let mut enabled = automation.enabled;
-                                        if ui.checkbox(&mut enabled, self.tr("Enabled", "Active")).changed() {
+                                        if Self::toggle_switch(ui, &mut enabled) {
                                             toggle = Some((automation.id.clone(), enabled));
                                         }
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            egui::RichText::new(&automation.name)
+                                                .font(theme::semibold(13.5))
+                                                .color(TEXT),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                if ui
+                                                    .small_button(
+                                                        egui::RichText::new(self.tr(
+                                                            "Delete",
+                                                            "Supprimer",
+                                                        ))
+                                                        .color(RED),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    remove = Some(automation.id.clone());
+                                                }
+                                                if Self::gold_button(
+                                                    ui,
+                                                    &self.tr("Run", "Lancer"),
+                                                ) {
+                                                    run = Some(automation.prompt.clone());
+                                                }
+                                            },
+                                        );
                                     });
+                                    if !automation.prompt.trim().is_empty() {
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            egui::RichText::new(&automation.prompt)
+                                                .size(12.5)
+                                                .color(TEXT_SOFT),
+                                        );
+                                    }
                                 });
-                                if !automation.prompt.trim().is_empty() {
-                                    ui.label(egui::RichText::new(&automation.prompt).size(12.0).color(MUTED));
-                                }
-                            });
-                    }
-                    ui.add_space(20.0);
+                            ui.add_space(8.0);
+                        }
+                        ui.add_space(20.0);
+                    });
                 });
             });
-        });
         if create {
             self.automation_dialog = true;
             self.automation_name.clear();
@@ -1549,10 +2251,14 @@ impl DesktopApp {
             .id_salt("settings-content")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.add_space(54.0);
+                let avail_w = ui.available_width();
+                let content_w = (avail_w - 96.0).clamp(360.0, 760.0);
+                let left_pad = ((avail_w - content_w) * 0.5).max(24.0);
+                let top_pad = ((ui.available_height() - 560.0) * 0.25).clamp(48.0, 110.0);
+
+                ui.add_space(top_pad);
                 ui.horizontal(|ui| {
-                    ui.add_space(80.0);
-                    let content_w = (ui.available_width() - 80.0).min(720.0).max(360.0);
+                    ui.add_space(left_pad);
                     ui.vertical(|ui| {
                         ui.set_width(content_w);
 
@@ -1652,7 +2358,7 @@ impl DesktopApp {
 
                         ui.add_space(16.0);
 
-                        let box_w = 300.0f32.min(content_w * 0.48);
+                        let box_w = 320.0f32.min(content_w * 0.48);
                         let box_h = 38.0;
                         let box_bg = egui::Color32::from_rgb(0x1C, 0x1C, 0x1A);
                         let box_border = egui::Color32::from_rgb(0x2A, 0x2A, 0x27);
@@ -1660,7 +2366,7 @@ impl DesktopApp {
 
                         match self.settings_section {
                             0 => {
-                                // ── Row 0: Connexion par fournisseur (Icônes) ────────────────
+                                // ── Row 0: Connexion par fournisseur (Grille 3x3 équilibrée) ──
                                 ui.add_space(4.0);
                                 ui.label(
                                     egui::RichText::new(self.tr(
@@ -1672,6 +2378,7 @@ impl DesktopApp {
                                 );
                                 ui.add_space(8.0);
                                 let mut switch_to_provider: Option<(&'static str, bool)> = None;
+                                let card_w = ((content_w - 16.0) / 3.0).max(110.0);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
                                     for info in providers::PROVIDERS {
@@ -1690,6 +2397,7 @@ impl DesktopApp {
                                             "kimi" => "Kimi",
                                             "mimo" => "MiMo",
                                             "openrouter" => "OpenRouter",
+                                            "opencode" => "OpenCode",
                                             "ollama" => "Ollama",
                                             _ => info.label,
                                         };
@@ -1701,10 +2409,10 @@ impl DesktopApp {
                                             "kimi" => "Moonshot AI",
                                             "mimo" => "Xiaomi",
                                             "openrouter" => "Multi-LLM",
+                                            "opencode" => "Zen API",
                                             "ollama" => "Local",
                                             _ => "API",
                                         };
-                                        let card_w = ((content_w - 24.0) / 4.0).clamp(110.0, 174.0);
                                         let (card_r, card_resp) = ui.allocate_exact_size(
                                             egui::vec2(card_w, 56.0),
                                             egui::Sense::click(),
@@ -1757,18 +2465,18 @@ impl DesktopApp {
                                             egui::Color32::from_rgb(0x45, 0x44, 0x40)
                                         };
                                         ui.painter().circle_filled(
-                                            egui::pos2(card_r.right() - 9.0, card_r.top() + 9.0),
+                                            egui::pos2(card_r.right() - 10.0, card_r.top() + 10.0),
                                             3.0,
                                             dot_col,
                                         );
                                         // Vector provider logo on left
                                         let icon_center = egui::pos2(
-                                            card_r.left() + 18.0,
+                                            card_r.left() + 20.0,
                                             card_r.center().y,
                                         );
                                         ui.painter().circle_filled(
                                             icon_center,
-                                            12.0,
+                                            13.0,
                                             egui::Color32::from_rgba_unmultiplied(
                                                 brand_col.r(),
                                                 brand_col.g(),
@@ -1784,17 +2492,17 @@ impl DesktopApp {
                                             brand_col,
                                         );
                                         ui.painter().text(
-                                            egui::pos2(card_r.left() + 35.0, card_r.center().y - 6.5),
+                                            egui::pos2(card_r.left() + 40.0, card_r.center().y - 6.5),
                                             egui::Align2::LEFT_CENTER,
                                             short_title,
-                                            theme::semibold(11.5),
+                                            theme::semibold(12.0),
                                             if is_active { TEXT } else { TEXT_SOFT },
                                         );
                                         ui.painter().text(
-                                            egui::pos2(card_r.left() + 35.0, card_r.center().y + 7.5),
+                                            egui::pos2(card_r.left() + 40.0, card_r.center().y + 7.5),
                                             egui::Align2::LEFT_CENTER,
                                             account_sub,
-                                            egui::FontId::proportional(9.5),
+                                            egui::FontId::proportional(10.0),
                                             if is_active { GOLD } else { DIM },
                                         );
                                         if card_resp.clicked() {
@@ -1833,9 +2541,9 @@ impl DesktopApp {
                                     self.sync_active_model_to_conversation();
                                     self.refresh_provider_models(p_id, true);
                                 }
-                                ui.add_space(10.0);
+                                ui.add_space(12.0);
                                 ui.painter().hline(
-                                    ui.max_rect().x_range(),
+                                    tabs_rect.x_range(),
                                     ui.cursor().top(),
                                     egui::Stroke::new(1.0, sep_col),
                                 );
@@ -1892,7 +2600,7 @@ impl DesktopApp {
                                 ui.painter().text(
                                     egui::pos2(b1.left() + 34.0, b1.center().y),
                                     egui::Align2::LEFT_CENTER,
-                                    crate::model::truncate(&display_str, 31),
+                                    crate::model::truncate(&display_str, 33),
                                     egui::FontId::proportional(13.0),
                                     TEXT,
                                 );
@@ -2052,7 +2760,7 @@ impl DesktopApp {
                                                                 pui.painter().text(
                                                                     egui::pos2(mr.left() + 10.0, mr.center().y),
                                                                     egui::Align2::LEFT_CENTER,
-                                                                    crate::model::truncate(m, 32),
+                                                                    crate::model::truncate(m, 34),
                                                                     if is_m {
                                                                         theme::semibold(12.0)
                                                                     } else {
@@ -2277,12 +2985,13 @@ impl DesktopApp {
                                 let active_p = self.llm.active.clone();
                                 let (auth_url, auth_label_fr) =
                                     providers::provider_auth_url(&active_p);
+                                let action_w = ((content_w - 16.0) / 3.0).max(110.0);
                                 ui.add_space(6.0);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
                                     // Web Account Sign-in / API Key Page button
                                     let (btn_r, btn_resp) = ui.allocate_exact_size(
-                                        egui::vec2(265.0, 32.0),
+                                        egui::vec2(action_w, 34.0),
                                         egui::Sense::click(),
                                     );
                                     let btn_resp = btn_resp
@@ -2317,7 +3026,7 @@ impl DesktopApp {
                                     ui.painter().text(
                                         egui::pos2(btn_r.left() + 30.0, btn_r.center().y),
                                         egui::Align2::LEFT_CENTER,
-                                        crate::model::truncate(auth_label_fr, 31),
+                                        crate::model::truncate(auth_label_fr, 27),
                                         theme::semibold(11.5),
                                         TEXT,
                                     );
@@ -2340,7 +3049,7 @@ impl DesktopApp {
 
                                     // Auto-detect from local CLI (~/.claude, ~/.gemini, ~/.codex) or Env
                                     let (cli_r, cli_resp) = ui.allocate_exact_size(
-                                        egui::vec2(190.0, 32.0),
+                                        egui::vec2(action_w, 34.0),
                                         egui::Sense::click(),
                                     );
                                     let cli_resp = cli_resp
@@ -2408,7 +3117,7 @@ impl DesktopApp {
                                     // Fetch live models via API (/v1/models or /v1beta/models)
                                     let is_fetching_api = self.fetching_models_for.contains(&active_p);
                                     let (api_r, api_resp) = ui.allocate_exact_size(
-                                        egui::vec2(205.0, 32.0),
+                                        egui::vec2(action_w, 34.0),
                                         egui::Sense::click(),
                                     );
                                     let api_resp = api_resp
