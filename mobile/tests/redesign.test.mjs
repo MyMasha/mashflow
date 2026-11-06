@@ -468,14 +468,19 @@ test('4. Settings : en-tête de statut, onglets de catégories et configuration 
     const root = settingsMod.render(app);
     assert.ok(root.querySelector('.settings-hero'), 'en-tête de statut présent');
     const catBtns = root.querySelectorAll('.settings-tabs button');
-    assert.equal(catBtns.length, 6, '6 onglets de catégories dans Settings');
+    assert.equal(catBtns.length, 4, '4 onglets de catégories dans Settings (IA, GitHub, PC, App)');
 
-    // Filtrer sur la catégorie IA
-    const aiTab = catBtns.find((b) => b.dataset.cat === 'ai');
-    aiTab.dispatchEvent(new window.Event('click'));
+    // Par défaut seule la carte IA est affichée (pas de page interminable)
+    const defaultVisible = root.querySelectorAll('.settings-card').filter((c) => !c.classList.contains('hidden'));
+    assert.equal(defaultVisible.length, 1, 'une seule carte affichée à la fois par défaut (IA)');
+    assert.equal(defaultVisible[0].dataset.cat, 'ai');
+
+    // Basculer sur l'onglet GitHub
+    const ghTab = catBtns.find((b) => b.dataset.cat === 'github');
+    ghTab.dispatchEvent(new window.Event('click'));
     const visibleCards = root.querySelectorAll('.settings-card').filter((c) => !c.classList.contains('hidden'));
-    assert.equal(visibleCards.length, 1, 'seule la carte IA est affichée quand le filtre IA est actif');
-    assert.equal(visibleCards[0].dataset.cat, 'ai');
+    assert.equal(visibleCards.length, 1, 'seule la carte GitHub est affichée quand l’onglet GitHub est actif');
+    assert.equal(visibleCards[0].dataset.cat, 'github');
   } finally {
     restore();
   }
