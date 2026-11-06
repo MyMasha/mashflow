@@ -756,6 +756,7 @@ fn collect_git_branches_blocking(
 impl DesktopApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         store::ensure_initialized();
+        crate::updater::cleanup_old_exe_backups();
         theme::install(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
         let prefs = Prefs::load();

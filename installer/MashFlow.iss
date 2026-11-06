@@ -4,7 +4,7 @@
 ; ————————————————————————————————————————————————
 
 #define AppName "MashFlow"
-#define AppVersion "1.0.14"
+#define AppVersion "1.0.15"
 #define AppPublisher "MashFlow"
 #define AppExe "MashFlow.exe"
 #define AppURL "https://github.com/MyMasha/mashflow"
@@ -44,7 +44,8 @@ WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
-CloseApplications=yes
+CloseApplications=force
+CloseApplicationsFilter=*.exe
 RestartApplications=no
 AllowNoIcons=yes
 
@@ -77,7 +78,7 @@ english.MaintUninstallError=Unable to launch the uninstaller (code %1).
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-Source: {#SrcExe}; DestDir: "{app}"; Flags: ignoreversion
+Source: {#SrcExe}; DestDir: "{app}"; Flags: ignoreversion replacesameversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 
@@ -157,26 +158,38 @@ begin
   DetectPreviousInstallation;
   if HasPreviousInstall then
   begin
-    if PrevInstallDir <> '' then
+    if (PrevInstallDir <> '') and (not WizardSilent) then
       WizardForm.DirEdit.Text := PrevInstallDir;
 
-    InfoLabel := PrevInstallDir;
-    if PrevVersion <> '' then
-      InfoLabel := InfoLabel + ' (v' + PrevVersion + ')';
+    if not WizardSilent then
+    begin
+      InfoLabel := PrevInstallDir;
+      if PrevVersion <> '' then
+        InfoLabel := InfoLabel + ' (v' + PrevVersion + ')';
 
-    MaintenancePage := CreateInputOptionPage(
-      wpWelcome,
-      CustomMessage('MaintTitle'),
-      CustomMessage('MaintDesc'),
-      FmtMessage(CustomMessage('MaintSub'), [InfoLabel]),
-      True,
-      False
-    );
-    MaintenancePage.Add(CustomMessage('MaintUpdate'));
-    MaintenancePage.Add(CustomMessage('MaintReinstall'));
-    MaintenancePage.Add(CustomMessage('MaintUninstall'));
-    MaintenancePage.SelectedValueIndex := 0;
+      MaintenancePage := CreateInputOptionPage(
+        wpWelcome,
+        CustomMessage('MaintTitle'),
+        CustomMessage('MaintDesc'),
+        FmtMessage(CustomMessage('MaintSub'), [InfoLabel]),
+        True,
+        False
+      );
+      MaintenancePage.Add(CustomMessage('MaintUpdate'));
+      MaintenancePage.Add(CustomMessage('MaintReinstall'));
+      MaintenancePage.Add(CustomMessage('MaintUninstall'));
+      MaintenancePage.SelectedValueIndex := 0;
+    end;
   end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  Result := '';
+  { Ferme toute instance de MashFlow.exe encore ouverte pour déverrouiller l'exécutable avant la copie }
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#AppExe}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
 function ShouldSkipPage(PageID: Integer): Boolean;
@@ -210,8 +223,9 @@ begin
     begin
       if PrevInstallDir <> '' then
         WizardForm.DirEdit.Text := PrevInstallDir;
-      { Si Réinstaller (1) est choisi, on supprime d'abord l'ancien exécutable pour garantir une réinstallation propre }
-      if (MaintenancePage.SelectedValueIndex = 1) and (PrevInstallDir <> '') then
+      { Ferme MashFlow.exe s'il tourne encore et supprime l'ancien exécutable pour garantir le remplacement }
+      Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#AppExe}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      if PrevInstallDir <> '' then
       begin
         if FileExists(AddBackslash(PrevInstallDir) + '{#AppExe}') then
           DeleteFile(AddBackslash(PrevInstallDir) + '{#AppExe}');
@@ -225,6 +239,7 @@ begin
         Exit;
       end;
 
+      Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#AppExe}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
       if (PrevUninstallExe <> '') and FileExists(PrevUninstallExe) then
       begin
         if not Exec(PrevUninstallExe, '/SILENT /NORESTART', '', SW_SHOW, ewWaitUntilTerminated, ResultCode) then

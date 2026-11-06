@@ -301,65 +301,113 @@ pub fn check_for_update(
         .to_string();
 
     let single_tok = vec![working_token.clone()];
-    let mut detected_remote_version = CURRENT_VERSION.to_string();
+    let current_ver_tuple = parse_semver(CURRENT_VERSION);
 
-    // 2. Check GitHub Releases (`/releases/latest`) first for official release tag & installer asset
+    // 2. Check GitHub Releases (`/releases?per_page=10` + `/releases/latest`) for the newest release
+    //    that actually has a compiled `.exe` installer attached!
     let mut release_artifact: Option<UpdateArtifact> = None;
-    let rel_url = format!("{GITHUB_API_BASE}/repos/{repo}/releases/latest");
-    if let Ok((rel_json, _)) = get_json_with_tokens(&client, &rel_url, &single_tok) {
-        if let Some(tag) = rel_json.get("tag_name").and_then(Value::as_str) {
-            let clean_tag = tag.trim().trim_start_matches('v').trim_start_matches('V');
-            if parse_semver(clean_tag) > parse_semver(&detected_remote_version) {
-                detected_remote_version = clean_tag.to_string();
-            }
-        }
+    let mut release_ver_tuple = (0u32, 0u32, 0u32);
+    let mut release_ver_str = String::new();
+
+    let inspect_release_json = |rel_json: &Value,
+                                best_art: &mut Option<UpdateArtifact>,
+                                best_tuple: &mut (u32, u32, u32),
+                                best_str: &mut String| {
+        let tag_str = rel_json
+            .get("tag_name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .trim_start_matches('v')
+            .trim_start_matches('V')
+            .to_string();
+        let tag_tuple = if tag_str.is_empty() {
+            (0, 0, 0)
+        } else {
+            parse_semver(&tag_str)
+        };
         if let Some(assets) = rel_json.get("assets").and_then(Value::as_array) {
-            let mut exe_assets: Vec<&Value> = assets
-                .iter()
-                .filter(|a| {
-                    a.get("name")
-                        .and_then(Value::as_str)
-                        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".exe"))
-                })
-                .collect();
-            exe_assets.sort_by(|a, b| {
-                let na = a.get("name").and_then(Value::as_str).unwrap_or("");
-                let nb = b.get("name").and_then(Value::as_str).unwrap_or("");
-                extract_setup_version(nb).cmp(&extract_setup_version(na))
-            });
-            if let Some(asset) = exe_assets.into_iter().next() {
+            for asset in assets {
                 let name = asset
                     .get("name")
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string();
                 let lower = name.to_ascii_lowercase();
-                let asset_api_url = asset
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let browser_download_url = asset
-                    .get("browser_download_url")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
+                if !lower.ends_with(".exe") {
+                    continue;
+                }
                 let size = asset.get("size").and_then(Value::as_u64).unwrap_or(0);
-                let is_installer = lower.contains("setup") || lower.contains("install");
-                release_artifact = Some(UpdateArtifact::ReleaseAsset {
-                    repo: repo.to_string(),
-                    asset_api_url,
-                    browser_download_url,
-                    name,
-                    size,
-                    is_installer,
-                });
+                if size < 100_000 {
+                    continue;
+                }
+                let extracted = extract_setup_version(&name);
+                let asset_ver_tuple = if extracted > (0, 0, 1) {
+                    extracted
+                } else {
+                    tag_tuple
+                };
+                if asset_ver_tuple > *best_tuple {
+                    let asset_api_url = asset
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let browser_download_url = asset
+                        .get("browser_download_url")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let is_installer = lower.contains("setup") || lower.contains("install");
+                    *best_tuple = asset_ver_tuple;
+                    *best_str = format!(
+                        "{}.{}.{}",
+                        asset_ver_tuple.0, asset_ver_tuple.1, asset_ver_tuple.2
+                    );
+                    *best_art = Some(UpdateArtifact::ReleaseAsset {
+                        repo: repo.to_string(),
+                        asset_api_url,
+                        browser_download_url,
+                        name,
+                        size,
+                        is_installer,
+                    });
+                }
+            }
+        }
+    };
+
+    let releases_list_url = format!("{GITHUB_API_BASE}/repos/{repo}/releases?per_page=10");
+    if let Ok((rel_list_json, _)) = get_json_with_tokens(&client, &releases_list_url, &single_tok) {
+        if let Some(arr) = rel_list_json.as_array() {
+            for rel_json in arr {
+                inspect_release_json(
+                    rel_json,
+                    &mut release_artifact,
+                    &mut release_ver_tuple,
+                    &mut release_ver_str,
+                );
             }
         }
     }
+    if release_artifact.is_none() {
+        let rel_url = format!("{GITHUB_API_BASE}/repos/{repo}/releases/latest");
+        if let Ok((rel_json, _)) = get_json_with_tokens(&client, &rel_url, &single_tok) {
+            inspect_release_json(
+                &rel_json,
+                &mut release_artifact,
+                &mut release_ver_tuple,
+                &mut release_ver_str,
+            );
+        }
+    }
 
-    // 3. Inspect the `main` branch tree for `version-*` files and prebuilt installers/binaries
+    // 3. Inspect the `main` branch tree for prebuilt installers/binaries in `release/desktop/`
     let mut tree_artifact: Option<UpdateArtifact> = None;
+    let mut tree_ver_tuple = (0u32, 0u32, 0u32);
+    let mut tree_ver_str = String::new();
+    let mut source_tag_ver = CURRENT_VERSION.to_string();
+
     let tree_url = format!("{GITHUB_API_BASE}/repos/{repo}/git/trees/{remote_sha}?recursive=1");
     if let Ok((tree_json, _)) = get_json_with_tokens(&client, &tree_url, &single_tok) {
         if let Some(entries) = tree_json.get("tree").and_then(Value::as_array) {
@@ -385,19 +433,23 @@ pub fn check_for_update(
                     continue;
                 }
                 if let Some(ver_part) = path.strip_prefix("version-") {
-                    if !ver_part.contains('/') && parse_semver(ver_part) > parse_semver(&detected_remote_version) {
-                        detected_remote_version = ver_part.trim().to_string();
+                    if !ver_part.contains('/')
+                        && parse_semver(ver_part) > parse_semver(&source_tag_ver)
+                    {
+                        source_tag_ver = ver_part.trim().to_string();
                     }
                 }
                 let lower = path.to_ascii_lowercase();
-                if lower.ends_with(".exe") && lower.contains("mashflow-setup") {
+                if lower.ends_with(".exe") && lower.contains("mashflow-setup") && size >= 100_000 {
                     installer_candidates.push((path, sha, size));
-                } else if lower.ends_with("/mashflow.exe") || lower == "mashflow.exe" {
+                } else if (lower.ends_with("/mashflow.exe") || lower == "mashflow.exe")
+                    && size >= 100_000
+                {
                     exe_candidates.push((path, sha, size));
                 }
             }
 
-            // Sort installer candidates by highest version (`MashFlow-Setup-1.0.10.exe` > `1.0.0`)
+            // Sort installer candidates by highest version (`MashFlow-Setup-1.0.14.exe` > `1.0.13`)
             installer_candidates.sort_by(|a, b| {
                 let va = extract_setup_version(&a.0);
                 let vb = extract_setup_version(&b.0);
@@ -411,6 +463,11 @@ pub fn check_for_update(
             });
 
             if let Some((path, blob_sha, size)) = installer_candidates.into_iter().next() {
+                let ver_t = extract_setup_version(&path);
+                if ver_t > (0, 0, 1) {
+                    tree_ver_tuple = ver_t;
+                    tree_ver_str = format!("{}.{}.{}", ver_t.0, ver_t.1, ver_t.2);
+                }
                 tree_artifact = Some(UpdateArtifact::GitBlob {
                     repo: repo.to_string(),
                     branch: branch.to_string(),
@@ -420,6 +477,8 @@ pub fn check_for_update(
                     is_installer: true,
                 });
             } else if let Some((path, blob_sha, size)) = exe_candidates.into_iter().next() {
+                tree_ver_tuple = parse_semver(&source_tag_ver);
+                tree_ver_str = source_tag_ver.clone();
                 tree_artifact = Some(UpdateArtifact::GitBlob {
                     repo: repo.to_string(),
                     branch: branch.to_string(),
@@ -432,24 +491,39 @@ pub fn check_for_update(
         }
     }
 
-    // Prefer ReleaseAsset if available, otherwise GitBlob in tree, otherwise SourceBranch
-    let artifact = release_artifact
-        .or(tree_artifact)
-        .unwrap_or_else(|| UpdateArtifact::SourceBranch {
-            repo: repo.to_string(),
-            branch: branch.to_string(),
-            commit_sha: remote_sha.clone(),
-        });
+    // 4. Pick the artifact with the highest compiled binary version!
+    // Never advertise a version whose `.exe` hasn't finished building on GitHub Actions yet.
+    let (artifact, detected_remote_version, best_ver_tuple) =
+        if release_artifact.is_some() && release_ver_tuple >= tree_ver_tuple {
+            (
+                release_artifact.unwrap(),
+                release_ver_str,
+                release_ver_tuple,
+            )
+        } else if let Some(t_art) = tree_artifact {
+            (t_art, tree_ver_str, tree_ver_tuple)
+        } else {
+            (
+                UpdateArtifact::SourceBranch {
+                    repo: repo.to_string(),
+                    branch: branch.to_string(),
+                    commit_sha: remote_sha.clone(),
+                },
+                CURRENT_VERSION.to_string(),
+                current_ver_tuple,
+            )
+        };
 
-    // 4. Determine whether an update is available by comparing semantic versions!
-    // An update is ONLY available if the remote version on GitHub is strictly greater than
-    // the currently running binary's `CURRENT_VERSION` (`env!("CARGO_PKG_VERSION")`).
-    let update_available = parse_semver(&detected_remote_version) > parse_semver(CURRENT_VERSION);
+    let update_available = best_ver_tuple > current_ver_tuple;
 
     Ok(UpdateCheckResult {
         repo: repo.to_string(),
         branch: branch.to_string(),
-        remote_version: detected_remote_version,
+        remote_version: if detected_remote_version.is_empty() {
+            CURRENT_VERSION.to_string()
+        } else {
+            detected_remote_version
+        },
         remote_sha,
         short_sha,
         commit_message,
@@ -467,6 +541,22 @@ pub fn download_and_apply_update(
     mut settings: UpdaterSettings,
     gh: &crate::github::GitHubSettings,
 ) -> Result<String, String> {
+    // Re-check live before downloading so we always grab the freshest ReleaseAsset / GitBlob
+    // and never use a stale cached artifact from before GitHub Actions finished building.
+    let fresh_info = match check_for_update(&settings, gh) {
+        Ok(fresh) if parse_semver(&fresh.remote_version) >= parse_semver(&info.remote_version) => {
+            fresh
+        }
+        _ => info.clone(),
+    };
+    let info = &fresh_info;
+
+    if parse_semver(&info.remote_version) <= parse_semver(CURRENT_VERSION) {
+        return Err(format!(
+            "Vous utilisez déjà la dernière version disponible (v{CURRENT_VERSION})."
+        ));
+    }
+
     let tokens = candidate_tokens(gh);
     let update_dir = std::env::temp_dir().join("MashFlow-Update");
     fs::create_dir_all(&update_dir).map_err(|e| format!("Dossier temporaire : {e}"))?;
@@ -480,6 +570,15 @@ pub fn download_and_apply_update(
             is_installer,
             ..
         } => {
+            if *is_installer {
+                let blob_ver = extract_setup_version(path);
+                if blob_ver > (0, 0, 1) && blob_ver <= parse_semver(CURRENT_VERSION) {
+                    return Err(format!(
+                        "L'installateur v{} est encore en cours de compilation sur GitHub Actions. Réessayez dans ~1 minute.",
+                        info.remote_version
+                    ));
+                }
+            }
             let client = http_client(180)?;
             let bytes = download_git_blob(&client, repo, branch, path, blob_sha, &tokens)?;
             validate_pe_executable(&bytes)?;
@@ -522,6 +621,15 @@ pub fn download_and_apply_update(
             is_installer,
             ..
         } => {
+            if *is_installer {
+                let asset_ver = extract_setup_version(name);
+                if asset_ver > (0, 0, 1) && asset_ver <= parse_semver(CURRENT_VERSION) {
+                    return Err(format!(
+                        "L'installateur v{} est encore en cours de compilation sur GitHub Actions. Réessayez dans ~1 minute.",
+                        info.remote_version
+                    ));
+                }
+            }
             let safe_name = std::path::Path::new(name)
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -625,7 +733,7 @@ pub fn download_and_apply_update(
                 }
             }
 
-            // Check if the cloned repo contains any prebuilt installer in `release/desktop`
+            // Check if the cloned repo contains a newer prebuilt installer in `release/desktop`
             let rel_desk = src_dir.join("release").join("desktop");
             if let Ok(rd) = fs::read_dir(&rel_desk) {
                 let mut installers: Vec<PathBuf> = rd
@@ -635,6 +743,8 @@ pub fn download_and_apply_update(
                         p.extension()
                             .and_then(|s| s.to_str())
                             .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+                            && extract_setup_version(&p.to_string_lossy())
+                                > parse_semver(CURRENT_VERSION)
                     })
                     .collect();
                 installers.sort_by(|a, b| {
@@ -815,25 +925,79 @@ fn validate_pe_executable(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Cleans up any leftover `MashFlow.old-*.exe` backup binaries from previous self-updates.
+pub fn cleanup_old_exe_backups() {
+    let Ok(current_exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = current_exe.parent() else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+            let lower = name.to_ascii_lowercase();
+            if lower.contains(".old-") && lower.ends_with(".exe") {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+}
+
 fn spawn_installer_and_relaunch(installer_path: &std::path::Path) -> Result<(), String> {
+    let pid = std::process::id();
     let current_exe = std::env::current_exe()
         .unwrap_or_else(|_| PathBuf::from(r"C:\Program Files\MashFlow\MashFlow.exe"));
-    let installed_exe = std::env::var("LOCALAPPDATA")
+    let default_installed_exe = std::env::var("LOCALAPPDATA")
         .map(|local| PathBuf::from(local).join("Programs").join("MashFlow").join("MashFlow.exe"))
         .unwrap_or_else(|_| current_exe.clone());
-    let relaunch_exe = if installed_exe.exists() {
-        installed_exe
-    } else {
-        current_exe
-    };
+
+    // Target the directory of the currently running executable first so whichever MashFlow.exe
+    // the user is running gets updated in-place!
+    let target_dir = current_exe
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| {
+            default_installed_exe
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\MashFlow"))
+        });
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let backup_exe = current_exe.with_extension(format!("old-{stamp}.exe"));
+
+    // Rename the currently running executable immediately so Windows unlocks `MashFlow.exe`
+    // before Inno Setup even starts!
+    let _ = fs::rename(&current_exe, &backup_exe);
+
+    let esc = |p: &std::path::Path| p.display().to_string().replace('\'', "''");
+    let dir_arg = format!("/DIR={}", target_dir.display()).replace('\'', "''");
 
     let ps_script = format!(
-        "Start-Sleep -Milliseconds 650; \
-         Start-Process -FilePath '{}' -ArgumentList '/SILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS' -Wait; \
-         if (Test-Path '{}') {{ Start-Process -FilePath '{}' }}",
-        installer_path.display().to_string().replace('\'', "''"),
-        relaunch_exe.display().to_string().replace('\'', "''"),
-        relaunch_exe.display().to_string().replace('\'', "''"),
+        "Wait-Process -Id {pid} -Timeout 8 -ErrorAction SilentlyContinue; \
+         Stop-Process -Name 'MashFlow' -Force -ErrorAction SilentlyContinue; \
+         Start-Sleep -Milliseconds 350; \
+         Start-Process -FilePath '{inst}' -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/FORCECLOSEAPPLICATIONS','{dir_arg}' -Wait; \
+         $cur = '{cur}'; \
+         $def = '{def}'; \
+         $bak = '{bak}'; \
+         if ((-not (Test-Path $cur)) -and (Test-Path $def)) {{ Copy-Item -Path $def -Destination $cur -Force -ErrorAction SilentlyContinue }}; \
+         if ((Test-Path $cur) -and ($cur -ne $def) -and (Test-Path (Split-Path $def -Parent))) {{ Copy-Item -Path $cur -Destination $def -Force -ErrorAction SilentlyContinue }}; \
+         if (-not (Test-Path $cur) -and (Test-Path $bak)) {{ Move-Item -Path $bak -Destination $cur -Force -ErrorAction SilentlyContinue }}; \
+         if (Test-Path $cur) {{ Remove-Item -Path $bak -Force -ErrorAction SilentlyContinue; Start-Process -FilePath $cur }} \
+         elseif (Test-Path $def) {{ Start-Process -FilePath $def }}",
+        inst = esc(installer_path),
+        dir_arg = dir_arg,
+        cur = esc(&current_exe),
+        def = esc(&default_installed_exe),
+        bak = esc(&backup_exe),
     );
 
     let mut cmd = Command::new("powershell");
@@ -847,10 +1011,12 @@ fn spawn_installer_and_relaunch(installer_path: &std::path::Path) -> Result<(), 
     ]);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd.spawn()
-        .map_err(|e| format!("Impossible de lancer l'installateur de mise à jour : {e}"))?;
+    if let Err(e) = cmd.spawn() {
+        let _ = fs::rename(&backup_exe, &current_exe);
+        return Err(format!("Impossible de lancer l'installateur de mise à jour : {e}"));
+    }
     std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_millis(400));
+        std::thread::sleep(Duration::from_millis(250));
         std::process::exit(0);
     });
     Ok(())
@@ -874,7 +1040,7 @@ fn swap_running_exe_and_relaunch(new_exe_path: &std::path::Path) -> Result<(), S
 
     let _ = Command::new(&current_exe).spawn();
     std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(Duration::from_millis(250));
         std::process::exit(0);
     });
     Ok(())
