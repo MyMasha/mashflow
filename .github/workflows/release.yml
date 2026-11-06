@@ -17,15 +17,59 @@ permissions:
   contents: write
 
 jobs:
+  build-windows:
+    name: Compiler MashFlow.exe & l'Installateur Windows (Inno Setup)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build MashFlow.exe (canvas-desktop)
+        run: cargo build --release -p canvas-desktop
+
+      - name: Build Windows Installer (Inno Setup 6)
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc "installer\MashFlow.iss"
+          Copy-Item -Force "release\desktop\MashFlow-Setup-1.0.0.exe" "release\desktop\MashFlow-Setup-1.26.3.exe"
+          Get-Item "release\desktop\MashFlow-Setup-*.exe" | Select-Object Name, Length
+
+      - name: Upload Windows Installer Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: |
+            release/desktop/MashFlow-Setup-1.0.0.exe
+            release/desktop/MashFlow-Setup-1.26.3.exe
+          if-no-files-found: error
+
   upload-assets:
     name: Compiler l'APK Mobile & Publier la Release (EXE + APK + ZIP)
+    needs: [build-windows]
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Download Windows Installer Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-installer
+          path: release/desktop
 
       - name: Setup Java 17
         uses: actions/setup-java@v4
@@ -47,7 +91,7 @@ jobs:
             TAG="$REF_NAME"
           fi
           if [ -z "$TAG" ]; then
-            LATEST_VER=$(ls -1 version-* 2>/dev/null | sed 's/^version-//' | sort -V | tail -n 1 || echo "1.0.5")
+            LATEST_VER=$(ls -1 version-* 2>/dev/null | sed 's/^version-//' | sort -V | tail -n 1 || echo "1.0.7")
             TAG="v${LATEST_VER}"
           fi
           VER="${TAG#v}"
@@ -112,19 +156,16 @@ jobs:
             "$BUILD_DIR/aligned.apk"
           "$APKSIGNER" verify --print-certs "$APK_FILE"
 
-          # Commit built APK back to main and mobile so in-repo auto-updater finds it too
+          EXE_FILE="release/desktop/MashFlow-Setup-1.0.0.exe"
+
+          # Commit built EXE and APK back to main and mobile so in-repo auto-updater finds them too
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add "$APK_FILE"
+          git add "$APK_FILE" release/desktop/MashFlow-Setup-1.0.0.exe release/desktop/MashFlow-Setup-1.26.3.exe
           if ! git diff --cached --quiet; then
-            git commit -m "chore(release): build MashFlow-Mobile-${VER}.apk"
+            git commit -m "chore(release): build MashFlow-Setup-1.0.0.exe & MashFlow-Mobile-${VER}.apk"
             git push origin HEAD:main || true
             git push origin HEAD:mobile || true
-          fi
-
-          EXE_FILE="release/desktop/MashFlow-Setup-1.0.0.exe"
-          if [ ! -f "$EXE_FILE" ]; then
-            EXE_FILE=$(ls -1 release/desktop/*.exe | head -n 1)
           fi
 
           ZIP_FILE="mobile/release/MashFlow-Mobile-${VER}.zip"
@@ -137,7 +178,7 @@ jobs:
               "$ZIP_FILE" \
               --title "MashFlow ${TAG} — Desktop & Mobile" \
               --latest \
-              --notes "Release MashFlow ${TAG} incluant l'installateur Desktop Windows (\`$(basename "$EXE_FILE")\`), l'APK Android (\`$(basename "$APK_FILE")\`) avec la nouvelle interface (Chat / Project avec swipe Histoire & Sidebar / Settings) et l'archive ZIP (\`$(basename "$ZIP_FILE")\` pour contourner le blocage APK de Chrome Beta)."
+              --notes "Release MashFlow ${TAG} incluant l'installateur Desktop Windows (\`$(basename "$EXE_FILE")\` avec nouveau logo Flowy et menu Mettre à jour / Réinstaller / Désinstaller), l'APK Android (\`$(basename "$APK_FILE")\`) et l'archive ZIP (\`$(basename "$ZIP_FILE")\`)."
           else
             gh release upload "$TAG" "$EXE_FILE" "$APK_FILE" "$ZIP_FILE" --clobber
           fi

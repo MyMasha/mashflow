@@ -27,6 +27,9 @@ sha2 = "0.10"
 base64 = "0.22"
 rfd = "0.17.2"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
+arboard = "3.7.0"
+
+[target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = [
     "Media_SpeechRecognition",
     "Foundation",
@@ -36,7 +39,6 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-arboard = "3.7.0"
 
 [build-dependencies]
 winresource = "0.1"
