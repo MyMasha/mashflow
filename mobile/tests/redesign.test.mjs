@@ -480,3 +480,26 @@ test('4. Settings : en-tête de statut, onglets de catégories et configuration 
     restore();
   }
 });
+
+test('5. Logo sans contour blanc (adaptive-icon #000000) et indexation recherche Android + in-app', async () => {
+  const fs = await import('node:fs/promises');
+  const path = await import('node:path');
+  const rootDir = path.resolve(new URL('..', import.meta.url).pathname);
+
+  const manifest = await fs.readFile(path.join(rootDir, 'android/AndroidManifest.xml'), 'utf8');
+  assert.match(manifest, /<application[\s\S]*?android:label="@string\/app_name"/, 'application label via @string/app_name');
+  assert.match(manifest, /<activity[\s\S]*?android:label="@string\/app_name"/, 'activity label via @string/app_name pour la recherche Android');
+  assert.match(manifest, /android:name="android\.app\.shortcuts"/, 'raccourcis Android déclarés pour Pixel Search');
+
+  const strings = await fs.readFile(path.join(rootDir, 'android/res/values/strings.xml'), 'utf8');
+  assert.match(strings, /<string name="app_name">MashFlow<\/string>/);
+
+  const colors = await fs.readFile(path.join(rootDir, 'android/res/values/colors.xml'), 'utf8');
+  assert.match(colors, /<color name="ic_launcher_background">#000000<\/color>/);
+
+  const adaptive = await fs.readFile(path.join(rootDir, 'android/res/drawable-v26/ic_launcher.xml'), 'utf8');
+  assert.match(adaptive, /<adaptive-icon/);
+  assert.match(adaptive, /@color\/ic_launcher_background/);
+  assert.match(adaptive, /@drawable\/ic_launcher_foreground/);
+});
+

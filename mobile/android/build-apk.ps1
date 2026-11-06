@@ -1,4 +1,4 @@
-﻿# ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 #  MashFlow Mobile — construction de l'APK sans Gradle
 #  aapt2 -> javac -> d8 -> zipalign -> apksigner, avec le SDK Android local.
 #
@@ -139,7 +139,6 @@ New-Item -ItemType Directory -Path $releaseDir -Force | Out-Null
 # la PWA embarquée
 $appSrc = Join-Path $project "app"
 robocopy $appSrc (Join-Path $build "assets") /E /NFL /NDL /NP /NJS /R:1 /W:1 | Out-Null
-Copy-Item (Join-Path $project "app\assets\android-chrome-512x512.png") (Join-Path $androidDir "res\drawable\ic_launcher.png") -Force
 Write-Host ("assets embarqués : {0} fichiers" -f (Get-ChildItem (Join-Path $build "assets") -Recurse -File | Measure-Object).Count)
 
 # ---------------------------------------------------------------- resources ---

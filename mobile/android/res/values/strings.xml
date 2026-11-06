@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MashFlow</string>
+    <string name="app_search_keywords">MashFlow Masha Flow IA Chat Code</string>
+    <string name="shortcut_chat_short">MashFlow Chat</string>
+    <string name="shortcut_chat_long">MashFlow — Nouveau chat IA</string>
+    <string name="shortcut_project_short">MashFlow Project</string>
+    <string name="shortcut_project_long">MashFlow — Projets et historique</string>
+</resources>

@@ -10,6 +10,9 @@ import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.ShortcutInfo;
+import android.content.pm.ShortcutManager;
+import android.graphics.drawable.Icon;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -185,7 +188,9 @@ public class MainActivity extends Activity {
             });
 
             setContentView(web);
-            web.loadUrl("http://127.0.0.1:" + port + "/index.html");
+            String initialHash = resolveInitialHash(getIntent());
+            web.loadUrl("http://127.0.0.1:" + port + "/index.html" + initialHash);
+            registerLauncherShortcuts();
         } catch (Exception error) {
             TextView fallback = new TextView(this);
             fallback.setText("MashFlow n'a pas pu démarrer :\n" + error);
@@ -194,6 +199,63 @@ public class MainActivity extends Activity {
             fallback.setBackgroundColor(0xFF181818);
             setContentView(fallback, new ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        String hash = resolveInitialHash(intent);
+        if (web != null && !hash.isEmpty()) {
+            web.evaluateJavascript(
+                    "(function(){try{location.hash=\"" + escapeJson(hash) + "\";}catch(e){}})()",
+                    null);
+        }
+    }
+
+    private String resolveInitialHash(Intent intent) {
+        if (intent == null) return "";
+        Uri data = intent.getData();
+        if (data != null && "mashflow".equalsIgnoreCase(data.getScheme())) {
+            String host = data.getHost() != null ? data.getHost().toLowerCase() : "";
+            if ("project".equals(host) || "history".equals(host)) return "#/history";
+            if ("settings".equals(host)) return "#/settings";
+            return "#/chat";
+        }
+        return "";
+    }
+
+    /**
+     * Publie les raccourcis dynamiques Android 7.1+ (ShortcutManager) afin que
+     * Pixel Launcher et Android System Intelligence ré-indexent immédiatement
+     * « MashFlow » dans la barre de recherche d'applications du téléphone.
+     */
+    private void registerLauncherShortcuts() {
+        if (Build.VERSION.SDK_INT < 25) return;
+        try {
+            ShortcutManager sm = getSystemService(ShortcutManager.class);
+            if (sm == null) return;
+            List<ShortcutInfo> list = new ArrayList<>();
+
+            Intent chatIntent = new Intent(Intent.ACTION_VIEW, Uri.parse("mashflow://chat"), this, MainActivity.class);
+            list.add(new ShortcutInfo.Builder(this, "dyn_chat")
+                    .setShortLabel("MashFlow Chat")
+                    .setLongLabel("MashFlow — Nouveau chat IA")
+                    .setIcon(Icon.createWithResource(this, R.drawable.ic_launcher))
+                    .setIntent(chatIntent)
+                    .build());
+
+            Intent projIntent = new Intent(Intent.ACTION_VIEW, Uri.parse("mashflow://project"), this, MainActivity.class);
+            list.add(new ShortcutInfo.Builder(this, "dyn_projects")
+                    .setShortLabel("MashFlow Project")
+                    .setLongLabel("MashFlow — Projets et historique")
+                    .setIcon(Icon.createWithResource(this, R.drawable.ic_launcher))
+                    .setIntent(projIntent)
+                    .build());
+
+            sm.setDynamicShortcuts(list);
+        } catch (Throwable ignored) {
         }
     }
 

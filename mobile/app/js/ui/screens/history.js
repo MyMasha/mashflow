@@ -322,10 +322,21 @@ export function render(app) {
     clear(projectBadgeHost);
     clear(sidebarProjectsHost);
 
-    const source =
-      app.mode === 'pc'
-        ? app.conversations || []
-        : loadRecent().map((r) => ({ ...r, title: r.title || t('history.task'), updatedAt: r.updatedAt || r.createdAt }));
+    const localItems = loadRecent().map((r) => ({
+      ...r,
+      title: r.title || t('history.task'),
+      updatedAt: r.updatedAt || r.createdAt,
+    }));
+    const sourceMap = new Map();
+    if (app.mode === 'pc') {
+      for (const c of app.conversations || []) {
+        if (c && c.id) sourceMap.set(c.id, c);
+      }
+    }
+    for (const r of localItems) {
+      if (r && r.id && !sourceMap.has(r.id)) sourceMap.set(r.id, r);
+    }
+    const source = [...sourceMap.values()];
 
     // Peuple la liste des projets dans la Side Barre à partir de `source`
     const folders = new Set();
@@ -388,7 +399,11 @@ export function render(app) {
     const q = ui.query.trim().toLowerCase();
     const rows = source.filter((c) => {
       if (ui.project && c.workingDir !== ui.project) return false;
-      if (q && !`${c.title || ''} ${c.workingDir || ''}`.toLowerCase().includes(q)) return false;
+      if (q) {
+        const msgBlob = Array.isArray(c.messages) ? c.messages.map((m) => m.content || '').join(' ') : '';
+        const haystack = `${c.title || ''} ${c.workingDir || ''} ${c.preview || ''} ${msgBlob}`.toLowerCase();
+        if (!haystack.includes(q)) return false;
+      }
       if (ui.filter === 'pinned' && !c.pinned) return false;
       if (ui.filter === 'archived' && !c.archived) return false;
       if (ui.filter === 'active' && !(c.status === 'running' || c.status === 'paused')) return false;

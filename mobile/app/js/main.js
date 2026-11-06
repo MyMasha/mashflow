@@ -413,20 +413,40 @@ export function closeDrawer() {
 
 /* --------------------------------------------------------------- palette --- */
 
-const PALETTE_ACTIONS = () => [
-  { group: t('nav.home'), icon: 'message-square', label: t('nav.new'), run: () => app.navigate('#/home') },
-  { group: t('nav.home'), icon: 'history', label: t('history.title'), run: () => app.navigate('#/history') },
-  { group: t('nav.home'), icon: 'monitor', label: t('live.title'), run: () => app.navigate('#/live') },
-  { group: t('nav.home'), icon: 'github', label: t('gh.title'), run: () => app.navigate('#/github') },
-  { group: t('nav.home'), icon: 'toolbox', label: t('nav.customize'), run: () => app.navigate('#/customize') },
-  { group: t('nav.settings'), icon: 'settings', label: t('settings.title'), run: () => app.navigate('#/settings') },
-  { group: t('nav.settings'), icon: 'refresh', label: t('common.pcOnline') + ' / ' + t('settings.testPc'), run: () => app.connect({ quiet: false }) },
-  { group: t('nav.settings'), icon: 'panel', label: t('panel.context'), run: () => openPanel(app, 'context') },
-  { group: t('nav.settings'), icon: 'folder', label: t('panel.files'), run: () => openPanel(app, 'files') },
-  { group: t('nav.settings'), icon: 'terminal', label: t('panel.terminal'), run: () => openPanel(app, 'terminal') },
-  { group: t('nav.settings'), icon: 'users', label: t('panel.agents'), run: () => openPanel(app, 'agents') },
-  { group: t('nav.settings'), icon: 'git-commit', label: t('panel.review'), run: () => openPanel(app, 'review') },
-];
+const PALETTE_ACTIONS = () => {
+  const convMap = new Map();
+  for (const c of app.conversations || []) {
+    if (c && c.id) convMap.set(c.id, c);
+  }
+  for (const r of loadRecent()) {
+    if (r && r.id && !convMap.has(r.id)) convMap.set(r.id, normalizeConversation(r.id, r));
+  }
+  const convActions = [...convMap.values()].slice(0, 40).map((c) => {
+    const msgText = Array.isArray(c.messages) ? c.messages.map((m) => m.content || '').join(' ') : '';
+    return {
+      group: t('nav.project'),
+      icon: 'message-square',
+      label: c.workingDir ? `${c.title || t('history.task')} (${c.workingDir})` : c.title || t('history.task'),
+      keywords: `${c.title || ''} ${c.workingDir || ''} ${c.preview || ''} ${msgText}`.toLowerCase(),
+      run: () => app.navigate(`#/chat?id=${encodeURIComponent(c.id)}`),
+    };
+  });
+  return [
+    { group: t('nav.chat'), icon: 'message-square', label: t('nav.new'), run: () => { app.currentId = ''; app.navigate('#/chat'); } },
+    { group: t('nav.project'), icon: 'folder', label: t('nav.project') + ' — ' + t('history.title'), run: () => app.navigate('#/history') },
+    { group: t('nav.project'), icon: 'monitor', label: t('live.title'), run: () => app.navigate('#/live') },
+    { group: t('nav.project'), icon: 'github', label: t('gh.title'), run: () => app.navigate('#/github') },
+    { group: t('nav.project'), icon: 'toolbox', label: t('nav.customize'), run: () => app.navigate('#/customize') },
+    ...convActions,
+    { group: t('nav.settings'), icon: 'settings', label: t('settings.title'), run: () => app.navigate('#/settings') },
+    { group: t('nav.settings'), icon: 'refresh', label: t('common.pcOnline') + ' / ' + t('settings.testPc'), run: () => app.connect({ quiet: false }) },
+    { group: t('nav.settings'), icon: 'panel', label: t('panel.context'), run: () => openPanel(app, 'context') },
+    { group: t('nav.settings'), icon: 'folder', label: t('panel.files'), run: () => openPanel(app, 'files') },
+    { group: t('nav.settings'), icon: 'terminal', label: t('panel.terminal'), run: () => openPanel(app, 'terminal') },
+    { group: t('nav.settings'), icon: 'users', label: t('panel.agents'), run: () => openPanel(app, 'agents') },
+    { group: t('nav.settings'), icon: 'git-commit', label: t('panel.review'), run: () => openPanel(app, 'review') },
+  ];
+};
 
 let paletteIndex = 0;
 let paletteItems = [];
@@ -436,7 +456,9 @@ function renderPalette(query = '') {
   if (!list) return;
   clear(list);
   const q = query.trim().toLowerCase();
-  paletteItems = PALETTE_ACTIONS().filter((a) => !q || a.label.toLowerCase().includes(q) || a.group.toLowerCase().includes(q));
+  paletteItems = PALETTE_ACTIONS().filter(
+    (a) => !q || a.label.toLowerCase().includes(q) || a.group.toLowerCase().includes(q) || (a.keywords && a.keywords.includes(q)),
+  );
   paletteIndex = 0;
   if (!paletteItems.length) {
     list.appendChild(

@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag de la release (ex: v1.0.4)"
+        description: "Tag de la release (ex: v1.0.5)"
         required: false
-        default: "v1.0.4"
+        default: "v1.0.5"
   release:
     types: [published, created]
   push:
@@ -47,7 +47,7 @@ jobs:
             TAG="$REF_NAME"
           fi
           if [ -z "$TAG" ]; then
-            LATEST_VER=$(ls -1 version-* 2>/dev/null | sed 's/^version-//' | sort -V | tail -n 1 || echo "1.0.3")
+            LATEST_VER=$(ls -1 version-* 2>/dev/null | sed 's/^version-//' | sort -V | tail -n 1 || echo "1.0.5")
             TAG="v${LATEST_VER}"
           fi
           VER="${TAG#v}"
@@ -71,7 +71,6 @@ jobs:
           mkdir -p "$BUILD_DIR/assets" "$BUILD_DIR/gen" "$BUILD_DIR/classes" "$BUILD_DIR/dex"
 
           cp -r mobile/app/. "$BUILD_DIR/assets/"
-          cp mobile/app/assets/android-chrome-512x512.png mobile/android/res/drawable/ic_launcher.png
 
           sed -E \
             -e "s/android:versionCode=\"[^\"]*\"/android:versionCode=\"${VER_CODE}\"/" \

@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="new_chat"
+        android:enabled="true"
+        android:icon="@drawable/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_chat_short"
+        android:shortcutLongLabel="@string/shortcut_chat_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.novatool.mashflow"
+            android:targetClass="com.novatool.mashflow.MainActivity"
+            android:data="mashflow://chat" />
+        <categories android:name="android.shortcut.conversation" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="projects"
+        android:enabled="true"
+        android:icon="@drawable/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_project_short"
+        android:shortcutLongLabel="@string/shortcut_project_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.novatool.mashflow"
+            android:targetClass="com.novatool.mashflow.MainActivity"
+            android:data="mashflow://project" />
+        <categories android:name="android.shortcut.conversation" />
+    </shortcut>
+</shortcuts>
