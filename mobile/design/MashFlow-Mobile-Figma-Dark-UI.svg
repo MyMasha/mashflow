@@ -1,734 +1,314 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" width="2520" height="1750" viewBox="0 0 2520 1750" fill="none">
-  <rect id="Figma_Canvas_Background" width="2520" height="1750" fill="#06090F"/>
-  <text x="60" y="44" fill="#FFFFFF" font-family="Inter, system-ui, sans-serif" font-size="20" font-weight="700">MashFlow Mobile — Thème « Éclipse Vermillon & Encre de Prusse » (11 Fenêtres)</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="2040" height="860" viewBox="0 0 2040 860" fill="none">
+  <rect width="2040" height="860" fill="#0C0C0B"/>
+  <g transform="translate(48, 60)">
+    <g id="01_Mobile_Chat_Vide">
+      <!-- Phone Frame 360x740 -->
+      <rect width="360" height="740" rx="32" fill="#141413" stroke="#262624" stroke-width="1"/>
 
+      <!-- Minimal Appbar (56px) -->
+      <text x="20" y="35" fill="#ECEAE4" font-family="Inter, sans-serif" font-size="15" font-weight="500">Nouveau chat</text>
+      <text x="340" y="35" fill="#6E6D66" font-family="Inter, sans-serif" font-size="12" text-anchor="end">MyMasha/mashflow</text>
+      <line x1="0" y1="54" x2="360" y2="54" stroke="#20201E" stroke-width="1"/>
 
-  <!-- ==================== 01 · Chat — Vide (Nouveau) ==================== -->
-  <g id="01_Chat_Vide" transform="translate(60, 80)">
-    <text x="4" y="-12" fill="#FF5722" font-family="Inter, sans-serif" font-size="12" font-weight="600">01 · Chat — Vide (Nouveau)</text>
-    <text x="356" y="-12" fill="#64748B" font-family="monospace" font-size="11" text-anchor="end">#/chat</text>
-    <rect width="360" height="740" rx="28" fill="#0A0E17" stroke="#2E3D5E" stroke-width="1.5"/>
-    
-
-      <rect x="0" y="0" width="360" height="58" fill="#0A0E17"/>
-      <line x1="0" y1="58" x2="360" y2="58" stroke="#243049" stroke-width="1"/>
-      <rect x="14" y="14" width="30" height="30" rx="8" fill="#1B2438" stroke="#2E3D5E"/>
-      <text x="29" y="34" fill="#CBD5E1" font-family="Inter, sans-serif" font-size="13" text-anchor="middle">☰</text>
-      <circle cx="58" cy="22" r="3.5" fill="#00F5D4"/>
-      <text x="67" y="25" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11">IA Mobile · En direct</text>
-      <text x="54" y="43" fill="#F8F6F0" font-family="Inter, sans-serif" font-size="14" font-weight="600">Nouveau chat</text>
-      <rect x="316" y="14" width="30" height="30" rx="8" fill="#1B2438" stroke="#2E3D5E"/>
-      <text x="331" y="34" fill="#CBD5E1" font-family="Inter, sans-serif" font-size="12" text-anchor="middle">⌕</text>
-    
-
-          <rect x="152" y="150" width="56" height="56" rx="16" fill="#000000" stroke="#35466B"/>
-          <g transform="translate(162, 160) scale(0.035)"><path fill="#F8F6F0" fill-rule="evenodd" clip-rule="evenodd" d="M539.13 226.13 Q551.45 224.45 564.15 225.29 Q576.86 226.14 589.34 229.66 Q601.83 233.17 612.88 238.62 Q623.94 244.06 633.84 251.66 Q643.74 259.26 649.76 266.24 Q655.79 273.21 662.36 284.64 Q668.94 296.06 677.78 328.72 Q686.63 361.37 691.49 371.01 Q696.36 380.64 706.55 388.45 Q716.75 396.25 747.29 404.71 Q777.83 413.17 791.46 421.04 Q805.10 428.90 810.83 435.17 Q816.55 441.45 820.82 449.18 Q825.09 456.91 826.92 464.58 Q828.74 472.26 828.68 481.44 Q828.62 490.62 825.57 500.07 Q822.52 509.52 814.61 520.11 Q806.71 530.71 795.82 538.82 Q784.94 546.94 759.42 560.92 Q733.90 574.90 725.52 583.52 Q717.15 592.15 715.96 603.19 Q714.77 614.23 724.16 639.84 Q733.55 665.45 735.24 679.19 Q736.93 692.93 732.92 705.92 Q728.92 718.92 719.46 728.46 Q710.00 738.00 697.28 743.28 Q684.55 748.55 670.90 749.15 Q657.26 749.74 643.71 746.29 Q630.17 742.83 604.51 730.49 Q578.85 718.15 563.96 713.54 Q549.08 708.92 532.76 708.19 Q516.45 707.45 500.37 711.87 Q484.29 716.29 456.07 730.07 Q427.86 743.86 409.71 748.71 Q391.55 753.55 372.08 751.98 Q352.60 750.40 337.98 743.02 Q323.36 735.64 314.35 724.65 Q305.34 713.66 300.76 698.24 Q296.18 682.82 297.11 671.93 Q298.04 661.04 305.83 636.83 Q313.63 612.63 312.47 601.16 Q311.31 589.69 303.60 581.40 Q295.88 573.12 269.30 560.70 Q242.72 548.28 230.31 539.19 Q217.89 530.11 209.04 515.96 Q200.19 501.81 198.83 487.63 Q197.46 473.46 204.25 456.75 Q211.03 440.03 224.53 426.53 Q238.03 413.03 259.52 402.02 Q281.00 391.00 308.19 383.19 Q335.37 375.37 346.64 370.64 Q357.92 365.92 368.05 357.55 Q378.18 349.18 403.48 317.48 Q428.77 285.77 442.70 273.70 Q456.62 261.62 478.81 248.81 Q501.00 236.00 513.91 231.91 Q526.82 227.82 539.13 226.13 Z M557.05 247.30 Q544.35 247.35 524.56 252.56 Q504.76 257.76 485.67 269.17 Q466.57 280.57 450.20 296.20 Q433.82 311.82 413.02 338.02 Q392.23 364.23 382.69 372.19 Q373.16 380.16 359.40 386.40 Q345.63 392.63 316.27 400.77 Q286.91 408.91 270.27 417.27 Q253.62 425.62 241.53 437.03 Q229.45 448.45 223.86 461.86 Q218.27 475.27 219.57 486.70 Q220.86 498.14 228.32 508.68 Q235.77 519.23 246.23 526.27 Q256.68 533.32 282.84 545.16 Q309.00 557.00 314.54 561.46 Q320.08 565.92 324.71 572.79 Q329.34 579.66 331.78 587.22 Q334.23 594.77 334.44 601.71 Q334.65 608.65 326.64 636.64 Q318.63 664.63 317.87 673.26 Q317.12 681.88 320.24 692.76 Q323.37 703.63 330.36 712.14 Q337.36 720.64 351.09 726.91 Q364.83 733.17 380.53 733.20 Q396.23 733.23 408.09 729.59 Q419.95 725.95 454.91 709.91 Q489.88 693.88 504.47 690.97 Q519.07 688.07 538.99 689.58 Q558.91 691.09 571.93 695.07 Q584.95 699.05 612.06 711.44 Q639.17 723.83 648.71 726.29 Q658.24 728.76 669.74 728.49 Q681.23 728.23 690.00 724.50 Q698.77 720.77 705.51 713.51 Q712.25 706.25 714.48 696.66 Q716.70 687.06 715.00 677.88 Q713.30 668.70 704.11 643.89 Q694.92 619.08 694.09 611.17 Q693.26 603.26 695.47 594.47 Q697.69 585.69 702.25 578.75 Q706.82 571.82 712.72 566.72 Q718.62 561.62 743.22 548.22 Q767.82 534.82 777.76 527.76 Q787.71 520.71 794.81 512.31 Q801.92 503.92 805.28 494.28 Q808.64 484.64 806.03 472.11 Q803.41 459.59 794.19 449.31 Q784.97 439.03 775.41 434.59 Q765.85 430.15 738.86 423.14 Q711.86 416.14 697.88 407.12 Q683.90 398.10 676.04 384.96 Q668.17 371.83 658.71 337.79 Q649.25 303.75 639.48 289.52 Q629.71 275.29 619.95 268.05 Q610.18 260.82 599.46 256.04 Q588.73 251.27 579.24 249.26 Q569.74 247.26 557.05 247.30 Z"/><path fill="#FF5722" d="M449.93 405.43 Q456.44 402.44 461.99 402.95 Q467.54 403.46 472.06 406.44 Q476.58 409.42 479.68 415.32 Q482.78 421.22 483.82 429.54 Q484.85 437.85 482.86 448.36 Q480.86 458.86 475.43 469.43 Q470.00 480.00 464.00 486.00 Q458.00 492.00 451.29 494.79 Q444.58 497.58 438.30 496.78 Q432.02 495.98 427.44 492.06 Q422.85 488.15 420.14 481.86 Q417.44 475.56 416.79 468.85 Q416.15 462.15 418.51 451.01 Q420.88 439.88 425.66 430.66 Q430.44 421.44 436.93 414.93 Q443.42 408.42 449.93 405.43 Z M583.37 426.87 Q588.44 424.44 594.78 424.66 Q601.12 424.88 606.41 428.59 Q611.70 432.30 614.74 437.76 Q617.78 443.22 619.39 453.61 Q621.00 464.00 618.79 475.29 Q616.58 486.58 613.58 493.08 Q610.58 499.58 605.64 505.64 Q600.70 511.70 594.53 515.03 Q588.35 518.35 582.12 518.23 Q575.88 518.12 570.59 514.41 Q565.30 510.70 562.21 504.79 Q559.12 498.88 557.56 489.94 Q556.00 481.00 558.00 469.50 Q560.00 458.00 563.52 450.02 Q567.05 442.05 572.67 435.67 Q578.30 429.30 583.37 426.87 Z"/></g>
-          <text x="180" y="232" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="16" font-weight="700" text-anchor="middle">Que construisons-nous ?</text>
-          <text x="180" y="252" fill="#94A3B8" font-family="Inter, sans-serif" font-size="12" text-anchor="middle">Discute en direct avec l'IA ou ouvre un projet.</text>
-
-          <rect x="20" y="284" width="320" height="52" rx="12" fill="#111827" stroke="#283552"/>
-          <text x="34" y="306" fill="#F8F6F0" font-family="Inter, sans-serif" font-size="12" font-weight="600">Auditer la sécurité du dépôt</text>
-          <text x="34" y="324" fill="#64748B" font-family="Inter, sans-serif" font-size="11">Analyse les failles critiques et prépare un patch</text>
-
-          <rect x="20" y="346" width="320" height="52" rx="12" fill="#111827" stroke="#283552"/>
-          <text x="34" y="368" fill="#F8F6F0" font-family="Inter, sans-serif" font-size="12" font-weight="600">Corriger un bug et publier une Release</text>
-          <text x="34" y="386" fill="#64748B" font-family="Inter, sans-serif" font-size="11">Compilation APK automatique sur GitHub Actions</text>
-
-          <rect x="20" y="408" width="320" height="52" rx="12" fill="#111827" stroke="#283552"/>
-          <text x="34" y="430" fill="#F8F6F0" font-family="Inter, sans-serif" font-size="12" font-weight="600">Expliquer l'architecture mobile</text>
-          <text x="34" y="448" fill="#64748B" font-family="Inter, sans-serif" font-size="11">Résumé des modules Chat, Project et Settings</text>
-        
-
-      <g id="Prompt_Dock" transform="translate(12, 578)">
-        <rect x="0" y="0" width="84" height="24" rx="12" fill="#1B2438" stroke="#2E3D5E"/>
-        <text x="42" y="16" fill="#CBD5E1" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">+ Nouveau</text>
-        <rect x="90" y="0" width="126" height="24" rx="12" fill="#1B2438" stroke="#2E3D5E"/>
-        <text x="153" y="16" fill="#CBD5E1" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">MyMasha/mashflow</text>
-        <rect x="242" y="0" width="94" height="24" rx="12" fill="#0A292A" stroke="#00F5D4" stroke-opacity="0.4"/>
-        <text x="289" y="16" fill="#00F5D4" font-family="Inter, sans-serif" font-size="10" text-anchor="middle">gemini-2.5-flash</text>
-
-        <rect x="0" y="32" width="336" height="58" rx="16" fill="#111827" stroke="#35466B"/>
-        <text x="14" y="65" fill="#64748B" font-family="Inter, sans-serif" font-size="12">Envoyer un message à l'IA…</text>
-        <rect x="264" y="45" width="30" height="30" rx="9" fill="#1B2438"/>
-        <text x="279" y="65" fill="#FF5722" font-family="Inter, sans-serif" font-size="13" text-anchor="middle">✎</text>
-        <rect x="298" y="45" width="30" height="30" rx="9" fill="#FF5722"/>
-        <text x="313" y="65" fill="#0A0E17" font-family="Inter, sans-serif" font-size="14" font-weight="700" text-anchor="middle">↑</text>
-      </g>
-    
-
-      <g id="Bottom_Tabbar" transform="translate(0, 680)">
-        <rect width="360" height="60" fill="#080B12"/>
-        <line x1="0" y1="0" x2="360" y2="0" stroke="#243049" stroke-width="1"/>
-        <text x="60" y="26" fill="#FF5722" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">▭</text>
-        <text x="60" y="45" fill="#FF5722" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Chat</text>
-        <text x="180" y="26" fill="#64748B" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">▱</text>
-        <text x="180" y="45" fill="#64748B" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Project</text>
-        <text x="300" y="26" fill="#64748B" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">≡</text>
-        <text x="300" y="45" fill="#64748B" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Settings</text>
-      </g>
-    
-  </g>
-
-  <!-- ==================== 02 · Chat — Avec Fausse Conversation ==================== -->
-  <g id="02_Chat_Conversation" transform="translate(468, 80)">
-    <text x="4" y="-12" fill="#FF5722" font-family="Inter, sans-serif" font-size="12" font-weight="600">02 · Chat — Avec Fausse Conversation</text>
-    <text x="356" y="-12" fill="#64748B" font-family="monospace" font-size="11" text-anchor="end">#/chat?id=demo</text>
-    <rect width="360" height="740" rx="28" fill="#0A0E17" stroke="#2E3D5E" stroke-width="1.5"/>
-    
-
-      <rect x="0" y="0" width="360" height="58" fill="#0A0E17"/>
-      <line x1="0" y1="58" x2="360" y2="58" stroke="#243049" stroke-width="1"/>
-      <rect x="14" y="14" width="30" height="30" rx="8" fill="#1B2438" stroke="#2E3D5E"/>
-      <text x="29" y="34" fill="#CBD5E1" font-family="Inter, sans-serif" font-size="13" text-anchor="middle">☰</text>
-      <circle cx="58" cy="22" r="3.5" fill="#00F5D4"/>
-      <text x="67" y="25" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11">MyMasha/mashflow</text>
-      <text x="54" y="43" fill="#F8F6F0" font-family="Inter, sans-serif" font-size="14" font-weight="600">Refonte UI Dark Mode</text>
-      <rect x="316" y="14" width="30" height="30" rx="8" fill="#1B2438" stroke="#2E3D5E"/>
-      <text x="331" y="34" fill="#CBD5E1" font-family="Inter, sans-serif" font-size="12" text-anchor="middle">⌕</text>
-    
-
-          <!-- User Bubble -->
-          <rect x="64" y="76" width="280" height="64" rx="16" fill="#1E2940" stroke="#3B4E78"/>
-          <text x="78" y="98" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="12">Refais les Settings pour qu'ils soient courts</text>
-          <text x="78" y="116" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="12">et intuitifs en Dark Theme.</text>
-          <text x="330" y="132" fill="#94A3B8" font-family="Inter, sans-serif" font-size="10" text-anchor="end">08:19</text>
-
-          <!-- Tool Pill -->
-          <rect x="16" y="152" width="328" height="32" rx="10" fill="#111827" stroke="#283552"/>
-          <circle cx="30" cy="168" r="4" fill="#00F5D4"/>
-          <text x="42" y="172" fill="#94A3B8" font-family="monospace" font-size="11">edit_file · ui/screens/settings.js</text>
-          <text x="332" y="172" fill="#64748B" font-family="monospace" font-size="10" text-anchor="end">120ms</text>
-
-          <!-- AI Bubble -->
-          <rect x="16" y="196" width="328" height="236" rx="16" fill="#111827" stroke="#2E3D5E"/>
-          <text x="30" y="220" fill="#FF5722" font-family="Inter, sans-serif" font-size="12" font-weight="700">MashFlow IA</text>
-          <text x="330" y="220" fill="#64748B" font-family="monospace" font-size="10" text-anchor="end">gemini-2.5-flash</text>
-          <text x="30" y="244" fill="#F0EDE6" font-family="Inter, sans-serif" font-size="12">C'est fait ! Les réglages tiennent sur un seul</text>
-          <text x="30" y="262" fill="#F0EDE6" font-family="Inter, sans-serif" font-size="12">écran grâce aux 4 onglets segmentés :</text>
-
-          <rect x="28" y="276" width="304" height="86" rx="10" fill="#080B12" stroke="#1E2940"/>
-          <text x="40" y="298" fill="#64748B" font-family="monospace" font-size="11">// 1 seule carte visible à la fois</text>
-          <text x="40" y="318" fill="#E2E8F0" font-family="monospace" font-size="11">const tabs = ['IA', 'GitHub', 'PC', 'App'];</text>
-          <text x="40" y="338" fill="#00F5D4" font-family="monospace" font-size="11">✓ Zéro scroll · MAJ en 1 clic</text>
-
-          <text x="30" y="388" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11">📋 Copier la réponse</text>
-          <text x="330" y="388" fill="#00F5D4" font-family="Inter, sans-serif" font-size="11" text-anchor="end">✓ Terminé</text>
-        
-
-      <g id="Prompt_Dock" transform="translate(12, 578)">
-        <rect x="0" y="0" width="84" height="24" rx="12" fill="#1B2438" stroke="#2E3D5E"/>
-        <text x="42" y="16" fill="#CBD5E1" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">+ Nouveau</text>
-        <rect x="90" y="0" width="126" height="24" rx="12" fill="#1B2438" stroke="#2E3D5E"/>
-        <text x="153" y="16" fill="#CBD5E1" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">MyMasha/mashflow</text>
-        <rect x="242" y="0" width="94" height="24" rx="12" fill="#0A292A" stroke="#00F5D4" stroke-opacity="0.4"/>
-        <text x="289" y="16" fill="#00F5D4" font-family="Inter, sans-serif" font-size="10" text-anchor="middle">gemini-2.5-flash</text>
-
-        <rect x="0" y="32" width="336" height="58" rx="16" fill="#111827" stroke="#35466B"/>
-        <text x="14" y="65" fill="#F8F6F0" font-family="Inter, sans-serif" font-size="12">Parfait, crée aussi la planche Figma !</text>
-        <rect x="264" y="45" width="30" height="30" rx="9" fill="#1B2438"/>
-        <text x="279" y="65" fill="#FF5722" font-family="Inter, sans-serif" font-size="13" text-anchor="middle">✎</text>
-        <rect x="298" y="45" width="30" height="30" rx="9" fill="#FF5722"/>
-        <text x="313" y="65" fill="#0A0E17" font-family="Inter, sans-serif" font-size="14" font-weight="700" text-anchor="middle">↑</text>
-      </g>
-    
-
-      <g id="Bottom_Tabbar" transform="translate(0, 680)">
-        <rect width="360" height="60" fill="#080B12"/>
-        <line x1="0" y1="0" x2="360" y2="0" stroke="#243049" stroke-width="1"/>
-        <text x="60" y="26" fill="#FF5722" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">▭</text>
-        <text x="60" y="45" fill="#FF5722" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Chat</text>
-        <text x="180" y="26" fill="#64748B" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">▱</text>
-        <text x="180" y="45" fill="#64748B" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Project</text>
-        <text x="300" y="26" fill="#64748B" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">≡</text>
-        <text x="300" y="45" fill="#64748B" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Settings</text>
-      </g>
-    
-  </g>
-
-  <!-- ==================== 03 · Project — Histoire (Swipe →) ==================== -->
-  <g id="03_Project_Histoire" transform="translate(876, 80)">
-    <text x="4" y="-12" fill="#FF5722" font-family="Inter, sans-serif" font-size="12" font-weight="600">03 · Project — Histoire (Swipe →)</text>
-    <text x="356" y="-12" fill="#64748B" font-family="monospace" font-size="11" text-anchor="end">#/history</text>
-    <rect width="360" height="740" rx="28" fill="#0A0E17" stroke="#2E3D5E" stroke-width="1.5"/>
-    
-
-      <rect x="0" y="0" width="360" height="58" fill="#0A0E17"/>
-      <line x1="0" y1="58" x2="360" y2="58" stroke="#243049" stroke-width="1"/>
-      <rect x="14" y="14" width="30" height="30" rx="8" fill="#1B2438" stroke="#2E3D5E"/>
-      <text x="29" y="34" fill="#CBD5E1" font-family="Inter, sans-serif" font-size="13" text-anchor="middle">☰</text>
-      <circle cx="58" cy="22" r="3.5" fill="#00F5D4"/>
-      <text x="67" y="25" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11">Historique & Dossiers</text>
-      <text x="54" y="43" fill="#F8F6F0" font-family="Inter, sans-serif" font-size="14" font-weight="600">Project</text>
-      <rect x="316" y="14" width="30" height="30" rx="8" fill="#1B2438" stroke="#2E3D5E"/>
-      <text x="331" y="34" fill="#CBD5E1" font-family="Inter, sans-serif" font-size="12" text-anchor="middle">⌕</text>
-    
-
-          <rect x="14" y="70" width="86" height="28" rx="8" fill="#2B1615" stroke="#FF5722"/>
-          <text x="57" y="88" fill="#FF7A50" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">🕘 Histoire</text>
-          <rect x="106" y="70" width="96" height="28" rx="8" fill="#151E30" stroke="#2E3D5E"/>
-          <text x="154" y="88" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">☷ Side Barre</text>
-          <text x="346" y="88" fill="#64748B" font-family="Inter, sans-serif" font-size="11" text-anchor="end">← Swipe →</text>
-
-          <rect x="14" y="108" width="332" height="36" rx="10" fill="#111827" stroke="#2E3D5E"/>
-          <text x="28" y="130" fill="#64748B" font-family="Inter, sans-serif" font-size="12">🔍 Rechercher un projet ou message…</text>
-
-          <rect x="14" y="152" width="332" height="32" rx="10" fill="#111827" stroke="#243049"/>
-          <rect x="18" y="156" width="78" height="24" rx="7" fill="#283552"/>
-          <text x="57" y="172" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Toutes</text>
-          <text x="140" y="172" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">Actives</text>
-          <text x="222" y="172" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">Épinglées</text>
-          <text x="304" y="172" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">Archivées</text>
-
-          <!-- Cards -->
-          <rect x="14" y="196" width="332" height="74" rx="14" fill="#111827" stroke="#3B4E78"/>
-          <circle cx="28" cy="216" r="4" fill="#00F5D4"/>
-          <text x="40" y="220" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="13" font-weight="600">Refonte UI Dark Mode</text>
-          <text x="40" y="238" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11">C'est fait ! Les réglages tiennent sur un écran…</text>
-          <text x="40" y="256" fill="#64748B" font-family="Inter, sans-serif" font-size="11">MyMasha/mashflow · il y a 2 min · Ouvrir dans Chat →</text>
-
-          <rect x="14" y="280" width="332" height="74" rx="14" fill="#111827" stroke="#283552"/>
-          <circle cx="28" cy="300" r="4" fill="#64748B"/>
-          <text x="40" y="304" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="13" font-weight="600">Icône Adaptive Android &amp; Recherche</text>
-          <text x="40" y="322" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11">Suppression du contour blanc sur Pixel Launcher</text>
-          <text x="40" y="340" fill="#64748B" font-family="Inter, sans-serif" font-size="11">mobile/android · il y a 20 min</text>
-
-          <rect x="14" y="364" width="332" height="74" rx="14" fill="#111827" stroke="#283552"/>
-          <circle cx="28" cy="384" r="4" fill="#64748B"/>
-          <text x="40" y="388" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="13" font-weight="600">Audit Cybersécurité &amp; Remédiation</text>
-          <text x="40" y="406" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11">Corrections niveaux 4 et 5 + auto-updater GitHub</text>
-          <text x="40" y="424" fill="#64748B" font-family="Inter, sans-serif" font-size="11">MyMasha/mashflow · hier</text>
-        
-
-      <g id="Bottom_Tabbar" transform="translate(0, 680)">
-        <rect width="360" height="60" fill="#080B12"/>
-        <line x1="0" y1="0" x2="360" y2="0" stroke="#243049" stroke-width="1"/>
-        <text x="60" y="26" fill="#64748B" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">▭</text>
-        <text x="60" y="45" fill="#64748B" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Chat</text>
-        <text x="180" y="26" fill="#FF5722" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">▱</text>
-        <text x="180" y="45" fill="#FF5722" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Project</text>
-        <text x="300" y="26" fill="#64748B" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">≡</text>
-        <text x="300" y="45" fill="#64748B" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Settings</text>
-      </g>
-    
-  </g>
-
-  <!-- ==================== 04 · Project — Side Barre (Swipe ←) ==================== -->
-  <g id="04_Project_SideBarre" transform="translate(1284, 80)">
-    <text x="4" y="-12" fill="#FF5722" font-family="Inter, sans-serif" font-size="12" font-weight="600">04 · Project — Side Barre (Swipe ←)</text>
-    <text x="356" y="-12" fill="#64748B" font-family="monospace" font-size="11" text-anchor="end">#/history [sidebar]</text>
-    <rect width="360" height="740" rx="28" fill="#0A0E17" stroke="#2E3D5E" stroke-width="1.5"/>
-    
-
-      <rect x="0" y="0" width="360" height="58" fill="#0A0E17"/>
-      <line x1="0" y1="58" x2="360" y2="58" stroke="#243049" stroke-width="1"/>
-      <rect x="14" y="14" width="30" height="30" rx="8" fill="#1B2438" stroke="#2E3D5E"/>
-      <text x="29" y="34" fill="#CBD5E1" font-family="Inter, sans-serif" font-size="13" text-anchor="middle">☰</text>
-      <circle cx="58" cy="22" r="3.5" fill="#00F5D4"/>
-      <text x="67" y="25" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11">Side Barre ouverte</text>
-      <text x="54" y="43" fill="#F8F6F0" font-family="Inter, sans-serif" font-size="14" font-weight="600">Project</text>
-      <rect x="316" y="14" width="30" height="30" rx="8" fill="#1B2438" stroke="#2E3D5E"/>
-      <text x="331" y="34" fill="#CBD5E1" font-family="Inter, sans-serif" font-size="12" text-anchor="middle">⌕</text>
-    
-
-          <rect x="0" y="58" width="68" height="622" fill="#06090F" fill-opacity="0.75"/>
-          <rect x="68" y="58" width="292" height="622" fill="#111827" stroke="#2E3D5E"/>
-          <text x="86" y="88" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="13" font-weight="700">SIDE BARRE PROJET</text>
-          <rect x="86" y="104" width="256" height="36" rx="10" fill="#FF5722"/>
-          <text x="214" y="126" fill="#0A0E17" font-family="Inter, sans-serif" font-size="12" font-weight="700" text-anchor="middle">+ Nouveau chat</text>
-
-          <text x="86" y="166" fill="#64748B" font-family="Inter, sans-serif" font-size="11" font-weight="600">DOSSIERS &amp; DÉPÔTS</text>
-          <rect x="86" y="176" width="256" height="34" rx="9" fill="#1B2438" stroke="#3B4E78"/>
-          <text x="98" y="198" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="12">Tous les projets (3)</text>
-          <rect x="86" y="216" width="256" height="34" rx="9" fill="#151E30"/>
-          <text x="98" y="238" fill="#94A3B8" font-family="Inter, sans-serif" font-size="12">MyMasha/mashflow (2)</text>
-          <rect x="86" y="256" width="256" height="34" rx="9" fill="#151E30"/>
-          <text x="98" y="278" fill="#94A3B8" font-family="Inter, sans-serif" font-size="12">mobile/android (1)</text>
-
-          <text x="86" y="318" fill="#64748B" font-family="Inter, sans-serif" font-size="11" font-weight="600">OUTILS &amp; PANNEAUX</text>
-          <rect x="86" y="328" width="124" height="40" rx="10" fill="#151E30" stroke="#283552"/>
-          <text x="148" y="352" fill="#F0EDE6" font-family="Inter, sans-serif" font-size="12" text-anchor="middle">GitHub</text>
-          <rect x="218" y="328" width="124" height="40" rx="10" fill="#151E30" stroke="#283552"/>
-          <text x="280" y="352" fill="#F0EDE6" font-family="Inter, sans-serif" font-size="12" text-anchor="middle">🖥 Live PC</text>
-          <rect x="86" y="376" width="124" height="40" rx="10" fill="#151E30" stroke="#283552"/>
-          <text x="148" y="400" fill="#F0EDE6" font-family="Inter, sans-serif" font-size="12" text-anchor="middle">📂 Fichiers</text>
-          <rect x="218" y="376" width="124" height="40" rx="10" fill="#151E30" stroke="#283552"/>
-          <text x="280" y="400" fill="#F0EDE6" font-family="Inter, sans-serif" font-size="12" text-anchor="middle">⌨ Terminal</text>
-        
-
-      <g id="Bottom_Tabbar" transform="translate(0, 680)">
-        <rect width="360" height="60" fill="#080B12"/>
-        <line x1="0" y1="0" x2="360" y2="0" stroke="#243049" stroke-width="1"/>
-        <text x="60" y="26" fill="#64748B" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">▭</text>
-        <text x="60" y="45" fill="#64748B" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Chat</text>
-        <text x="180" y="26" fill="#FF5722" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">▱</text>
-        <text x="180" y="45" fill="#FF5722" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Project</text>
-        <text x="300" y="26" fill="#64748B" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">≡</text>
-        <text x="300" y="45" fill="#64748B" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Settings</text>
-      </g>
-    
-  </g>
-
-  <!-- ==================== 05 · Settings — Onglet IA ==================== -->
-  <g id="05_Settings_IA" transform="translate(1692, 80)">
-    <text x="4" y="-12" fill="#FF5722" font-family="Inter, sans-serif" font-size="12" font-weight="600">05 · Settings — Onglet IA</text>
-    <text x="356" y="-12" fill="#64748B" font-family="monospace" font-size="11" text-anchor="end">#/settings [IA]</text>
-    <rect width="360" height="740" rx="28" fill="#0A0E17" stroke="#2E3D5E" stroke-width="1.5"/>
-    
-
-      <rect x="0" y="0" width="360" height="58" fill="#0A0E17"/>
-      <line x1="0" y1="58" x2="360" y2="58" stroke="#243049" stroke-width="1"/>
-      <rect x="14" y="14" width="30" height="30" rx="8" fill="#1B2438" stroke="#2E3D5E"/>
-      <text x="29" y="34" fill="#CBD5E1" font-family="Inter, sans-serif" font-size="13" text-anchor="middle">☰</text>
-      <circle cx="58" cy="22" r="3.5" fill="#00F5D4"/>
-      <text x="67" y="25" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11">Sauvegarde instantanée</text>
-      <text x="54" y="43" fill="#F8F6F0" font-family="Inter, sans-serif" font-size="14" font-weight="600">Réglages</text>
-      <rect x="316" y="14" width="30" height="30" rx="8" fill="#1B2438" stroke="#2E3D5E"/>
-      <text x="331" y="34" fill="#CBD5E1" font-family="Inter, sans-serif" font-size="12" text-anchor="middle">⌕</text>
-    
-
-      <rect x="12" y="70" width="336" height="46" rx="12" fill="#111827" stroke="#2E3D5E"/>
-      <rect x="22" y="81" width="98" height="24" rx="12" fill="#0A292A" stroke="#00F5D4" stroke-opacity="0.4"/>
-      <text x="71" y="97" fill="#00F5D4" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Clé IA prête</text>
-      <rect x="126" y="81" width="86" height="24" rx="12" fill="#1B2438"/>
-      <text x="169" y="97" fill="#CBD5E1" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">Version 1.0.6</text>
-      <rect x="274" y="79" width="64" height="28" rx="8" fill="#1E2940" stroke="#3B4E78"/>
-      <text x="306" y="97" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">MAJ</text>
+      <!-- Screen Content -->
       
-          <rect x="12" y="128" width="80" height="32" rx="9" fill="#FF5722"/>
-          <text x="52" y="148" fill="#0A0E17" font-family="Inter, sans-serif" font-size="12" font-weight="600" text-anchor="middle">IA</text>
-        
-          <rect x="96" y="128" width="80" height="32" rx="9" fill="#111827"/>
-          <text x="136" y="148" fill="#94A3B8" font-family="Inter, sans-serif" font-size="12" font-weight="600" text-anchor="middle">GitHub</text>
-        
-          <rect x="180" y="128" width="80" height="32" rx="9" fill="#111827"/>
-          <text x="220" y="148" fill="#94A3B8" font-family="Inter, sans-serif" font-size="12" font-weight="600" text-anchor="middle">PC</text>
-        
-          <rect x="264" y="128" width="80" height="32" rx="9" fill="#111827"/>
-          <text x="304" y="148" fill="#94A3B8" font-family="Inter, sans-serif" font-size="12" font-weight="600" text-anchor="middle">App</text>
-        
-    
+  <g transform="translate(162, 184) scale(0.035156)">
+    <path fill="#ECEAE4" fill-rule="evenodd" clip-rule="evenodd" d="M539.13 226.13 Q551.45 224.45 564.15 225.29 Q576.86 226.14 589.34 229.66 Q601.83 233.17 612.88 238.62 Q623.94 244.06 633.84 251.66 Q643.74 259.26 649.76 266.24 Q655.79 273.21 662.36 284.64 Q668.94 296.06 677.78 328.72 Q686.63 361.37 691.49 371.01 Q696.36 380.64 706.55 388.45 Q716.75 396.25 747.29 404.71 Q777.83 413.17 791.46 421.04 Q805.10 428.90 810.83 435.17 Q816.55 441.45 820.82 449.18 Q825.09 456.91 826.92 464.58 Q828.74 472.26 828.68 481.44 Q828.62 490.62 825.57 500.07 Q822.52 509.52 814.61 520.11 Q806.71 530.71 795.82 538.82 Q784.94 546.94 759.42 560.92 Q733.90 574.90 725.52 583.52 Q717.15 592.15 715.96 603.19 Q714.77 614.23 724.16 639.84 Q733.55 665.45 735.24 679.19 Q736.93 692.93 732.92 705.92 Q728.92 718.92 719.46 728.46 Q710.00 738.00 697.28 743.28 Q684.55 748.55 670.90 749.15 Q657.26 749.74 643.71 746.29 Q630.17 742.83 604.51 730.49 Q578.85 718.15 563.96 713.54 Q549.08 708.92 532.76 708.19 Q516.45 707.45 500.37 711.87 Q484.29 716.29 456.07 730.07 Q427.86 743.86 409.71 748.71 Q391.55 753.55 372.08 751.98 Q352.60 750.40 337.98 743.02 Q323.36 735.64 314.35 724.65 Q305.34 713.66 300.76 698.24 Q296.18 682.82 297.11 671.93 Q298.04 661.04 305.83 636.83 Q313.63 612.63 312.47 601.16 Q311.31 589.69 303.60 581.40 Q295.88 573.12 269.30 560.70 Q242.72 548.28 230.31 539.19 Q217.89 530.11 209.04 515.96 Q200.19 501.81 198.83 487.63 Q197.46 473.46 204.25 456.75 Q211.03 440.03 224.53 426.53 Q238.03 413.03 259.52 402.02 Q281.00 391.00 308.19 383.19 Q335.37 375.37 346.64 370.64 Q357.92 365.92 368.05 357.55 Q378.18 349.18 403.48 317.48 Q428.77 285.77 442.70 273.70 Q456.62 261.62 478.81 248.81 Q501.00 236.00 513.91 231.91 Q526.82 227.82 539.13 226.13 Z M557.05 247.30 Q544.35 247.35 524.56 252.56 Q504.76 257.76 485.67 269.17 Q466.57 280.57 450.20 296.20 Q433.82 311.82 413.02 338.02 Q392.23 364.23 382.69 372.19 Q373.16 380.16 359.40 386.40 Q345.63 392.63 316.27 400.77 Q286.91 408.91 270.27 417.27 Q253.62 425.62 241.53 437.03 Q229.45 448.45 223.86 461.86 Q218.27 475.27 219.57 486.70 Q220.86 498.14 228.32 508.68 Q235.77 519.23 246.23 526.27 Q256.68 533.32 282.84 545.16 Q309.00 557.00 314.54 561.46 Q320.08 565.92 324.71 572.79 Q329.34 579.66 331.78 587.22 Q334.23 594.77 334.44 601.71 Q334.65 608.65 326.64 636.64 Q318.63 664.63 317.87 673.26 Q317.12 681.88 320.24 692.76 Q323.37 703.63 330.36 712.14 Q337.36 720.64 351.09 726.91 Q364.83 733.17 380.53 733.20 Q396.23 733.23 408.09 729.59 Q419.95 725.95 454.91 709.91 Q489.88 693.88 504.47 690.97 Q519.07 688.07 538.99 689.58 Q558.91 691.09 571.93 695.07 Q584.95 699.05 612.06 711.44 Q639.17 723.83 648.71 726.29 Q658.24 728.76 669.74 728.49 Q681.23 728.23 690.00 724.50 Q698.77 720.77 705.51 713.51 Q712.25 706.25 714.48 696.66 Q716.70 687.06 715.00 677.88 Q713.30 668.70 704.11 643.89 Q694.92 619.08 694.09 611.17 Q693.26 603.26 695.47 594.47 Q697.69 585.69 702.25 578.75 Q706.82 571.82 712.72 566.72 Q718.62 561.62 743.22 548.22 Q767.82 534.82 777.76 527.76 Q787.71 520.71 794.81 512.31 Q801.92 503.92 805.28 494.28 Q808.64 484.64 806.03 472.11 Q803.41 459.59 794.19 449.31 Q784.97 439.03 775.41 434.59 Q765.85 430.15 738.86 423.14 Q711.86 416.14 697.88 407.12 Q683.90 398.10 676.04 384.96 Q668.17 371.83 658.71 337.79 Q649.25 303.75 639.48 289.52 Q629.71 275.29 619.95 268.05 Q610.18 260.82 599.46 256.04 Q588.73 251.27 579.24 249.26 Q569.74 247.26 557.05 247.30 Z M449.93 405.43 Q456.44 402.44 461.99 402.95 Q467.54 403.46 472.06 406.44 Q476.58 409.42 479.68 415.32 Q482.78 421.22 483.82 429.54 Q484.85 437.85 482.86 448.36 Q480.86 458.86 475.43 469.43 Q470.00 480.00 464.00 486.00 Q458.00 492.00 451.29 494.79 Q444.58 497.58 438.30 496.78 Q432.02 495.98 427.44 492.06 Q422.85 488.15 420.14 481.86 Q417.44 475.56 416.79 468.85 Q416.15 462.15 418.51 451.01 Q420.88 439.88 425.66 430.66 Q430.44 421.44 436.93 414.93 Q443.42 408.42 449.93 405.43 Z M583.37 426.87 Q588.44 424.44 594.78 424.66 Q601.12 424.88 606.41 428.59 Q611.70 432.30 614.74 437.76 Q617.78 443.22 619.39 453.61 Q621.00 464.00 618.79 475.29 Q616.58 486.58 613.58 493.08 Q610.58 499.58 605.64 505.64 Q600.70 511.70 594.53 515.03 Q588.35 518.35 582.12 518.23 Q575.88 518.12 570.59 514.41 Q565.30 510.70 562.21 504.79 Q559.12 498.88 557.56 489.94 Q556.00 481.00 558.00 469.50 Q560.00 458.00 563.52 450.02 Q567.05 442.05 572.67 435.67 Q578.30 429.30 583.37 426.87 Z"/>
+  </g>
+  <text x="180" y="252" fill="#ECEAE4" font-family="Inter, sans-serif" font-size="18" font-weight="500" text-anchor="middle">Sur quoi travaillons-nous ?</text>
+  <text x="180" y="276" fill="#8E8C84" font-family="Inter, sans-serif" font-size="12.5" text-anchor="middle">Posez une question ou ouvrez un projet.</text>
 
-          <rect x="12" y="172" width="336" height="290" rx="14" fill="#111827" stroke="#283552"/>
-          <text x="26" y="198" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="13" font-weight="700">Clé API de l'IA</text>
+  <!-- 3 Quiet Pills -->
+  <g transform="translate(36, 316)">
+    <rect x="0" y="0" width="288" height="38" rx="19" fill="#181816" stroke="#242422" stroke-width="1"/>
+    <text x="144" y="23.5" fill="#A8A69E" font-family="Inter, sans-serif" font-size="12.5" text-anchor="middle">Auditer la sécurité du dépôt</text>
 
-          <text x="26" y="222" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11">Fournisseur</text>
-          <rect x="26" y="230" width="72" height="36" rx="9" fill="#2B1615" stroke="#FF5722"/>
-          <text x="62" y="252" fill="#FF7A50" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Gemini</text>
-          <rect x="104" y="230" width="72" height="36" rx="9" fill="#0D131F" stroke="#2E3D5E"/>
-          <text x="140" y="252" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">OpenAI</text>
-          <rect x="182" y="230" width="72" height="36" rx="9" fill="#0D131F" stroke="#2E3D5E"/>
-          <text x="218" y="252" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">Claude</text>
-          <rect x="260" y="230" width="74" height="36" rx="9" fill="#0D131F" stroke="#2E3D5E"/>
-          <text x="297" y="252" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">Custom</text>
+    <rect x="0" y="48" width="288" height="38" rx="19" fill="#181816" stroke="#242422" stroke-width="1"/>
+    <text x="144" y="71.5" fill="#A8A69E" font-family="Inter, sans-serif" font-size="12.5" text-anchor="middle">Corriger un bug et lancer les tests</text>
 
-          <text x="26" y="290" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11">Clé API</text>
-          <rect x="26" y="298" width="204" height="36" rx="9" fill="#0D131F" stroke="#2E3D5E"/>
-          <text x="38" y="320" fill="#FFFFFF" font-family="monospace" font-size="12">AIzaSy••••••••••••92K</text>
-          <rect x="236" y="298" width="56" height="36" rx="9" fill="#1B2438" stroke="#3B4E78"/>
-          <text x="264" y="320" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">Coller</text>
-          <rect x="298" y="298" width="36" height="36" rx="9" fill="#1B2438" stroke="#3B4E78"/>
-          <text x="316" y="320" fill="#94A3B8" font-family="Inter, sans-serif" font-size="12" text-anchor="middle">👁</text>
-
-          <text x="26" y="358" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11">Modèle rapide</text>
-          <rect x="26" y="366" width="110" height="30" rx="8" fill="#2B1615" stroke="#FF5722"/>
-          <text x="81" y="385" fill="#FF7A50" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">gemini-2.5-flash</text>
-          <rect x="142" y="366" width="96" height="30" rx="8" fill="#0D131F" stroke="#2E3D5E"/>
-          <text x="190" y="385" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">gemini-2.5-pro</text>
-          <rect x="246" y="366" width="88" height="30" rx="8" fill="#FF5722"/>
-          <text x="290" y="385" fill="#0A0E17" font-family="Inter, sans-serif" font-size="11" font-weight="700" text-anchor="middle">Tester la clé</text>
-
-          <line x1="26" y1="416" x2="334" y2="416" stroke="#243049"/>
-          <text x="26" y="440" fill="#64748B" font-family="Inter, sans-serif" font-size="11">Options avancées (Modèle, URL, ✎) ▾</text>
-        
-
-      <g id="Bottom_Tabbar" transform="translate(0, 680)">
-        <rect width="360" height="60" fill="#080B12"/>
-        <line x1="0" y1="0" x2="360" y2="0" stroke="#243049" stroke-width="1"/>
-        <text x="60" y="26" fill="#64748B" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">▭</text>
-        <text x="60" y="45" fill="#64748B" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Chat</text>
-        <text x="180" y="26" fill="#64748B" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">▱</text>
-        <text x="180" y="45" fill="#64748B" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Project</text>
-        <text x="300" y="26" fill="#FF5722" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">≡</text>
-        <text x="300" y="45" fill="#FF5722" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Settings</text>
-      </g>
-    
+    <rect x="0" y="96" width="288" height="38" rx="19" fill="#181816" stroke="#242422" stroke-width="1"/>
+    <text x="144" y="119.5" fill="#A8A69E" font-family="Inter, sans-serif" font-size="12.5" text-anchor="middle">Expliquer l'architecture mobile</text>
   </g>
 
-  <!-- ==================== 06 · Settings — Onglet GitHub ==================== -->
-  <g id="06_Settings_GitHub" transform="translate(2100, 80)">
-    <text x="4" y="-12" fill="#FF5722" font-family="Inter, sans-serif" font-size="12" font-weight="600">06 · Settings — Onglet GitHub</text>
-    <text x="356" y="-12" fill="#64748B" font-family="monospace" font-size="11" text-anchor="end">#/settings [GitHub]</text>
-    <rect width="360" height="740" rx="28" fill="#0A0E17" stroke="#2E3D5E" stroke-width="1.5"/>
-    
 
-      <rect x="0" y="0" width="360" height="58" fill="#0A0E17"/>
-      <line x1="0" y1="58" x2="360" y2="58" stroke="#243049" stroke-width="1"/>
-      <rect x="14" y="14" width="30" height="30" rx="8" fill="#1B2438" stroke="#2E3D5E"/>
-      <text x="29" y="34" fill="#CBD5E1" font-family="Inter, sans-serif" font-size="13" text-anchor="middle">☰</text>
-      <circle cx="58" cy="22" r="3.5" fill="#00F5D4"/>
-      <text x="67" y="25" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11">GitHub connecté</text>
-      <text x="54" y="43" fill="#F8F6F0" font-family="Inter, sans-serif" font-size="14" font-weight="600">Réglages</text>
-      <rect x="316" y="14" width="30" height="30" rx="8" fill="#1B2438" stroke="#2E3D5E"/>
-      <text x="331" y="34" fill="#CBD5E1" font-family="Inter, sans-serif" font-size="12" text-anchor="middle">⌕</text>
-    
-
-      <rect x="12" y="70" width="336" height="46" rx="12" fill="#111827" stroke="#2E3D5E"/>
-      <rect x="22" y="81" width="98" height="24" rx="12" fill="#0A292A" stroke="#00F5D4" stroke-opacity="0.4"/>
-      <text x="71" y="97" fill="#00F5D4" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Clé IA prête</text>
-      <rect x="126" y="81" width="86" height="24" rx="12" fill="#1B2438"/>
-      <text x="169" y="97" fill="#CBD5E1" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">Version 1.0.6</text>
-      <rect x="274" y="79" width="64" height="28" rx="8" fill="#1E2940" stroke="#3B4E78"/>
-      <text x="306" y="97" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">MAJ</text>
       
-          <rect x="12" y="128" width="80" height="32" rx="9" fill="#111827"/>
-          <text x="52" y="148" fill="#94A3B8" font-family="Inter, sans-serif" font-size="12" font-weight="600" text-anchor="middle">IA</text>
-        
-          <rect x="96" y="128" width="80" height="32" rx="9" fill="#FF5722"/>
-          <text x="136" y="148" fill="#0A0E17" font-family="Inter, sans-serif" font-size="12" font-weight="600" text-anchor="middle">GitHub</text>
-        
-          <rect x="180" y="128" width="80" height="32" rx="9" fill="#111827"/>
-          <text x="220" y="148" fill="#94A3B8" font-family="Inter, sans-serif" font-size="12" font-weight="600" text-anchor="middle">PC</text>
-        
-          <rect x="264" y="128" width="80" height="32" rx="9" fill="#111827"/>
-          <text x="304" y="148" fill="#94A3B8" font-family="Inter, sans-serif" font-size="12" font-weight="600" text-anchor="middle">App</text>
-        
-    
+    <!-- Clean Bottom Prompt Composer -->
+    <g transform="translate(14, 576)">
+      <rect width="332" height="78" rx="16" fill="#1C1C1A" stroke="#2A2A27" stroke-width="1"/>
+      <text x="16" y="28" fill="#6E6D66" font-family="Inter, sans-serif" font-size="13">Message…</text>
+      <text x="16" y="60" fill="#8E8C84" font-family="Inter, sans-serif" font-size="11.5">gemini-2.5-flash  ▾</text>
+      <circle cx="304" cy="54" r="14" fill="#D97757"/>
+      <path d="M304 60v-12M299.5 52.5L304 48l4.5 4.5" stroke="#141413" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+  
 
-          <rect x="12" y="172" width="336" height="230" rx="14" fill="#111827" stroke="#283552"/>
-          <text x="26" y="198" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="13" font-weight="700">GitHub &amp; Dépôt</text>
-          <text x="26" y="224" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11">Jeton personnel (PAT)</text>
-          <rect x="26" y="232" width="242" height="36" rx="9" fill="#0D131F" stroke="#2E3D5E"/>
-          <text x="38" y="254" fill="#FFFFFF" font-family="monospace" font-size="12">ghp_••••••••••••••••x9A</text>
-          <rect x="274" y="232" width="60" height="36" rx="9" fill="#1B2438" stroke="#3B4E78"/>
-          <text x="304" y="254" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">Coller</text>
+      <!-- Bottom 3-Tab Navigation: Chat (left) · Project (middle) · Settings (right) -->
+      <g transform="translate(0, 672)">
+        <path d="M0 0H360V36C360 53.67 345.67 68 328 68H32C14.33 68 0 53.67 0 36V0Z" fill="#10100F"/>
+        <line x1="0" y1="0" x2="360" y2="0" stroke="#20201E" stroke-width="1"/>
 
-          <text x="26" y="292" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11">Dépôt (owner/repo)</text>
-          <rect x="26" y="300" width="168" height="36" rx="9" fill="#0D131F" stroke="#2E3D5E"/>
-          <text x="38" y="322" fill="#FFFFFF" font-family="monospace" font-size="11">MyMasha/mashflow</text>
+        <!-- Chat Tab -->
+        <text x="64" y="38" fill="#ECEAE4" font-family="Inter, sans-serif" font-size="12.5" font-weight="600" text-anchor="middle">Chat</text>
+        <line x1="48" y1="48" x2="80" y2="48" stroke="#D97757" stroke-width="2" stroke-linecap="round"/>
 
-          <text x="204" y="292" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11">Branche</text>
-          <rect x="204" y="300" width="130" height="36" rx="9" fill="#0D131F" stroke="#2E3D5E"/>
-          <text x="216" y="322" fill="#FFFFFF" font-family="monospace" font-size="11">mobile</text>
-
-          <rect x="26" y="350" width="308" height="36" rx="10" fill="#1E2940" stroke="#3B4E78"/>
-          <text x="180" y="372" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="12" font-weight="600" text-anchor="middle">Tester le jeton GitHub</text>
+        <!-- Project Tab -->
+        <text x="180" y="38" fill="#6E6D66" font-family="Inter, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle">Project</text>
         
 
-      <g id="Bottom_Tabbar" transform="translate(0, 680)">
-        <rect width="360" height="60" fill="#080B12"/>
-        <line x1="0" y1="0" x2="360" y2="0" stroke="#243049" stroke-width="1"/>
-        <text x="60" y="26" fill="#64748B" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">▭</text>
-        <text x="60" y="45" fill="#64748B" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Chat</text>
-        <text x="180" y="26" fill="#64748B" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">▱</text>
-        <text x="180" y="45" fill="#64748B" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Project</text>
-        <text x="300" y="26" fill="#FF5722" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">≡</text>
-        <text x="300" y="45" fill="#FF5722" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Settings</text>
+        <!-- Settings Tab -->
+        <text x="296" y="38" fill="#6E6D66" font-family="Inter, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle">Settings</text>
+        
       </g>
-    
+    </g>
   </g>
+  <g transform="translate(444, 60)">
+    <g id="02_Mobile_Chat_Conv">
+      <!-- Phone Frame 360x740 -->
+      <rect width="360" height="740" rx="32" fill="#141413" stroke="#262624" stroke-width="1"/>
 
-  <!-- ==================== 07 · Settings — Onglet PC ==================== -->
-  <g id="07_Settings_PC" transform="translate(60, 890)">
-    <text x="4" y="-12" fill="#FF5722" font-family="Inter, sans-serif" font-size="12" font-weight="600">07 · Settings — Onglet PC</text>
-    <text x="356" y="-12" fill="#64748B" font-family="monospace" font-size="11" text-anchor="end">#/settings [PC]</text>
-    <rect width="360" height="740" rx="28" fill="#0A0E17" stroke="#2E3D5E" stroke-width="1.5"/>
-    
+      <!-- Minimal Appbar (56px) -->
+      <text x="20" y="35" fill="#ECEAE4" font-family="Inter, sans-serif" font-size="15" font-weight="500">Refonte de l'interface</text>
+      <text x="340" y="35" fill="#6E6D66" font-family="Inter, sans-serif" font-size="12" text-anchor="end">MyMasha/mashflow</text>
+      <line x1="0" y1="54" x2="360" y2="54" stroke="#20201E" stroke-width="1"/>
 
-      <rect x="0" y="0" width="360" height="58" fill="#0A0E17"/>
-      <line x1="0" y1="58" x2="360" y2="58" stroke="#243049" stroke-width="1"/>
-      <rect x="14" y="14" width="30" height="30" rx="8" fill="#1B2438" stroke="#2E3D5E"/>
-      <text x="29" y="34" fill="#CBD5E1" font-family="Inter, sans-serif" font-size="13" text-anchor="middle">☰</text>
-      <circle cx="58" cy="22" r="3.5" fill="#00F5D4"/>
-      <text x="67" y="25" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11">Bridge LAN</text>
-      <text x="54" y="43" fill="#F8F6F0" font-family="Inter, sans-serif" font-size="14" font-weight="600">Réglages</text>
-      <rect x="316" y="14" width="30" height="30" rx="8" fill="#1B2438" stroke="#2E3D5E"/>
-      <text x="331" y="34" fill="#CBD5E1" font-family="Inter, sans-serif" font-size="12" text-anchor="middle">⌕</text>
-    
-
-      <rect x="12" y="70" width="336" height="46" rx="12" fill="#111827" stroke="#2E3D5E"/>
-      <rect x="22" y="81" width="98" height="24" rx="12" fill="#0A292A" stroke="#00F5D4" stroke-opacity="0.4"/>
-      <text x="71" y="97" fill="#00F5D4" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Clé IA prête</text>
-      <rect x="126" y="81" width="86" height="24" rx="12" fill="#1B2438"/>
-      <text x="169" y="97" fill="#CBD5E1" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">Version 1.0.6</text>
-      <rect x="274" y="79" width="64" height="28" rx="8" fill="#1E2940" stroke="#3B4E78"/>
-      <text x="306" y="97" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">MAJ</text>
+      <!-- Screen Content -->
       
-          <rect x="12" y="128" width="80" height="32" rx="9" fill="#111827"/>
-          <text x="52" y="148" fill="#94A3B8" font-family="Inter, sans-serif" font-size="12" font-weight="600" text-anchor="middle">IA</text>
-        
-          <rect x="96" y="128" width="80" height="32" rx="9" fill="#111827"/>
-          <text x="136" y="148" fill="#94A3B8" font-family="Inter, sans-serif" font-size="12" font-weight="600" text-anchor="middle">GitHub</text>
-        
-          <rect x="180" y="128" width="80" height="32" rx="9" fill="#FF5722"/>
-          <text x="220" y="148" fill="#0A0E17" font-family="Inter, sans-serif" font-size="12" font-weight="600" text-anchor="middle">PC</text>
-        
-          <rect x="264" y="128" width="80" height="32" rx="9" fill="#111827"/>
-          <text x="304" y="148" fill="#94A3B8" font-family="Inter, sans-serif" font-size="12" font-weight="600" text-anchor="middle">App</text>
-        
-    
+  <!-- User Bubble (warm, borderless) -->
+  <rect x="68" y="76" width="274" height="56" rx="16" fill="#222220"/>
+  <text x="84" y="100" fill="#ECEAE4" font-family="Inter, sans-serif" font-size="13">Simplifie les réglages et enlève</text>
+  <text x="84" y="118" fill="#ECEAE4" font-family="Inter, sans-serif" font-size="13">les bordures inutiles.</text>
 
-          <rect x="12" y="172" width="336" height="270" rx="14" fill="#111827" stroke="#283552"/>
-          <text x="26" y="198" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="13" font-weight="700">🖥 Connexion PC</text>
-          <text x="26" y="224" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11">Mode</text>
-          <rect x="26" y="232" width="308" height="36" rx="9" fill="#0D131F" stroke="#2E3D5E"/>
-          <text x="38" y="254" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="12">Auto (PC si joignable, sinon IA/GitHub)</text>
+  <!-- 1-line tool action -->
+  <path d="M20 160l3 3 6.5-6.5" stroke="#5A9E6F" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <text x="36" y="163" fill="#8E8C84" font-family="Inter, sans-serif" font-size="12">Modifié  ·  ui/screens/settings.js</text>
 
-          <text x="26" y="292" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11">Adresse du bridge PC</text>
-          <rect x="26" y="300" width="184" height="36" rx="9" fill="#0D131F" stroke="#2E3D5E"/>
-          <text x="38" y="322" fill="#FFFFFF" font-family="monospace" font-size="11">http://192.168.1.20:8788</text>
+  <!-- Unboxed AI Response directly on the canvas -->
+  <text x="20" y="198" fill="#ECEAE4" font-family="Inter, sans-serif" font-size="13.5">C'est fait. L'écran des paramètres tient désormais</text>
+  <text x="20" y="218" fill="#ECEAE4" font-family="Inter, sans-serif" font-size="13.5">sur une seule vue grâce aux quatre onglets,</text>
+  <text x="20" y="238" fill="#ECEAE4" font-family="Inter, sans-serif" font-size="13.5">et les réponses s'affichent sans cadre superflu :</text>
 
-          <text x="220" y="292" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11">Code</text>
-          <rect x="220" y="300" width="114" height="36" rx="9" fill="#0D131F" stroke="#2E3D5E"/>
-          <text x="232" y="322" fill="#FFFFFF" font-family="monospace" font-size="12">••••••</text>
+  <!-- Clean Code Block -->
+  <rect x="20" y="256" width="320" height="92" rx="10" fill="#10100F" stroke="#222220" stroke-width="1"/>
+  <text x="34" y="282" fill="#8E8C84" font-family="JetBrains Mono, monospace" font-size="11.5">// Navigation directe à 4 onglets</text>
+  <text x="34" y="304" fill="#ECEAE4" font-family="JetBrains Mono, monospace" font-size="11.5">const tabs = ['IA', 'GitHub', 'PC', 'App'];</text>
+  <text x="34" y="326" fill="#D97757" font-family="JetBrains Mono, monospace" font-size="11.5">saveOnInput = true;</text>
 
-          <rect x="26" y="350" width="190" height="36" rx="10" fill="#1E2940" stroke="#3B4E78"/>
-          <text x="121" y="372" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="12" font-weight="600" text-anchor="middle">🖥 Tester le PC</text>
-          <rect x="226" y="354" width="108" height="28" rx="14" fill="#0A292A" stroke="#00F5D4" stroke-opacity="0.4"/>
-          <text x="280" y="372" fill="#00F5D4" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">PC en ligne</text>
+  <text x="20" y="380" fill="#8E8C84" font-family="Inter, sans-serif" font-size="12.5">Tous les tests unitaires passent (103/103).</text>
 
-          <line x1="26" y1="402" x2="334" y2="402" stroke="#243049"/>
-          <text x="26" y="424" fill="#64748B" font-family="Inter, sans-serif" font-size="11">Agent &amp; Streaming (IPS, Qualité, Effort) ▾</text>
-        
 
-      <g id="Bottom_Tabbar" transform="translate(0, 680)">
-        <rect width="360" height="60" fill="#080B12"/>
-        <line x1="0" y1="0" x2="360" y2="0" stroke="#243049" stroke-width="1"/>
-        <text x="60" y="26" fill="#64748B" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">▭</text>
-        <text x="60" y="45" fill="#64748B" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Chat</text>
-        <text x="180" y="26" fill="#64748B" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">▱</text>
-        <text x="180" y="45" fill="#64748B" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Project</text>
-        <text x="300" y="26" fill="#FF5722" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">≡</text>
-        <text x="300" y="45" fill="#FF5722" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Settings</text>
-      </g>
-    
-  </g>
-
-  <!-- ==================== 08 · Settings — Onglet App ==================== -->
-  <g id="08_Settings_App" transform="translate(468, 890)">
-    <text x="4" y="-12" fill="#FF5722" font-family="Inter, sans-serif" font-size="12" font-weight="600">08 · Settings — Onglet App</text>
-    <text x="356" y="-12" fill="#64748B" font-family="monospace" font-size="11" text-anchor="end">#/settings [App]</text>
-    <rect width="360" height="740" rx="28" fill="#0A0E17" stroke="#2E3D5E" stroke-width="1.5"/>
-    
-
-      <rect x="0" y="0" width="360" height="58" fill="#0A0E17"/>
-      <line x1="0" y1="58" x2="360" y2="58" stroke="#243049" stroke-width="1"/>
-      <rect x="14" y="14" width="30" height="30" rx="8" fill="#1B2438" stroke="#2E3D5E"/>
-      <text x="29" y="34" fill="#CBD5E1" font-family="Inter, sans-serif" font-size="13" text-anchor="middle">☰</text>
-      <circle cx="58" cy="22" r="3.5" fill="#00F5D4"/>
-      <text x="67" y="25" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11">App & Sauvegarde</text>
-      <text x="54" y="43" fill="#F8F6F0" font-family="Inter, sans-serif" font-size="14" font-weight="600">Réglages</text>
-      <rect x="316" y="14" width="30" height="30" rx="8" fill="#1B2438" stroke="#2E3D5E"/>
-      <text x="331" y="34" fill="#CBD5E1" font-family="Inter, sans-serif" font-size="12" text-anchor="middle">⌕</text>
-    
-
-      <rect x="12" y="70" width="336" height="46" rx="12" fill="#111827" stroke="#2E3D5E"/>
-      <rect x="22" y="81" width="98" height="24" rx="12" fill="#0A292A" stroke="#00F5D4" stroke-opacity="0.4"/>
-      <text x="71" y="97" fill="#00F5D4" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Clé IA prête</text>
-      <rect x="126" y="81" width="86" height="24" rx="12" fill="#1B2438"/>
-      <text x="169" y="97" fill="#CBD5E1" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">Version 1.0.6</text>
-      <rect x="274" y="79" width="64" height="28" rx="8" fill="#1E2940" stroke="#3B4E78"/>
-      <text x="306" y="97" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">MAJ</text>
       
-          <rect x="12" y="128" width="80" height="32" rx="9" fill="#111827"/>
-          <text x="52" y="148" fill="#94A3B8" font-family="Inter, sans-serif" font-size="12" font-weight="600" text-anchor="middle">IA</text>
-        
-          <rect x="96" y="128" width="80" height="32" rx="9" fill="#111827"/>
-          <text x="136" y="148" fill="#94A3B8" font-family="Inter, sans-serif" font-size="12" font-weight="600" text-anchor="middle">GitHub</text>
-        
-          <rect x="180" y="128" width="80" height="32" rx="9" fill="#111827"/>
-          <text x="220" y="148" fill="#94A3B8" font-family="Inter, sans-serif" font-size="12" font-weight="600" text-anchor="middle">PC</text>
-        
-          <rect x="264" y="128" width="80" height="32" rx="9" fill="#FF5722"/>
-          <text x="304" y="148" fill="#0A0E17" font-family="Inter, sans-serif" font-size="12" font-weight="600" text-anchor="middle">App</text>
-        
-    
+    <!-- Clean Bottom Prompt Composer -->
+    <g transform="translate(14, 576)">
+      <rect width="332" height="78" rx="16" fill="#1C1C1A" stroke="#2A2A27" stroke-width="1"/>
+      <text x="16" y="28" fill="#ECEAE4" font-family="Inter, sans-serif" font-size="13">Parfait, merci !</text>
+      <text x="16" y="60" fill="#8E8C84" font-family="Inter, sans-serif" font-size="11.5">gemini-2.5-flash  ▾</text>
+      <circle cx="304" cy="54" r="14" fill="#D97757"/>
+      <path d="M304 60v-12M299.5 52.5L304 48l4.5 4.5" stroke="#141413" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+  
 
-          <rect x="12" y="172" width="336" height="260" rx="14" fill="#111827" stroke="#283552"/>
-          <text x="26" y="198" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="13" font-weight="700">≡ Application &amp; Sauvegarde</text>
+      <!-- Bottom 3-Tab Navigation: Chat (left) · Project (middle) · Settings (right) -->
+      <g transform="translate(0, 672)">
+        <path d="M0 0H360V36C360 53.67 345.67 68 328 68H32C14.33 68 0 53.67 0 36V0Z" fill="#10100F"/>
+        <line x1="0" y1="0" x2="360" y2="0" stroke="#20201E" stroke-width="1"/>
 
-          <text x="26" y="224" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11">Apparence</text>
-          <rect x="26" y="232" width="148" height="36" rx="9" fill="#0D131F" stroke="#2E3D5E"/>
-          <text x="38" y="254" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="12">Sombre ▾</text>
+        <!-- Chat Tab -->
+        <text x="64" y="38" fill="#ECEAE4" font-family="Inter, sans-serif" font-size="12.5" font-weight="600" text-anchor="middle">Chat</text>
+        <line x1="48" y1="48" x2="80" y2="48" stroke="#D97757" stroke-width="2" stroke-linecap="round"/>
 
-          <text x="186" y="224" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11">Langue</text>
-          <rect x="186" y="232" width="148" height="36" rx="9" fill="#0D131F" stroke="#2E3D5E"/>
-          <text x="198" y="254" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="12">Français ▾</text>
-
-          <text x="26" y="298" fill="#F0EDE6" font-family="Inter, sans-serif" font-size="12">Vérifier automatiquement les MAJ</text>
-          <rect x="294" y="282" width="40" height="22" rx="11" fill="#FF5722"/>
-          <circle cx="323" cy="293" r="8" fill="#0A0E17"/>
-
-          <text x="26" y="334" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11">Sauvegarde des clés</text>
-          <rect x="26" y="342" width="106" height="32" rx="8" fill="#1B2438" stroke="#3B4E78"/>
-          <text x="79" y="362" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">Copier mes clés</text>
-          <rect x="138" y="342" width="98" height="32" rx="8" fill="#1B2438" stroke="#3B4E78"/>
-          <text x="187" y="362" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">Restaurer</text>
-          <rect x="242" y="342" width="92" height="32" rx="8" fill="#2A1616" stroke="#522929"/>
-          <text x="288" y="362" fill="#FFC9C0" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">Effacer</text>
-
-          <line x1="26" y1="392" x2="334" y2="392" stroke="#243049"/>
-          <text x="26" y="414" fill="#64748B" font-family="Inter, sans-serif" font-size="11">Mise à jour (MyMasha/mashflow · mobile) ▾</text>
+        <!-- Project Tab -->
+        <text x="180" y="38" fill="#6E6D66" font-family="Inter, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle">Project</text>
         
 
-      <g id="Bottom_Tabbar" transform="translate(0, 680)">
-        <rect width="360" height="60" fill="#080B12"/>
-        <line x1="0" y1="0" x2="360" y2="0" stroke="#243049" stroke-width="1"/>
-        <text x="60" y="26" fill="#64748B" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">▭</text>
-        <text x="60" y="45" fill="#64748B" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Chat</text>
-        <text x="180" y="26" fill="#64748B" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">▱</text>
-        <text x="180" y="45" fill="#64748B" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Project</text>
-        <text x="300" y="26" fill="#FF5722" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">≡</text>
-        <text x="300" y="45" fill="#FF5722" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Settings</text>
+        <!-- Settings Tab -->
+        <text x="296" y="38" fill="#6E6D66" font-family="Inter, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle">Settings</text>
+        
       </g>
-    
+    </g>
+  </g>
+  <g transform="translate(840, 60)">
+    <g id="03_Mobile_Project_Histoire">
+      <!-- Phone Frame 360x740 -->
+      <rect width="360" height="740" rx="32" fill="#141413" stroke="#262624" stroke-width="1"/>
+
+      <!-- Minimal Appbar (56px) -->
+      <text x="20" y="35" fill="#ECEAE4" font-family="Inter, sans-serif" font-size="15" font-weight="500">Project</text>
+      <text x="340" y="35" fill="#6E6D66" font-family="Inter, sans-serif" font-size="12" text-anchor="end">Swipe ← Side Barre</text>
+      <line x1="0" y1="54" x2="360" y2="54" stroke="#20201E" stroke-width="1"/>
+
+      <!-- Screen Content -->
+      
+  <!-- Search input -->
+  <rect x="16" y="70" width="328" height="38" rx="10" fill="#1C1C1A" stroke="#282825" stroke-width="1"/>
+  <text x="30" y="94" fill="#6E6D66" font-family="Inter, sans-serif" font-size="12.5">Rechercher une conversation…</text>
+
+  <!-- Clean hairline list (no heavy cards) -->
+  <text x="18" y="136" fill="#6E6D66" font-family="Inter, sans-serif" font-size="11" font-weight="500">Aujourd'hui</text>
+  <line x1="16" y1="146" x2="344" y2="146" stroke="#20201E" stroke-width="1"/>
+
+  
+    <text x="18" y="172" fill="#ECEAE4" font-family="Inter, sans-serif" font-size="13.5" font-weight="500">Refonte de l'interface</text>
+    <text x="342" y="172" fill="#6E6D66" font-family="Inter, sans-serif" font-size="11.5" text-anchor="end">2 min</text>
+    <text x="18" y="192" fill="#8E8C84" font-family="Inter, sans-serif" font-size="12">C'est fait. L'écran des paramètres tient…</text>
+    <line x1="16" y1="214" x2="344" y2="214" stroke="#1E1E1C" stroke-width="1"/>
+    <text x="18" y="240" fill="#ECEAE4" font-family="Inter, sans-serif" font-size="13.5" font-weight="500">Correctif icône Android & recherche</text>
+    <text x="342" y="240" fill="#6E6D66" font-family="Inter, sans-serif" font-size="11.5" text-anchor="end">20 min</text>
+    <text x="18" y="260" fill="#8E8C84" font-family="Inter, sans-serif" font-size="12">Suppression du contour blanc sur Pixel</text>
+    <line x1="16" y1="282" x2="344" y2="282" stroke="#1E1E1C" stroke-width="1"/>
+    <text x="18" y="308" fill="#ECEAE4" font-family="Inter, sans-serif" font-size="13.5" font-weight="500">Persistance des clés API</text>
+    <text x="342" y="308" fill="#6E6D66" font-family="Inter, sans-serif" font-size="11.5" text-anchor="end">1 h</text>
+    <text x="18" y="328" fill="#8E8C84" font-family="Inter, sans-serif" font-size="12">Sauvegarde automatique hors-ligne</text>
+    <line x1="16" y1="350" x2="344" y2="350" stroke="#1E1E1C" stroke-width="1"/>
+    <text x="18" y="376" fill="#ECEAE4" font-family="Inter, sans-serif" font-size="13.5" font-weight="500">Audit de sécurité & release APK</text>
+    <text x="342" y="376" fill="#6E6D66" font-family="Inter, sans-serif" font-size="11.5" text-anchor="end">Hier</text>
+    <text x="18" y="396" fill="#8E8C84" font-family="Inter, sans-serif" font-size="12">Publication v1.0.6 sur GitHub Releases</text>
+    <line x1="16" y1="418" x2="344" y2="418" stroke="#1E1E1C" stroke-width="1"/>
+
+
+      
+
+      <!-- Bottom 3-Tab Navigation: Chat (left) · Project (middle) · Settings (right) -->
+      <g transform="translate(0, 672)">
+        <path d="M0 0H360V36C360 53.67 345.67 68 328 68H32C14.33 68 0 53.67 0 36V0Z" fill="#10100F"/>
+        <line x1="0" y1="0" x2="360" y2="0" stroke="#20201E" stroke-width="1"/>
+
+        <!-- Chat Tab -->
+        <text x="64" y="38" fill="#6E6D66" font-family="Inter, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle">Chat</text>
+        
+
+        <!-- Project Tab -->
+        <text x="180" y="38" fill="#ECEAE4" font-family="Inter, sans-serif" font-size="12.5" font-weight="600" text-anchor="middle">Project</text>
+        <line x1="160" y1="48" x2="200" y2="48" stroke="#D97757" stroke-width="2" stroke-linecap="round"/>
+
+        <!-- Settings Tab -->
+        <text x="296" y="38" fill="#6E6D66" font-family="Inter, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle">Settings</text>
+        
+      </g>
+    </g>
+  </g>
+  <g transform="translate(1236, 60)">
+    <g id="04_Mobile_Project_SideBarre">
+      <!-- Phone Frame 360x740 -->
+      <rect width="360" height="740" rx="32" fill="#141413" stroke="#262624" stroke-width="1"/>
+
+      <!-- Minimal Appbar (56px) -->
+      <text x="20" y="35" fill="#ECEAE4" font-family="Inter, sans-serif" font-size="15" font-weight="500">Project</text>
+      <text x="340" y="35" fill="#6E6D66" font-family="Inter, sans-serif" font-size="12" text-anchor="end">Swipe → Histoire</text>
+      <line x1="0" y1="54" x2="360" y2="54" stroke="#20201E" stroke-width="1"/>
+
+      <!-- Screen Content -->
+      
+  <!-- Dimmed left backdrop + Clean Right Drawer -->
+  <rect x="0" y="54" width="76" height="618" fill="#0A0A09" fill-opacity="0.65"/>
+  <rect x="76" y="54" width="284" height="618" fill="#10100F"/>
+  <line x1="76" y1="54" x2="76" y2="672" stroke="#222220" stroke-width="1"/>
+
+  <rect x="94" y="74" width="248" height="36" rx="8" fill="#1C1C1A" stroke="#2A2A27" stroke-width="1"/>
+  <text x="218" y="96.5" fill="#ECEAE4" font-family="Inter, sans-serif" font-size="12.5" font-weight="500" text-anchor="middle">+ Nouveau chat</text>
+
+  <text x="96" y="140" fill="#6E6D66" font-family="Inter, sans-serif" font-size="11" font-weight="500">Dépôts</text>
+  <rect x="90" y="150" width="256" height="32" rx="6" fill="#1C1C1A"/>
+  <text x="102" y="170.5" fill="#ECEAE4" font-family="Inter, sans-serif" font-size="12.5" font-weight="500">MyMasha/mashflow</text>
+  <text x="334" y="170.5" fill="#8E8C84" font-family="Inter, sans-serif" font-size="11.5" text-anchor="end">3</text>
+
+  <text x="102" y="204.5" fill="#8E8C84" font-family="Inter, sans-serif" font-size="12.5">mobile/android</text>
+  <text x="334" y="204.5" fill="#6E6D66" font-family="Inter, sans-serif" font-size="11.5" text-anchor="end">1</text>
+
+  <line x1="94" y1="228" x2="342" y2="228" stroke="#1E1E1C" stroke-width="1"/>
+  <text x="96" y="254" fill="#6E6D66" font-family="Inter, sans-serif" font-size="11" font-weight="500">Accès rapide</text>
+  <text x="102" y="284" fill="#ECEAE4" font-family="Inter, sans-serif" font-size="12.5">Actions &amp; Releases GitHub</text>
+  <text x="102" y="316" fill="#ECEAE4" font-family="Inter, sans-serif" font-size="12.5">Contrôle Live PC</text>
+  <text x="102" y="348" fill="#ECEAE4" font-family="Inter, sans-serif" font-size="12.5">Explorateur de fichiers</text>
+
+
+      
+
+      <!-- Bottom 3-Tab Navigation: Chat (left) · Project (middle) · Settings (right) -->
+      <g transform="translate(0, 672)">
+        <path d="M0 0H360V36C360 53.67 345.67 68 328 68H32C14.33 68 0 53.67 0 36V0Z" fill="#10100F"/>
+        <line x1="0" y1="0" x2="360" y2="0" stroke="#20201E" stroke-width="1"/>
+
+        <!-- Chat Tab -->
+        <text x="64" y="38" fill="#6E6D66" font-family="Inter, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle">Chat</text>
+        
+
+        <!-- Project Tab -->
+        <text x="180" y="38" fill="#ECEAE4" font-family="Inter, sans-serif" font-size="12.5" font-weight="600" text-anchor="middle">Project</text>
+        <line x1="160" y1="48" x2="200" y2="48" stroke="#D97757" stroke-width="2" stroke-linecap="round"/>
+
+        <!-- Settings Tab -->
+        <text x="296" y="38" fill="#6E6D66" font-family="Inter, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle">Settings</text>
+        
+      </g>
+    </g>
+  </g>
+  <g transform="translate(1632, 60)">
+    <g id="05_Mobile_Settings">
+      <!-- Phone Frame 360x740 -->
+      <rect width="360" height="740" rx="32" fill="#141413" stroke="#262624" stroke-width="1"/>
+
+      <!-- Minimal Appbar (56px) -->
+      <text x="20" y="35" fill="#ECEAE4" font-family="Inter, sans-serif" font-size="15" font-weight="500">Settings</text>
+      <text x="340" y="35" fill="#6E6D66" font-family="Inter, sans-serif" font-size="12" text-anchor="end">v1.0.6</text>
+      <line x1="0" y1="54" x2="360" y2="54" stroke="#20201E" stroke-width="1"/>
+
+      <!-- Screen Content -->
+      
+  <!-- Quiet Underline Tabs -->
+  <text x="36" y="84" fill="#ECEAE4" font-family="Inter, sans-serif" font-size="12.5" font-weight="500" text-anchor="middle">IA</text>
+  <line x1="20" y1="94" x2="52" y2="94" stroke="#D97757" stroke-width="2"/>
+  <text x="120" y="84" fill="#8E8C84" font-family="Inter, sans-serif" font-size="12.5" text-anchor="middle">GitHub</text>
+  <text x="210" y="84" fill="#8E8C84" font-family="Inter, sans-serif" font-size="12.5" text-anchor="middle">PC</text>
+  <text x="300" y="84" fill="#8E8C84" font-family="Inter, sans-serif" font-size="12.5" text-anchor="middle">App</text>
+  <line x1="0" y1="95" x2="360" y2="95" stroke="#20201E" stroke-width="1"/>
+
+  <!-- Clean Form Fields -->
+  <g transform="translate(20, 124)">
+    <text x="0" y="0" fill="#8E8C84" font-family="Inter, sans-serif" font-size="11.5">Fournisseur</text>
+    <rect x="0" y="10" width="320" height="40" rx="8" fill="#1C1C1A" stroke="#2A2A27" stroke-width="1"/>
+    <text x="14" y="34.5" fill="#ECEAE4" font-family="Inter, sans-serif" font-size="13">Google Gemini</text>
+    <text x="304" y="34.5" fill="#8E8C84" font-family="Inter, sans-serif" font-size="12" text-anchor="end">▾</text>
+
+    <text x="0" y="80" fill="#8E8C84" font-family="Inter, sans-serif" font-size="11.5">Clé API</text>
+    <rect x="0" y="90" width="320" height="40" rx="8" fill="#1C1C1A" stroke="#2A2A27" stroke-width="1"/>
+    <text x="14" y="114.5" fill="#ECEAE4" font-family="JetBrains Mono, monospace" font-size="12.5">AIzaSy••••••••••••92K</text>
+    <text x="304" y="114.5" fill="#D97757" font-family="Inter, sans-serif" font-size="12" text-anchor="end">Coller</text>
+
+    <text x="0" y="160" fill="#8E8C84" font-family="Inter, sans-serif" font-size="11.5">Modèle</text>
+    <rect x="0" y="170" width="320" height="40" rx="8" fill="#1C1C1A" stroke="#2A2A27" stroke-width="1"/>
+    <text x="14" y="194.5" fill="#ECEAE4" font-family="Inter, sans-serif" font-size="13">gemini-2.5-flash</text>
+    <text x="304" y="194.5" fill="#8E8C84" font-family="Inter, sans-serif" font-size="12" text-anchor="end">▾</text>
+
+    <!-- Single Clean Action Button -->
+    <rect x="0" y="238" width="320" height="40" rx="8" fill="#242421" stroke="#32322E" stroke-width="1"/>
+    <text x="160" y="262.5" fill="#ECEAE4" font-family="Inter, sans-serif" font-size="13" font-weight="500" text-anchor="middle">Tester la connexion</text>
+
+    <line x1="0" y1="308" x2="320" y2="308" stroke="#1E1E1C" stroke-width="1"/>
+    <text x="0" y="336" fill="#8E8C84" font-family="Inter, sans-serif" font-size="12">Mise à jour de l'application</text>
+    <text x="320" y="336" fill="#D97757" font-family="Inter, sans-serif" font-size="12" font-weight="500" text-anchor="end">Vérifier (v1.0.6) →</text>
   </g>
 
-  <!-- ==================== 09 · Fenêtre GitHub & Actions ==================== -->
-  <g id="09_GitHub_Actions" transform="translate(876, 890)">
-    <text x="4" y="-12" fill="#FF5722" font-family="Inter, sans-serif" font-size="12" font-weight="600">09 · Fenêtre GitHub & Actions</text>
-    <text x="356" y="-12" fill="#64748B" font-family="monospace" font-size="11" text-anchor="end">#/github</text>
-    <rect width="360" height="740" rx="28" fill="#0A0E17" stroke="#2E3D5E" stroke-width="1.5"/>
-    
 
-      <rect x="0" y="0" width="360" height="58" fill="#0A0E17"/>
-      <line x1="0" y1="58" x2="360" y2="58" stroke="#243049" stroke-width="1"/>
-      <rect x="14" y="14" width="30" height="30" rx="8" fill="#1B2438" stroke="#2E3D5E"/>
-      <text x="29" y="34" fill="#CBD5E1" font-family="Inter, sans-serif" font-size="13" text-anchor="middle">☰</text>
-      <circle cx="58" cy="22" r="3.5" fill="#00F5D4"/>
-      <text x="67" y="25" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11">MyMasha/mashflow</text>
-      <text x="54" y="43" fill="#F8F6F0" font-family="Inter, sans-serif" font-size="14" font-weight="600">GitHub · Actions</text>
-      <rect x="316" y="14" width="30" height="30" rx="8" fill="#1B2438" stroke="#2E3D5E"/>
-      <text x="331" y="34" fill="#CBD5E1" font-family="Inter, sans-serif" font-size="12" text-anchor="middle">⌕</text>
-    
+      
 
-          <rect x="14" y="72" width="332" height="110" rx="14" fill="#111827" stroke="#283552"/>
-          <text x="28" y="96" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="13" font-weight="700">Lancer une tâche Agent sur GitHub</text>
-          <rect x="28" y="106" width="304" height="34" rx="8" fill="#0D131F" stroke="#2E3D5E"/>
-          <text x="38" y="128" fill="#64748B" font-family="Inter, sans-serif" font-size="11">Décris la tâche à exécuter dans le workflow…</text>
-          <rect x="212" y="146" width="120" height="28" rx="8" fill="#FF5722"/>
-          <text x="272" y="164" fill="#0A0E17" font-family="Inter, sans-serif" font-size="11" font-weight="700" text-anchor="middle">Lancer le run</text>
+      <!-- Bottom 3-Tab Navigation: Chat (left) · Project (middle) · Settings (right) -->
+      <g transform="translate(0, 672)">
+        <path d="M0 0H360V36C360 53.67 345.67 68 328 68H32C14.33 68 0 53.67 0 36V0Z" fill="#10100F"/>
+        <line x1="0" y1="0" x2="360" y2="0" stroke="#20201E" stroke-width="1"/>
 
-          <text x="18" y="208" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11" font-weight="600">DERNIERS WORKFLOWS CI</text>
-          <rect x="14" y="218" width="332" height="60" rx="12" fill="#111827" stroke="#283552"/>
-          <text x="28" y="242" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="12" font-weight="600">Release Assets v1.0.6 (EXE + APK + ZIP)</text>
-          <text x="28" y="262" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11">Branche main · il y a 1 min</text>
-          <rect x="272" y="234" width="62" height="24" rx="12" fill="#0A292A"/>
-          <text x="303" y="250" fill="#00F5D4" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">✓ Succès</text>
+        <!-- Chat Tab -->
+        <text x="64" y="38" fill="#6E6D66" font-family="Inter, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle">Chat</text>
         
 
-      <g id="Bottom_Tabbar" transform="translate(0, 680)">
-        <rect width="360" height="60" fill="#080B12"/>
-        <line x1="0" y1="0" x2="360" y2="0" stroke="#243049" stroke-width="1"/>
-        <text x="60" y="26" fill="#64748B" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">▭</text>
-        <text x="60" y="45" fill="#64748B" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Chat</text>
-        <text x="180" y="26" fill="#FF5722" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">▱</text>
-        <text x="180" y="45" fill="#FF5722" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Project</text>
-        <text x="300" y="26" fill="#64748B" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">≡</text>
-        <text x="300" y="45" fill="#64748B" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Settings</text>
-      </g>
-    
-  </g>
-
-  <!-- ==================== 10 · Fenêtre Live PC (Stream) ==================== -->
-  <g id="10_Live_PC" transform="translate(1284, 890)">
-    <text x="4" y="-12" fill="#FF5722" font-family="Inter, sans-serif" font-size="12" font-weight="600">10 · Fenêtre Live PC (Stream)</text>
-    <text x="356" y="-12" fill="#64748B" font-family="monospace" font-size="11" text-anchor="end">#/live</text>
-    <rect width="360" height="740" rx="28" fill="#0A0E17" stroke="#2E3D5E" stroke-width="1.5"/>
-    
-
-      <rect x="0" y="0" width="360" height="58" fill="#0A0E17"/>
-      <line x1="0" y1="58" x2="360" y2="58" stroke="#243049" stroke-width="1"/>
-      <rect x="14" y="14" width="30" height="30" rx="8" fill="#1B2438" stroke="#2E3D5E"/>
-      <text x="29" y="34" fill="#CBD5E1" font-family="Inter, sans-serif" font-size="13" text-anchor="middle">☰</text>
-      <circle cx="58" cy="22" r="3.5" fill="#00F5D4"/>
-      <text x="67" y="25" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11">192.168.1.20:8788 · 12 FPS</text>
-      <text x="54" y="43" fill="#F8F6F0" font-family="Inter, sans-serif" font-size="14" font-weight="600">Live PC</text>
-      <rect x="316" y="14" width="30" height="30" rx="8" fill="#1B2438" stroke="#2E3D5E"/>
-      <text x="331" y="34" fill="#CBD5E1" font-family="Inter, sans-serif" font-size="12" text-anchor="middle">⌕</text>
-    
-
-          <rect x="14" y="72" width="332" height="190" rx="14" fill="#070A12" stroke="#35466B"/>
-          <circle cx="28" cy="88" r="4" fill="#E76A5E"/>
-          <circle cx="40" cy="88" r="4" fill="#FF5722"/>
-          <circle cx="52" cy="88" r="4" fill="#00F5D4"/>
-          <text x="66" y="92" fill="#64748B" font-family="monospace" font-size="11">MashFlow Desktop — src/main.rs</text>
-          <text x="28" y="130" fill="#FF5722" font-family="monospace" font-size="12">fn main() {</text>
-          <text x="44" y="152" fill="#00F5D4" font-family="monospace" font-size="12">bridge::start("0.0.0.0:8788");</text>
-          <text x="28" y="174" fill="#FF5722" font-family="monospace" font-size="12">}</text>
-
-          <rect x="14" y="276" width="60" height="32" rx="8" fill="#1B2438" stroke="#35466B"/>
-          <text x="44" y="296" fill="#FFFFFF" font-family="monospace" font-size="11" text-anchor="middle">Esc</text>
-          <rect x="82" y="276" width="60" height="32" rx="8" fill="#1B2438" stroke="#35466B"/>
-          <text x="112" y="296" fill="#FFFFFF" font-family="monospace" font-size="11" text-anchor="middle">Tab</text>
-          <rect x="150" y="276" width="70" height="32" rx="8" fill="#1B2438" stroke="#35466B"/>
-          <text x="185" y="296" fill="#FFFFFF" font-family="monospace" font-size="11" text-anchor="middle">Ctrl+C</text>
-          <rect x="228" y="276" width="76" height="32" rx="8" fill="#1B2438" stroke="#35466B"/>
-          <text x="266" y="296" fill="#FFFFFF" font-family="monospace" font-size="11" text-anchor="middle">Enter ↵</text>
+        <!-- Project Tab -->
+        <text x="180" y="38" fill="#6E6D66" font-family="Inter, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle">Project</text>
         
 
-      <g id="Bottom_Tabbar" transform="translate(0, 680)">
-        <rect width="360" height="60" fill="#080B12"/>
-        <line x1="0" y1="0" x2="360" y2="0" stroke="#243049" stroke-width="1"/>
-        <text x="60" y="26" fill="#64748B" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">▭</text>
-        <text x="60" y="45" fill="#64748B" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Chat</text>
-        <text x="180" y="26" fill="#FF5722" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">▱</text>
-        <text x="180" y="45" fill="#FF5722" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Project</text>
-        <text x="300" y="26" fill="#64748B" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">≡</text>
-        <text x="300" y="45" fill="#64748B" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Settings</text>
+        <!-- Settings Tab -->
+        <text x="296" y="38" fill="#ECEAE4" font-family="Inter, sans-serif" font-size="12.5" font-weight="600" text-anchor="middle">Settings</text>
+        <line x1="274" y1="48" x2="318" y2="48" stroke="#D97757" stroke-width="2" stroke-linecap="round"/>
       </g>
-    
-  </g>
-
-  <!-- ==================== 11 · Panneau Fichiers & Terminal ==================== -->
-  <g id="11_Bottom_Sheet" transform="translate(1692, 890)">
-    <text x="4" y="-12" fill="#FF5722" font-family="Inter, sans-serif" font-size="12" font-weight="600">11 · Panneau Fichiers & Terminal</text>
-    <text x="356" y="-12" fill="#64748B" font-family="monospace" font-size="11" text-anchor="end">#sheet</text>
-    <rect width="360" height="740" rx="28" fill="#0A0E17" stroke="#2E3D5E" stroke-width="1.5"/>
-    
-
-      <rect x="0" y="0" width="360" height="58" fill="#0A0E17"/>
-      <line x1="0" y1="58" x2="360" y2="58" stroke="#243049" stroke-width="1"/>
-      <rect x="14" y="14" width="30" height="30" rx="8" fill="#1B2438" stroke="#2E3D5E"/>
-      <text x="29" y="34" fill="#CBD5E1" font-family="Inter, sans-serif" font-size="13" text-anchor="middle">☰</text>
-      <circle cx="58" cy="22" r="3.5" fill="#00F5D4"/>
-      <text x="67" y="25" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11">Inspecteur ouvert</text>
-      <text x="54" y="43" fill="#F8F6F0" font-family="Inter, sans-serif" font-size="14" font-weight="600">Refonte UI Dark Mode</text>
-      <rect x="316" y="14" width="30" height="30" rx="8" fill="#1B2438" stroke="#2E3D5E"/>
-      <text x="331" y="34" fill="#CBD5E1" font-family="Inter, sans-serif" font-size="12" text-anchor="middle">⌕</text>
-    
-
-          <rect x="0" y="58" width="360" height="140" fill="#06090F" fill-opacity="0.7"/>
-          <rect x="0" y="180" width="360" height="500" rx="24" fill="#111827" stroke="#35466B"/>
-          <rect x="156" y="192" width="48" height="4" rx="2" fill="#465C8C"/>
-          <text x="20" y="222" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="14" font-weight="700">Inspecteur du Projet</text>
-
-          <rect x="16" y="236" width="328" height="32" rx="10" fill="#0A0E17" stroke="#243049"/>
-          <text x="70" y="256" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">Contexte</text>
-          <rect x="126" y="240" width="108" height="24" rx="7" fill="#283552"/>
-          <text x="180" y="256" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Fichiers</text>
-          <text x="290" y="256" fill="#94A3B8" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">Terminal</text>
-
-          <rect x="16" y="280" width="328" height="38" rx="10" fill="#151E30" stroke="#283552"/>
-          <text x="28" y="304" fill="#FFFFFF" font-family="monospace" font-size="11">mobile/app/js/ui/screens</text>
-          <rect x="16" y="324" width="328" height="38" rx="10" fill="#151E30" stroke="#FF5722" stroke-opacity="0.5"/>
-          <text x="28" y="348" fill="#FF5722" font-family="monospace" font-size="11">settings.js (14.2 KB)</text>
-          <rect x="16" y="368" width="328" height="38" rx="10" fill="#151E30" stroke="#283552"/>
-          <text x="28" y="392" fill="#FFFFFF" font-family="monospace" font-size="11">chat.js (16.8 KB)</text>
-          <rect x="16" y="412" width="328" height="38" rx="10" fill="#151E30" stroke="#283552"/>
-          <text x="28" y="436" fill="#FFFFFF" font-family="monospace" font-size="11">history.js (18.4 KB)</text>
-        
-
-      <g id="Bottom_Tabbar" transform="translate(0, 680)">
-        <rect width="360" height="60" fill="#080B12"/>
-        <line x1="0" y1="0" x2="360" y2="0" stroke="#243049" stroke-width="1"/>
-        <text x="60" y="26" fill="#64748B" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">▭</text>
-        <text x="60" y="45" fill="#64748B" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Chat</text>
-        <text x="180" y="26" fill="#FF5722" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">▱</text>
-        <text x="180" y="45" fill="#FF5722" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Project</text>
-        <text x="300" y="26" fill="#64748B" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">≡</text>
-        <text x="300" y="45" fill="#64748B" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Settings</text>
-      </g>
-    
+    </g>
   </g>
 </svg>
