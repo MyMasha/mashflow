@@ -95,42 +95,661 @@ pub fn provider(id: &str) -> &'static ProviderInfo {
         })
 }
 
-/// Official web sign-in / key creation link for each provider icon card.
+/// Official web OAuth sign-in / account connection endpoint for each provider.
 /// Returns `(auth_url, label_fr)`.
 pub fn provider_auth_url(id: &str) -> (&'static str, &'static str) {
     match id {
         "gemini" => (
-            "https://aistudio.google.com/apikey",
-            "Se connecter via Compte Google (AI Studio)",
+            "https://accounts.google.com/o/oauth2/v2/auth",
+            "Se connecter avec Google (OAuth)",
         ),
         "claude" => (
-            "https://console.anthropic.com/settings/keys",
-            "Se connecter via Anthropic / Claude Code",
+            "https://claude.ai/oauth/authorize",
+            "Se connecter avec Claude (OAuth)",
         ),
         "chatgpt" => (
-            "https://platform.openai.com/api-keys",
-            "Se connecter via Compte OpenAI (ChatGPT)",
-        ),
-        "deepseek" => (
-            "https://platform.deepseek.com/api_keys",
-            "Se connecter via Compte DeepSeek",
-        ),
-        "kimi" => (
-            "https://platform.moonshot.ai/console/api-keys",
-            "Se connecter via Moonshot AI (Kimi Global / CN)",
-        ),
-        "mimo" => (
-            "https://api.xiaomimimo.com",
-            "Se connecter via Xiaomi MiMo",
+            "https://auth.openai.com/oauth/authorize",
+            "Se connecter avec ChatGPT (OAuth)",
         ),
         "openrouter" => (
-            "https://openrouter.ai/keys",
-            "Se connecter via OpenRouter (Google / GitHub)",
+            "https://openrouter.ai/auth",
+            "Se connecter avec OpenRouter (OAuth)",
         ),
-        "opencode" => ("https://opencode.ai", "Se connecter via OpenCode"),
+        "deepseek" => (
+            "https://chat.deepseek.com/sign_in",
+            "Se connecter au compte DeepSeek",
+        ),
+        "kimi" => (
+            "https://kimi.moonshot.cn",
+            "Se connecter au compte Kimi (Moonshot)",
+        ),
+        "mimo" => (
+            "https://account.xiaomi.com",
+            "Se connecter au compte Xiaomi MiMo",
+        ),
+        "opencode" => ("https://opencode.ai/auth", "Se connecter à OpenCode"),
         "ollama" => ("https://ollama.com/download", "Installer Ollama Local"),
-        _ => ("https://openrouter.ai/keys", "Portail Fournisseur"),
+        _ => ("https://openrouter.ai/auth", "Connexion Compte Web"),
     }
+}
+
+/// Returns `true` if `provider_id` supports interactive browser OAuth 2.0 + PKCE sign-in.
+pub fn supports_browser_oauth(id: &str) -> bool {
+    matches!(id, "gemini" | "claude" | "chatgpt" | "openrouter")
+}
+
+/// Opens a URL in the user's default system browser without `cmd.exe` mangling `&` in query strings.
+pub fn open_browser_url(url: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", url])
+            .creation_flags(0x0800_0000)
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+static LAST_CLAUDE_PKCE: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+static OAUTH_CANCEL_FLAG: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn cancel_pending_oauth() {
+    OAUTH_CANCEL_FLAG.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn generate_pkce_pair() -> (String, String) {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    let verifier = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let digest = Sha256::digest(verifier.as_bytes());
+    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest);
+    (verifier, challenge)
+}
+
+fn url_encode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 16);
+    for b in raw.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+fn url_decode(raw: &str) -> String {
+    let mut bytes = Vec::with_capacity(raw.len());
+    let src = raw.as_bytes();
+    let mut i = 0;
+    while i < src.len() {
+        if src[i] == b'%' && i + 2 < src.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&src[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    bytes.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if src[i] == b'+' {
+            bytes.push(b' ');
+            i += 1;
+            continue;
+        }
+        bytes.push(src[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&bytes).to_string()
+}
+
+fn extract_query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        let mut parts = pair.splitn(2, '=');
+        let k = parts.next()?.trim();
+        let v = parts.next().unwrap_or("").trim();
+        if k == key && !v.is_empty() {
+            return Some(url_decode(v));
+        }
+    }
+    None
+}
+
+/// Waits on a local loopback `TcpListener` for the browser OAuth redirect (`GET /...?code=...`).
+fn wait_for_oauth_callback(
+    listener: &std::net::TcpListener,
+    timeout: std::time::Duration,
+    provider_label: &str,
+) -> Result<String, String> {
+    use std::io::{Read, Write};
+    let _ = listener.set_nonblocking(true);
+    let started = std::time::Instant::now();
+    loop {
+        if OAUTH_CANCEL_FLAG.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("Connexion OAuth annulée.".to_string());
+        }
+        if started.elapsed() > timeout {
+            return Err(format!(
+                "Délai d'attente dépassé pour la connexion {provider_label}."
+            ));
+        }
+        match listener.accept() {
+            Ok((mut stream, _addr)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ =
+                    stream.set_read_timeout(Some(std::time::Duration::from_millis(2500)));
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let path_and_query = first_line.split_whitespace().nth(1).unwrap_or("");
+                if path_and_query.starts_with("/favicon.ico") {
+                    let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                    continue;
+                }
+                let query = path_and_query.split_once('?').map(|(_, q)| q).unwrap_or("");
+                if let Some(err) = extract_query_param(query, "error") {
+                    let desc = extract_query_param(query, "error_description")
+                        .unwrap_or_else(|| err.clone());
+                    let html = format!(
+                        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>MashFlow OAuth</title></head>\
+                        <body style=\"background:#141413;color:#F5F4EF;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;\">\
+                        <div style=\"background:#1C1C1A;border:1px solid #3A2525;border-radius:14px;padding:32px 40px;text-align:center;max-width:460px;\">\
+                        <h2 style=\"color:#E56B6F;margin:0 0 10px 0;\">Échec de la connexion {provider_label}</h2>\
+                        <p style=\"color:#A6A49E;font-size:14px;margin:0;\">{desc}</p>\
+                        </div></body></html>"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        html.len(),
+                        html
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                    return Err(format!("OAuth refusé : {desc}"));
+                }
+                if let Some(code) = extract_query_param(query, "code") {
+                    let html = format!(
+                        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>MashFlow — Connecté</title></head>\
+                        <body style=\"background:#141413;color:#F5F4EF;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;\">\
+                        <div style=\"background:#1C1C1A;border:1px solid #2E2E2B;border-radius:14px;padding:34px 44px;text-align:center;max-width:460px;box-shadow:0 16px 48px rgba(0,0,0,0.45);\">\
+                        <div style=\"width:44px;height:44px;border-radius:50%;background:rgba(217,169,91,0.16);color:#D9A95B;display:inline-flex;align-items:center;justify-content:center;font-size:22px;margin-bottom:14px;\">✓</div>\
+                        <h2 style=\"color:#F5F4EF;margin:0 0 8px 0;font-size:19px;\">Compte {provider_label} connecté à MashFlow</h2>\
+                        <p style=\"color:#9E9C96;font-size:13.5px;margin:0;\">Vous pouvez fermer cet onglet et revenir dans l'application MashFlow.</p>\
+                        </div><script>setTimeout(()=>window.close(),1800);</script></body></html>"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        html.len(),
+                        html
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                    return Ok(code);
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            }
+            Err(e) => return Err(format!("Erreur serveur OAuth local : {e}")),
+        }
+    }
+}
+
+const GEMINI_OAUTH_CLIENT_ID: &str =
+    "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com";
+const GEMINI_OAUTH_CLIENT_SECRET: &str = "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";
+const OPENAI_CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+const CLAUDE_OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+const CLAUDE_OAUTH_REDIRECT_URI: &str = "https://console.anthropic.com/oauth/code/callback";
+
+/// Checks whether a pasted string in the API Key box is an Anthropic OAuth authorization code (`code#state` or callback URL).
+pub fn looks_like_claude_oauth_code(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() || t.starts_with("sk-ant-") {
+        return false;
+    }
+    if t.contains("console.anthropic.com/oauth/code/callback") && t.contains("code=") {
+        return true;
+    }
+    if let Some((code_part, state_part)) = t.split_once('#') {
+        return code_part.len() >= 16
+            && state_part.len() >= 8
+            && !code_part.contains(' ')
+            && !state_part.contains(' ');
+    }
+    false
+}
+
+/// Exchanges a Claude OAuth `code#state` (or callback URL) for an Anthropic API key or OAuth access token.
+pub fn exchange_claude_oauth_code(raw_input: &str) -> Result<(String, String), String> {
+    let trimmed = raw_input.trim();
+    let (code, state_from_input) = if trimmed.contains("code=") {
+        let query = trimmed.split_once('?').map(|(_, q)| q).unwrap_or(trimmed);
+        let c = extract_query_param(query, "code")
+            .ok_or_else(|| "Code OAuth Claude introuvable dans l'URL".to_string())?;
+        let s = extract_query_param(query, "state");
+        (c, s)
+    } else if let Some((c, s)) = trimmed.split_once('#') {
+        (c.trim().to_string(), Some(s.trim().to_string()))
+    } else {
+        (trimmed.to_string(), None)
+    };
+
+    let saved_pkce = LAST_CLAUDE_PKCE.lock().ok().and_then(|g| g.clone());
+    let (verifier, saved_state) = saved_pkce.unwrap_or_else(|| {
+        let s = state_from_input.clone().unwrap_or_default();
+        (s.clone(), s)
+    });
+    let state = state_from_input.unwrap_or(saved_state);
+
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let payload = serde_json::json!({
+        "grant_type": "authorization_code",
+        "client_id": CLAUDE_OAUTH_CLIENT_ID,
+        "code": code,
+        "redirect_uri": CLAUDE_OAUTH_REDIRECT_URI,
+        "code_verifier": verifier,
+        "state": state,
+    });
+
+    let mut token_json: Option<Value> = None;
+    let mut last_err = "Échec de l'échange du code OAuth Claude".to_string();
+    for token_url in [
+        "https://console.anthropic.com/v1/oauth/token",
+        "https://platform.claude.com/v1/oauth/token",
+    ] {
+        match client
+            .post(token_url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .json(&payload)
+            .send()
+        {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(v) = resp.json::<Value>() {
+                    token_json = Some(v);
+                    break;
+                }
+            }
+            Ok(resp) => {
+                let status = resp.status();
+                let body = resp.text().unwrap_or_default();
+                last_err = format!("HTTP {status}: {}", body.chars().take(180).collect::<String>());
+            }
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+
+    let token_val = token_json.ok_or(last_err)?;
+    let access_token = token_val
+        .get("access_token")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Aucun access_token dans la réponse OAuth Claude".to_string())?
+        .to_string();
+
+    // Save to ~/.claude/.credentials.json for compatibility with Claude Code
+    if let Some(home) = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(std::path::PathBuf::from)
+    {
+        let dir = home.join(".claude");
+        let _ = fs::create_dir_all(&dir);
+        let creds_path = dir.join(".credentials.json");
+        let creds_doc = serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": access_token,
+                "refreshToken": token_val.get("refresh_token").and_then(Value::as_str).unwrap_or(""),
+                "expiresAt": chrono::Utc::now().timestamp_millis()
+                    + token_val.get("expires_in").and_then(Value::as_i64).unwrap_or(28800) * 1000,
+            }
+        });
+        if let Ok(s) = serde_json::to_string_pretty(&creds_doc) {
+            let _ = fs::write(&creds_path, s);
+            restrict_permissions(&creds_path);
+        }
+    }
+
+    // Try minting a dedicated Anthropic API key via `/api/oauth/claude_cli/create_api_key` if the account allows it
+    if let Ok(resp) = client
+        .post("https://api.anthropic.com/api/oauth/claude_cli/create_api_key")
+        .bearer_auth(&access_token)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .send()
+    {
+        if resp.status().is_success() {
+            if let Ok(v) = resp.json::<Value>() {
+                if let Some(raw_key) = v
+                    .get("raw_key")
+                    .or_else(|| v.get("api_key"))
+                    .and_then(Value::as_str)
+                {
+                    let k = raw_key.trim();
+                    if !k.is_empty() {
+                        return Ok((k.to_string(), "Compte Claude (Clé OAuth générée)".to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((access_token, "Compte Claude.ai (OAuth 2.0)".to_string()))
+}
+
+/// Launches a real OAuth 2.0 + PKCE browser sign-in flow (like Antigravity / Gemini CLI / Codex / Claude Code)
+/// and returns `(token, source_label)`. Blocking function intended to be called from a worker thread.
+pub fn start_browser_oauth_flow(provider_id: &str) -> Result<(String, String), String> {
+    OAUTH_CANCEL_FLAG.store(false, std::sync::atomic::Ordering::SeqCst);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    match provider_id {
+        "gemini" => {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")
+                .map_err(|e| format!("Impossible d'ouvrir le port OAuth local : {e}"))?;
+            let port = listener
+                .local_addr()
+                .map_err(|e| e.to_string())?
+                .port();
+            let redirect_uri = format!("http://127.0.0.1:{port}/oauth2callback");
+            let (verifier, challenge) = generate_pkce_pair();
+            let state = uuid::Uuid::new_v4().simple().to_string();
+            let scope = "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/generative-language.retriever https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile";
+            let auth_url = format!(
+                "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent&code_challenge={}&code_challenge_method=S256&state={}",
+                url_encode(GEMINI_OAUTH_CLIENT_ID),
+                url_encode(&redirect_uri),
+                url_encode(scope),
+                url_encode(&challenge),
+                url_encode(&state),
+            );
+            open_browser_url(&auth_url);
+            let code = wait_for_oauth_callback(
+                &listener,
+                std::time::Duration::from_secs(180),
+                "Google Gemini",
+            )?;
+            let form_body = format!(
+                "client_id={}&client_secret={}&code={}&code_verifier={}&grant_type=authorization_code&redirect_uri={}",
+                url_encode(GEMINI_OAUTH_CLIENT_ID),
+                url_encode(GEMINI_OAUTH_CLIENT_SECRET),
+                url_encode(&code),
+                url_encode(&verifier),
+                url_encode(&redirect_uri),
+            );
+            let resp = client
+                .post("https://oauth2.googleapis.com/token")
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .header("Accept", "application/json")
+                .body(form_body)
+                .send()
+                .map_err(|e| format!("Erreur réseau OAuth Google : {e}"))?;
+            let status = resp.status();
+            let text = resp.text().unwrap_or_default();
+            if !status.is_success() {
+                return Err(format!(
+                    "Échec de l'échange OAuth Google ({status}) : {}",
+                    text.chars().take(200).collect::<String>()
+                ));
+            }
+            let val: Value = serde_json::from_str(&text)
+                .map_err(|e| format!("Réponse JSON Google invalide : {e}"))?;
+            let access_token = val
+                .get("access_token")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Aucun access_token retourné par Google OAuth".to_string())?
+                .to_string();
+
+            // Persist to ~/.gemini/oauth_creds.json (compatible with Gemini CLI)
+            if let Some(home) = std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .map(std::path::PathBuf::from)
+            {
+                let dir = home.join(".gemini");
+                let _ = fs::create_dir_all(&dir);
+                let creds_path = dir.join("oauth_creds.json");
+                let mut stored = val.clone();
+                if let Some(expires_in) = val.get("expires_in").and_then(Value::as_i64) {
+                    stored["expiry_date"] = serde_json::json!(
+                        chrono::Utc::now().timestamp_millis() + expires_in * 1000
+                    );
+                }
+                if let Ok(pretty) = serde_json::to_string_pretty(&stored) {
+                    let _ = fs::write(&creds_path, pretty);
+                    restrict_permissions(&creds_path);
+                }
+            }
+            Ok((access_token, "Compte Google (OAuth 2.0)".to_string()))
+        }
+        "chatgpt" => {
+            let listener = std::net::TcpListener::bind("127.0.0.1:1455")
+                .or_else(|_| std::net::TcpListener::bind("127.0.0.1:0"))
+                .map_err(|e| format!("Impossible d'ouvrir le port OAuth local : {e}"))?;
+            let port = listener
+                .local_addr()
+                .map_err(|e| e.to_string())?
+                .port();
+            let redirect_uri = format!("http://localhost:{port}/auth/callback");
+            let (verifier, challenge) = generate_pkce_pair();
+            let state = uuid::Uuid::new_v4().simple().to_string();
+            let scope = "openid profile email offline_access";
+            let auth_url = format!(
+                "https://auth.openai.com/oauth/authorize?response_type=code&client_id={}&redirect_uri={}&scope={}&code_challenge={}&code_challenge_method=S256&id_token_add_organizations=true&codex_cli_simplified_flow=true&originator=codex_cli_rs&state={}",
+                url_encode(OPENAI_CODEX_CLIENT_ID),
+                url_encode(&redirect_uri),
+                url_encode(scope),
+                url_encode(&challenge),
+                url_encode(&state),
+            );
+            open_browser_url(&auth_url);
+            let code = wait_for_oauth_callback(
+                &listener,
+                std::time::Duration::from_secs(180),
+                "OpenAI ChatGPT",
+            )?;
+            let form_body = format!(
+                "grant_type=authorization_code&client_id={}&code={}&redirect_uri={}&code_verifier={}",
+                url_encode(OPENAI_CODEX_CLIENT_ID),
+                url_encode(&code),
+                url_encode(&redirect_uri),
+                url_encode(&verifier),
+            );
+            let resp = client
+                .post("https://auth.openai.com/oauth/token")
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .header("Accept", "application/json")
+                .body(form_body)
+                .send()
+                .map_err(|e| format!("Erreur réseau OAuth OpenAI : {e}"))?;
+            let status = resp.status();
+            let text = resp.text().unwrap_or_default();
+            if !status.is_success() {
+                return Err(format!(
+                    "Échec de l'échange OAuth OpenAI ({status}) : {}",
+                    text.chars().take(200).collect::<String>()
+                ));
+            }
+            let val: Value = serde_json::from_str(&text)
+                .map_err(|e| format!("Réponse JSON OpenAI invalide : {e}"))?;
+            let access_token = val
+                .get("access_token")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Aucun access_token retourné par OpenAI OAuth".to_string())?
+                .to_string();
+
+            // Persist to ~/.codex/auth.json
+            if let Some(home) = std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .map(std::path::PathBuf::from)
+            {
+                let dir = home.join(".codex");
+                let _ = fs::create_dir_all(&dir);
+                let auth_path = dir.join("auth.json");
+                let doc = serde_json::json!({
+                    "tokens": val,
+                    "last_refresh": chrono::Utc::now().to_rfc3339(),
+                });
+                if let Ok(pretty) = serde_json::to_string_pretty(&doc) {
+                    let _ = fs::write(&auth_path, pretty);
+                    restrict_permissions(&auth_path);
+                }
+            }
+            Ok((access_token, "Compte ChatGPT / OpenAI (OAuth 2.0)".to_string()))
+        }
+        "openrouter" => {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")
+                .map_err(|e| format!("Impossible d'ouvrir le port OAuth local : {e}"))?;
+            let port = listener
+                .local_addr()
+                .map_err(|e| e.to_string())?
+                .port();
+            let callback_url = format!("http://127.0.0.1:{port}/callback");
+            let (verifier, challenge) = generate_pkce_pair();
+            let auth_url = format!(
+                "https://openrouter.ai/auth?callback_url={}&code_challenge={}&code_challenge_method=S256",
+                url_encode(&callback_url),
+                url_encode(&challenge),
+            );
+            open_browser_url(&auth_url);
+            let code = wait_for_oauth_callback(
+                &listener,
+                std::time::Duration::from_secs(180),
+                "OpenRouter",
+            )?;
+            let resp = client
+                .post("https://openrouter.ai/api/v1/auth/keys")
+                .header("Content-Type", "application/json")
+                .json(&serde_json::json!({
+                    "code": code,
+                    "code_verifier": verifier,
+                    "code_challenge_method": "S256",
+                }))
+                .send()
+                .map_err(|e| format!("Erreur réseau OAuth OpenRouter : {e}"))?;
+            let status = resp.status();
+            let text = resp.text().unwrap_or_default();
+            if !status.is_success() {
+                return Err(format!(
+                    "Échec de l'échange OAuth OpenRouter ({status}) : {}",
+                    text.chars().take(200).collect::<String>()
+                ));
+            }
+            let val: Value = serde_json::from_str(&text)
+                .map_err(|e| format!("Réponse JSON OpenRouter invalide : {e}"))?;
+            let key = val
+                .get("key")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Aucune clé retournée par OpenRouter OAuth".to_string())?
+                .to_string();
+            Ok((key, "Compte OpenRouter (OAuth 2.0)".to_string()))
+        }
+        "claude" => {
+            let (verifier, challenge) = generate_pkce_pair();
+            let state = uuid::Uuid::new_v4().simple().to_string();
+            if let Ok(mut guard) = LAST_CLAUDE_PKCE.lock() {
+                *guard = Some((verifier.clone(), state.clone()));
+            }
+            let scope = "org:create_api_key user:profile user:inference";
+            let auth_url = format!(
+                "https://claude.ai/oauth/authorize?code=true&client_id={}&response_type=code&redirect_uri={}&scope={}&code_challenge={}&code_challenge_method=S256&state={}",
+                url_encode(CLAUDE_OAUTH_CLIENT_ID),
+                url_encode(CLAUDE_OAUTH_REDIRECT_URI),
+                url_encode(scope),
+                url_encode(&challenge),
+                url_encode(&state),
+            );
+            open_browser_url(&auth_url);
+
+            // Watch clipboard for `<code_part>#<state>` when the user clicks "Copy Code" on the Claude OAuth callback page
+            let started = std::time::Instant::now();
+            let state_suffix = format!("#{state}");
+            while started.elapsed() < std::time::Duration::from_secs(150) {
+                if OAUTH_CANCEL_FLAG.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err("Connexion OAuth Claude annulée.".to_string());
+                }
+                if let Ok(mut cb) = arboard::Clipboard::new() {
+                    if let Ok(clip_text) = cb.get_text() {
+                        let t = clip_text.trim();
+                        if t.ends_with(&state_suffix) && looks_like_claude_oauth_code(t) {
+                            return exchange_claude_oauth_code(t);
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(650));
+            }
+            Err("Autorisez l'accès dans le navigateur puis cliquez sur « Copy Code » (ou collez le code dans le champ Clé API).".to_string())
+        }
+        other => {
+            let (url, label) = provider_auth_url(other);
+            open_browser_url(url);
+            Err(format!("Page de connexion ouverte ({label})."))
+        }
+    }
+}
+
+/// Refreshes a stored Google OAuth token in `~/.gemini/oauth_creds.json` using its `refresh_token`.
+fn try_refresh_gemini_oauth_token(creds_path: &std::path::Path, v: &Value) -> Option<String> {
+    let refresh_token = v.get("refresh_token").and_then(Value::as_str)?.trim();
+    if refresh_token.is_empty() {
+        return None;
+    }
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .ok()?;
+    let body = format!(
+        "client_id={}&client_secret={}&refresh_token={}&grant_type=refresh_token",
+        url_encode(GEMINI_OAUTH_CLIENT_ID),
+        url_encode(GEMINI_OAUTH_CLIENT_SECRET),
+        url_encode(refresh_token),
+    );
+    let resp = client
+        .post("https://oauth2.googleapis.com/token")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(body)
+        .send()
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let fresh: Value = resp.json().ok()?;
+    let new_tok = fresh.get("access_token").and_then(Value::as_str)?.trim().to_string();
+    if new_tok.is_empty() {
+        return None;
+    }
+    let mut updated = v.clone();
+    updated["access_token"] = serde_json::json!(new_tok);
+    if let Some(exp) = fresh.get("expires_in").and_then(Value::as_i64) {
+        updated["expiry_date"] =
+            serde_json::json!(chrono::Utc::now().timestamp_millis() + exp * 1000);
+    }
+    if let Ok(pretty) = serde_json::to_string_pretty(&updated) {
+        let _ = fs::write(creds_path, pretty);
+    }
+    Some(new_tok)
 }
 
 /// Detects an API key or CLI session token from environment variables or local CLI configs
@@ -204,11 +823,27 @@ pub fn try_detect_cli_or_env_token(id: &str) -> Option<(String, String)> {
                     return Some((t, "variable GOOGLE_API_KEY".to_string()));
                 }
             }
-            for rel in [".gemini/settings.json", ".config/gemini/config.json"] {
+            for rel in [
+                ".gemini/oauth_creds.json",
+                ".gemini/settings.json",
+                ".config/gemini/config.json",
+            ] {
                 let p = home.join(rel);
                 if let Ok(text) = fs::read_to_string(&p) {
                     if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                        for ptr in ["/apiKey", "/api_key", "/geminiApiKey"] {
+                        if rel.ends_with("oauth_creds.json") {
+                            let now_ms = chrono::Utc::now().timestamp_millis();
+                            let expiry = v.get("expiry_date").and_then(Value::as_i64).unwrap_or(0);
+                            if expiry > 0 && now_ms + 60_000 > expiry {
+                                if let Some(refreshed) = try_refresh_gemini_oauth_token(&p, &v) {
+                                    return Some((
+                                        refreshed,
+                                        "Compte Google OAuth (.gemini/oauth_creds.json)".to_string(),
+                                    ));
+                                }
+                            }
+                        }
+                        for ptr in ["/apiKey", "/api_key", "/geminiApiKey", "/access_token"] {
                             if let Some(tok) = v.pointer(ptr).and_then(Value::as_str) {
                                 let t = tok.trim();
                                 if !t.is_empty() {
@@ -225,7 +860,13 @@ pub fn try_detect_cli_or_env_token(id: &str) -> Option<(String, String)> {
                 let p = home.join(rel);
                 if let Ok(text) = fs::read_to_string(&p) {
                     if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                        for ptr in ["/OPENAI_API_KEY", "/api_key", "/apiKey", "/tokens/access_token"] {
+                        for ptr in [
+                            "/OPENAI_API_KEY",
+                            "/api_key",
+                            "/apiKey",
+                            "/tokens/access_token",
+                            "/access_token",
+                        ] {
                             if let Some(tok) = v.pointer(ptr).and_then(Value::as_str) {
                                 let t = tok.trim();
                                 if !t.is_empty() {
@@ -1036,5 +1677,27 @@ mod tests {
             assert!(cfg.providers.contains_key(p.id));
             assert_eq!(cfg.model_for(p.id), p.default_model);
         }
+    }
+
+    #[test]
+    fn oauth_endpoints_use_web_account_signin_urls() {
+        let (gemini_url, _) = provider_auth_url("gemini");
+        assert_eq!(gemini_url, "https://accounts.google.com/o/oauth2/v2/auth");
+        let (claude_url, _) = provider_auth_url("claude");
+        assert_eq!(claude_url, "https://claude.ai/oauth/authorize");
+        let (gpt_url, _) = provider_auth_url("chatgpt");
+        assert_eq!(gpt_url, "https://auth.openai.com/oauth/authorize");
+        let (or_url, _) = provider_auth_url("openrouter");
+        assert_eq!(or_url, "https://openrouter.ai/auth");
+
+        assert!(supports_browser_oauth("gemini"));
+        assert!(supports_browser_oauth("claude"));
+        assert!(supports_browser_oauth("chatgpt"));
+        assert!(supports_browser_oauth("openrouter"));
+
+        assert!(looks_like_claude_oauth_code(
+            "AbCdEfGhIjKlMnOpQrStUvWxYz012345#9876543210fedcba"
+        ));
+        assert!(!looks_like_claude_oauth_code("sk-ant-api03-123456#abcdef"));
     }
 }

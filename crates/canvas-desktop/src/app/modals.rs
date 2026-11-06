@@ -1550,12 +1550,12 @@ impl DesktopApp {
                         .font(theme::semibold(12.5))
                         .color(TEXT_SOFT),
                     );
-                    let (auth_url, auth_label_fr) = providers::provider_auth_url(info.id);
+                    let (_, auth_label_fr) = providers::provider_auth_url(info.id);
                     if ui
                         .link(egui::RichText::new(format!("{auth_label_fr} ↗")).size(11.5).color(GOLD))
                         .clicked()
                     {
-                        open_external_url(auth_url);
+                        self.trigger_provider_oauth(info.id);
                     }
                 });
                 ui.add_space(4.0);

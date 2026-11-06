@@ -340,6 +340,11 @@ enum Msg {
         target: String,
         result: Result<(String, Vec<String>), String>,
     },
+    /// Interactive OAuth 2.0 + PKCE browser sign-in completion result (`(token, source_label)`).
+    ProviderOAuthCompleted {
+        provider_id: String,
+        result: Result<(String, String), String>,
+    },
 }
 
 pub struct DesktopApp {
@@ -369,6 +374,8 @@ pub struct DesktopApp {
     testing_connection: bool,
     /// Providers currently fetching their model list from `/v1/models` in the background.
     fetching_models_for: std::collections::HashSet<String>,
+    /// Provider currently waiting for an interactive OAuth 2.0 browser callback.
+    oauth_in_progress_for: Option<String>,
     /// Which composer currently has an in-flight "Enhance" request (Home or a conversation),
     /// so the result lands in the right field even if the user navigated away meanwhile.
     enhancing_target: Option<EnhanceTarget>,
@@ -877,6 +884,7 @@ impl DesktopApp {
             connection_status: None,
             testing_connection: false,
             fetching_models_for: std::collections::HashSet::new(),
+            oauth_in_progress_for: None,
             enhancing_target: None,
             condensing_context: false,
             new_profile_name: String::new(),
@@ -1724,6 +1732,83 @@ impl DesktopApp {
                 Msg::ProviderModelsFetched {
                     provider_id: pid,
                     silent,
+                    result,
+                },
+            );
+        });
+    }
+
+    pub(super) fn trigger_provider_oauth(&mut self, provider_id: &str) {
+        let pid = provider_id.trim().to_string();
+        if pid.is_empty() {
+            return;
+        }
+        if !crate::providers::supports_browser_oauth(&pid) {
+            let (url, label) = crate::providers::provider_auth_url(&pid);
+            crate::providers::open_browser_url(url);
+            self.toast(
+                format!("Ouverture de {label} dans votre navigateur…"),
+                false,
+            );
+            return;
+        }
+        if self.oauth_in_progress_for.as_deref() == Some(pid.as_str()) {
+            crate::providers::cancel_pending_oauth();
+            self.oauth_in_progress_for = None;
+            self.toast(
+                self.tr("OAuth sign-in cancelled.", "Connexion OAuth annulée."),
+                false,
+            );
+            return;
+        }
+        crate::providers::cancel_pending_oauth();
+        self.oauth_in_progress_for = Some(pid.clone());
+        let (_, label_fr) = crate::providers::provider_auth_url(&pid);
+        self.toast(
+            self.tr(
+                &format!("Opening {label_fr} in your browser — complete sign-in to connect automatically…"),
+                &format!("Ouverture de « {label_fr} » dans le navigateur — connectez-vous pour lier votre compte…"),
+            ),
+            false,
+        );
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let result = crate::providers::start_browser_oauth_flow(&pid);
+            deliver(
+                &tx,
+                &ctx,
+                Msg::ProviderOAuthCompleted {
+                    provider_id: pid,
+                    result,
+                },
+            );
+        });
+    }
+
+    pub(super) fn trigger_claude_code_exchange(&mut self, raw_code: &str) {
+        let code = raw_code.trim().to_string();
+        if code.is_empty() {
+            return;
+        }
+        crate::providers::cancel_pending_oauth();
+        self.oauth_in_progress_for = Some("claude".to_string());
+        self.toast(
+            self.tr(
+                "Exchanging Claude OAuth code…",
+                "Échange du code OAuth Claude en cours…",
+            ),
+            false,
+        );
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let result = crate::providers::exchange_claude_oauth_code(&code);
+            deliver(
+                &tx,
+                &ctx,
+                Msg::ProviderOAuthCompleted {
+                    provider_id: "claude".to_string(),
                     result,
                 },
             );
@@ -4068,6 +4153,39 @@ try {{ \
                         }
                     }
                 }
+                Msg::ProviderOAuthCompleted {
+                    provider_id,
+                    result,
+                } => {
+                    if self.oauth_in_progress_for.as_deref() == Some(provider_id.as_str()) {
+                        self.oauth_in_progress_for = None;
+                    }
+                    match result {
+                        Ok((token, source)) => {
+                            self.llm.entry_mut(&provider_id).api_key = token.clone();
+                            self.llm.save();
+                            self.settings_draft = self.llm.clone();
+                            if self.llm.active == provider_id
+                                || self.settings_provider == provider_id
+                            {
+                                self.settings_api_key = token;
+                            }
+                            self.toast(
+                                self.tr(
+                                    &format!("Connected via {source} ✓"),
+                                    &format!("Compte connecté via {source} ✓"),
+                                ),
+                                false,
+                            );
+                            self.refresh_provider_models(&provider_id, false);
+                        }
+                        Err(err) => {
+                            if !err.contains("annulée") {
+                                self.toast(err, true);
+                            }
+                        }
+                    }
+                }
                 Msg::FilesPickedForExplorer {
                     root_path,
                     cur_dir,
@@ -4535,22 +4653,7 @@ pub(super) fn truncate_str_to_px(
 }
 
 pub(super) fn open_external_url(url: &str) {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .creation_flags(0x0800_0000)
-            .spawn();
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open").arg(url).spawn();
-    }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
-    }
+    crate::providers::open_browser_url(url);
 }
 
 fn ellipsize(text: &str, max: usize) -> String {

@@ -286,6 +286,109 @@ impl DesktopApp {
         }
     }
 
+    fn draw_two_line_text(
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        text: &str,
+        font_size: f32,
+        color: egui::Color32,
+    ) {
+        if rect.width() <= 4.0 || rect.height() <= 4.0 {
+            return;
+        }
+        let mut job = egui::text::LayoutJob::simple(
+            text.to_string(),
+            egui::FontId::proportional(font_size),
+            color,
+            rect.width(),
+        );
+        job.wrap.max_rows = 2;
+        job.wrap.break_anywhere = false;
+        job.wrap.overflow_character = Some('…');
+        let galley = ui.fonts_mut(|f| f.layout_job(job));
+        ui.painter()
+            .with_clip_rect(rect)
+            .galley(rect.left_top(), galley, color);
+    }
+
+    fn draw_extension_icon_badge(
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        name: &str,
+        source: &str,
+        accent: egui::Color32,
+    ) {
+        painter.rect_filled(rect, 8.0, accent.gamma_multiply(0.14));
+        painter.rect_stroke(
+            rect,
+            8.0,
+            egui::Stroke::new(1.0, accent.gamma_multiply(0.32)),
+            egui::StrokeKind::Inside,
+        );
+        let lower = name.to_ascii_lowercase();
+        let c = rect.center();
+        if source == "claude" {
+            theme::provider_icon(painter, "claude", c, 15.0, accent);
+        } else if source == "gemini" {
+            theme::provider_icon(painter, "gemini", c, 15.0, accent);
+        } else if source == "codex" {
+            theme::provider_icon(painter, "chatgpt", c, 15.0, accent);
+        } else if lower.contains("github") {
+            theme::github_icon(
+                painter,
+                egui::Rect::from_center_size(c, egui::vec2(15.0, 15.0)),
+                accent,
+            );
+        } else if lower.contains("git")
+            || lower.contains("branch")
+            || lower.contains("commit")
+            || lower.contains("pr")
+        {
+            theme::git_branch_icon(
+                painter,
+                egui::Rect::from_center_size(c, egui::vec2(14.0, 14.0)),
+                accent,
+            );
+        } else if lower.contains("sec")
+            || lower.contains("audit")
+            || lower.contains("auth")
+            || lower.contains("vuln")
+            || lower.contains("guard")
+        {
+            theme::shield_icon(painter, c, 14.0, accent);
+        } else if lower.contains("bash")
+            || lower.contains("shell")
+            || lower.contains("cli")
+            || lower.contains("term")
+            || lower.contains("cmd")
+            || lower.contains("test")
+            || lower.contains("exec")
+        {
+            theme::terminal_icon(painter, c, 14.0, accent);
+        } else if lower.contains("doc")
+            || lower.contains("pdf")
+            || lower.contains("xlsx")
+            || lower.contains("pptx")
+            || lower.contains("read")
+            || lower.contains("write")
+            || lower.contains("file")
+        {
+            theme::doc_icon(painter, c, 14.0, accent);
+        } else if lower.contains("ui")
+            || lower.contains("web")
+            || lower.contains("design")
+            || lower.contains("art")
+            || lower.contains("front")
+            || lower.contains("css")
+            || lower.contains("react")
+            || lower.contains("canvas")
+        {
+            theme::layers_icon(painter, c, 14.0, accent);
+        } else {
+            theme::toolbox_icon(painter, c, 14.0, accent);
+        }
+    }
+
     pub(super) fn draw_customize(&mut self, ui: &mut egui::Ui) {
         let mut tool_toggles: Vec<(String, bool)> = Vec::new();
         let mut skill_toggles: Vec<(String, bool)> = Vec::new();
@@ -333,18 +436,29 @@ impl DesktopApp {
         let box_bg = egui::Color32::from_rgb(0x1C, 0x1C, 0x1A);
         let box_border = egui::Color32::from_rgb(0x2A, 0x2A, 0x27);
         let card_bg = egui::Color32::from_rgb(0x18, 0x18, 0x16);
-        let card_bg_hov = egui::Color32::from_rgb(0x1E, 0x1E, 0x1C);
-        let card_border = egui::Color32::from_rgb(0x24, 0x24, 0x22);
+        let card_bg_hov = egui::Color32::from_rgb(0x1F, 0x1F, 0x1C);
+        let card_border = egui::Color32::from_rgb(0x25, 0x25, 0x22);
 
         egui::ScrollArea::vertical()
             .id_salt("customize-scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let avail_w = ui.available_width();
-                let content_w = (avail_w - 96.0).clamp(360.0, 880.0);
+                let content_w = (avail_w - 84.0).clamp(460.0, 1220.0);
                 let left_pad = ((avail_w - content_w) * 0.5).max(24.0);
+                let grid_cols: usize = if content_w >= 960.0 {
+                    3
+                } else if content_w >= 580.0 {
+                    2
+                } else {
+                    1
+                };
+                let grid_gap = 12.0;
+                let col_w = ((content_w - grid_gap * (grid_cols as f32 - 1.0))
+                    / grid_cols as f32)
+                    .floor();
 
-                ui.add_space(54.0);
+                ui.add_space(46.0);
                 ui.horizontal(|ui| {
                     ui.add_space(left_pad);
                     ui.vertical(|ui| {
@@ -355,7 +469,7 @@ impl DesktopApp {
                             ui.vertical(|ui| {
                                 ui.label(
                                     egui::RichText::new(self.tr("Extensions", "Extensions"))
-                                        .font(theme::semibold(20.0))
+                                        .font(theme::semibold(21.0))
                                         .color(TEXT),
                                 );
                                 ui.add_space(4.0);
@@ -418,7 +532,7 @@ impl DesktopApp {
                                         TEXT_SOFT,
                                     );
                                     let (gh_rect, gh_resp) = ui.allocate_exact_size(
-                                        egui::vec2(gh_gal.size().x + 24.0, 32.0),
+                                        egui::vec2(gh_gal.size().x + 36.0, 32.0),
                                         egui::Sense::click(),
                                     );
                                     let gh_resp =
@@ -445,9 +559,21 @@ impl DesktopApp {
                                         ),
                                         egui::StrokeKind::Inside,
                                     );
+                                    theme::github_icon(
+                                        ui.painter(),
+                                        egui::Rect::from_center_size(
+                                            egui::pos2(gh_rect.left() + 15.0, gh_rect.center().y),
+                                            egui::vec2(12.5, 12.5),
+                                        ),
+                                        if gh_import_open || gh_resp.hovered() {
+                                            GOLD
+                                        } else {
+                                            MUTED
+                                        },
+                                    );
                                     ui.painter().text(
-                                        gh_rect.center(),
-                                        egui::Align2::CENTER_CENTER,
+                                        egui::pos2(gh_rect.left() + 27.0, gh_rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
                                         &gh_label,
                                         gh_font,
                                         if gh_import_open || gh_resp.hovered() {
@@ -531,14 +657,11 @@ impl DesktopApp {
                             );
                         });
 
-                        ui.add_space(24.0);
+                        ui.add_space(22.0);
 
                         // ── Horizontal Underline Tabs (matching Paramètres) ──
                         let tabs = [
-                            (
-                                0usize,
-                                format!("Skills ({})", all_skills.len()),
-                            ),
+                            (0usize, format!("Skills ({})", all_skills.len())),
                             (
                                 1usize,
                                 format!(
@@ -555,10 +678,7 @@ impl DesktopApp {
                                     tools_defs.len()
                                 ),
                             ),
-                            (
-                                3usize,
-                                format!("Plugins ({total_plugins})"),
-                            ),
+                            (3usize, format!("Plugins ({total_plugins})")),
                         ];
                         let (tabs_rect, _) = ui.allocate_exact_size(
                             egui::vec2(content_w, 30.0),
@@ -862,11 +982,11 @@ impl DesktopApp {
                                     ui.add_space(12.0);
                                 }
 
-                                // ── Search Bar + Filter Pills (Tous | Personnalisés | Intégrés | Actifs) ──
+                                // ── Search Bar + Filter Pills (Tous | Perso | Intégrés | Actifs) ──
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
-                                    let filter_bar_w = 278.0f32.min(content_w * 0.44);
-                                    let search_w = (content_w - filter_bar_w - 8.0).max(160.0);
+                                    let filter_bar_w = 290.0f32.min(content_w * 0.44);
+                                    let search_w = (content_w - filter_bar_w - 8.0).max(180.0);
                                     let (s_rect, _) = ui.allocate_exact_size(
                                         egui::vec2(search_w, 36.0),
                                         egui::Sense::hover(),
@@ -878,9 +998,22 @@ impl DesktopApp {
                                         egui::Stroke::new(1.0, box_border),
                                         egui::StrokeKind::Inside,
                                     );
+                                    theme::search(
+                                        ui.painter(),
+                                        egui::pos2(s_rect.left() + 16.0, s_rect.center().y),
+                                        13.0,
+                                        MUTED,
+                                    );
+                                    let hint_search = self.tr(
+                                        "Search a skill by name, source or description…",
+                                        "Rechercher un skill par nom, source ou description…",
+                                    );
                                     let mut s_ui = ui.new_child(
                                         egui::UiBuilder::new()
-                                            .max_rect(s_rect.shrink2(egui::vec2(12.0, 6.0)))
+                                            .max_rect(egui::Rect::from_min_max(
+                                                egui::pos2(s_rect.left() + 32.0, s_rect.top() + 6.0),
+                                                egui::pos2(s_rect.right() - 10.0, s_rect.bottom() - 6.0),
+                                            ))
                                             .layout(egui::Layout::left_to_right(
                                                 egui::Align::Center,
                                             )),
@@ -888,27 +1021,23 @@ impl DesktopApp {
                                     s_ui.add(
                                         egui::TextEdit::singleline(&mut search_query)
                                             .frame(egui::Frame::NONE)
-                                            .desired_width(search_w - 24.0)
+                                            .desired_width(search_w - 44.0)
                                             .font(egui::FontId::proportional(12.5))
                                             .text_color(TEXT)
                                             .hint_text(
-                                                egui::RichText::new(self.tr(
-                                                    "Search a skill by name or description…",
-                                                    "Rechercher un skill par nom ou description…",
-                                                ))
-                                                .size(12.5)
-                                                .color(DIM),
+                                                egui::RichText::new(hint_search)
+                                                    .size(12.5)
+                                                    .color(DIM),
                                             ),
                                     );
 
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            ui.spacing_mut().item_spacing.x = 4.0;
-                                            // Open local skills directory button
+                                            ui.spacing_mut().item_spacing.x = 5.0;
                                             let (open_dir_r, open_dir_resp) = ui
                                                 .allocate_exact_size(
-                                                    egui::vec2(34.0, 32.0),
+                                                    egui::vec2(34.0, 34.0),
                                                     egui::Sense::click(),
                                                 );
                                             let open_dir_resp = open_dir_resp
@@ -919,7 +1048,7 @@ impl DesktopApp {
                                                 ));
                                             ui.painter().rect_filled(
                                                 open_dir_r,
-                                                6.0,
+                                                7.0,
                                                 if open_dir_resp.hovered() {
                                                     card_bg_hov
                                                 } else {
@@ -928,7 +1057,7 @@ impl DesktopApp {
                                             );
                                             ui.painter().rect_stroke(
                                                 open_dir_r,
-                                                6.0,
+                                                7.0,
                                                 egui::Stroke::new(1.0, box_border),
                                                 egui::StrokeKind::Inside,
                                             );
@@ -971,7 +1100,7 @@ impl DesktopApp {
                                                     if is_f { TEXT } else { MUTED },
                                                 );
                                                 let (p_rect, p_resp) = ui.allocate_exact_size(
-                                                    egui::vec2(gal.size().x + 18.0, 32.0),
+                                                    egui::vec2(gal.size().x + 18.0, 34.0),
                                                     egui::Sense::click(),
                                                 );
                                                 let p_resp = p_resp.on_hover_cursor(
@@ -979,7 +1108,7 @@ impl DesktopApp {
                                                 );
                                                 ui.painter().rect_filled(
                                                     p_rect,
-                                                    6.0,
+                                                    7.0,
                                                     if is_f {
                                                         egui::Color32::from_rgb(0x25, 0x24, 0x21)
                                                     } else if p_resp.hovered() {
@@ -990,7 +1119,7 @@ impl DesktopApp {
                                                 );
                                                 ui.painter().rect_stroke(
                                                     p_rect,
-                                                    6.0,
+                                                    7.0,
                                                     egui::Stroke::new(
                                                         1.0,
                                                         if is_f { GOLD } else { box_border },
@@ -1012,7 +1141,7 @@ impl DesktopApp {
                                     );
                                 });
 
-                                ui.add_space(14.0);
+                                ui.add_space(16.0);
 
                                 let q = search_query.trim().to_lowercase();
                                 let filtered_skills: Vec<&crate::skills::Skill> = all_skills
@@ -1049,245 +1178,283 @@ impl DesktopApp {
                                     );
                                 }
 
-                                // ── Uniform Full-Width Skill Cards (every card has exact width `content_w`) ──
-                                for skill in filtered_skills {
-                                    let mut enabled =
-                                        !self.prefs.disabled_skills.contains(&skill.name);
-                                    let (card_rect, card_resp) = ui.allocate_exact_size(
-                                        egui::vec2(content_w, 66.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    let card_hovered = ui.rect_contains_pointer(card_rect)
-                                        || card_resp.hovered();
+                                // ── Multi-Column Grid of Skill Cards (2 or 3 columns) ──
+                                let card_h = 108.0;
+                                for row_skills in filtered_skills.chunks(grid_cols) {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = grid_gap;
+                                        for skill in row_skills {
+                                            let mut enabled =
+                                                !self.prefs.disabled_skills.contains(&skill.name);
+                                            let (card_rect, card_resp) = ui.allocate_exact_size(
+                                                egui::vec2(col_w, card_h),
+                                                egui::Sense::hover(),
+                                            );
+                                            let card_hovered = ui.rect_contains_pointer(card_rect)
+                                                || card_resp.hovered();
 
-                                    ui.painter().rect_filled(
-                                        card_rect,
-                                        8.0,
-                                        if card_hovered { card_bg_hov } else { card_bg },
-                                    );
-                                    ui.painter().rect_stroke(
-                                        card_rect,
-                                        8.0,
-                                        egui::Stroke::new(
-                                            1.0,
-                                            if card_hovered {
-                                                egui::Color32::from_rgb(0x2E, 0x2E, 0x2B)
+                                            let (badge_txt, badge_col) = if skill.builtin {
+                                                (self.tr("Built-in", "Intégré"), GOLD)
+                                            } else if skill.source == "codex" {
+                                                ("Codex".to_string(), GREEN)
+                                            } else if skill.source == "claude" {
+                                                (
+                                                    "Claude".to_string(),
+                                                    egui::Color32::from_rgb(0xD9, 0x77, 0x57),
+                                                )
+                                            } else if skill.source == "gemini" {
+                                                ("Gemini".to_string(), BLUE)
+                                            } else if skill.source == "workspace" {
+                                                (self.tr("Project", "Projet"), BLUE)
                                             } else {
-                                                card_border
-                                            },
-                                        ),
-                                        egui::StrokeKind::Inside,
-                                    );
+                                                (self.tr("Custom", "Perso"), TEXT_SOFT)
+                                            };
 
-                                    // Left Toggle Switch
-                                    let toggle_rect = egui::Rect::from_center_size(
-                                        egui::pos2(card_rect.left() + 30.0, card_rect.center().y),
-                                        egui::vec2(34.0, 18.0),
-                                    );
-                                    let toggle_resp = ui
-                                        .interact(
-                                            toggle_rect,
-                                            egui::Id::new(("skill-tog", &skill.name)),
-                                            egui::Sense::click(),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                    if toggle_resp.clicked() {
-                                        enabled = !enabled;
-                                        skill_toggles.push((skill.name.clone(), enabled));
-                                    }
-                                    let tog_fill = if enabled {
-                                        GOLD
-                                    } else {
-                                        egui::Color32::from_rgb(0x32, 0x32, 0x2F)
-                                    };
-                                    ui.painter().rect_filled(toggle_rect, 9.0, tog_fill);
-                                    let knob_x = if enabled {
-                                        toggle_rect.right() - 9.0
-                                    } else {
-                                        toggle_rect.left() + 9.0
-                                    };
-                                    ui.painter().circle_filled(
-                                        egui::pos2(knob_x, toggle_rect.center().y),
-                                        7.0,
-                                        if enabled {
-                                            egui::Color32::from_rgb(0x14, 0x14, 0x13)
-                                        } else {
-                                            MUTED
-                                        },
-                                    );
-
-                                    // Right action buttons for non-builtin skills (Folder icon + Delete)
-                                    let mut right_reserved = 16.0;
-                                    if !skill.builtin {
-                                        let del_rect = egui::Rect::from_center_size(
-                                            egui::pos2(
-                                                card_rect.right() - 26.0,
-                                                card_rect.center().y,
-                                            ),
-                                            egui::vec2(28.0, 28.0),
-                                        );
-                                        let del_resp = ui
-                                            .interact(
-                                                del_rect,
-                                                egui::Id::new(("skill-del", &skill.name)),
-                                                egui::Sense::click(),
-                                            )
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .on_hover_text(self.tr(
-                                                "Delete skill",
-                                                "Supprimer cette compétence",
-                                            ));
-                                        if del_resp.hovered() {
                                             ui.painter().rect_filled(
-                                                del_rect,
-                                                6.0,
-                                                RED.gamma_multiply(0.16),
+                                                card_rect,
+                                                10.0,
+                                                if card_hovered { card_bg_hov } else { card_bg },
                                             );
-                                        }
-                                        theme::x(
-                                            ui.painter(),
-                                            del_rect.center(),
-                                            7.5,
-                                            if del_resp.hovered() { RED } else { MUTED },
-                                        );
-                                        if del_resp.clicked() {
-                                            delete_skill = Some(skill.name.clone());
-                                        }
-                                        right_reserved += 34.0;
-
-                                        if let Some(ref folder) = skill.folder {
-                                            let fld_rect = egui::Rect::from_center_size(
-                                                egui::pos2(
-                                                    card_rect.right() - 58.0,
-                                                    card_rect.center().y,
+                                            ui.painter().rect_stroke(
+                                                card_rect,
+                                                10.0,
+                                                egui::Stroke::new(
+                                                    1.0,
+                                                    if card_hovered {
+                                                        badge_col.gamma_multiply(0.55)
+                                                    } else {
+                                                        card_border
+                                                    },
                                                 ),
-                                                egui::vec2(28.0, 28.0),
+                                                egui::StrokeKind::Inside,
                                             );
-                                            let fld_resp = ui
+
+                                            // Top-Left Category Icon Badge (32x32)
+                                            let icon_rect = egui::Rect::from_min_size(
+                                                egui::pos2(
+                                                    card_rect.left() + 14.0,
+                                                    card_rect.top() + 14.0,
+                                                ),
+                                                egui::vec2(32.0, 32.0),
+                                            );
+                                            Self::draw_extension_icon_badge(
+                                                ui.painter(),
+                                                icon_rect,
+                                                &skill.name,
+                                                &skill.source,
+                                                if enabled { badge_col } else { DIM },
+                                            );
+
+                                            // Top-Right Toggle Switch (34x18)
+                                            let toggle_rect = egui::Rect::from_center_size(
+                                                egui::pos2(
+                                                    card_rect.right() - 31.0,
+                                                    card_rect.top() + 24.0,
+                                                ),
+                                                egui::vec2(34.0, 18.0),
+                                            );
+                                            let toggle_resp = ui
                                                 .interact(
-                                                    fld_rect,
-                                                    egui::Id::new(("skill-fld", &skill.name)),
+                                                    toggle_rect,
+                                                    egui::Id::new(("skill-tog", &skill.name)),
                                                     egui::Sense::click(),
                                                 )
-                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                .on_hover_text(folder.display().to_string());
-                                            if fld_resp.hovered() {
-                                                ui.painter()
-                                                    .rect_filled(fld_rect, 6.0, box_bg);
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                            if toggle_resp.clicked() {
+                                                enabled = !enabled;
+                                                skill_toggles.push((skill.name.clone(), enabled));
                                             }
-                                            theme::folder(
-                                                ui.painter(),
-                                                egui::Rect::from_center_size(
-                                                    fld_rect.center(),
-                                                    egui::vec2(12.0, 12.0),
-                                                ),
-                                                if fld_resp.hovered() { TEXT } else { MUTED },
-                                                false,
+                                            let tog_fill = if enabled {
+                                                GOLD
+                                            } else {
+                                                egui::Color32::from_rgb(0x30, 0x30, 0x2D)
+                                            };
+                                            ui.painter().rect_filled(toggle_rect, 9.0, tog_fill);
+                                            let knob_x = if enabled {
+                                                toggle_rect.right() - 9.0
+                                            } else {
+                                                toggle_rect.left() + 9.0
+                                            };
+                                            ui.painter().circle_filled(
+                                                egui::pos2(knob_x, toggle_rect.center().y),
+                                                7.0,
+                                                if enabled {
+                                                    egui::Color32::from_rgb(0x14, 0x14, 0x13)
+                                                } else {
+                                                    MUTED
+                                                },
                                             );
-                                            if fld_resp.clicked() {
-                                                let _ = std::process::Command::new("explorer")
-                                                    .arg(folder)
-                                                    .spawn();
+
+                                            // Optional Folder / Delete action buttons on top-right (left of toggle) for non-builtin skills
+                                            let mut right_actions_w = 54.0;
+                                            if !skill.builtin {
+                                                let del_rect = egui::Rect::from_center_size(
+                                                    egui::pos2(
+                                                        toggle_rect.left() - 16.0,
+                                                        toggle_rect.center().y,
+                                                    ),
+                                                    egui::vec2(22.0, 22.0),
+                                                );
+                                                let del_resp = ui
+                                                    .interact(
+                                                        del_rect,
+                                                        egui::Id::new(("skill-del", &skill.name)),
+                                                        egui::Sense::click(),
+                                                    )
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .on_hover_text(self.tr(
+                                                        "Delete skill",
+                                                        "Supprimer cette compétence",
+                                                    ));
+                                                if del_resp.hovered() {
+                                                    ui.painter().rect_filled(
+                                                        del_rect,
+                                                        5.0,
+                                                        RED.gamma_multiply(0.18),
+                                                    );
+                                                }
+                                                theme::x(
+                                                    ui.painter(),
+                                                    del_rect.center(),
+                                                    6.5,
+                                                    if del_resp.hovered() { RED } else { MUTED },
+                                                );
+                                                if del_resp.clicked() {
+                                                    delete_skill = Some(skill.name.clone());
+                                                }
+                                                right_actions_w += 26.0;
+
+                                                if let Some(ref folder) = skill.folder {
+                                                    let fld_rect = egui::Rect::from_center_size(
+                                                        egui::pos2(
+                                                            del_rect.left() - 14.0,
+                                                            toggle_rect.center().y,
+                                                        ),
+                                                        egui::vec2(22.0, 22.0),
+                                                    );
+                                                    let fld_resp = ui
+                                                        .interact(
+                                                            fld_rect,
+                                                            egui::Id::new((
+                                                                "skill-fld",
+                                                                &skill.name,
+                                                            )),
+                                                            egui::Sense::click(),
+                                                        )
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        )
+                                                        .on_hover_text(
+                                                            folder.display().to_string(),
+                                                        );
+                                                    if fld_resp.hovered() {
+                                                        ui.painter().rect_filled(
+                                                            fld_rect,
+                                                            5.0,
+                                                            box_bg,
+                                                        );
+                                                    }
+                                                    theme::folder(
+                                                        ui.painter(),
+                                                        egui::Rect::from_center_size(
+                                                            fld_rect.center(),
+                                                            egui::vec2(11.0, 11.0),
+                                                        ),
+                                                        if fld_resp.hovered() {
+                                                            TEXT
+                                                        } else {
+                                                            MUTED
+                                                        },
+                                                        false,
+                                                    );
+                                                    if fld_resp.clicked() {
+                                                        let _ =
+                                                            std::process::Command::new("explorer")
+                                                                .arg(folder)
+                                                                .spawn();
+                                                    }
+                                                    right_actions_w += 24.0;
+                                                }
                                             }
-                                            right_reserved += 32.0;
+
+                                            // Title + Source Pill
+                                            let title_left = icon_rect.right() + 10.0;
+                                            let title_max_right =
+                                                card_rect.right() - right_actions_w;
+                                            let title_rect = egui::Rect::from_min_max(
+                                                egui::pos2(title_left, card_rect.top() + 12.0),
+                                                egui::pos2(
+                                                    title_max_right.max(title_left + 40.0),
+                                                    card_rect.top() + 30.0,
+                                                ),
+                                            );
+                                            self.draw_truncated(
+                                                ui,
+                                                title_rect,
+                                                &skill.name,
+                                                13.0,
+                                                if enabled { TEXT } else { MUTED },
+                                            );
+
+                                            // Source Pill under title
+                                            let badge_font = egui::FontId::proportional(10.0);
+                                            let badge_gal = ui.painter().layout_no_wrap(
+                                                badge_txt.clone(),
+                                                badge_font.clone(),
+                                                badge_col,
+                                            );
+                                            let pill_rect = egui::Rect::from_min_size(
+                                                egui::pos2(title_left, card_rect.top() + 31.0),
+                                                egui::vec2(badge_gal.size().x + 10.0, 16.0),
+                                            );
+                                            ui.painter().rect_filled(
+                                                pill_rect,
+                                                4.0,
+                                                badge_col.gamma_multiply(0.12),
+                                            );
+                                            ui.painter().text(
+                                                pill_rect.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                &badge_txt,
+                                                badge_font,
+                                                badge_col,
+                                            );
+
+                                            // 2-line Wrapped Description at bottom of card
+                                            let clean_desc = skill
+                                                .description
+                                                .trim()
+                                                .trim_start_matches('>')
+                                                .trim_start_matches('|')
+                                                .trim();
+                                            let desc_to_show = if clean_desc.is_empty() {
+                                                self.tr(
+                                                    "Markdown instructions injected automatically when relevant.",
+                                                    "Instructions Markdown injectées automatiquement au besoin.",
+                                                )
+                                            } else {
+                                                clean_desc.to_string()
+                                            };
+                                            let desc_rect = egui::Rect::from_min_max(
+                                                egui::pos2(
+                                                    card_rect.left() + 14.0,
+                                                    card_rect.top() + 56.0,
+                                                ),
+                                                egui::pos2(
+                                                    card_rect.right() - 14.0,
+                                                    card_rect.bottom() - 10.0,
+                                                ),
+                                            );
+                                            Self::draw_two_line_text(
+                                                ui,
+                                                desc_rect,
+                                                &desc_to_show,
+                                                11.5,
+                                                if enabled { TEXT_SOFT } else { DIM },
+                                            );
                                         }
-                                    }
-
-                                    // Skill Name + Subtle Source Pill
-                                    let text_left = card_rect.left() + 60.0;
-                                    let name_font = theme::semibold(13.5);
-                                    let name_col = if enabled { TEXT } else { MUTED };
-                                    let name_gal = ui.painter().layout_no_wrap(
-                                        skill.name.clone(),
-                                        name_font.clone(),
-                                        name_col,
-                                    );
-                                    let name_y = card_rect.top() + 21.0;
-                                    ui.painter().text(
-                                        egui::pos2(text_left, name_y),
-                                        egui::Align2::LEFT_CENTER,
-                                        &skill.name,
-                                        name_font,
-                                        name_col,
-                                    );
-
-                                    let (badge_txt, badge_col) = if skill.builtin {
-                                        (self.tr("Built-in", "Intégré"), DIM)
-                                    } else if skill.source == "codex" {
-                                        ("Codex".to_string(), GREEN)
-                                    } else if skill.source == "claude" {
-                                        (
-                                            "Claude".to_string(),
-                                            egui::Color32::from_rgb(0xD9, 0x77, 0x57),
-                                        )
-                                    } else if skill.source == "gemini" {
-                                        ("Gemini".to_string(), BLUE)
-                                    } else if skill.source == "workspace" {
-                                        (self.tr("Project", "Projet"), BLUE)
-                                    } else {
-                                        (self.tr("Custom", "Perso"), TEXT_SOFT)
-                                    };
-                                    let badge_font = egui::FontId::proportional(10.5);
-                                    let badge_gal = ui.painter().layout_no_wrap(
-                                        badge_txt.clone(),
-                                        badge_font.clone(),
-                                        badge_col,
-                                    );
-                                    let badge_rect = egui::Rect::from_min_size(
-                                        egui::pos2(
-                                            text_left + name_gal.size().x + 10.0,
-                                            name_y - 9.0,
-                                        ),
-                                        egui::vec2(badge_gal.size().x + 12.0, 18.0),
-                                    );
-                                    if badge_rect.right() < card_rect.right() - right_reserved {
-                                        ui.painter().rect_filled(badge_rect, 4.0, box_bg);
-                                        ui.painter().rect_stroke(
-                                            badge_rect,
-                                            4.0,
-                                            egui::Stroke::new(1.0, box_border),
-                                            egui::StrokeKind::Inside,
-                                        );
-                                        ui.painter().text(
-                                            badge_rect.center(),
-                                            egui::Align2::CENTER_CENTER,
-                                            &badge_txt,
-                                            badge_font,
-                                            badge_col,
-                                        );
-                                    }
-
-                                    // Clean 1-line truncated description
-                                    let desc_rect = egui::Rect::from_min_max(
-                                        egui::pos2(text_left, card_rect.top() + 34.0),
-                                        egui::pos2(
-                                            card_rect.right() - right_reserved,
-                                            card_rect.bottom() - 8.0,
-                                        ),
-                                    );
-                                    let clean_desc = skill
-                                        .description
-                                        .trim()
-                                        .trim_start_matches('>')
-                                        .trim_start_matches('|')
-                                        .trim();
-                                    let desc_to_show = if clean_desc.is_empty() {
-                                        self.tr(
-                                            "Markdown instructions injected when relevant.",
-                                            "Instructions Markdown injectées automatiquement au besoin.",
-                                        )
-                                    } else {
-                                        clean_desc.to_string()
-                                    };
-                                    self.draw_truncated(
-                                        ui,
-                                        desc_rect,
-                                        &desc_to_show,
-                                        12.0,
-                                        if enabled { TEXT_SOFT } else { DIM },
-                                    );
-
-                                    ui.add_space(8.0);
+                                    });
+                                    ui.add_space(grid_gap);
                                 }
                             }
                             1 => {
@@ -1328,17 +1495,17 @@ impl DesktopApp {
                                 egui::Frame::NONE
                                     .fill(card_bg)
                                     .stroke(egui::Stroke::new(1.0, box_border))
-                                    .corner_radius(8.0)
-                                    .inner_margin(12.0)
+                                    .corner_radius(10.0)
+                                    .inner_margin(14.0)
                                     .show(ui, |ui| {
-                                        ui.set_min_width(content_w - 24.0);
-                                        ui.set_max_width(content_w - 24.0);
+                                        ui.set_min_width(content_w - 28.0);
+                                        ui.set_max_width(content_w - 28.0);
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 8.0;
-                                            let w_name = 150.0;
-                                            let w_cmd = 200.0;
+                                            let w_name = 160.0;
+                                            let w_cmd = 210.0;
                                             let w_args =
-                                                (content_w - 24.0 - w_name - w_cmd - 135.0)
+                                                (content_w - 28.0 - w_name - w_cmd - 135.0)
                                                     .max(120.0);
                                             let hint_srv = self.tr("Server name", "Nom du serveur");
                                             ui.add(
@@ -1417,143 +1584,271 @@ impl DesktopApp {
                                         });
                                     });
 
-                                ui.add_space(14.0);
+                                ui.add_space(16.0);
 
                                 if mcp_config.servers.is_empty() {
                                     ui.label(
                                         egui::RichText::new(self.tr(
-                                            "No MCP server configured yet.",
-                                            "Aucun serveur MCP configuré pour le moment.",
+                                            "No MCP server configured yet. Click a preset below or use the form above:",
+                                            "Aucun serveur MCP configuré. Ajoutez un serveur en 1 clic ou via le formulaire ci-dessus :",
                                         ))
-                                        .size(13.0)
+                                        .size(12.5)
                                         .color(MUTED),
                                     );
+                                    ui.add_space(10.0);
+                                    let presets = [
+                                        (
+                                            "filesystem",
+                                            "npx",
+                                            vec!["-y", "@modelcontextprotocol/server-filesystem", "."],
+                                            "Accès structuré aux fichiers et dossiers locaux via MCP.",
+                                        ),
+                                        (
+                                            "memory",
+                                            "npx",
+                                            vec!["-y", "@modelcontextprotocol/server-memory"],
+                                            "Graphe de mémoire persistante inter-sessions pour l'agent.",
+                                        ),
+                                        (
+                                            "sequential-thinking",
+                                            "npx",
+                                            vec!["-y", "@modelcontextprotocol/server-sequential-thinking"],
+                                            "Raisonnement structuré étape par étape avec révision dynamique.",
+                                        ),
+                                    ];
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = egui::vec2(grid_gap, grid_gap);
+                                        for (p_name, p_cmd, p_args, p_desc) in presets {
+                                            let (p_rect, p_resp) = ui.allocate_exact_size(
+                                                egui::vec2(col_w, 96.0),
+                                                egui::Sense::click(),
+                                            );
+                                            let p_resp = p_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                            ui.painter().rect_filled(
+                                                p_rect,
+                                                10.0,
+                                                if p_resp.hovered() { card_bg_hov } else { card_bg },
+                                            );
+                                            ui.painter().rect_stroke(
+                                                p_rect,
+                                                10.0,
+                                                egui::Stroke::new(
+                                                    1.0,
+                                                    if p_resp.hovered() { GOLD } else { card_border },
+                                                ),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            let ic = egui::Rect::from_min_size(
+                                                egui::pos2(p_rect.left() + 14.0, p_rect.top() + 14.0),
+                                                egui::vec2(30.0, 30.0),
+                                            );
+                                            Self::draw_extension_icon_badge(
+                                                ui.painter(),
+                                                ic,
+                                                p_name,
+                                                "mcp",
+                                                GOLD,
+                                            );
+                                            ui.painter().text(
+                                                egui::pos2(ic.right() + 10.0, p_rect.top() + 21.0),
+                                                egui::Align2::LEFT_CENTER,
+                                                p_name,
+                                                theme::semibold(13.0),
+                                                TEXT,
+                                            );
+                                            ui.painter().text(
+                                                egui::pos2(p_rect.right() - 14.0, p_rect.top() + 21.0),
+                                                egui::Align2::RIGHT_CENTER,
+                                                "+ Ajouter",
+                                                theme::semibold(11.5),
+                                                GOLD,
+                                            );
+                                            let d_rect = egui::Rect::from_min_max(
+                                                egui::pos2(p_rect.left() + 14.0, p_rect.top() + 50.0),
+                                                egui::pos2(p_rect.right() - 14.0, p_rect.bottom() - 8.0),
+                                            );
+                                            Self::draw_two_line_text(ui, d_rect, p_desc, 11.5, TEXT_SOFT);
+                                            if p_resp.clicked() {
+                                                mcp_config.servers.insert(
+                                                    p_name.to_string(),
+                                                    crate::mcp::ServerConfig {
+                                                        command: p_cmd.to_string(),
+                                                        args: p_args.iter().map(|s| s.to_string()).collect(),
+                                                        url: None,
+                                                        headers: std::collections::BTreeMap::new(),
+                                                        env: std::collections::BTreeMap::new(),
+                                                        enabled: true,
+                                                    },
+                                                );
+                                                mcp_changed = true;
+                                            }
+                                        }
+                                    });
                                 } else {
                                     let srv_names: Vec<String> =
                                         mcp_config.servers.keys().cloned().collect();
                                     let mut to_remove: Option<String> = None;
-                                    for srv_name in srv_names {
-                                        if let Some(srv) = mcp_config.servers.get_mut(&srv_name) {
-                                            let (row_rect, row_resp) = ui.allocate_exact_size(
-                                                egui::vec2(content_w, 56.0),
-                                                egui::Sense::hover(),
-                                            );
-                                            let hovered = ui.rect_contains_pointer(row_rect)
-                                                || row_resp.hovered();
-                                            ui.painter().rect_filled(
-                                                row_rect,
-                                                8.0,
-                                                if hovered { card_bg_hov } else { card_bg },
-                                            );
-                                            ui.painter().rect_stroke(
-                                                row_rect,
-                                                8.0,
-                                                egui::Stroke::new(1.0, card_border),
-                                                egui::StrokeKind::Inside,
-                                            );
+                                    for row_names in srv_names.chunks(grid_cols) {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = grid_gap;
+                                            for srv_name in row_names {
+                                                if let Some(srv) =
+                                                    mcp_config.servers.get_mut(srv_name)
+                                                {
+                                                    let (row_rect, row_resp) = ui
+                                                        .allocate_exact_size(
+                                                            egui::vec2(col_w, 96.0),
+                                                            egui::Sense::hover(),
+                                                        );
+                                                    let hovered =
+                                                        ui.rect_contains_pointer(row_rect)
+                                                            || row_resp.hovered();
+                                                    ui.painter().rect_filled(
+                                                        row_rect,
+                                                        10.0,
+                                                        if hovered { card_bg_hov } else { card_bg },
+                                                    );
+                                                    ui.painter().rect_stroke(
+                                                        row_rect,
+                                                        10.0,
+                                                        egui::Stroke::new(
+                                                            1.0,
+                                                            if hovered {
+                                                                GOLD.gamma_multiply(0.55)
+                                                            } else {
+                                                                card_border
+                                                            },
+                                                        ),
+                                                        egui::StrokeKind::Inside,
+                                                    );
 
-                                            let toggle_rect = egui::Rect::from_center_size(
-                                                egui::pos2(
-                                                    row_rect.left() + 30.0,
-                                                    row_rect.center().y,
-                                                ),
-                                                egui::vec2(34.0, 18.0),
-                                            );
-                                            let toggle_resp = ui
-                                                .interact(
-                                                    toggle_rect,
-                                                    egui::Id::new(("mcp-tog", &srv_name)),
-                                                    egui::Sense::click(),
-                                                )
-                                                .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                            if toggle_resp.clicked() {
-                                                srv.enabled = !srv.enabled;
-                                                mcp_changed = true;
-                                            }
-                                            ui.painter().rect_filled(
-                                                toggle_rect,
-                                                9.0,
-                                                if srv.enabled {
-                                                    GOLD
-                                                } else {
-                                                    egui::Color32::from_rgb(0x32, 0x32, 0x2F)
-                                                },
-                                            );
-                                            let knob_x = if srv.enabled {
-                                                toggle_rect.right() - 9.0
-                                            } else {
-                                                toggle_rect.left() + 9.0
-                                            };
-                                            ui.painter().circle_filled(
-                                                egui::pos2(knob_x, toggle_rect.center().y),
-                                                7.0,
-                                                if srv.enabled {
-                                                    egui::Color32::from_rgb(0x14, 0x14, 0x13)
-                                                } else {
-                                                    MUTED
-                                                },
-                                            );
+                                                    let ic_rect = egui::Rect::from_min_size(
+                                                        egui::pos2(
+                                                            row_rect.left() + 14.0,
+                                                            row_rect.top() + 14.0,
+                                                        ),
+                                                        egui::vec2(30.0, 30.0),
+                                                    );
+                                                    Self::draw_extension_icon_badge(
+                                                        ui.painter(),
+                                                        ic_rect,
+                                                        srv_name,
+                                                        "mcp",
+                                                        if srv.enabled { GOLD } else { DIM },
+                                                    );
 
-                                            ui.painter().text(
-                                                egui::pos2(
-                                                    row_rect.left() + 60.0,
-                                                    row_rect.top() + 19.0,
-                                                ),
-                                                egui::Align2::LEFT_CENTER,
-                                                &srv_name,
-                                                theme::semibold(13.5),
-                                                TEXT,
-                                            );
-                                            let target_rect = egui::Rect::from_min_max(
-                                                egui::pos2(
-                                                    row_rect.left() + 60.0,
-                                                    row_rect.top() + 30.0,
-                                                ),
-                                                egui::pos2(
-                                                    row_rect.right() - 48.0,
-                                                    row_rect.bottom() - 6.0,
-                                                ),
-                                            );
-                                            self.draw_truncated(
-                                                ui,
-                                                target_rect,
-                                                &srv.display_target(),
-                                                11.5,
-                                                DIM,
-                                            );
+                                                    let toggle_rect = egui::Rect::from_center_size(
+                                                        egui::pos2(
+                                                            row_rect.right() - 31.0,
+                                                            row_rect.top() + 24.0,
+                                                        ),
+                                                        egui::vec2(34.0, 18.0),
+                                                    );
+                                                    let toggle_resp = ui
+                                                        .interact(
+                                                            toggle_rect,
+                                                            egui::Id::new(("mcp-tog", srv_name)),
+                                                            egui::Sense::click(),
+                                                        )
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        );
+                                                    if toggle_resp.clicked() {
+                                                        srv.enabled = !srv.enabled;
+                                                        mcp_changed = true;
+                                                    }
+                                                    ui.painter().rect_filled(
+                                                        toggle_rect,
+                                                        9.0,
+                                                        if srv.enabled {
+                                                            GOLD
+                                                        } else {
+                                                            egui::Color32::from_rgb(0x30, 0x30, 0x2D)
+                                                        },
+                                                    );
+                                                    let knob_x = if srv.enabled {
+                                                        toggle_rect.right() - 9.0
+                                                    } else {
+                                                        toggle_rect.left() + 9.0
+                                                    };
+                                                    ui.painter().circle_filled(
+                                                        egui::pos2(knob_x, toggle_rect.center().y),
+                                                        7.0,
+                                                        if srv.enabled {
+                                                            egui::Color32::from_rgb(0x14, 0x14, 0x13)
+                                                        } else {
+                                                            MUTED
+                                                        },
+                                                    );
 
-                                            let del_rect = egui::Rect::from_center_size(
-                                                egui::pos2(
-                                                    row_rect.right() - 26.0,
-                                                    row_rect.center().y,
-                                                ),
-                                                egui::vec2(28.0, 28.0),
-                                            );
-                                            let del_resp = ui
-                                                .interact(
-                                                    del_rect,
-                                                    egui::Id::new(("mcp-del", &srv_name)),
-                                                    egui::Sense::click(),
-                                                )
-                                                .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                            if del_resp.hovered() {
-                                                ui.painter().rect_filled(
-                                                    del_rect,
-                                                    6.0,
-                                                    RED.gamma_multiply(0.16),
-                                                );
+                                                    let del_rect = egui::Rect::from_center_size(
+                                                        egui::pos2(
+                                                            toggle_rect.left() - 16.0,
+                                                            toggle_rect.center().y,
+                                                        ),
+                                                        egui::vec2(22.0, 22.0),
+                                                    );
+                                                    let del_resp = ui
+                                                        .interact(
+                                                            del_rect,
+                                                            egui::Id::new(("mcp-del", srv_name)),
+                                                            egui::Sense::click(),
+                                                        )
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        );
+                                                    if del_resp.hovered() {
+                                                        ui.painter().rect_filled(
+                                                            del_rect,
+                                                            5.0,
+                                                            RED.gamma_multiply(0.16),
+                                                        );
+                                                    }
+                                                    theme::x(
+                                                        ui.painter(),
+                                                        del_rect.center(),
+                                                        6.5,
+                                                        if del_resp.hovered() {
+                                                            RED
+                                                        } else {
+                                                            MUTED
+                                                        },
+                                                    );
+                                                    if del_resp.clicked() {
+                                                        to_remove = Some(srv_name.clone());
+                                                    }
+
+                                                    ui.painter().text(
+                                                        egui::pos2(
+                                                            ic_rect.right() + 10.0,
+                                                            row_rect.top() + 21.0,
+                                                        ),
+                                                        egui::Align2::LEFT_CENTER,
+                                                        srv_name,
+                                                        theme::semibold(13.0),
+                                                        TEXT,
+                                                    );
+                                                    let target_rect = egui::Rect::from_min_max(
+                                                        egui::pos2(
+                                                            row_rect.left() + 14.0,
+                                                            row_rect.top() + 52.0,
+                                                        ),
+                                                        egui::pos2(
+                                                            row_rect.right() - 14.0,
+                                                            row_rect.bottom() - 8.0,
+                                                        ),
+                                                    );
+                                                    Self::draw_two_line_text(
+                                                        ui,
+                                                        target_rect,
+                                                        &srv.display_target(),
+                                                        11.5,
+                                                        DIM,
+                                                    );
+                                                }
                                             }
-                                            theme::x(
-                                                ui.painter(),
-                                                del_rect.center(),
-                                                7.5,
-                                                if del_resp.hovered() { RED } else { MUTED },
-                                            );
-                                            if del_resp.clicked() {
-                                                to_remove = Some(srv_name.clone());
-                                            }
-                                            ui.add_space(8.0);
-                                        }
+                                        });
+                                        ui.add_space(grid_gap);
                                     }
                                     if let Some(rem) = to_remove {
                                         mcp_config.servers.remove(&rem);
@@ -1576,7 +1871,7 @@ impl DesktopApp {
                                 }
                             }
                             2 => {
-                                // ── TAB 2: Outils natifs de l'agent ──
+                                // ── TAB 2: Outils natifs de l'agent (Multi-Column Grid) ──
                                 ui.label(
                                     egui::RichText::new(self.tr(
                                         "Enable or disable built-in tools available to the agent during conversations.",
@@ -1585,320 +1880,382 @@ impl DesktopApp {
                                     .size(12.5)
                                     .color(MUTED),
                                 );
-                                ui.add_space(12.0);
+                                ui.add_space(14.0);
 
-                                for tool in tools_defs {
-                                    let name = tool["function"]["name"]
-                                        .as_str()
-                                        .unwrap_or("")
-                                        .to_string();
-                                    let description =
-                                        tool["function"]["description"].as_str().unwrap_or("");
-                                    let locked = name == "finish";
-                                    let mut enabled =
-                                        locked || !self.prefs.disabled_tools.contains(&name);
+                                for row_tools in tools_defs.chunks(grid_cols) {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = grid_gap;
+                                        for tool in row_tools {
+                                            let name = tool["function"]["name"]
+                                                .as_str()
+                                                .unwrap_or("")
+                                                .to_string();
+                                            let description = tool["function"]["description"]
+                                                .as_str()
+                                                .unwrap_or("");
+                                            let locked = name == "finish";
+                                            let mut enabled = locked
+                                                || !self.prefs.disabled_tools.contains(&name);
 
-                                    let (row_rect, row_resp) = ui.allocate_exact_size(
-                                        egui::vec2(content_w, 60.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    let hovered =
-                                        ui.rect_contains_pointer(row_rect) || row_resp.hovered();
-                                    ui.painter().rect_filled(
-                                        row_rect,
-                                        8.0,
-                                        if hovered { card_bg_hov } else { card_bg },
-                                    );
-                                    ui.painter().rect_stroke(
-                                        row_rect,
-                                        8.0,
-                                        egui::Stroke::new(1.0, card_border),
-                                        egui::StrokeKind::Inside,
-                                    );
+                                            let (row_rect, row_resp) = ui.allocate_exact_size(
+                                                egui::vec2(col_w, 102.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            let hovered = ui.rect_contains_pointer(row_rect)
+                                                || row_resp.hovered();
+                                            ui.painter().rect_filled(
+                                                row_rect,
+                                                10.0,
+                                                if hovered { card_bg_hov } else { card_bg },
+                                            );
+                                            ui.painter().rect_stroke(
+                                                row_rect,
+                                                10.0,
+                                                egui::Stroke::new(
+                                                    1.0,
+                                                    if hovered {
+                                                        GOLD.gamma_multiply(0.55)
+                                                    } else {
+                                                        card_border
+                                                    },
+                                                ),
+                                                egui::StrokeKind::Inside,
+                                            );
 
-                                    let toggle_rect = egui::Rect::from_center_size(
-                                        egui::pos2(row_rect.left() + 30.0, row_rect.center().y),
-                                        egui::vec2(34.0, 18.0),
-                                    );
-                                    let toggle_resp = ui
-                                        .interact(
-                                            toggle_rect,
-                                            egui::Id::new(("tool-tog", &name)),
-                                            egui::Sense::click(),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                    if !locked && toggle_resp.clicked() {
-                                        enabled = !enabled;
-                                        tool_toggles.push((name.clone(), enabled));
-                                    }
-                                    ui.painter().rect_filled(
-                                        toggle_rect,
-                                        9.0,
-                                        if enabled {
-                                            GOLD
-                                        } else {
-                                            egui::Color32::from_rgb(0x32, 0x32, 0x2F)
-                                        },
-                                    );
-                                    let knob_x = if enabled {
-                                        toggle_rect.right() - 9.0
-                                    } else {
-                                        toggle_rect.left() + 9.0
-                                    };
-                                    ui.painter().circle_filled(
-                                        egui::pos2(knob_x, toggle_rect.center().y),
-                                        7.0,
-                                        if enabled {
-                                            egui::Color32::from_rgb(0x14, 0x14, 0x13)
-                                        } else {
-                                            MUTED
-                                        },
-                                    );
+                                            let ic_rect = egui::Rect::from_min_size(
+                                                egui::pos2(
+                                                    row_rect.left() + 14.0,
+                                                    row_rect.top() + 14.0,
+                                                ),
+                                                egui::vec2(30.0, 30.0),
+                                            );
+                                            Self::draw_extension_icon_badge(
+                                                ui.painter(),
+                                                ic_rect,
+                                                &name,
+                                                "tool",
+                                                if enabled { GOLD } else { DIM },
+                                            );
 
-                                    ui.painter().text(
-                                        egui::pos2(row_rect.left() + 60.0, row_rect.top() + 20.0),
-                                        egui::Align2::LEFT_CENTER,
-                                        &name,
-                                        egui::FontId::monospace(13.0),
-                                        if enabled { TEXT } else { MUTED },
-                                    );
-                                    let desc_rect = egui::Rect::from_min_max(
-                                        egui::pos2(row_rect.left() + 60.0, row_rect.top() + 32.0),
-                                        egui::pos2(
-                                            row_rect.right() - 16.0,
-                                            row_rect.bottom() - 6.0,
-                                        ),
-                                    );
-                                    self.draw_truncated(
-                                        ui,
-                                        desc_rect,
-                                        description,
-                                        12.0,
-                                        if enabled { TEXT_SOFT } else { DIM },
-                                    );
-                                    ui.add_space(8.0);
+                                            let toggle_rect = egui::Rect::from_center_size(
+                                                egui::pos2(
+                                                    row_rect.right() - 31.0,
+                                                    row_rect.top() + 24.0,
+                                                ),
+                                                egui::vec2(34.0, 18.0),
+                                            );
+                                            let toggle_resp = ui
+                                                .interact(
+                                                    toggle_rect,
+                                                    egui::Id::new(("tool-tog", &name)),
+                                                    egui::Sense::click(),
+                                                )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                            if !locked && toggle_resp.clicked() {
+                                                enabled = !enabled;
+                                                tool_toggles.push((name.clone(), enabled));
+                                            }
+                                            ui.painter().rect_filled(
+                                                toggle_rect,
+                                                9.0,
+                                                if enabled {
+                                                    GOLD
+                                                } else {
+                                                    egui::Color32::from_rgb(0x30, 0x30, 0x2D)
+                                                },
+                                            );
+                                            let knob_x = if enabled {
+                                                toggle_rect.right() - 9.0
+                                            } else {
+                                                toggle_rect.left() + 9.0
+                                            };
+                                            ui.painter().circle_filled(
+                                                egui::pos2(knob_x, toggle_rect.center().y),
+                                                7.0,
+                                                if enabled {
+                                                    egui::Color32::from_rgb(0x14, 0x14, 0x13)
+                                                } else {
+                                                    MUTED
+                                                },
+                                            );
+
+                                            ui.painter().text(
+                                                egui::pos2(
+                                                    ic_rect.right() + 10.0,
+                                                    row_rect.top() + 21.0,
+                                                ),
+                                                egui::Align2::LEFT_CENTER,
+                                                &name,
+                                                egui::FontId::monospace(12.5),
+                                                if enabled { TEXT } else { MUTED },
+                                            );
+
+                                            let desc_rect = egui::Rect::from_min_max(
+                                                egui::pos2(
+                                                    row_rect.left() + 14.0,
+                                                    row_rect.top() + 52.0,
+                                                ),
+                                                egui::pos2(
+                                                    row_rect.right() - 14.0,
+                                                    row_rect.bottom() - 8.0,
+                                                ),
+                                            );
+                                            Self::draw_two_line_text(
+                                                ui,
+                                                desc_rect,
+                                                description,
+                                                11.5,
+                                                if enabled { TEXT_SOFT } else { DIM },
+                                            );
+                                        }
+                                    });
+                                    ui.add_space(grid_gap);
                                 }
                             }
                             _ => {
-                                // ── TAB 3: Plugins & Extensions ──
-                                // Built-in GitHub plugin card
-                                let mut gh_enabled = self.github.enabled;
-                                let (gh_rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(content_w, 62.0),
-                                    egui::Sense::hover(),
-                                );
-                                ui.painter().rect_filled(gh_rect, 8.0, card_bg);
-                                ui.painter().rect_stroke(
-                                    gh_rect,
-                                    8.0,
-                                    egui::Stroke::new(1.0, card_border),
-                                    egui::StrokeKind::Inside,
-                                );
-                                let gh_tog_rect = egui::Rect::from_center_size(
-                                    egui::pos2(gh_rect.left() + 30.0, gh_rect.center().y),
-                                    egui::vec2(34.0, 18.0),
-                                );
-                                let gh_tog_resp = ui
-                                    .interact(
-                                        gh_tog_rect,
-                                        egui::Id::new("plugin-gh-tog"),
-                                        egui::Sense::click(),
-                                    )
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                if gh_tog_resp.clicked() {
-                                    gh_enabled = !gh_enabled;
-                                    github_plugin_toggle = Some(gh_enabled);
-                                }
-                                ui.painter().rect_filled(
-                                    gh_tog_rect,
-                                    9.0,
-                                    if gh_enabled {
-                                        GOLD
-                                    } else {
-                                        egui::Color32::from_rgb(0x32, 0x32, 0x2F)
-                                    },
-                                );
-                                let gh_knob = if gh_enabled {
-                                    gh_tog_rect.right() - 9.0
-                                } else {
-                                    gh_tog_rect.left() + 9.0
-                                };
-                                ui.painter().circle_filled(
-                                    egui::pos2(gh_knob, gh_tog_rect.center().y),
-                                    7.0,
-                                    if gh_enabled {
-                                        egui::Color32::from_rgb(0x14, 0x14, 0x13)
-                                    } else {
-                                        MUTED
-                                    },
-                                );
-                                ui.painter().text(
-                                    egui::pos2(gh_rect.left() + 60.0, gh_rect.top() + 20.0),
-                                    egui::Align2::LEFT_CENTER,
-                                    "GitHub",
-                                    theme::semibold(13.5),
-                                    TEXT,
-                                );
-                                ui.painter().text(
-                                    egui::pos2(gh_rect.left() + 60.0, gh_rect.top() + 41.0),
-                                    egui::Align2::LEFT_CENTER,
+                                // ── TAB 3: Plugins & Extensions (Multi-Column Grid) ──
+                                let mut all_plugin_cards: Vec<(String, String, Option<std::path::PathBuf>, bool)> = Vec::new();
+                                all_plugin_cards.push((
+                                    "GitHub".to_string(),
                                     self.tr(
-                                        "Built-in GitHub repository & pull request integration.",
+                                        "Built-in GitHub repository, branch & pull request integration.",
                                         "Intégration native des dépôts, branches et pull requests GitHub.",
                                     ),
-                                    egui::FontId::proportional(12.0),
-                                    TEXT_SOFT,
-                                );
-                                let cfg_rect = egui::Rect::from_center_size(
-                                    egui::pos2(gh_rect.right() - 56.0, gh_rect.center().y),
-                                    egui::vec2(88.0, 28.0),
-                                );
-                                let cfg_resp = ui
-                                    .interact(
-                                        cfg_rect,
-                                        egui::Id::new("plugin-gh-cfg"),
-                                        egui::Sense::click(),
-                                    )
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                ui.painter().rect_filled(
-                                    cfg_rect,
-                                    6.0,
-                                    if cfg_resp.hovered() { card_bg_hov } else { box_bg },
-                                );
-                                ui.painter().rect_stroke(
-                                    cfg_rect,
-                                    6.0,
-                                    egui::Stroke::new(
-                                        1.0,
-                                        if cfg_resp.hovered() { GOLD } else { box_border },
-                                    ),
-                                    egui::StrokeKind::Inside,
-                                );
-                                ui.painter().text(
-                                    cfg_rect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    self.tr("Configure", "Configurer"),
-                                    egui::FontId::proportional(12.0),
-                                    TEXT,
-                                );
-                                if cfg_resp.clicked() {
-                                    self.open_settings();
-                                    self.settings_section = 1;
-                                }
-
-                                ui.add_space(10.0);
-
+                                    None,
+                                    true,
+                                ));
                                 for (folder, list) in [
                                     ("plugins", &plugins_list),
                                     ("extensions", &extensions_list),
                                 ] {
                                     for item in list {
                                         let item_dir = store::data_dir().join(folder).join(item);
-                                        let mut enabled = !self
-                                            .prefs
-                                            .disabled_plugins
-                                            .iter()
-                                            .any(|p| p.eq_ignore_ascii_case(item));
-                                        let (p_rect, _) = ui.allocate_exact_size(
-                                            egui::vec2(content_w, 58.0),
-                                            egui::Sense::hover(),
-                                        );
-                                        ui.painter().rect_filled(p_rect, 8.0, card_bg);
-                                        ui.painter().rect_stroke(
-                                            p_rect,
-                                            8.0,
-                                            egui::Stroke::new(1.0, card_border),
-                                            egui::StrokeKind::Inside,
-                                        );
-                                        let p_tog = egui::Rect::from_center_size(
-                                            egui::pos2(p_rect.left() + 30.0, p_rect.center().y),
-                                            egui::vec2(34.0, 18.0),
-                                        );
-                                        let p_tog_resp = ui
-                                            .interact(
-                                                p_tog,
-                                                egui::Id::new(("plg-tog", item)),
-                                                egui::Sense::click(),
-                                            )
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                        if p_tog_resp.clicked() {
-                                            enabled = !enabled;
-                                            plugin_toggles.push((item.clone(), enabled));
-                                        }
-                                        ui.painter().rect_filled(
-                                            p_tog,
-                                            9.0,
-                                            if enabled {
-                                                GOLD
-                                            } else {
-                                                egui::Color32::from_rgb(0x32, 0x32, 0x2F)
-                                            },
-                                        );
-                                        let knob_x = if enabled {
-                                            p_tog.right() - 9.0
-                                        } else {
-                                            p_tog.left() + 9.0
-                                        };
-                                        ui.painter().circle_filled(
-                                            egui::pos2(knob_x, p_tog.center().y),
-                                            7.0,
-                                            if enabled {
-                                                egui::Color32::from_rgb(0x14, 0x14, 0x13)
-                                            } else {
-                                                MUTED
-                                            },
-                                        );
-                                        ui.painter().text(
-                                            egui::pos2(p_rect.left() + 60.0, p_rect.top() + 20.0),
-                                            egui::Align2::LEFT_CENTER,
-                                            item,
-                                            theme::semibold(13.5),
-                                            TEXT,
-                                        );
-                                        let path_rect = egui::Rect::from_min_max(
-                                            egui::pos2(p_rect.left() + 60.0, p_rect.top() + 32.0),
-                                            egui::pos2(
-                                                p_rect.right() - 52.0,
-                                                p_rect.bottom() - 6.0,
-                                            ),
-                                        );
-                                        self.draw_truncated(
-                                            ui,
-                                            path_rect,
-                                            &item_dir.display().to_string(),
-                                            11.5,
-                                            DIM,
-                                        );
-                                        let fld_rect = egui::Rect::from_center_size(
-                                            egui::pos2(
-                                                p_rect.right() - 26.0,
-                                                p_rect.center().y,
-                                            ),
-                                            egui::vec2(28.0, 28.0),
-                                        );
-                                        let fld_resp = ui
-                                            .interact(
-                                                fld_rect,
-                                                egui::Id::new(("plg-fld", item)),
-                                                egui::Sense::click(),
-                                            )
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                        theme::folder(
-                                            ui.painter(),
-                                            egui::Rect::from_center_size(
-                                                fld_rect.center(),
-                                                egui::vec2(12.0, 12.0),
-                                            ),
-                                            if fld_resp.hovered() { TEXT } else { MUTED },
+                                        all_plugin_cards.push((
+                                            item.clone(),
+                                            item_dir.display().to_string(),
+                                            Some(item_dir),
                                             false,
-                                        );
-                                        if fld_resp.clicked() {
-                                            let _ = std::process::Command::new("explorer")
-                                                .arg(&item_dir)
-                                                .spawn();
-                                        }
-                                        ui.add_space(8.0);
+                                        ));
                                     }
+                                }
+
+                                for row_plgs in all_plugin_cards.chunks(grid_cols) {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = grid_gap;
+                                        for (p_name, p_desc, p_dir, is_gh) in row_plgs {
+                                            let mut enabled = if *is_gh {
+                                                self.github.enabled
+                                            } else {
+                                                !self
+                                                    .prefs
+                                                    .disabled_plugins
+                                                    .iter()
+                                                    .any(|p| p.eq_ignore_ascii_case(p_name))
+                                            };
+                                            let (p_rect, p_resp) = ui.allocate_exact_size(
+                                                egui::vec2(col_w, 104.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            let hovered = ui.rect_contains_pointer(p_rect)
+                                                || p_resp.hovered();
+                                            ui.painter().rect_filled(
+                                                p_rect,
+                                                10.0,
+                                                if hovered { card_bg_hov } else { card_bg },
+                                            );
+                                            ui.painter().rect_stroke(
+                                                p_rect,
+                                                10.0,
+                                                egui::Stroke::new(
+                                                    1.0,
+                                                    if hovered {
+                                                        GOLD.gamma_multiply(0.55)
+                                                    } else {
+                                                        card_border
+                                                    },
+                                                ),
+                                                egui::StrokeKind::Inside,
+                                            );
+
+                                            let ic_rect = egui::Rect::from_min_size(
+                                                egui::pos2(
+                                                    p_rect.left() + 14.0,
+                                                    p_rect.top() + 14.0,
+                                                ),
+                                                egui::vec2(30.0, 30.0),
+                                            );
+                                            Self::draw_extension_icon_badge(
+                                                ui.painter(),
+                                                ic_rect,
+                                                p_name,
+                                                "plugin",
+                                                if enabled { GOLD } else { DIM },
+                                            );
+
+                                            let p_tog = egui::Rect::from_center_size(
+                                                egui::pos2(
+                                                    p_rect.right() - 31.0,
+                                                    p_rect.top() + 24.0,
+                                                ),
+                                                egui::vec2(34.0, 18.0),
+                                            );
+                                            let p_tog_resp = ui
+                                                .interact(
+                                                    p_tog,
+                                                    egui::Id::new(("plg-tog", p_name)),
+                                                    egui::Sense::click(),
+                                                )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                            if p_tog_resp.clicked() {
+                                                enabled = !enabled;
+                                                if *is_gh {
+                                                    github_plugin_toggle = Some(enabled);
+                                                } else {
+                                                    plugin_toggles
+                                                        .push((p_name.clone(), enabled));
+                                                }
+                                            }
+                                            ui.painter().rect_filled(
+                                                p_tog,
+                                                9.0,
+                                                if enabled {
+                                                    GOLD
+                                                } else {
+                                                    egui::Color32::from_rgb(0x30, 0x30, 0x2D)
+                                                },
+                                            );
+                                            let knob_x = if enabled {
+                                                p_tog.right() - 9.0
+                                            } else {
+                                                p_tog.left() + 9.0
+                                            };
+                                            ui.painter().circle_filled(
+                                                egui::pos2(knob_x, p_tog.center().y),
+                                                7.0,
+                                                if enabled {
+                                                    egui::Color32::from_rgb(0x14, 0x14, 0x13)
+                                                } else {
+                                                    MUTED
+                                                },
+                                            );
+
+                                            if *is_gh {
+                                                let cfg_rect = egui::Rect::from_center_size(
+                                                    egui::pos2(
+                                                        p_tog.left() - 48.0,
+                                                        p_tog.center().y,
+                                                    ),
+                                                    egui::vec2(78.0, 24.0),
+                                                );
+                                                let cfg_resp = ui
+                                                    .interact(
+                                                        cfg_rect,
+                                                        egui::Id::new("plugin-gh-cfg"),
+                                                        egui::Sense::click(),
+                                                    )
+                                                    .on_hover_cursor(
+                                                        egui::CursorIcon::PointingHand,
+                                                    );
+                                                ui.painter().rect_filled(
+                                                    cfg_rect,
+                                                    6.0,
+                                                    if cfg_resp.hovered() {
+                                                        card_bg_hov
+                                                    } else {
+                                                        box_bg
+                                                    },
+                                                );
+                                                ui.painter().rect_stroke(
+                                                    cfg_rect,
+                                                    6.0,
+                                                    egui::Stroke::new(
+                                                        1.0,
+                                                        if cfg_resp.hovered() {
+                                                            GOLD
+                                                        } else {
+                                                            box_border
+                                                        },
+                                                    ),
+                                                    egui::StrokeKind::Inside,
+                                                );
+                                                ui.painter().text(
+                                                    cfg_rect.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    self.tr("Configure", "Configurer"),
+                                                    egui::FontId::proportional(11.0),
+                                                    TEXT,
+                                                );
+                                                if cfg_resp.clicked() {
+                                                    self.open_settings();
+                                                    self.settings_section = 1;
+                                                }
+                                            } else if let Some(ref dir) = p_dir {
+                                                let fld_rect = egui::Rect::from_center_size(
+                                                    egui::pos2(
+                                                        p_tog.left() - 16.0,
+                                                        p_tog.center().y,
+                                                    ),
+                                                    egui::vec2(22.0, 22.0),
+                                                );
+                                                let fld_resp = ui
+                                                    .interact(
+                                                        fld_rect,
+                                                        egui::Id::new(("plg-fld", p_name)),
+                                                        egui::Sense::click(),
+                                                    )
+                                                    .on_hover_cursor(
+                                                        egui::CursorIcon::PointingHand,
+                                                    );
+                                                theme::folder(
+                                                    ui.painter(),
+                                                    egui::Rect::from_center_size(
+                                                        fld_rect.center(),
+                                                        egui::vec2(11.5, 11.5),
+                                                    ),
+                                                    if fld_resp.hovered() {
+                                                        TEXT
+                                                    } else {
+                                                        MUTED
+                                                    },
+                                                    false,
+                                                );
+                                                if fld_resp.clicked() {
+                                                    let _ = std::process::Command::new("explorer")
+                                                        .arg(dir)
+                                                        .spawn();
+                                                }
+                                            }
+
+                                            ui.painter().text(
+                                                egui::pos2(
+                                                    ic_rect.right() + 10.0,
+                                                    p_rect.top() + 21.0,
+                                                ),
+                                                egui::Align2::LEFT_CENTER,
+                                                p_name,
+                                                theme::semibold(13.0),
+                                                TEXT,
+                                            );
+                                            let d_rect = egui::Rect::from_min_max(
+                                                egui::pos2(
+                                                    p_rect.left() + 14.0,
+                                                    p_rect.top() + 52.0,
+                                                ),
+                                                egui::pos2(
+                                                    p_rect.right() - 14.0,
+                                                    p_rect.bottom() - 8.0,
+                                                ),
+                                            );
+                                            Self::draw_two_line_text(
+                                                ui,
+                                                d_rect,
+                                                p_desc,
+                                                11.5,
+                                                if enabled { TEXT_SOFT } else { DIM },
+                                            );
+                                        }
+                                    });
+                                    ui.add_space(grid_gap);
                                 }
                             }
                         }
@@ -2971,25 +3328,40 @@ impl DesktopApp {
                                 );
                                 if key_resp.changed() {
                                     let active_p = self.llm.active.clone();
-                                    self.llm.entry_mut(&active_p).api_key =
-                                        self.settings_api_key.trim().to_string();
-                                    self.llm.save();
-                                    self.settings_draft = self.llm.clone();
+                                    let trimmed = self.settings_api_key.trim().to_string();
+                                    if active_p == "claude"
+                                        && providers::looks_like_claude_oauth_code(&trimmed)
+                                    {
+                                        self.trigger_claude_code_exchange(&trimmed);
+                                    } else {
+                                        self.llm.entry_mut(&active_p).api_key = trimmed;
+                                        self.llm.save();
+                                        self.settings_draft = self.llm.clone();
+                                    }
                                 }
                                 if key_resp.lost_focus() && !self.settings_api_key.trim().is_empty() {
                                     let active_p = self.llm.active.clone();
-                                    self.refresh_provider_models(&active_p, true);
+                                    let trimmed = self.settings_api_key.trim().to_string();
+                                    if active_p == "claude"
+                                        && providers::looks_like_claude_oauth_code(&trimmed)
+                                    {
+                                        self.trigger_claude_code_exchange(&trimmed);
+                                    } else {
+                                        self.refresh_provider_models(&active_p, true);
+                                    }
                                 }
 
-                                // 1-click Account Login Link, CLI Auto-Import & API Model Fetch buttons
+                                // 1-click Account OAuth Sign-in, CLI Auto-Import & API Model Fetch buttons
                                 let active_p = self.llm.active.clone();
                                 let (auth_url, auth_label_fr) =
                                     providers::provider_auth_url(&active_p);
+                                let is_oauth_waiting =
+                                    self.oauth_in_progress_for.as_deref() == Some(active_p.as_str());
                                 let action_w = ((content_w - 16.0) / 3.0).max(110.0);
                                 ui.add_space(6.0);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
-                                    // Web Account Sign-in / API Key Page button
+                                    // Web Account OAuth Sign-in button
                                     let (btn_r, btn_resp) = ui.allocate_exact_size(
                                         egui::vec2(action_w, 34.0),
                                         egui::Sense::click(),
@@ -3001,7 +3373,7 @@ impl DesktopApp {
                                     ui.painter().rect_filled(
                                         btn_r,
                                         7.0,
-                                        if btn_resp.hovered() {
+                                        if btn_resp.hovered() || is_oauth_waiting {
                                             egui::Color32::from_rgb(0x25, 0x23, 0x20)
                                         } else {
                                             box_bg
@@ -3012,7 +3384,11 @@ impl DesktopApp {
                                         7.0,
                                         egui::Stroke::new(
                                             1.0,
-                                            if btn_resp.hovered() { GOLD } else { box_border },
+                                            if btn_resp.hovered() || is_oauth_waiting {
+                                                GOLD
+                                            } else {
+                                                box_border
+                                            },
                                         ),
                                         egui::StrokeKind::Inside,
                                     );
@@ -3023,12 +3399,20 @@ impl DesktopApp {
                                         13.0,
                                         brand_col,
                                     );
+                                    let btn_text = if is_oauth_waiting {
+                                        self.tr(
+                                            "OAuth Sign-in… (Click to restart)",
+                                            "Connexion OAuth en cours…",
+                                        )
+                                    } else {
+                                        auth_label_fr.to_string()
+                                    };
                                     ui.painter().text(
                                         egui::pos2(btn_r.left() + 30.0, btn_r.center().y),
                                         egui::Align2::LEFT_CENTER,
-                                        crate::model::truncate(auth_label_fr, 27),
+                                        crate::model::truncate(&btn_text, 27),
                                         theme::semibold(11.5),
-                                        TEXT,
+                                        if is_oauth_waiting { GOLD } else { TEXT },
                                     );
                                     theme::external_link_icon(
                                         ui.painter(),
@@ -3037,14 +3421,7 @@ impl DesktopApp {
                                         GOLD,
                                     );
                                     if btn_resp.clicked() {
-                                        open_external_url(auth_url);
-                                        self.toast(
-                                            format!(
-                                                "Ouverture de {} dans le navigateur…",
-                                                auth_label_fr
-                                            ),
-                                            false,
-                                        );
+                                        self.trigger_provider_oauth(&active_p);
                                     }
 
                                     // Auto-detect from local CLI (~/.claude, ~/.gemini, ~/.codex) or Env
@@ -3103,14 +3480,7 @@ impl DesktopApp {
                                             );
                                             self.refresh_provider_models(&active_p, false);
                                         } else {
-                                            open_external_url(auth_url);
-                                            self.toast(
-                                                self.tr(
-                                                    "No local CLI key found — opening sign-in page in browser",
-                                                    "Aucune clé CLI locale détectée — ouverture de la page de connexion",
-                                                ),
-                                                false,
-                                            );
+                                            self.trigger_provider_oauth(&active_p);
                                         }
                                     }
 

@@ -893,6 +893,7 @@ impl DesktopApp {
             let mut close_popup = false;
             let mut open_full_settings = false;
             let mut trigger_api_refresh = false;
+            let mut trigger_oauth = false;
             let mut chosen_model: Option<(String, String)> = None;
             let mut switch_prov_only: Option<&'static str> = None;
             let active_prov = self.llm.active.clone();
@@ -1115,11 +1116,22 @@ impl DesktopApp {
                             pui.add_space(4.0);
                             pui.separator();
                             pui.add_space(2.0);
-                            let (auth_url, auth_label_fr) =
+                            let (_, auth_label_fr) =
                                 providers::provider_auth_url(&active_prov);
-                            if menu_row(pui, auth_label_fr, false) {
-                                open_external_url(auth_url);
-                                open_full_settings = true;
+                            let oauth_label = if self.oauth_in_progress_for.as_deref()
+                                == Some(active_prov.as_str())
+                            {
+                                "Connexion OAuth en cours… (Cliquer pour relancer)"
+                            } else {
+                                auth_label_fr
+                            };
+                            if menu_row(pui, oauth_label, false) {
+                                trigger_oauth = true;
+                                if !providers::supports_browser_oauth(&active_prov)
+                                    || active_prov == "claude"
+                                {
+                                    open_full_settings = true;
+                                }
                                 close_popup = true;
                             }
                             if menu_row(
@@ -1180,6 +1192,9 @@ impl DesktopApp {
             if open_full_settings {
                 self.settings_section = 0;
                 self.open_settings();
+            }
+            if trigger_oauth {
+                self.trigger_provider_oauth(&active_prov);
             }
             if close_popup {
                 self.model_menu_open = None;

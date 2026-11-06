@@ -606,9 +606,12 @@ pub fn complete_streaming_with_effort(
             if !req_key.is_empty() {
                 req = req.bearer_auth(&req_key);
                 if req_url.to_ascii_lowercase().contains("api.anthropic.com") {
-                    req = req
-                        .header("x-api-key", &req_key)
-                        .header("anthropic-version", "2023-06-01");
+                    req = req.header("anthropic-version", "2023-06-01");
+                    if req_key.starts_with("sk-ant-oat") {
+                        req = req.header("anthropic-beta", "oauth-2025-04-20");
+                    } else {
+                        req = req.header("x-api-key", &req_key);
+                    }
                 }
             }
             let mut response = match req.json(&req_body).send() {
@@ -914,9 +917,12 @@ pub fn test_connection(base_url: &str, api_key: &str, model: &str) -> Result<u12
         let trimmed = api_key.trim();
         req = req.bearer_auth(trimmed);
         if url.to_ascii_lowercase().contains("api.anthropic.com") {
-            req = req
-                .header("x-api-key", trimmed)
-                .header("anthropic-version", "2023-06-01");
+            req = req.header("anthropic-version", "2023-06-01");
+            if trimmed.starts_with("sk-ant-oat") {
+                req = req.header("anthropic-beta", "oauth-2025-04-20");
+            } else {
+                req = req.header("x-api-key", trimmed);
+            }
         }
     }
     let response = req.json(&body).send().map_err(|e| e.to_string())?;
@@ -951,9 +957,12 @@ fn chat_completion_request(
         let trimmed = api_key.trim();
         req = req.bearer_auth(trimmed);
         if url.to_ascii_lowercase().contains("api.anthropic.com") {
-            req = req
-                .header("x-api-key", trimmed)
-                .header("anthropic-version", "2023-06-01");
+            req = req.header("anthropic-version", "2023-06-01");
+            if trimmed.starts_with("sk-ant-oat") {
+                req = req.header("anthropic-beta", "oauth-2025-04-20");
+            } else {
+                req = req.header("x-api-key", trimmed);
+            }
         }
     }
     let response = req.json(body).send().map_err(|e| e.to_string())?;
@@ -1383,9 +1392,13 @@ pub fn fetch_provider_models(
         for (raw_url, base_override) in endpoints {
             let is_google_v1beta =
                 raw_url.contains("generativelanguage.googleapis.com/v1beta/models");
+            let is_google_oauth = trimmed_key.starts_with("ya29.");
             let is_anthropic = raw_url.contains("api.anthropic.com");
 
-            let url = if is_google_v1beta && !trimmed_key.is_empty() && !raw_url.contains("?key=")
+            let url = if is_google_v1beta
+                && !trimmed_key.is_empty()
+                && !is_google_oauth
+                && !raw_url.contains("?key=")
             {
                 format!("{raw_url}?key={trimmed_key}")
             } else {
@@ -1399,12 +1412,20 @@ pub fn fetch_provider_models(
 
             if !trimmed_key.is_empty() && trimmed_key != "ollama" {
                 if is_google_v1beta {
-                    req = req.header("x-goog-api-key", trimmed_key);
+                    if is_google_oauth {
+                        req = req.bearer_auth(trimmed_key);
+                    } else {
+                        req = req.header("x-goog-api-key", trimmed_key);
+                    }
                 } else if is_anthropic {
                     req = req
-                        .header("x-api-key", trimmed_key)
                         .header("anthropic-version", "2023-06-01")
                         .bearer_auth(trimmed_key);
+                    if trimmed_key.starts_with("sk-ant-oat") {
+                        req = req.header("anthropic-beta", "oauth-2025-04-20");
+                    } else {
+                        req = req.header("x-api-key", trimmed_key);
+                    }
                 } else {
                     req = req.bearer_auth(trimmed_key);
                 }
