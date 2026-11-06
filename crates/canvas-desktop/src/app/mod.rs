@@ -326,6 +326,20 @@ enum Msg {
         silent: bool,
         result: Result<(Vec<String>, Option<String>), String>,
     },
+    /// Keyless public catalog (`openrouter.ai/api/v1/models` + `models.dev/api.json` + `litellm`) for all providers.
+    PublicCatalogFetched(Result<std::collections::BTreeMap<String, Vec<String>>, String>),
+    /// Non-blocking Git branch list loaded for a project workspace.
+    ProjectBranchesLoaded {
+        workspace: String,
+        active: String,
+        branches: Vec<String>,
+    },
+    /// Non-blocking `git checkout` / `git checkout -b` completion result.
+    GitBranchSwitched {
+        workspace: String,
+        target: String,
+        result: Result<(String, Vec<String>), String>,
+    },
 }
 
 pub struct DesktopApp {
@@ -608,9 +622,135 @@ pub struct DesktopApp {
     drag_hovered_project: Option<Option<String>>,
     /// 3D SDF Flowy mascot widget anchored in the bottom-right corner.
     flowy: crate::flowy::FlowyWidget,
+    show_3d_mascot: bool,
 
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
+}
+
+/// Fast in-process `.git/HEAD` + `.git/refs/heads` + `.git/packed-refs` reader (`< 0.05 ms`, zero process spawn).
+fn read_git_head_and_branches_fast(repo_dir: &std::path::Path) -> Option<(String, Vec<String>)> {
+    let git_dir = repo_dir.join(".git");
+    let head_str = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let active = head_str
+        .trim()
+        .strip_prefix("ref: refs/heads/")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "main".to_string());
+
+    let mut branches: Vec<String> = vec![active.clone()];
+    let heads_dir = git_dir.join("refs").join("heads");
+    if let Ok(entries) = std::fs::read_dir(&heads_dir) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                let b = name.trim();
+                if !b.is_empty() && !branches.iter().any(|x| x == b) {
+                    branches.push(b.to_string());
+                }
+            }
+        }
+    }
+    let remotes_dir = git_dir.join("refs").join("remotes").join("origin");
+    if let Ok(entries) = std::fs::read_dir(&remotes_dir) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                let b = name.trim();
+                if !b.is_empty() && b != "HEAD" && !branches.iter().any(|x| x == b) {
+                    branches.push(b.to_string());
+                }
+            }
+        }
+    }
+    if let Ok(packed) = std::fs::read_to_string(git_dir.join("packed-refs")) {
+        for line in packed.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('^') {
+                continue;
+            }
+            if let Some(ref_part) = trimmed.split_whitespace().nth(1) {
+                let clean = ref_part
+                    .strip_prefix("refs/heads/")
+                    .or_else(|| ref_part.strip_prefix("refs/remotes/origin/"));
+                if let Some(b) = clean {
+                    let b = b.trim();
+                    if !b.is_empty() && b != "HEAD" && !branches.iter().any(|x| x == b) {
+                        branches.push(b.to_string());
+                    }
+                }
+            }
+        }
+    }
+    Some((active, branches))
+}
+
+/// Runs `git` commands on a background worker thread so the UI thread never blocks.
+fn collect_git_branches_blocking(
+    path: &std::path::Path,
+    fallback_active: &str,
+) -> (String, Vec<String>) {
+    let mut active = fallback_active.to_string();
+    let mut branches: Vec<String> = Vec::new();
+
+    if let Some((fast_active, fast_branches)) = read_git_head_and_branches_fast(path) {
+        active = fast_active;
+        branches = fast_branches;
+    }
+
+    let mut head_cmd = std::process::Command::new("git");
+    head_cmd
+        .current_dir(path)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        head_cmd.creation_flags(0x0800_0000);
+    }
+    if let Ok(out) = head_cmd.output() {
+        if out.status.success() {
+            let b = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !b.is_empty() && b != "HEAD" {
+                active = b;
+            }
+        }
+    }
+
+    let mut list_cmd = std::process::Command::new("git");
+    list_cmd
+        .current_dir(path)
+        .args(["branch", "-a", "--format=%(refname:short)"])
+        .stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        list_cmd.creation_flags(0x0800_0000);
+    }
+    if let Ok(out) = list_cmd.output() {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let raw = line.trim();
+                if raw.is_empty() || raw.contains("HEAD") || raw == "origin" {
+                    continue;
+                }
+                let clean = raw.strip_prefix("origin/").unwrap_or(raw).trim().to_string();
+                if !clean.is_empty() && !branches.iter().any(|b| b == &clean) {
+                    branches.push(clean);
+                }
+            }
+        }
+    }
+
+    if active.is_empty() {
+        active = "main".to_string();
+    }
+    if !branches.iter().any(|b| b == &active) {
+        branches.insert(0, active.clone());
+    }
+    if branches.is_empty() {
+        branches.push("main".to_string());
+    }
+    (active, branches)
 }
 
 impl DesktopApp {
@@ -837,6 +977,7 @@ impl DesktopApp {
             folder_pick: None,
             folder_pick_for_agent: true,
             flowy: crate::flowy::FlowyWidget::new(),
+            show_3d_mascot: std::env::var("MASHFLOW_SHOW_3D_MASCOT").as_deref() == Ok("1"),
             tx,
             rx,
         };
@@ -922,118 +1063,92 @@ impl DesktopApp {
             self.project_git_branches = vec!["main".to_string()];
             return;
         };
-        let path = std::path::Path::new(&dir);
-        if !path.is_dir() {
-            return;
+        let path = std::path::PathBuf::from(&dir);
+        // 1. Instant (<0.05ms) in-process read of `.git/HEAD` and `.git/refs/heads`
+        if let Some((fast_active, fast_branches)) = read_git_head_and_branches_fast(&path) {
+            self.active_git_branch = fast_active;
+            self.project_git_branches = fast_branches;
         }
-        let mut head_cmd = std::process::Command::new("git");
-        head_cmd
-            .current_dir(path)
-            .args(["rev-parse", "--abbrev-ref", "HEAD"])
-            .stdin(std::process::Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            head_cmd.creation_flags(0x0800_0000);
-        }
-        if let Ok(out) = head_cmd.output() {
-            if out.status.success() {
-                let b = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !b.is_empty() && b != "HEAD" {
-                    self.active_git_branch = b;
-                }
+        // 2. Non-blocking background thread for full `git branch -a` (remote refs, worktrees, etc.)
+        let fallback_active = self.active_git_branch.clone();
+        let workspace = dir;
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            if !path.is_dir() {
+                return;
             }
-        }
-        let mut list_cmd = std::process::Command::new("git");
-        list_cmd
-            .current_dir(path)
-            .args(["branch", "-a", "--format=%(refname:short)"])
-            .stdin(std::process::Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            list_cmd.creation_flags(0x0800_0000);
-        }
-        let mut branches: Vec<String> = Vec::new();
-        if let Ok(out) = list_cmd.output() {
-            if out.status.success() {
-                for line in String::from_utf8_lossy(&out.stdout).lines() {
-                    let raw = line.trim();
-                    if raw.is_empty() || raw.contains("HEAD") || raw == "origin" {
-                        continue;
-                    }
-                    let clean = raw.strip_prefix("origin/").unwrap_or(raw).trim().to_string();
-                    if !clean.is_empty() && !branches.iter().any(|b| b == &clean) {
-                        branches.push(clean);
-                    }
-                }
-            }
-        }
-        if !self.active_git_branch.is_empty()
-            && !branches.iter().any(|b| b == &self.active_git_branch)
-        {
-            branches.insert(0, self.active_git_branch.clone());
-        }
-        if branches.is_empty() {
-            branches.push("main".to_string());
-        }
-        self.project_git_branches = branches;
+            let (active, branches) = collect_git_branches_blocking(&path, &fallback_active);
+            deliver(
+                &tx,
+                &ctx,
+                Msg::ProjectBranchesLoaded {
+                    workspace,
+                    active,
+                    branches,
+                },
+            );
+        });
     }
 
     pub(super) fn switch_or_create_git_branch(&mut self, branch: &str, create: bool) {
-        let target = branch.trim();
+        let target = branch.trim().to_string();
         if target.is_empty() {
             return;
         }
+        // Optimistic UI update (0 ms latency when clicking a branch in the menu!)
+        self.active_git_branch = target.clone();
+        if !self.project_git_branches.iter().any(|b| b == &target) {
+            self.project_git_branches.insert(0, target.clone());
+        }
         let Some(dir) = self.current_project_dir() else {
-            self.active_git_branch = target.to_string();
             return;
         };
-        let path = std::path::Path::new(&dir);
-        if !path.is_dir() {
-            self.active_git_branch = target.to_string();
-            return;
-        }
-        let mut cmd = std::process::Command::new("git");
-        cmd.current_dir(path).stdin(std::process::Stdio::null());
-        if create {
-            cmd.args(["checkout", "-b", target]);
-        } else {
-            cmd.args(["checkout", target]);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-        match cmd.output() {
-            Ok(out) if out.status.success() => {
-                self.active_git_branch = target.to_string();
-                self.refresh_project_branches();
-                self.toast(format!("Branche active : {target}"), false);
+        let path = std::path::PathBuf::from(&dir);
+        let workspace = dir;
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            if !path.is_dir() {
+                return;
             }
-            Ok(out) => {
-                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                if err.contains("not a git repository") {
-                    self.active_git_branch = target.to_string();
-                    if !self.project_git_branches.iter().any(|b| b == target) {
-                        self.project_git_branches.push(target.to_string());
-                    }
-                    self.toast(format!("Branche sélectionnée : {target}"), false);
-                } else {
-                    self.toast(
-                        format!(
-                            "Impossible de basculer sur {target} : {}",
-                            err.lines().next().unwrap_or("erreur git")
-                        ),
-                        true,
-                    );
+            let mut cmd = std::process::Command::new("git");
+            cmd.current_dir(&path).stdin(std::process::Stdio::null());
+            if create {
+                cmd.args(["checkout", "-b", &target]);
+            } else {
+                cmd.args(["checkout", &target]);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            let result = match cmd.output() {
+                Ok(out) if out.status.success() => {
+                    let (active, branches) = collect_git_branches_blocking(&path, &target);
+                    Ok((active, branches))
                 }
-            }
-            Err(e) => {
-                self.toast(format!("Erreur Git : {e}"), true);
-            }
-        }
+                Ok(out) => {
+                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    if err.contains("not a git repository") {
+                        Ok((target.clone(), vec![target.clone()]))
+                    } else {
+                        Err(err.lines().next().unwrap_or("erreur git").to_string())
+                    }
+                }
+                Err(e) => Err(e.to_string()),
+            };
+            deliver(
+                &tx,
+                &ctx,
+                Msg::GitBranchSwitched {
+                    workspace,
+                    target,
+                    result,
+                },
+            );
+        });
     }
 
     fn t(&self, key: &str) -> String {
@@ -1592,19 +1707,6 @@ impl DesktopApp {
                 api_key = detected;
             }
         }
-        if api_key.is_empty() && pid != "ollama" && pid != "openrouter" {
-            if silent {
-                return;
-            }
-            self.toast(
-                self.tr(
-                    "Connect or enter an API key first to fetch live models from /v1/models.",
-                    "Connectez votre compte ou saisissez une clé API d'abord pour récupérer les modèles via /v1/models.",
-                ),
-                true,
-            );
-            return;
-        }
         let base_url = if self.settings_provider == pid && !self.settings_base_url.trim().is_empty() {
             self.settings_base_url.trim().to_string()
         } else {
@@ -1641,6 +1743,16 @@ impl DesktopApp {
         }
         if self.updater.auto_check {
             self.trigger_update_check(false);
+        }
+        // Preload public model catalog (`openrouter.ai/api/v1/models` + `models.dev/api.json` + `litellm`)
+        // for all providers in a single background task, plus direct `/v1/models` for configured keys
+        {
+            let tx = self.tx.clone();
+            let ctx = self.ctx.clone();
+            std::thread::spawn(move || {
+                let res = crate::llm::fetch_public_catalog_all_providers();
+                deliver(&tx, &ctx, Msg::PublicCatalogFetched(res));
+            });
         }
         let active_p = self.llm.active.clone();
         self.refresh_provider_models(&active_p, true);
@@ -3872,6 +3984,89 @@ try {{ \
                         }
                     }
                 }
+                Msg::PublicCatalogFetched(Ok(catalog)) => {
+                    let mut changed = false;
+                    for (provider_id, models) in catalog {
+                        if models.is_empty() {
+                            continue;
+                        }
+                        {
+                            let entry = self.llm.entry_mut(&provider_id);
+                            if entry.cached_models.is_empty() {
+                                entry.cached_models = models.clone();
+                                if entry.model.trim().is_empty()
+                                    || !models.iter().any(|m| m == &entry.model)
+                                {
+                                    entry.model = models[0].clone();
+                                }
+                                changed = true;
+                            }
+                        }
+                        {
+                            let draft_entry = self.settings_draft.entry_mut(&provider_id);
+                            if draft_entry.cached_models.is_empty() {
+                                draft_entry.cached_models = models.clone();
+                                if draft_entry.model.trim().is_empty()
+                                    || !models.iter().any(|m| m == &draft_entry.model)
+                                {
+                                    draft_entry.model = models[0].clone();
+                                }
+                            }
+                        }
+                        if self.settings_provider == provider_id
+                            && (self.settings_model.trim().is_empty()
+                                || !models.iter().any(|m| m == &self.settings_model))
+                        {
+                            self.settings_model = models[0].clone();
+                        }
+                    }
+                    if changed {
+                        let _ = self.llm.save();
+                    }
+                }
+                Msg::PublicCatalogFetched(Err(_)) => {}
+                Msg::ProjectBranchesLoaded {
+                    workspace,
+                    active,
+                    branches,
+                } => {
+                    if self.current_project_dir().as_deref() == Some(workspace.as_str()) {
+                        if !active.is_empty() {
+                            self.active_git_branch = active;
+                        }
+                        if !branches.is_empty() {
+                            self.project_git_branches = branches;
+                        }
+                    }
+                }
+                Msg::GitBranchSwitched {
+                    workspace,
+                    target,
+                    result,
+                } => {
+                    let is_current_ws =
+                        self.current_project_dir().as_deref() == Some(workspace.as_str());
+                    match result {
+                        Ok((active, branches)) => {
+                            if is_current_ws {
+                                self.active_git_branch = active;
+                                if !branches.is_empty() {
+                                    self.project_git_branches = branches;
+                                }
+                            }
+                            self.toast(format!("Branche active : {target}"), false);
+                        }
+                        Err(err) => {
+                            if is_current_ws {
+                                self.refresh_project_branches();
+                            }
+                            self.toast(
+                                format!("Impossible de basculer sur {target} : {err}"),
+                                true,
+                            );
+                        }
+                    }
+                }
                 Msg::FilesPickedForExplorer {
                     root_path,
                     cur_dir,
@@ -3988,11 +4183,11 @@ try {{ \
             .collect()
     }
 
-    /// Modification time of a project folder, memoized for 10s so the sidebar does not
+    /// Modification time of a project folder, memoized for 120s so the sidebar does not
     /// hit the filesystem on every frame.
     fn dir_mtime(&mut self, path: &str) -> String {
         if let Some((computed_at, ts)) = self.dir_mtime_cache.get(path) {
-            if computed_at.elapsed() < Duration::from_secs(10) {
+            if computed_at.elapsed() < Duration::from_secs(120) {
                 return ts.clone();
             }
         }
@@ -4681,7 +4876,7 @@ impl eframe::App for DesktopApp {
         self.draw_onboarding_dialog(&ctx);
         self.draw_command_menu(&ctx);
         self.draw_toast(&ctx);
-        {
+        if self.show_3d_mascot {
             let active_conv_id = match &self.screen {
                 Screen::Conversation(id) => Some(id.clone()),
                 _ => self.engines.keys().next().cloned(),
@@ -4712,15 +4907,9 @@ impl eframe::App for DesktopApp {
                 &self.events,
                 running_subagents,
                 self.enhancing_target.is_some() || self.condensing_context,
-                self.pending_question.is_some()
-                    || active_conv_id
-                        .as_deref()
-                        .and_then(store::read_pending_question)
-                        .is_some(),
+                self.pending_question.is_some(),
             );
-            if std::env::var("MASHFLOW_SHOW_3D_MASCOT").as_deref() == Ok("1") {
-                self.flowy.show(&ctx);
-            }
+            self.flowy.show(&ctx);
         }
         let hovered_files_count = ctx.input(|i| i.raw.hovered_files.len());
         let dragging_into_chat = hovered_files_count > 0 || self.explorer_drag_source.is_some();

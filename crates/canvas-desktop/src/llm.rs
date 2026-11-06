@@ -390,6 +390,112 @@ pub fn complete_streaming_with_url(
     )
 }
 
+/// Normalizes a model identifier so it matches the wire format expected by `base_url`
+/// (whether the model ID came from OpenRouter `vendor/model`, `models.dev`, LiteLLM, or the native `/v1/models` endpoint).
+pub fn normalize_wire_model_for_endpoint(base_url: &str, model: &str, effort: &str) -> String {
+    let base_lower = base_url.to_ascii_lowercase();
+    let is_openrouter = base_lower.contains("openrouter.ai");
+    let is_deepseek = base_lower.contains("api.deepseek.com");
+    let is_anthropic = base_lower.contains("api.anthropic.com");
+    let trimmed = model.trim();
+
+    if is_openrouter {
+        if trimmed.contains('/') {
+            return trimmed.to_string();
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let vendor = if lower.starts_with("claude-") {
+            Some("anthropic")
+        } else if lower.starts_with("gpt-")
+            || lower.starts_with("chatgpt-")
+            || lower.starts_with("o1")
+            || lower.starts_with("o3")
+            || lower.starts_with("o4")
+            || lower.starts_with("codex")
+        {
+            Some("openai")
+        } else if lower.starts_with("gemini-") {
+            Some("google")
+        } else if lower.starts_with("deepseek-") {
+            Some("deepseek")
+        } else if lower.starts_with("kimi-") || lower.starts_with("moonshot-") {
+            Some("moonshotai")
+        } else if lower.starts_with("mimo-") {
+            Some("xiaomi")
+        } else {
+            None
+        };
+        return match vendor {
+            Some(v) => format!("{v}/{trimmed}"),
+            None => trimmed.to_string(),
+        };
+    }
+
+    // For direct provider endpoints, strip any `<vendor>/` prefix and `:variant` tag from OpenRouter
+    let mut clean = trimmed;
+    for prefix in [
+        "openrouter/",
+        "anthropic/",
+        "openai/",
+        "google/",
+        "gemini/",
+        "deepseek/",
+        "moonshotai/",
+        "moonshot/",
+        "xiaomi/",
+    ] {
+        if let Some(rest) = clean.strip_prefix(prefix) {
+            clean = rest;
+        }
+    }
+    if !base_lower.contains("11434") {
+        if let Some((base_id, _tag)) = clean.split_once(':') {
+            clean = base_id;
+        }
+    }
+    let lower = clean.to_ascii_lowercase();
+
+    if is_deepseek {
+        if matches!(
+            lower.as_str(),
+            "deepseek-r1" | "deepseek-reasoner" | "deepseek-r1-0528"
+        ) || (matches!(
+            lower.as_str(),
+            "deepseek-v4.1" | "deepseek-v4" | "deepseek-flash" | "deepseek-chat" | "deepseek-v3"
+        ) && effort == "max")
+        {
+            return "deepseek-reasoner".to_string();
+        }
+        if matches!(
+            lower.as_str(),
+            "deepseek-v4.1"
+                | "deepseek-v4"
+                | "deepseek-flash"
+                | "deepseek-chat"
+                | "deepseek-v3"
+                | "deepseek-v3-0324"
+                | "deepseek-v3.2"
+        ) {
+            return "deepseek-chat".to_string();
+        }
+    }
+
+    if is_anthropic {
+        return match lower.as_str() {
+            "claude-sonnet-4.5" => "claude-sonnet-4-5".to_string(),
+            "claude-opus-4.5" => "claude-opus-4-5".to_string(),
+            "claude-haiku-4.5" => "claude-haiku-4-5".to_string(),
+            "claude-opus-4.1" => "claude-opus-4-1".to_string(),
+            "claude-3.7-sonnet" => "claude-3-7-sonnet-latest".to_string(),
+            "claude-3.5-sonnet" => "claude-3-5-sonnet-latest".to_string(),
+            "claude-3.5-haiku" => "claude-3-5-haiku-latest".to_string(),
+            _ => clean.to_string(),
+        };
+    }
+
+    clean.to_string()
+}
+
 /// Streams a chat completion with an explicit reasoning effort (`"none" | "low" | "medium" | "high" | "max"`).
 pub fn complete_streaming_with_effort(
     base_url: &str,
@@ -418,23 +524,8 @@ pub fn complete_streaming_with_effort(
     let is_openai = base_lower.contains("api.openai.com");
     let model_lower = model.trim().to_ascii_lowercase();
 
-    let mut wire_model = if is_deepseek
-        && matches!(
-            model_lower.as_str(),
-            "deepseek-v4.1"
-                | "deepseek-v4"
-                | "deepseek-flash"
-                | "deepseek-chat"
-                | "deepseek-reasoner"
-        ) {
-        if model_lower == "deepseek-reasoner" || effort == "max" {
-            "deepseek-reasoner"
-        } else {
-            "deepseek-chat"
-        }
-    } else {
-        model
-    };
+    let wire_model_owned = normalize_wire_model_for_endpoint(base_url, model, effort);
+    let mut wire_model = wire_model_owned.as_str();
     let use_ds_reasoner = is_deepseek && wire_model.eq_ignore_ascii_case("deepseek-reasoner");
     let wire_messages = prepare_messages_for_wire(messages, use_ds_reasoner);
     let mut body = json!({
@@ -1286,59 +1377,367 @@ pub fn fetch_provider_models(
 
     let mut last_err = "Impossible de récupérer la liste des modèles".to_string();
 
-    for (raw_url, base_override) in endpoints {
-        let is_google_v1beta = raw_url.contains("generativelanguage.googleapis.com/v1beta/models");
-        let is_anthropic = raw_url.contains("api.anthropic.com");
+    // 1. Try direct provider endpoint when API key is provided (or for keyless openrouter/ollama)
+    let try_direct = !trimmed_key.is_empty() || provider_id == "openrouter" || provider_id == "ollama";
+    if try_direct {
+        for (raw_url, base_override) in endpoints {
+            let is_google_v1beta =
+                raw_url.contains("generativelanguage.googleapis.com/v1beta/models");
+            let is_anthropic = raw_url.contains("api.anthropic.com");
 
-        let url = if is_google_v1beta && !trimmed_key.is_empty() && !raw_url.contains("?key=") {
-            format!("{raw_url}?key={trimmed_key}")
-        } else {
-            raw_url.clone()
-        };
-
-        let mut req = client
-            .get(&url)
-            .header("Accept", "application/json")
-            .header("User-Agent", "MashFlow-Desktop/1.0");
-
-        if !trimmed_key.is_empty() && trimmed_key != "ollama" {
-            if is_google_v1beta {
-                req = req.header("x-goog-api-key", trimmed_key);
-            } else if is_anthropic {
-                req = req
-                    .header("x-api-key", trimmed_key)
-                    .header("anthropic-version", "2023-06-01")
-                    .bearer_auth(trimmed_key);
+            let url = if is_google_v1beta && !trimmed_key.is_empty() && !raw_url.contains("?key=")
+            {
+                format!("{raw_url}?key={trimmed_key}")
             } else {
-                req = req.bearer_auth(trimmed_key);
+                raw_url.clone()
+            };
+
+            let mut req = client
+                .get(&url)
+                .header("Accept", "application/json")
+                .header("User-Agent", "MashFlow-Desktop/1.0");
+
+            if !trimmed_key.is_empty() && trimmed_key != "ollama" {
+                if is_google_v1beta {
+                    req = req.header("x-goog-api-key", trimmed_key);
+                } else if is_anthropic {
+                    req = req
+                        .header("x-api-key", trimmed_key)
+                        .header("anthropic-version", "2023-06-01")
+                        .bearer_auth(trimmed_key);
+                } else {
+                    req = req.bearer_auth(trimmed_key);
+                }
+            }
+
+            match req.send() {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let body_text = resp.text().unwrap_or_default();
+                    if !status.is_success() {
+                        last_err = error_text(status, &body_text);
+                        continue;
+                    }
+                    let Ok(value) = serde_json::from_str::<Value>(&body_text) else {
+                        last_err = "Réponse JSON invalide depuis /models".to_string();
+                        continue;
+                    };
+                    let models = parse_models_response(provider_id, &value);
+                    if !models.is_empty() {
+                        return Ok((models, base_override));
+                    }
+                    last_err = "Aucun modèle compatible trouvé dans la réponse API".to_string();
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                }
             }
         }
+    }
 
-        match req.send() {
-            Ok(resp) => {
-                let status = resp.status();
-                let body_text = resp.text().unwrap_or_default();
-                if !status.is_success() {
-                    last_err = error_text(status, &body_text);
-                    continue;
-                }
-                let Ok(value) = serde_json::from_str::<Value>(&body_text) else {
-                    last_err = "Réponse JSON invalide depuis /models".to_string();
-                    continue;
-                };
-                let models = parse_models_response(provider_id, &value);
+    // 2. Keyless public catalog fallback (`openrouter.ai/api/v1/models` -> `models.dev/api.json` -> `litellm`)
+    if provider_id != "ollama" {
+        if let Ok(mut catalog) = fetch_public_catalog_all_providers_with_client(&client) {
+            if let Some(models) = catalog.remove(provider_id) {
                 if !models.is_empty() {
-                    return Ok((models, base_override));
+                    return Ok((models, None));
                 }
-                last_err = "Aucun modèle compatible trouvé dans la réponse API".to_string();
-            }
-            Err(e) => {
-                last_err = e.to_string();
             }
         }
     }
 
     Err(last_err)
+}
+
+/// Fetches the live model catalog for all supported providers (`claude`, `chatgpt`, `gemini`,
+/// `deepseek`, `kimi`, `mimo`, `openrouter`) from public, keyless endpoints:
+/// 1. `https://openrouter.ai/api/v1/models` (filtering `^(anthropic|openai|google|deepseek|moonshotai|xiaomi)/`)
+/// 2. `https://models.dev/api.json`
+/// 3. `https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json`
+pub fn fetch_public_catalog_all_providers(
+) -> Result<std::collections::BTreeMap<String, Vec<String>>, String> {
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| e.to_string())?;
+    fetch_public_catalog_all_providers_with_client(&client)
+}
+
+fn fetch_public_catalog_all_providers_with_client(
+    client: &reqwest::blocking::Client,
+) -> Result<std::collections::BTreeMap<String, Vec<String>>, String> {
+    let mut merged: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    let mut last_err = "Impossible de récupérer le catalogue public des modèles".to_string();
+
+    // Source 1: OpenRouter (`https://openrouter.ai/api/v1/models`)
+    if let Ok(resp) = client
+        .get("https://openrouter.ai/api/v1/models")
+        .header("Accept", "application/json")
+        .header("User-Agent", "MashFlow-Desktop/1.0")
+        .send()
+    {
+        if resp.status().is_success() {
+            if let Ok(val) = resp.json::<Value>() {
+                let by_prov = parse_openrouter_catalog_by_provider(&val);
+                merge_catalog_maps(&mut merged, by_prov);
+            }
+        } else {
+            last_err = format!("OpenRouter HTTP {}", resp.status());
+        }
+    }
+
+    // Source 2: models.dev (`https://models.dev/api.json`) — enriches native IDs or acts as fallback
+    if merged.len() < 6 {
+        if let Ok(resp) = client
+            .get("https://models.dev/api.json")
+            .header("Accept", "application/json")
+            .header("User-Agent", "MashFlow-Desktop/1.0")
+            .send()
+        {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<Value>() {
+                    let by_prov = parse_models_dev_catalog_by_provider(&val);
+                    merge_catalog_maps(&mut merged, by_prov);
+                }
+            } else {
+                last_err = format!("models.dev HTTP {}", resp.status());
+            }
+        }
+    }
+
+    // Source 3: LiteLLM (`https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json`)
+    if merged.is_empty() {
+        if let Ok(resp) = client
+            .get("https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json")
+            .header("Accept", "application/json")
+            .header("User-Agent", "MashFlow-Desktop/1.0")
+            .send()
+        {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<Value>() {
+                    let by_prov = parse_litellm_catalog_by_provider(&val);
+                    merge_catalog_maps(&mut merged, by_prov);
+                }
+            } else {
+                last_err = format!("LiteLLM HTTP {}", resp.status());
+            }
+        }
+    }
+
+    if merged.is_empty() {
+        return Err(last_err);
+    }
+
+    for (prov_id, list) in &mut merged {
+        *list = filter_and_sort_model_ids(prov_id, std::mem::take(list));
+    }
+
+    Ok(merged)
+}
+
+fn merge_catalog_maps(
+    target: &mut std::collections::BTreeMap<String, Vec<String>>,
+    source: std::collections::BTreeMap<String, Vec<String>>,
+) {
+    for (prov, ids) in source {
+        let entry = target.entry(prov).or_default();
+        for id in ids {
+            if !entry.iter().any(|existing| existing.eq_ignore_ascii_case(&id)) {
+                entry.push(id);
+            }
+        }
+    }
+}
+
+/// Parses `https://openrouter.ai/api/v1/models` using the exact prefix filter:
+/// `.data[].id | select(test("^(anthropic|openai|google|deepseek|moonshotai|xiaomi)/"))`
+pub fn parse_openrouter_catalog_by_provider(
+    value: &Value,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut map: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    let Some(arr) = value.get("data").and_then(Value::as_array) else {
+        return map;
+    };
+
+    let vendor_map = [
+        ("anthropic/", "claude"),
+        ("openai/", "chatgpt"),
+        ("google/", "gemini"),
+        ("deepseek/", "deepseek"),
+        ("moonshotai/", "kimi"),
+        ("xiaomi/", "mimo"),
+    ];
+
+    for item in arr {
+        let Some(raw_id) = item.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let id = raw_id.trim();
+        for (prefix, prov_id) in vendor_map {
+            if let Some(stripped) = id.strip_prefix(prefix) {
+                // Keep the full `vendor/model` ID for OpenRouter
+                let or_list = map.entry("openrouter".to_string()).or_default();
+                if !or_list.iter().any(|e| e.eq_ignore_ascii_case(id)) {
+                    or_list.push(id.to_string());
+                }
+                // Strip any OpenRouter `:free` / `:thinking` / `:extended` router tag for the native provider list
+                let native_id = stripped.split(':').next().unwrap_or(stripped).trim();
+                if !native_id.is_empty() {
+                    let p_list = map.entry(prov_id.to_string()).or_default();
+                    if !p_list.iter().any(|e| e.eq_ignore_ascii_case(native_id)) {
+                        p_list.push(native_id.to_string());
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    for (prov_id, list) in &mut map {
+        *list = filter_and_sort_model_ids(prov_id, std::mem::take(list));
+    }
+    map
+}
+
+/// Parses `https://models.dev/api.json` into per-provider model lists.
+pub fn parse_models_dev_catalog_by_provider(
+    value: &Value,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut map: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    let Some(root) = value.as_object() else {
+        return map;
+    };
+
+    let key_map = [
+        ("anthropic", "claude"),
+        ("openai", "chatgpt"),
+        ("google", "gemini"),
+        ("deepseek", "deepseek"),
+        ("moonshotai", "kimi"),
+        ("moonshot", "kimi"),
+        ("kimi", "kimi"),
+        ("xiaomi", "mimo"),
+        ("mimo", "mimo"),
+    ];
+
+    for (src_key, prov_id) in key_map {
+        let Some(prov_obj) = root.get(src_key) else {
+            continue;
+        };
+        let Some(models_val) = prov_obj.get("models") else {
+            continue;
+        };
+        let p_list = map.entry(prov_id.to_string()).or_default();
+        if let Some(models_obj) = models_val.as_object() {
+            for (k, v) in models_obj {
+                let id_str = v
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(k.as_str())
+                    .trim();
+                let clean = id_str
+                    .strip_prefix(&format!("{src_key}/"))
+                    .or_else(|| id_str.strip_prefix("models/"))
+                    .unwrap_or(id_str)
+                    .trim();
+                if !clean.is_empty() && !p_list.iter().any(|e| e.eq_ignore_ascii_case(clean)) {
+                    p_list.push(clean.to_string());
+                }
+            }
+        } else if let Some(models_arr) = models_val.as_array() {
+            for v in models_arr {
+                if let Some(id_str) = v.get("id").or_else(|| v.get("name")).and_then(Value::as_str)
+                {
+                    let clean = id_str
+                        .trim()
+                        .strip_prefix(&format!("{src_key}/"))
+                        .or_else(|| id_str.trim().strip_prefix("models/"))
+                        .unwrap_or(id_str.trim());
+                    if !clean.is_empty() && !p_list.iter().any(|e| e.eq_ignore_ascii_case(clean)) {
+                        p_list.push(clean.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    for (prov_id, list) in &mut map {
+        *list = filter_and_sort_model_ids(prov_id, std::mem::take(list));
+    }
+    map
+}
+
+/// Parses `https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json`
+/// into per-provider chat model lists.
+pub fn parse_litellm_catalog_by_provider(
+    value: &Value,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut map: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    let Some(root) = value.as_object() else {
+        return map;
+    };
+
+    for (raw_key, spec) in root {
+        if raw_key == "sample_spec" {
+            continue;
+        }
+        if let Some(mode) = spec.get("mode").and_then(Value::as_str) {
+            if mode != "chat" {
+                continue;
+            }
+        }
+        let litellm_prov = spec
+            .get("litellm_provider")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        let target_prov = if raw_key.starts_with("anthropic/") || litellm_prov == "anthropic" {
+            Some("claude")
+        } else if raw_key.starts_with("openai/") || litellm_prov == "openai" {
+            Some("chatgpt")
+        } else if raw_key.starts_with("gemini/")
+            || raw_key.starts_with("google/")
+            || litellm_prov == "gemini"
+        {
+            Some("gemini")
+        } else if raw_key.starts_with("deepseek/") || litellm_prov == "deepseek" {
+            Some("deepseek")
+        } else if raw_key.starts_with("moonshot/")
+            || raw_key.starts_with("moonshotai/")
+            || litellm_prov == "moonshot"
+        {
+            Some("kimi")
+        } else if raw_key.starts_with("xiaomi/") || litellm_prov == "xiaomi" {
+            Some("mimo")
+        } else {
+            None
+        };
+
+        if let Some(prov_id) = target_prov {
+            let clean = raw_key
+                .rsplit('/')
+                .next()
+                .unwrap_or(raw_key.as_str())
+                .trim();
+            if !clean.is_empty() && !clean.contains(':') {
+                let p_list = map.entry(prov_id.to_string()).or_default();
+                if !p_list.iter().any(|e| e.eq_ignore_ascii_case(clean)) {
+                    p_list.push(clean.to_string());
+                }
+            }
+        }
+    }
+
+    for (prov_id, list) in &mut map {
+        *list = filter_and_sort_model_ids(prov_id, std::mem::take(list));
+    }
+    map
 }
 
 /// Parses the JSON payload from `/v1/models`, `/v1beta/models` (Gemini), or `/api/tags` (Ollama)
@@ -1399,6 +1798,10 @@ pub fn parse_models_response(provider_id: &str, value: &Value) -> Vec<String> {
         }
     }
 
+    filter_and_sort_model_ids(provider_id, raw_ids)
+}
+
+fn filter_and_sort_model_ids(provider_id: &str, raw_ids: Vec<String>) -> Vec<String> {
     // Filter out non-chat / utility models (embeddings, TTS, Whisper, moderation, image/video gen)
     let skip_substrings = [
         "embedding",
@@ -1422,10 +1825,26 @@ pub fn parse_models_response(provider_id: &str, value: &Value) -> Vec<String> {
         "computer-use",
     ];
 
+    let openrouter_allowed_prefixes = [
+        "anthropic/",
+        "openai/",
+        "google/",
+        "deepseek/",
+        "moonshotai/",
+        "xiaomi/",
+    ];
+
     let mut filtered: Vec<String> = Vec::new();
     for id in raw_ids {
         let lower = id.to_ascii_lowercase();
         if skip_substrings.iter().any(|needle| lower.contains(needle)) {
+            continue;
+        }
+        if provider_id == "openrouter"
+            && !openrouter_allowed_prefixes
+                .iter()
+                .any(|prefix| lower.starts_with(prefix))
+        {
             continue;
         }
         if provider_id == "chatgpt" {
@@ -1554,6 +1973,73 @@ mod tests {
             parse_models_response("mimo", &mimo_json),
             vec!["mimo-7b-rl", "mimo-vl-7b-rl"]
         );
+    }
+
+    #[test]
+    fn parses_openrouter_models_dev_and_litellm_public_catalogs() {
+        // 1. OpenRouter `.data[].id | select(test("^(anthropic|openai|google|deepseek|moonshotai|xiaomi)/"))`
+        let openrouter_json = json!({
+            "data": [
+                {"id": "anthropic/claude-sonnet-4.5"},
+                {"id": "openai/gpt-4.1"},
+                {"id": "google/gemini-2.5-pro"},
+                {"id": "deepseek/deepseek-r1:free"},
+                {"id": "moonshotai/kimi-k2"},
+                {"id": "xiaomi/mimo-7b-rl"},
+                {"id": "meta-llama/llama-3.3-70b-instruct"}
+            ]
+        });
+        let catalog = parse_openrouter_catalog_by_provider(&openrouter_json);
+        assert_eq!(catalog.get("claude").unwrap(), &vec!["claude-sonnet-4.5"]);
+        assert_eq!(catalog.get("chatgpt").unwrap(), &vec!["gpt-4.1"]);
+        assert_eq!(catalog.get("gemini").unwrap(), &vec!["gemini-2.5-pro"]);
+        assert_eq!(catalog.get("deepseek").unwrap(), &vec!["deepseek-r1"]);
+        assert_eq!(catalog.get("kimi").unwrap(), &vec!["kimi-k2"]);
+        assert_eq!(catalog.get("mimo").unwrap(), &vec!["mimo-7b-rl"]);
+        // meta-llama is excluded from openrouter per `^(anthropic|openai|google|deepseek|moonshotai|xiaomi)/`
+        let or_models = catalog.get("openrouter").unwrap();
+        assert_eq!(or_models.len(), 6);
+        assert!(!or_models.iter().any(|m| m.starts_with("meta-llama/")));
+
+        // 2. models.dev (`https://models.dev/api.json`)
+        let models_dev_json = json!({
+            "anthropic": {
+                "models": {
+                    "claude-sonnet-4-5": {"id": "claude-sonnet-4-5"}
+                }
+            },
+            "openai": {
+                "models": {
+                    "gpt-4.1": {"id": "gpt-4.1"}
+                }
+            },
+            "xiaomi": {
+                "models": {
+                    "mimo-7b-rl": {"id": "mimo-7b-rl"}
+                }
+            }
+        });
+        let md_catalog = parse_models_dev_catalog_by_provider(&models_dev_json);
+        assert_eq!(md_catalog.get("claude").unwrap(), &vec!["claude-sonnet-4-5"]);
+        assert_eq!(md_catalog.get("chatgpt").unwrap(), &vec!["gpt-4.1"]);
+        assert_eq!(md_catalog.get("mimo").unwrap(), &vec!["mimo-7b-rl"]);
+
+        // 3. LiteLLM (`model_prices_and_context_window.json`)
+        let litellm_json = json!({
+            "sample_spec": {"litellm_provider": "openai", "mode": "chat"},
+            "claude-sonnet-4-5": {"litellm_provider": "anthropic", "mode": "chat"},
+            "text-embedding-3-small": {"litellm_provider": "openai", "mode": "embedding"},
+            "gpt-4.1": {"litellm_provider": "openai", "mode": "chat"},
+            "gemini/gemini-2.5-pro": {"litellm_provider": "gemini", "mode": "chat"},
+            "deepseek/deepseek-chat": {"litellm_provider": "deepseek", "mode": "chat"},
+            "moonshot/kimi-k2-0711-preview": {"litellm_provider": "moonshot", "mode": "chat"}
+        });
+        let ll_catalog = parse_litellm_catalog_by_provider(&litellm_json);
+        assert_eq!(ll_catalog.get("claude").unwrap(), &vec!["claude-sonnet-4-5"]);
+        assert_eq!(ll_catalog.get("chatgpt").unwrap(), &vec!["gpt-4.1"]);
+        assert_eq!(ll_catalog.get("gemini").unwrap(), &vec!["gemini-2.5-pro"]);
+        assert_eq!(ll_catalog.get("deepseek").unwrap(), &vec!["deepseek-chat"]);
+        assert_eq!(ll_catalog.get("kimi").unwrap(), &vec!["kimi-k2-0711-preview"]);
     }
 
     #[test]
