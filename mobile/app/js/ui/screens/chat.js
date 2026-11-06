@@ -594,15 +594,73 @@ export function render(app, params) {
   );
 
   /* --- 2) Model Selector (next to '+') --- */
+  let currentProvider = settings.aiProvider || 'gemini';
   let currentModel = aiModelName(settings) || settings.aiModel || settings.model || 'gemini-2.5-flash';
   const modelBtnLabel = el('span', { text: currentModel });
-  const modelOptions = ['gemini-2.5-flash', 'gemini-2.5-pro', 'gpt-4o', 'claude-3-7-sonnet'];
+  const DEFAULT_MODELS_BY_PROV = {
+    gemini: ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'],
+    anthropic: ['claude-sonnet-4-6', 'claude-opus-4-6', 'claude-3-5-sonnet-latest', 'claude-3-7-sonnet'],
+    openai: ['gpt-4o', 'gpt-4o-mini', 'gpt-4.1', 'o3-mini'],
+    deepseek: ['deepseek-chat', 'deepseek-reasoner'],
+    kimi: ['kimi-k2.5', 'kimi-k2-turbo-preview', 'moonshot-v1-128k'],
+    mimo: ['mimo-v2-flash', 'mimo-v2-pro', 'mimo-7b-rl'],
+    openrouter: ['anthropic/claude-sonnet-4', 'google/gemini-2.5-pro', 'deepseek/deepseek-chat'],
+  };
+  const liveModelsCache = {};
 
   function renderModelMenu() {
     clear(modelMenu);
+    const provModels = liveModelsCache[currentProvider] || DEFAULT_MODELS_BY_PROV[currentProvider] || ['gemini-2.5-flash', 'gemini-2.5-pro', 'gpt-4o', 'claude-3-7-sonnet'];
+    const authInfo = ai.providerAuthInfo(currentProvider);
+    const provBar = el(
+      'div',
+      { class: 'row', style: { gap: '4px', flexWrap: 'wrap', padding: '4px 6px' } },
+      ...['gemini', 'anthropic', 'openai', 'deepseek', 'kimi', 'mimo', 'openrouter'].map((p) =>
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'chipbtn',
+            dataset: { providerChip: p, active: String(currentProvider === p) },
+            onclick: () => {
+              currentProvider = p;
+              const defM = (DEFAULT_MODELS_BY_PROV[p] && DEFAULT_MODELS_BY_PROV[p][0]) || currentModel;
+              currentModel = defM;
+              modelBtnLabel.textContent = defM;
+              persistPatch({ aiProvider: p, aiModel: defM, model: defM });
+              renderModelMenu();
+            },
+          },
+          el('span', { text: p === 'anthropic' ? 'Claude' : p === 'openai' ? 'GPT' : p.charAt(0).toUpperCase() + p.slice(1) }),
+        ),
+      ),
+    );
+
     append(modelMenu, [
-      el('div', { class: 'chat-popup-menu__title', text: 'Modèle IA' }),
-      ...modelOptions.map((m) =>
+      el(
+        'div',
+        { class: 'row row--between', style: { padding: '4px 8px 2px' } },
+        el('div', { class: 'chat-popup-menu__title', style: { padding: '0' }, text: 'Fournisseurs & Modèles IA' }),
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn--ghost btn--sm',
+            style: { height: '24px', padding: '0 6px', fontSize: '11px' },
+            onclick: async () => {
+              const fetched = await ai.fetchProviderModels({ ...settings, aiProvider: currentProvider });
+              if (fetched.length) {
+                liveModelsCache[currentProvider] = fetched.slice(0, 12);
+                renderModelMenu();
+                toast(`${fetched.length} modèles récupérés via l'API`, 'ok', 1800);
+              }
+            },
+          },
+          el('span', { text: '↻ /v1/models' }),
+        ),
+      ),
+      provBar,
+      ...provModels.map((m) =>
         el(
           'button',
           {
@@ -612,7 +670,7 @@ export function render(app, params) {
             onclick: () => {
               currentModel = m;
               modelBtnLabel.textContent = m;
-              persistPatch({ aiModel: m, model: m });
+              persistPatch({ aiProvider: currentProvider, aiModel: m, model: m });
               closeAllComposerMenus();
               renderModelMenu();
             },
@@ -620,6 +678,38 @@ export function render(app, params) {
           el('span', { text: m }),
           currentModel === m ? el('span', { class: 'chat-popup-menu__check', text: '✓' }) : null,
         ),
+      ),
+      el('div', { class: 'project-menu__divider' }),
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'chat-popup-menu__item',
+          dataset: { testid: 'chat-oauth-signin-btn' },
+          onclick: async () => {
+            closeAllComposerMenus();
+            const oauthUrl = await ai.buildProviderOAuthUrl(currentProvider);
+            if (typeof window !== 'undefined' && typeof window.open === 'function') {
+              window.open(oauthUrl, '_blank', 'noopener');
+            }
+            toast(`Ouverture de ${authInfo.labelFr}…`, 'info', 2600);
+          },
+        },
+        iconEl('globe', 14),
+        el('span', { text: `${authInfo.labelFr} ↗` }),
+      ),
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'chat-popup-menu__item',
+          onclick: () => {
+            closeAllComposerMenus();
+            app.navigate('#/settings');
+          },
+        },
+        iconEl('settings', 14),
+        el('span', { text: 'Configurer le modèle & la clé API…' }),
       ),
     ]);
   }

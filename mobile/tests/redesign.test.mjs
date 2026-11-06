@@ -601,3 +601,79 @@ test('6. Nouvelle UI (v1.0.7) : sélecteur de projet This PC & GitHub sur la bas
   }
 });
 
+test('7. OAuth 2.0 + PKCE (comptes web Google/Claude/OpenAI/OpenRouter), /v1/models en direct et grille multi-colonnes Extensions sur mobile', async () => {
+  const { window, restore } = mountDom(async (url) => {
+    if (String(url).includes('openrouter.ai/api/v1/models')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: [
+            { id: 'google/gemini-2.5-pro' },
+            { id: 'anthropic/claude-sonnet-4-6' },
+            { id: 'openai/gpt-5' },
+          ],
+        }),
+        text: async () => '',
+      };
+    }
+    return { ok: false, status: 404, json: async () => ({}), text: async () => '' };
+  });
+
+  try {
+    const aiMod = await import('../app/js/lib/ai.js');
+    const customizeMod = await import('../app/js/ui/screens/customize.js');
+    const settingsMod = await import('../app/js/ui/screens/settings.js');
+    const stateMod = await import('../app/js/lib/state.js');
+
+    // 1. Vérifier que les liens OAuth pointent bien vers les vrais écrans de connexion de compte web (et jamais /api-keys)
+    const googleOAuth = await aiMod.buildProviderOAuthUrl('gemini');
+    assert.ok(googleOAuth.startsWith('https://accounts.google.com/o/oauth2/v2/auth?'));
+    assert.ok(!googleOAuth.includes('apikey'));
+
+    const claudeOAuth = await aiMod.buildProviderOAuthUrl('anthropic');
+    assert.ok(claudeOAuth.startsWith('https://claude.ai/oauth/authorize?'));
+    assert.ok(claudeOAuth.includes('code_challenge_method=S256'));
+    assert.ok(!claudeOAuth.includes('/settings/keys'));
+
+    const openaiOAuth = await aiMod.buildProviderOAuthUrl('openai');
+    assert.ok(openaiOAuth.startsWith('https://auth.openai.com/oauth/authorize?'));
+    assert.ok(!openaiOAuth.includes('/api-keys'));
+
+    const openrouterOAuth = await aiMod.buildProviderOAuthUrl('openrouter');
+    assert.ok(openrouterOAuth.startsWith('https://openrouter.ai/auth?'));
+
+    // 2. Vérifier la récupération des modèles via l'API
+    const models = await aiMod.fetchProviderModels('gemini', '');
+    assert.ok(models.includes('gemini-2.5-pro'), 'les modèles Google sont récupérés depuis le catalogue API');
+
+    // 3. Vérifier le bouton OAuth et le bouton /v1/models dans Settings Mobile
+    const app = {
+      mode: 'github',
+      settings: { ...stateMod.defaultSettings(), aiProvider: 'anthropic' },
+      navigate: () => {},
+      connect: async () => false,
+      setSettings(patch) {
+        Object.assign(app.settings, patch);
+      },
+    };
+    const settingsRoot = settingsMod.render(app);
+    const oauthBtn = settingsRoot.querySelector('[data-testid="settings-oauth-btn"]');
+    const fetchModelsBtn = settingsRoot.querySelector('[data-testid="settings-fetch-models-btn"]');
+    assert.ok(oauthBtn, 'bouton de connexion OAuth par compte web présent dans Settings Mobile');
+    assert.match(oauthBtn.textContent, /Se connecter .* Claude/i);
+    assert.ok(fetchModelsBtn, 'bouton de rafraîchissement /v1/models présent dans Settings Mobile');
+
+    // 4. Vérifier la grille multi-colonnes Extensions sur mobile
+    const extRoot = customizeMod.render(app);
+    const extGrid = extRoot.querySelector('[data-testid="ext-grid"]');
+    assert.ok(extGrid, 'la grille multi-colonnes .ext-grid est rendue dans Extensions');
+    const cards = extGrid.querySelectorAll('.ext-card');
+    assert.ok(cards.length >= 4, 'les cartes d’extensions sont affichées sur plusieurs colonnes');
+    customizeMod.destroy();
+  } finally {
+    restore();
+  }
+});
+
+

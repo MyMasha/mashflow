@@ -1429,3 +1429,83 @@ html[data-theme="dark"] .composer {
   }
 }
 
+/* ------------------------------------------- Multi-column Extensions Grid --- */
+.ext-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 12px;
+}
+
+@media (min-width: 680px) {
+  .ext-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+.ext-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px;
+  min-height: 106px;
+  border-radius: var(--radius-card);
+  background: var(--stone-surface, var(--surface));
+  border: 1px solid var(--stone-border-strong, var(--border));
+  transition: border-color var(--t-fast), background var(--t-fast), opacity var(--t-fast);
+}
+
+.ext-card[data-enabled="false"] {
+  opacity: 0.62;
+  border-color: var(--stone-border, var(--border-subtle));
+}
+
+.ext-card__head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.ext-card__icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: var(--clay-soft, rgba(217, 119, 87, 0.14));
+  color: var(--clay, var(--primary));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+}
+
+.ext-card__title-wrap {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+}
+
+.ext-card__title {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--stone-text, var(--foreground));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.ext-card__desc {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--stone-muted, var(--text-secondary));
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+

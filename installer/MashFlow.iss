@@ -78,7 +78,7 @@ english.MaintUninstallError=Unable to launch the uninstaller (code %1).
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-Source: {#SrcExe}; DestDir: "{app}"; Flags: ignoreversion replacesameversion
+Source: {#SrcExe}; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 

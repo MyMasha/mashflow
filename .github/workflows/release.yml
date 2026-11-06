@@ -112,12 +112,17 @@ jobs:
           rm -rf "$BUILD_DIR"
           mkdir -p "$BUILD_DIR/assets" "$BUILD_DIR/gen" "$BUILD_DIR/classes" "$BUILD_DIR/dex"
 
-          cp -r mobile/app/. "$BUILD_DIR/assets/"
-
-          sed -E \
+          # Sync mobile version in AndroidManifest.xml and updater.js before packaging APK assets
+          sed -E -i \
             -e "s/android:versionCode=\"[^\"]*\"/android:versionCode=\"${VER_CODE}\"/" \
             -e "s/android:versionName=\"[^\"]*\"/android:versionName=\"${VER}\"/" \
-            mobile/android/AndroidManifest.xml > "$BUILD_DIR/AndroidManifest.xml"
+            mobile/android/AndroidManifest.xml
+          sed -E -i \
+            -e "s/export const FALLBACK_VERSION = '[^']*';/export const FALLBACK_VERSION = '${VER}';/" \
+            mobile/app/js/lib/updater.js
+
+          cp -r mobile/app/. "$BUILD_DIR/assets/"
+          cp mobile/android/AndroidManifest.xml "$BUILD_DIR/AndroidManifest.xml"
 
           "$AAPT2" compile --dir mobile/android/res -o "$BUILD_DIR/res.zip"
           "$AAPT2" link \
@@ -159,10 +164,14 @@ jobs:
             EXE_FILE=$(ls -1 release/desktop/MashFlow-Setup-*.exe | sort -V | tail -n 1)
           fi
 
-          # Commit built EXE and APK back to main and mobile so in-repo auto-updater finds them too
+          # Write version marker only once both EXE and APK are built
+          VER_MARKER="version-${VER}"
+          printf "MashFlow Mobile %s\nMashFlow Desktop %s\n" "$VER" "$VER" > "$VER_MARKER"
+
+          # Commit built EXE, APK, and version marker back to main and mobile so in-repo auto-updater finds them
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add "$APK_FILE" "$EXE_FILE"
+          git add "$APK_FILE" "$EXE_FILE" "$VER_MARKER" mobile/android/AndroidManifest.xml mobile/app/js/lib/updater.js
           if ! git diff --cached --quiet; then
             git commit -m "chore(release): build $(basename "$EXE_FILE") & $(basename "$APK_FILE")"
             git push origin HEAD:main || true

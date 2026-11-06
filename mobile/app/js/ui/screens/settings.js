@@ -420,14 +420,36 @@ export function render(app) {
 
 function aiRows(app, silent, s, heroBadge) {
   let provider = AI_PROVIDERS.includes(s.aiProvider) ? s.aiProvider : 'gemini';
+  const fetchedModelsByProvider = {};
 
   const status = el('div', { class: 'field__hint' });
+
+  const tryExchangeClaudeCodeIfNeeded = async (cleanVal) => {
+    if ((provider === 'anthropic' || provider === 'claude') && ai.looksLikeClaudeOAuthCode(cleanVal)) {
+      status.textContent = 'Échange du code OAuth Claude.ai en cours…';
+      try {
+        const token = await ai.exchangeClaudeOAuthCode(cleanVal);
+        keyNode.value = token;
+        silent({ aiApiKey: token, aiProvider: provider });
+        paintStatus();
+        toast('Compte Claude connecté via OAuth ✓', 'ok', 2400);
+        return true;
+      } catch (err) {
+        status.textContent = `Échec OAuth Claude : ${err.message || err}`;
+        toast(`Échec OAuth Claude : ${err.message || err}`, 'error', 3600);
+        return false;
+      }
+    }
+    return false;
+  };
 
   const keyNode = input(
     s.aiApiKey || '',
     'AIza… / sk-…',
-    (v) => {
-      silent({ aiApiKey: normalizeKey(v) });
+    async (v) => {
+      const clean = normalizeKey(v);
+      if (await tryExchangeClaudeCodeIfNeeded(clean)) return;
+      silent({ aiApiKey: clean });
       paintStatus();
     },
     { type: 'password' },
@@ -462,12 +484,62 @@ function aiRows(app, silent, s, heroBadge) {
       }
       const clean = normalizeKey(clip);
       if (!clean) return;
+      if (await tryExchangeClaudeCodeIfNeeded(clean)) return;
       keyNode.value = clean;
       silent({ aiApiKey: clean });
       paintStatus();
       toast(t('settings.saved'), 'ok', 1600);
     },
   });
+
+  const oauthBtnLabel = el('span', { text: ai.providerAuthInfo(provider).labelFr });
+  const oauthBtn = el(
+    'button',
+    {
+      class: 'btn btn--sm btn--block oauth-signin-btn',
+      type: 'button',
+      dataset: { testid: 'settings-oauth-btn', provider },
+      onclick: async () => {
+        const info = ai.providerAuthInfo(provider);
+        const oauthUrl = await ai.buildProviderOAuthUrl(provider);
+        if (typeof window !== 'undefined' && typeof window.open === 'function') {
+          window.open(oauthUrl, '_blank', 'noopener');
+        }
+        toast(`Ouverture de ${info.labelFr}…`, 'info', 2800);
+      },
+    },
+    iconEl('globe', 14),
+    oauthBtnLabel,
+  );
+
+  const fetchModelsBtn = el(
+    'button',
+    {
+      class: 'btn btn--ghost btn--sm',
+      type: 'button',
+      dataset: { testid: 'settings-fetch-models-btn' },
+      onclick: async () => {
+        if (fetchModelsBtn.disabled) return;
+        fetchModelsBtn.disabled = true;
+        const cleanKey = normalizeKey(keyNode.value);
+        const list = await ai.fetchProviderModels({
+          ...app.settings,
+          aiProvider: provider,
+          aiApiKey: cleanKey,
+        });
+        fetchModelsBtn.disabled = false;
+        if (list.length) {
+          fetchedModelsByProvider[provider] = list.slice(0, 14);
+          rebuildModelChips();
+          toast(`${list.length} modèles récupérés via l'API`, 'ok', 2000);
+        } else {
+          toast('Aucun modèle supplémentaire renvoyé par l’API', 'info', 2200);
+        }
+      },
+    },
+    iconEl('refresh', 13),
+    el('span', { text: 'Modèles (API)' }),
+  );
 
   const providerGrid = el('div', { class: 'provider-grid' });
   const providerSelect = select(
@@ -480,7 +552,8 @@ function aiRows(app, silent, s, heroBadge) {
   const rebuildModelChips = () => {
     clear(modelChips);
     const activeModel = modelNode.value || AI_DEFAULT_MODELS[provider] || '';
-    for (const m of QUICK_MODELS[provider] || QUICK_MODELS.gemini) {
+    const modelsToShow = fetchedModelsByProvider[provider] || QUICK_MODELS[provider] || QUICK_MODELS.gemini;
+    for (const m of modelsToShow) {
       modelChips.appendChild(
         el(
           'button',
@@ -523,8 +596,10 @@ function aiRows(app, silent, s, heroBadge) {
     provider = v;
     providerSelect.value = v;
     silent({ aiProvider: v });
-    keyNode.placeholder = v === 'gemini' ? 'AIza…' : v === 'anthropic' ? 'sk-ant-…' : 'sk-…';
+    keyNode.placeholder = v === 'gemini' ? 'AIza… / ya29.…' : v === 'anthropic' ? 'sk-ant-… / code#state' : 'sk-…';
     modelNode.placeholder = AI_DEFAULT_MODELS[v] || t('settings.aiModelAuto');
+    oauthBtn.dataset.provider = v;
+    oauthBtnLabel.textContent = ai.providerAuthInfo(v).labelFr;
     paintProviderButtons();
     rebuildModelChips();
     paintStatus();
@@ -605,12 +680,13 @@ function aiRows(app, silent, s, heroBadge) {
 
   return [
     field(t('settings.aiProvider'), providerGrid),
+    oauthBtn,
     field(t('settings.aiKey'), el('div', { class: 'row', style: { gap: '6px' } }, keyNode, pasteBtn, reveal)),
     el(
       'div',
       { class: 'row', style: { justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
       modelChips,
-      testBtn,
+      el('div', { class: 'row', style: { gap: '6px', alignItems: 'center' } }, fetchModelsBtn, testBtn),
     ),
     field(t('settings.effort'), effortGrid),
     status,
