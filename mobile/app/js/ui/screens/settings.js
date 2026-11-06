@@ -572,6 +572,37 @@ function aiRows(app, silent, s, heroBadge) {
     },
   });
 
+  const effortOptions = [
+    ['low', 'Bas'],
+    ['medium', 'Moyen'],
+    ['high', 'Élevé'],
+    ['max', 'Max'],
+  ];
+  let currentEffort = s.reasoningEffort || (EFFORTS.includes(s.effort) && s.effort !== 'none' ? s.effort : 'high');
+  const effortGrid = el('div', { class: 'provider-grid', dataset: { testid: 'settings-effort-grid' } });
+  const paintEffortGrid = () => {
+    clear(effortGrid);
+    for (const [id, label] of effortOptions) {
+      effortGrid.appendChild(
+        el(
+          'button',
+          {
+            class: 'provider-btn',
+            type: 'button',
+            dataset: { effort: id, active: String(currentEffort === id) },
+            onclick: () => {
+              currentEffort = id;
+              silent({ reasoningEffort: id, effort: id });
+              paintEffortGrid();
+            },
+          },
+          el('span', { text: label }),
+        ),
+      );
+    }
+  };
+  paintEffortGrid();
+
   return [
     field(t('settings.aiProvider'), providerGrid),
     field(t('settings.aiKey'), el('div', { class: 'row', style: { gap: '6px' } }, keyNode, pasteBtn, reveal)),
@@ -581,8 +612,9 @@ function aiRows(app, silent, s, heroBadge) {
       modelChips,
       testBtn,
     ),
+    field(t('settings.effort'), effortGrid),
     status,
-    moreDrawer('Options avancées (Modèle, URL, ✨)', [
+    moreDrawer('Options avancées (Modèle, URL)', [
       field(t('settings.aiProvider'), providerSelect),
       field(t('settings.aiModel'), modelNode),
       field(

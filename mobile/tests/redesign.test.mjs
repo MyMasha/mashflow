@@ -130,6 +130,9 @@ function createMiniDom() {
       if (child) child.parentNode = null;
       return child;
     }
+    remove() {
+      if (this.parentNode) this.parentNode.removeChild(this);
+    }
     setAttribute(k, v) {
       this.attributes[k] = String(v);
       if (k === 'id') this.id = String(v);
@@ -506,5 +509,95 @@ test('5. Logo sans contour blanc (adaptive-icon #000000) et indexation recherche
   assert.match(adaptive, /<adaptive-icon/);
   assert.match(adaptive, /@color\/ic_launcher_background/);
   assert.match(adaptive, /@drawable\/ic_launcher_foreground/);
+});
+
+test('6. Nouvelle UI (v1.0.7) : sélecteur de projet This PC & GitHub sur la base + bouton "+" dépliable à gauche du modèle + niveau d’effort à droite du modèle', async () => {
+  const { window, restore } = mountDom();
+  try {
+    const stateMod = await import('../app/js/lib/state.js');
+    const chatMod = await import('../app/js/ui/screens/chat.js');
+
+    window.localStorage.clear();
+    const settings = {
+      ...stateMod.defaultSettings(),
+      workingDir: '~/Desktop/mashflow',
+      githubRepo: 'MyMasha/mashflow',
+      githubBranch: 'main',
+      aiModel: 'gemini-2.5-flash',
+      reasoningEffort: 'high',
+    };
+    const savedPatches = [];
+    const app = {
+      mode: 'github',
+      currentId: '',
+      conversations: [],
+      settings,
+      saveSettings(next) {
+        savedPatches.push(next);
+        Object.assign(app.settings, next);
+      },
+      navigate: () => {},
+      refreshConversations: async () => {},
+    };
+
+    const root = chatMod.render(app, new URLSearchParams());
+
+    // 1. Sur la base (Chat vide) : zone de sélection d'un dossier et menu This PC & GitHub
+    const projBox = root.querySelector('[data-testid="project-selector-box"]');
+    const projBtn = root.querySelector('[data-testid="project-selector-btn"]');
+    const projMenu = root.querySelector('[data-testid="project-selector-menu"]');
+    assert.ok(projBox && projBtn && projMenu, 'sélecteur de dossier projet présent sur la base');
+    assert.equal(projMenu.hidden, true, 'menu projet replié par défaut');
+
+    projBtn.dispatchEvent(new window.Event('click'));
+    assert.equal(projMenu.hidden, false, 'clic sur le sélecteur déplie le menu This PC & GitHub');
+    assert.match(projMenu.textContent, /This PC/i, 'section This PC présente');
+    assert.match(projMenu.textContent, /GitHub/i, 'section GitHub présente');
+
+    const pcRows = projMenu.querySelectorAll('[data-project-source="pc"]');
+    assert.ok(pcRows.length >= 2, 'dossiers This PC listés');
+    pcRows[1].dispatchEvent(new window.Event('click'));
+    assert.equal(projMenu.hidden, true, 'sélectionner un dossier referme le menu');
+    assert.equal(app.settings.workingDir, '~/Desktop/MashFlow-Mobile');
+
+    // 2. Dans le composer : [+] à gauche du modèle, [Modèle] au centre, [Effort] à droite du modèle
+    const row = root.querySelector('.composer__row');
+    const plusBtn = row.querySelector('[data-testid="chat-plus-btn"]');
+    const modelBtn = row.querySelector('[data-testid="chat-model-btn"]');
+    const effortBtn = row.querySelector('[data-testid="chat-effort-btn"]');
+    assert.ok(plusBtn && modelBtn && effortBtn, 'boutons +, Modèle et Effort présents dans la barre du composer');
+
+    const rowChildren = row.children;
+    const plusIdx = rowChildren.indexOf(plusBtn);
+    const modelIdx = rowChildren.indexOf(modelBtn);
+    const effortIdx = rowChildren.indexOf(effortBtn);
+    assert.ok(plusIdx < modelIdx, 'le bouton "+" est placé à gauche du modèle');
+    assert.ok(modelIdx < effortIdx, 'le sélecteur de niveau d’effort est placé à droite du modèle');
+
+    // 3. Vue dépliée du menu "+" (fichier, dossier, url, image)
+    const plusMenu = root.querySelector('[data-testid="chat-plus-menu"]');
+    assert.equal(plusMenu.hidden, true);
+    plusBtn.dispatchEvent(new window.Event('click'));
+    assert.equal(plusMenu.hidden, false, 'clic sur "+" déplie le menu d’ajout de contexte');
+    const plusKinds = plusMenu.querySelectorAll('[data-plus-kind]').map((n) => n.dataset.plusKind);
+    assert.deepEqual(plusKinds, ['file', 'folder', 'url', 'image'], 'les 4 entrées (fichier, dossier, url, image) sont présentes');
+
+    // 4. Sélecteur de niveau d'effort à droite du modèle
+    const effortMenu = root.querySelector('[data-testid="chat-effort-menu"]');
+    assert.match(effortBtn.textContent, /Effort : Élevé/);
+    effortBtn.dispatchEvent(new window.Event('click'));
+    assert.equal(plusMenu.hidden, true, 'ouvrir le menu Effort referme le menu "+"');
+    assert.equal(effortMenu.hidden, false, 'le menu Effort est déplié');
+
+    const maxBtn = effortMenu.querySelector('[data-effort="max"]');
+    assert.ok(maxBtn, 'option Max présente dans le menu Effort');
+    maxBtn.dispatchEvent(new window.Event('click'));
+    assert.equal(app.settings.reasoningEffort, 'max', 'le niveau d’effort est sauvegardé');
+    assert.match(effortBtn.textContent, /Effort : Max/, 'le libellé du bouton Effort est mis à jour');
+
+    chatMod.destroy();
+  } finally {
+    restore();
+  }
 });
 

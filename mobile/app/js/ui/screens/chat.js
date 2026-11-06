@@ -189,12 +189,181 @@ export function render(app, params) {
   );
   const settings = (app && app.settings) || {};
   const hasKey = Boolean(aiKey(settings)) || (settings.aiProvider === 'custom' && Boolean(settings.aiBaseUrl));
+  let activeProjectLabel = settings.workingDir || settings.activeWorkspace || settings.githubRepo || 'MyMasha/mashflow';
+  let activeBranchLabel = settings.githubBranch || 'main';
+
+  const persistPatch = (patch) => {
+    if (!app) return;
+    if (typeof app.saveSettings === 'function') app.saveSettings(patch);
+    else if (typeof app.setSettings === 'function') app.setSettings(patch, { silent: true });
+    else if (app.settings) Object.assign(app.settings, patch);
+  };
+
+  const setMenuHidden = (menu, hide) => {
+    const next = Boolean(hide);
+    menu.hidden = next;
+    menu.classList.toggle('hidden', next);
+  };
+
+  const projectBtnLabel = el('span', { class: 'project-selector-btn__label', text: activeProjectLabel });
+  const projectMenu = el('div', {
+    class: 'project-selector-menu hidden',
+    hidden: true,
+    dataset: { testid: 'project-selector-menu' },
+  });
+
+  function selectWorkspace(wsLabel, sourceType) {
+    activeProjectLabel = wsLabel;
+    projectBtnLabel.textContent = wsLabel;
+    const patch = { workingDir: wsLabel, activeWorkspace: wsLabel, workspaceSource: sourceType };
+    if (sourceType === 'github' && wsLabel.includes('/')) patch.githubRepo = wsLabel;
+    persistPatch(patch);
+    setMenuHidden(projectMenu, true);
+    toast(tk('project.selected', `Dossier actif : ${wsLabel}`, `Active folder: ${wsLabel}`), 'ok', 1800);
+    renderProjectMenu();
+  }
+
+  function renderProjectMenu() {
+    clear(projectMenu);
+    const thisPcItems = [
+      settings.workingDir && !/^[\w.-]+\/[\w.-]+$/.test(settings.workingDir) ? settings.workingDir : '~/Desktop/mashflow',
+      '~/Desktop/MashFlow-Mobile',
+    ];
+    const githubItems = [
+      settings.githubRepo || 'MyMasha/mashflow',
+      'MyMasha/mashflow-mobile',
+    ];
+
+    append(projectMenu, [
+      el('div', { class: 'project-menu__section-title', text: 'This PC (Dossiers du poste)' }),
+      ...thisPcItems.map((p) =>
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'project-menu__row',
+            dataset: {
+              projectSource: 'pc',
+              projectPath: p,
+              active: String(activeProjectLabel === p),
+            },
+            onclick: () => selectWorkspace(p, 'pc'),
+          },
+          iconEl('monitor', 14),
+          el('span', { class: 'project-menu__label', text: p }),
+          activeProjectLabel === p ? el('span', { class: 'project-menu__check', text: '✓' }) : null,
+        ),
+      ),
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'project-menu__row project-menu__row--action',
+          dataset: { projectAction: 'browse-pc' },
+          onclick: () => {
+            const custom = typeof window !== 'undefined' && typeof window.prompt === 'function'
+              ? window.prompt('Chemin du dossier sur ce PC (This PC) :', '~/Desktop/mashflow')
+              : '~/Desktop/mashflow';
+            if (custom && custom.trim()) selectWorkspace(custom.trim(), 'pc');
+          },
+        },
+        iconEl('plus', 14),
+        el('span', { class: 'project-menu__label', text: 'Parcourir un dossier sur ce PC…' }),
+      ),
+      el('div', { class: 'project-menu__divider' }),
+      el('div', { class: 'project-menu__section-title', text: 'GitHub (@MyMasha)' }),
+      ...githubItems.map((repo) =>
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'project-menu__row',
+            dataset: {
+              projectSource: 'github',
+              projectPath: repo,
+              active: String(activeProjectLabel === repo),
+            },
+            onclick: () => selectWorkspace(repo, 'github'),
+          },
+          iconEl('github', 14),
+          el('span', { class: 'project-menu__label', text: repo }),
+          activeProjectLabel === repo ? el('span', { class: 'project-menu__check', text: '✓' }) : null,
+        ),
+      ),
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'project-menu__row project-menu__row--action',
+          dataset: { projectAction: 'clone-github' },
+          onclick: () => {
+            const repoUrl = typeof window !== 'undefined' && typeof window.prompt === 'function'
+              ? window.prompt('Dépôt ou URL GitHub (owner/repo) :', 'MyMasha/mashflow')
+              : 'MyMasha/mashflow';
+            if (repoUrl && repoUrl.trim()) selectWorkspace(repoUrl.trim(), 'github');
+          },
+        },
+        iconEl('plus', 14),
+        el('span', { class: 'project-menu__label', text: 'Cloner ou ouvrir un dépôt GitHub…' }),
+      ),
+      el('div', { class: 'project-menu__divider' }),
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'project-menu__row',
+          dataset: {
+            projectSource: 'sandbox',
+            active: String(activeProjectLabel === 'Aucun projet (Sandbox)'),
+          },
+          onclick: () => selectWorkspace('Aucun projet (Sandbox)', 'sandbox'),
+        },
+        iconEl('folder', 14),
+        el('span', { class: 'project-menu__label', text: 'Aucun projet (Sandbox isolé)' }),
+      ),
+    ]);
+  }
+  renderProjectMenu();
+
+  const projectSelectorBox = el(
+    'div',
+    { class: 'project-selector-box', dataset: { testid: 'project-selector-box' } },
+    el(
+      'div',
+      { class: 'project-selector-bar' },
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'chipbtn project-selector-btn',
+          dataset: { testid: 'project-selector-btn' },
+          onclick: () => setMenuHidden(projectMenu, !projectMenu.hidden),
+        },
+        iconEl('folder', 14),
+        projectBtnLabel,
+        el('span', { class: 'project-selector-btn__chev', text: '▾' }),
+      ),
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'chipbtn project-branch-btn',
+          onclick: () => app.navigate('#/settings'),
+        },
+        iconEl('git-branch', 13),
+        el('span', { text: activeBranchLabel }),
+      ),
+    ),
+    projectMenu,
+  );
+
   const emptyNode = el(
     'div',
     { class: 'empty chat-welcome' },
-    el('img', { class: 'home__logo', src: 'assets/favicon.svg', alt: '', width: '48', height: '48' }),
+    el('img', { class: 'home__logo', src: 'assets/favicon.svg', alt: '', width: '40', height: '40' }),
     el('div', { class: 'empty__title', text: t('home.title') }),
-    el('div', { text: t('chat.empty') }),
+    el('div', { class: 'empty__sub', text: t('chat.empty') }),
+    projectSelectorBox,
     !hasKey && app.mode !== 'pc'
       ? el(
           'button',
@@ -244,10 +413,6 @@ export function render(app, params) {
     'aria-label': t('home.hint'),
   });
 
-  /* Auto-resize : une seule lecture de `scrollHeight`, et on n'écrit la hauteur
-   * que si elle change réellement. `height:auto` (qui force un reflow) n'est
-   * réappliqué que lorsque le texte a rétréci — l'ancienne version le faisait à
-   * chaque frappe, soit un reflow par caractère. Plafond : COMPOSER_MAX_DVH. */
   let lastHeight = -1;
   let lastLength = -1;
   const maxComposerHeight = () => {
@@ -256,10 +421,10 @@ export function render(app, params) {
   };
   const autosize = () => {
     const length = input.value ? input.value.length : 0;
-    if (length < lastLength) input.style.height = 'auto'; // rétrécissement : on relâche pour mesurer
+    if (length < lastLength) input.style.height = 'auto';
     lastLength = length;
     const next = Math.min(Number(input.scrollHeight) || 0, maxComposerHeight());
-    if (next === lastHeight) return; // rien n'a bougé : aucune écriture, aucun reflow
+    if (next === lastHeight) return;
     lastHeight = next;
     input.style.height = `${next}px`;
   };
@@ -279,9 +444,6 @@ export function render(app, params) {
     },
     iconEl('square', 15),
   );
-  /* ✨ : réécrit le brouillon en tâche d'ingénierie claire. Avec une clé API on
-   * passe par le modèle, sinon par le gabarit local — le bouton ne reste jamais
-   * sans effet. Il n'écrase jamais un brouillon vide. */
   const enhanceBtn = el(
     'button',
     {
@@ -311,6 +473,232 @@ export function render(app, params) {
     el('span', { text: t('chat.newConv') }),
   );
 
+  /* --- Hidden file inputs for the '+' attachment menu --- */
+  const hiddenFileInput = el('input', {
+    type: 'file',
+    multiple: 'multiple',
+    class: 'hidden',
+    onchange: () => {
+      const files = Array.from(hiddenFileInput.files || []);
+      if (files.length) {
+        const names = files.map((f) => `[Fichier joint : ${f.name}]`).join('\n');
+        input.value = input.value ? `${input.value.trim()}\n${names}\n` : `${names}\n`;
+        autosize();
+        input.focus();
+      }
+    },
+  });
+
+  /* --- 1) '+' Button & Unfolded Attachment Menu (left of model) --- */
+  const plusMenu = el('div', {
+    class: 'chat-popup-menu chat-plus-menu hidden',
+    hidden: true,
+    dataset: { testid: 'chat-plus-menu' },
+  });
+  const effortMenu = el('div', {
+    class: 'chat-popup-menu chat-effort-menu hidden',
+    hidden: true,
+    dataset: { testid: 'chat-effort-menu' },
+  });
+  const modelMenu = el('div', {
+    class: 'chat-popup-menu chat-model-menu hidden',
+    hidden: true,
+    dataset: { testid: 'chat-model-menu' },
+  });
+
+  function closeAllComposerMenus(except = null) {
+    for (const m of [plusMenu, effortMenu, modelMenu]) {
+      if (m !== except) setMenuHidden(m, true);
+    }
+  }
+
+  function appendContextSnippet(snippet) {
+    input.value = input.value.trim() ? `${input.value.trim()}\n${snippet} ` : `${snippet} `;
+    autosize();
+    closeAllComposerMenus();
+    input.focus();
+  }
+
+  append(plusMenu, [
+    el('div', { class: 'chat-popup-menu__title', text: 'Ajouter au contexte (+)' }),
+    el(
+      'button',
+      {
+        type: 'button',
+        class: 'chat-popup-menu__item',
+        dataset: { plusKind: 'file' },
+        onclick: () => {
+          closeAllComposerMenus();
+          if (typeof hiddenFileInput.click === 'function') hiddenFileInput.click();
+          appendContextSnippet('[Fichier joint]');
+        },
+      },
+      iconEl('file', 14),
+      el('span', { text: 'Joindre un fichier…' }),
+    ),
+    el(
+      'button',
+      {
+        type: 'button',
+        class: 'chat-popup-menu__item',
+        dataset: { plusKind: 'folder' },
+        onclick: () => appendContextSnippet(`[Dossier : ${activeProjectLabel}]`),
+      },
+      iconEl('folder', 14),
+      el('span', { text: 'Ajouter un dossier…' }),
+    ),
+    el(
+      'button',
+      {
+        type: 'button',
+        class: 'chat-popup-menu__item',
+        dataset: { plusKind: 'url' },
+        onclick: () => appendContextSnippet('https://'),
+      },
+      iconEl('globe', 14),
+      el('span', { text: 'Importer une URL…' }),
+    ),
+    el(
+      'button',
+      {
+        type: 'button',
+        class: 'chat-popup-menu__item',
+        dataset: { plusKind: 'image' },
+        onclick: () => {
+          closeAllComposerMenus();
+          if (typeof hiddenFileInput.click === 'function') hiddenFileInput.click();
+          appendContextSnippet('[Capture / Image]');
+        },
+      },
+      iconEl('image', 14),
+      el('span', { text: 'Capture / Photo…' }),
+    ),
+    el('div', { class: 'chat-popup-menu__footer', text: `Dossier actif : ${activeProjectLabel}` }),
+  ]);
+
+  const plusBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'chipbtn chat-plus-btn',
+      dataset: { testid: 'chat-plus-btn' },
+      title: 'Ajouter un fichier, dossier ou URL (+)',
+      'aria-label': 'Ajouter un fichier, dossier ou URL (+)',
+      onclick: () => {
+        const willOpen = Boolean(plusMenu.hidden);
+        closeAllComposerMenus(plusMenu);
+        setMenuHidden(plusMenu, !willOpen);
+      },
+    },
+    iconEl('plus', 14),
+  );
+
+  /* --- 2) Model Selector (next to '+') --- */
+  let currentModel = aiModelName(settings) || settings.aiModel || settings.model || 'gemini-2.5-flash';
+  const modelBtnLabel = el('span', { text: currentModel });
+  const modelOptions = ['gemini-2.5-flash', 'gemini-2.5-pro', 'gpt-4o', 'claude-3-7-sonnet'];
+
+  function renderModelMenu() {
+    clear(modelMenu);
+    append(modelMenu, [
+      el('div', { class: 'chat-popup-menu__title', text: 'Modèle IA' }),
+      ...modelOptions.map((m) =>
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'chat-popup-menu__item',
+            dataset: { modelOption: m, active: String(currentModel === m) },
+            onclick: () => {
+              currentModel = m;
+              modelBtnLabel.textContent = m;
+              persistPatch({ aiModel: m, model: m });
+              closeAllComposerMenus();
+              renderModelMenu();
+            },
+          },
+          el('span', { text: m }),
+          currentModel === m ? el('span', { class: 'chat-popup-menu__check', text: '✓' }) : null,
+        ),
+      ),
+    ]);
+  }
+  renderModelMenu();
+
+  const modelBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'chipbtn chat-model-btn',
+      dataset: { testid: 'chat-model-btn' },
+      title: 'Choisir le modèle IA',
+      onclick: () => {
+        const willOpen = Boolean(modelMenu.hidden);
+        closeAllComposerMenus(modelMenu);
+        setMenuHidden(modelMenu, !willOpen);
+      },
+    },
+    modelBtnLabel,
+    el('span', { text: '▾' }),
+  );
+
+  /* --- 3) Effort Level Selector (to the right of the model) --- */
+  const EFFORT_LEVELS = [
+    { id: 'low', label: 'Bas' },
+    { id: 'medium', label: 'Moyen' },
+    { id: 'high', label: 'Élevé' },
+    { id: 'max', label: 'Max' },
+  ];
+  let currentEffort = settings.reasoningEffort || 'high';
+  const effortLabelFor = (id) => {
+    const found = EFFORT_LEVELS.find((e) => e.id === id) || EFFORT_LEVELS[2];
+    return `Effort : ${found.label} ▾`;
+  };
+  const effortBtnLabel = el('span', { text: effortLabelFor(currentEffort) });
+
+  function renderEffortMenu() {
+    clear(effortMenu);
+    append(effortMenu, [
+      el('div', { class: 'chat-popup-menu__title', text: "Niveau d'effort" }),
+      ...EFFORT_LEVELS.map((ef) =>
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'chat-popup-menu__item',
+            dataset: { effort: ef.id, active: String(currentEffort === ef.id) },
+            onclick: () => {
+              currentEffort = ef.id;
+              effortBtnLabel.textContent = effortLabelFor(ef.id);
+              persistPatch({ reasoningEffort: ef.id, effort: ef.id });
+              closeAllComposerMenus();
+              renderEffortMenu();
+            },
+          },
+          el('span', { text: ef.label }),
+          currentEffort === ef.id ? el('span', { class: 'chat-popup-menu__check', text: '✓' }) : null,
+        ),
+      ),
+    ]);
+  }
+  renderEffortMenu();
+
+  const effortBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'chipbtn chat-effort-btn',
+      dataset: { testid: 'chat-effort-btn' },
+      title: "Régler le niveau d'effort",
+      onclick: () => {
+        const willOpen = Boolean(effortMenu.hidden);
+        closeAllComposerMenus(effortMenu);
+        setMenuHidden(effortMenu, !willOpen);
+      },
+    },
+    effortBtnLabel,
+  );
+
   state.nodes.input = input;
   state.nodes.sendBtn = sendBtn;
   state.nodes.stopBtn = stopBtn;
@@ -319,37 +707,18 @@ export function render(app, params) {
   const composer = el(
     'div',
     { class: 'composer' },
+    hiddenFileInput,
+    plusMenu,
+    modelMenu,
+    effortMenu,
     input,
     el(
       'div',
       { class: 'composer__row' },
-      el(
-        'button',
-        {
-          class: 'iconbtn iconbtn--sm',
-          title: t('panel.title'),
-          'aria-label': t('panel.title'),
-          onclick: () =>
-            import('../panel.js')
-              .then((m) => m.openPanel(app, 'context'))
-              .catch((err) => toast(`${t('common.error')}: ${errMessage(err)}`, 'error', 3000)),
-        },
-        iconEl('panel', 16),
-      ),
+      plusBtn,
+      modelBtn,
+      effortBtn,
       newChatBtn,
-      app.mode === 'pc'
-        ? el(
-            'button',
-            { class: 'chipbtn', onclick: () => app.navigate(`#/live?conv=${encodeURIComponent(state.id)}`) },
-            iconEl('monitor', 13),
-            el('span', { text: t('nav.live') }),
-          )
-        : el(
-            'button',
-            { class: 'chipbtn', onclick: () => app.navigate('#/history') },
-            iconEl('folder', 13),
-            el('span', { text: t('nav.project') }),
-          ),
       el('div', { class: 'spacer' }),
       enhanceBtn,
       stopBtn,

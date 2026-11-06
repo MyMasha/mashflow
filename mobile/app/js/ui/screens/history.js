@@ -338,8 +338,9 @@ export function render(app) {
     }
     const source = [...sourceMap.values()];
 
-    // Peuple la liste des projets dans la Side Barre à partir de `source`
+    // Peuple la liste des projets (This PC & GitHub) dans la Side Barre
     const folders = new Set();
+    if (app.settings && app.settings.workingDir) folders.add(app.settings.workingDir);
     if (app.settings && app.settings.githubRepo) folders.add(app.settings.githubRepo);
     for (const c of source) {
       if (c && c.workingDir) folders.add(c.workingDir);
@@ -361,19 +362,20 @@ export function render(app) {
       ),
     );
     for (const dir of folders) {
+      const isGh = /^[\w.-]+\/[\w.-]+$/.test(dir) && !dir.includes(':') && !dir.startsWith('/');
       sidebarProjectsHost.appendChild(
         el(
           'button',
           {
             class: 'navrow',
-            dataset: { active: String(ui.project === dir) },
+            dataset: { active: String(ui.project === dir), projectSource: isGh ? 'github' : 'pc' },
             onclick: () => {
               ui.project = dir;
               setSidebarOpen(false);
               paint();
             },
           },
-          iconEl('folder', 16),
+          iconEl(isGh ? 'github' : 'folder', 16),
           el('span', { class: 'navrow__label', text: dir }),
         ),
       );

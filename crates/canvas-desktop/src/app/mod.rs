@@ -2520,6 +2520,8 @@ impl DesktopApp {
         let mut close = false;
         let mut pick_files = false;
         let mut pick_folder = false;
+        let mut insert_url = false;
+        let mut paste_clip = false;
         let mut revoke: Option<String> = None;
         let granted = self.extra_folders.clone();
         let slide_y = (1.0 - theme::ease_out_cubic(open_t)) * 8.0;
@@ -2533,12 +2535,12 @@ impl DesktopApp {
             .constrain(true)
             .show(ctx, |ui| {
                 egui::Frame::NONE
-                    .fill(egui::Color32::from_rgb(0x16, 0x16, 0x18))
+                    .fill(egui::Color32::from_rgb(0x18, 0x18, 0x16))
                     .stroke(egui::Stroke::new(1.0, BORDER_STRONG))
                     .corner_radius(10.0)
                     .inner_margin(6.0)
                     .show(ui, |ui| {
-                        ui.set_width(240.0);
+                        ui.set_width(248.0);
                         if menu_row(
                             ui,
                             &self.tr("Attach files…", "Joindre des fichiers…"),
@@ -2548,10 +2550,24 @@ impl DesktopApp {
                         }
                         if menu_row(
                             ui,
-                            &self.tr("Add folder for the agent…", "Ajouter un dossier pour l'agent…"),
+                            &self.tr("Add folder for the agent…", "Ajouter un dossier à l'agent…"),
                             false,
                         ) {
                             pick_folder = true;
+                        }
+                        if menu_row(
+                            ui,
+                            &self.tr("Import URL / web page…", "Importer une URL / page web…"),
+                            false,
+                        ) {
+                            insert_url = true;
+                        }
+                        if menu_row(
+                            ui,
+                            &self.tr("Paste screenshot / clipboard", "Coller une capture / presse-papiers"),
+                            false,
+                        ) {
+                            paste_clip = true;
                         }
                         if !granted.is_empty() {
                             ui.separator();
@@ -2630,6 +2646,22 @@ impl DesktopApp {
             } else {
                 ComposerMenuAction::AttachFiles
             });
+            close = true;
+            ctx.request_repaint();
+        }
+        if insert_url {
+            self.append_attachment_text("https://");
+            close = true;
+            ctx.request_repaint();
+        }
+        if paste_clip {
+            if let Ok(mut cb) = arboard::Clipboard::new() {
+                if let Ok(txt) = cb.get_text() {
+                    if !txt.trim().is_empty() {
+                        self.append_attachment_text(txt.trim());
+                    }
+                }
+            }
             close = true;
             ctx.request_repaint();
         }

@@ -4,20 +4,20 @@ use std::f32::consts::PI;
 
 use eframe::egui;
 
-pub const BASE: egui::Color32 = egui::Color32::from_rgb(0x0B, 0x0B, 0x0B);
-pub const SURFACE: egui::Color32 = egui::Color32::from_rgb(0x16, 0x16, 0x16);
-pub const SURFACE_RAISED: egui::Color32 = egui::Color32::from_rgb(0x20, 0x20, 0x20);
-pub const BORDER: egui::Color32 = egui::Color32::from_rgb(0x26, 0x26, 0x26);
-pub const BORDER_STRONG: egui::Color32 = egui::Color32::from_rgb(0x34, 0x34, 0x34);
-pub const TEXT: egui::Color32 = egui::Color32::from_rgb(0xEC, 0xEC, 0xEC);
-pub const TEXT_SOFT: egui::Color32 = egui::Color32::from_rgb(0xD6, 0xD6, 0xD6);
-pub const MUTED: egui::Color32 = egui::Color32::from_rgb(0xA1, 0xA1, 0xA1);
-pub const DIM: egui::Color32 = egui::Color32::from_rgb(0x78, 0x78, 0x78);
-pub const GREEN: egui::Color32 = egui::Color32::from_rgb(0xA5, 0xE7, 0x5E);
-pub const RED: egui::Color32 = egui::Color32::from_rgb(0xE7, 0x6A, 0x5E);
-pub const BLUE: egui::Color32 = egui::Color32::from_rgb(0x59, 0x7F, 0xF4);
-pub const ACCENT: egui::Color32 = egui::Color32::from_rgb(0xE6, 0xE6, 0xE6);
-pub const GOLD: egui::Color32 = egui::Color32::from_rgb(0xE0, 0xD2, 0x92);
+pub const BASE: egui::Color32 = egui::Color32::from_rgb(0x14, 0x14, 0x13);
+pub const SURFACE: egui::Color32 = egui::Color32::from_rgb(0x1C, 0x1C, 0x1A);
+pub const SURFACE_RAISED: egui::Color32 = egui::Color32::from_rgb(0x24, 0x24, 0x21);
+pub const BORDER: egui::Color32 = egui::Color32::from_rgb(0x26, 0x26, 0x24);
+pub const BORDER_STRONG: egui::Color32 = egui::Color32::from_rgb(0x32, 0x32, 0x2E);
+pub const TEXT: egui::Color32 = egui::Color32::from_rgb(0xEC, 0xEA, 0xE4);
+pub const TEXT_SOFT: egui::Color32 = egui::Color32::from_rgb(0xA8, 0xA6, 0x9E);
+pub const MUTED: egui::Color32 = egui::Color32::from_rgb(0x8E, 0x8C, 0x84);
+pub const DIM: egui::Color32 = egui::Color32::from_rgb(0x6E, 0x6D, 0x66);
+pub const GREEN: egui::Color32 = egui::Color32::from_rgb(0x5A, 0x9E, 0x6F);
+pub const RED: egui::Color32 = egui::Color32::from_rgb(0xC9, 0x63, 0x5B);
+pub const BLUE: egui::Color32 = egui::Color32::from_rgb(0xD9, 0x77, 0x57);
+pub const ACCENT: egui::Color32 = egui::Color32::from_rgb(0xEC, 0xEA, 0xE4);
+pub const GOLD: egui::Color32 = egui::Color32::from_rgb(0xD9, 0x77, 0x57);
 
 pub fn install(ctx: &egui::Context) {
     egui_extras::install_image_loaders(ctx);

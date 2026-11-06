@@ -1136,4 +1136,296 @@ progress { accent-color: var(--primary); }
   padding-top: 8px;
 }
 
+/* --------------------------------- Pierre Chaude & Terre Cuite (v1.0.7) --- */
+
+html[data-theme="dark"] {
+  --stone-bg: #141413;
+  --stone-surface: #1C1C1A;
+  --stone-raised: #242421;
+  --stone-border: #262624;
+  --stone-border-strong: #32322E;
+  --stone-text: #ECEAE4;
+  --stone-muted: #8E8C84;
+  --stone-dim: #6E6D66;
+  --clay: #D97757;
+  --clay-soft: rgba(217, 119, 87, 0.14);
+  --sage: #5A9E6F;
+}
+
+html[data-theme="dark"] body,
+html[data-theme="dark"] #app,
+html[data-theme="dark"] .appbar {
+  background: var(--stone-bg, var(--background));
+}
+
+html[data-theme="dark"] .sendbtn {
+  background: var(--clay, #D97757);
+  color: #141413;
+}
+html[data-theme="dark"] .sendbtn--stop {
+  background: #C9635B;
+  color: #ECEAE4;
+}
+
+html[data-theme="dark"] .tabbar__item[data-active="true"] {
+  color: var(--clay, #D97757);
+}
+
+html[data-theme="dark"] .bubble--user {
+  background: var(--stone-raised, #242421);
+  border: 1px solid var(--stone-border, #262624);
+  color: var(--stone-text, #ECEAE4);
+}
+
+html[data-theme="dark"] .composer {
+  background: var(--stone-surface, #1C1C1A);
+  border-color: var(--stone-border-strong, #32322E);
+}
+
+/* Base / Empty Chat — Project & Folder Selector (This PC & GitHub) */
+.project-selector-box {
+  width: 100%;
+  margin: 4px 0 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.project-selector-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+}
+
+.project-selector-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 38px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: var(--stone-surface, var(--surface));
+  border: 1px solid var(--stone-border-strong, var(--border));
+  color: var(--stone-text, var(--foreground));
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-xs);
+  font-family: var(--font-mono);
+  text-align: left;
+  transition: border-color var(--t-fast), background var(--t-fast);
+}
+.project-selector-btn:hover,
+.project-selector-btn[aria-expanded="true"] {
+  border-color: var(--clay, var(--primary));
+  background: var(--stone-raised, var(--surface-raised));
+}
+.project-selector-btn__label {
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.project-selector-btn__chev {
+  color: var(--stone-muted, var(--muted-foreground));
+  font-size: 11px;
+  flex: 0 0 auto;
+}
+
+.project-branch-btn {
+  flex: 0 0 auto;
+  min-height: 38px;
+  padding: 0 10px;
+  border-radius: 10px;
+  background: var(--stone-surface, var(--surface));
+  border: 1px solid var(--stone-border, var(--border-subtle));
+  color: var(--stone-muted, var(--text-secondary));
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--text-xs);
+  font-family: var(--font-mono);
+}
+
+.project-selector-menu {
+  background: var(--stone-surface, var(--surface));
+  border: 1px solid var(--stone-border-strong, var(--border));
+  border-radius: 12px;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.42);
+}
+
+.project-menu__section-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px 3px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--stone-muted, var(--text-dim));
+}
+
+.project-menu__divider {
+  height: 1px;
+  background: var(--stone-border, var(--border-subtle));
+  margin: 4px 2px;
+}
+
+.project-menu__row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  color: var(--stone-text, var(--foreground));
+  font-size: var(--text-xs);
+  font-family: var(--font-mono);
+  text-align: left;
+  transition: background var(--t-fast);
+}
+.project-menu__row:hover {
+  background: var(--stone-raised, var(--surface-raised));
+}
+.project-menu__row[data-active="true"] {
+  background: var(--clay-soft, rgba(217, 119, 87, 0.14));
+  color: var(--stone-text, var(--foreground));
+}
+.project-menu__row--action {
+  font-family: var(--font-sans);
+  color: var(--clay, var(--primary));
+  font-weight: 500;
+}
+.project-menu__label {
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.project-menu__check {
+  color: var(--clay, var(--primary));
+  font-weight: 700;
+  font-family: var(--font-sans);
+}
+
+/* Composer bottom row: [+] left of model, [Modèle] center, [Effort] right of model */
+.chat-plus-btn {
+  width: 30px;
+  height: 30px;
+  min-width: 30px;
+  padding: 0;
+  border-radius: 8px;
+  background: var(--stone-raised, var(--surface-raised));
+  border: 1px solid var(--stone-border-strong, var(--border));
+  color: var(--stone-text, var(--foreground));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+}
+.chat-plus-btn[data-active="true"] {
+  background: var(--clay, var(--primary));
+  border-color: var(--clay, var(--primary));
+  color: #141413;
+}
+
+.chat-model-btn,
+.chat-effort-btn {
+  height: 28px;
+  border-radius: 8px;
+  background: var(--stone-raised, var(--surface-raised));
+  border: 1px solid var(--stone-border, var(--border-subtle));
+  font-size: 11.5px;
+}
+.chat-effort-btn {
+  color: var(--clay, var(--primary));
+  border-color: color-mix(in srgb, var(--clay, var(--primary)) 38%, var(--stone-border, var(--border)));
+}
+
+/* Unfolded popup menus above the composer (+ menu, model menu, effort menu) */
+.chat-popup-menu {
+  background: var(--stone-surface, var(--surface));
+  border: 1px solid var(--stone-border-strong, var(--border));
+  border-radius: 12px;
+  padding: 6px;
+  margin-bottom: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.48);
+}
+
+.chat-popup-menu__title {
+  padding: 5px 8px 3px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--stone-muted, var(--text-dim));
+}
+
+.chat-popup-menu__item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  color: var(--stone-text, var(--foreground));
+  font-size: var(--text-xs);
+  text-align: left;
+  transition: background var(--t-fast);
+}
+.chat-popup-menu__item:hover,
+.chat-popup-menu__item[data-active="true"] {
+  background: var(--stone-raised, var(--surface-raised));
+}
+.chat-popup-menu__item[data-active="true"] {
+  color: var(--clay, var(--primary));
+  font-weight: 600;
+}
+
+.chat-popup-menu__check {
+  margin-left: auto;
+  color: var(--clay, var(--primary));
+  font-weight: 700;
+}
+
+.chat-popup-menu__footer {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 3px;
+  padding: 6px 8px 3px;
+  border-top: 1px solid var(--stone-border, var(--border-subtle));
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--stone-muted, var(--text-dim));
+}
+
+@media (pointer: coarse) {
+  .chat-plus-btn {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+  }
+  .chat-model-btn,
+  .chat-effort-btn {
+    height: 44px;
+    min-width: 44px;
+  }
+  .project-selector-btn,
+  .project-branch-btn,
+  .project-menu__row,
+  .chat-popup-menu__item {
+    min-height: 44px;
+  }
+}
 
