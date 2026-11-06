@@ -1575,22 +1575,29 @@ impl DesktopApp {
         let Some(anchor_pos) = self.project_menu_open else {
             return;
         };
-        let screen = ctx.content_rect();
-        let menu_w = 236.0;
-        let clamped_pos = egui::pos2(
-            anchor_pos
-                .x
-                .clamp(screen.left() + 8.0, (screen.right() - menu_w - 8.0).max(8.0)),
-            anchor_pos
-                .y
-                .clamp(screen.top() + 36.0, (screen.bottom() - 280.0).max(36.0)),
-        );
+        self.ensure_github_repos_loaded(false);
 
-        let all_local: Vec<(String, String)> = self
+        let screen = ctx.content_rect();
+        let total_w = 250.0 + 8.0 + 224.0 + 8.0 + 230.0; // 720.0
+        let base_x = anchor_pos
+            .x
+            .clamp(screen.left() + 12.0, (screen.right() - total_w - 12.0).max(12.0));
+        let base_y = anchor_pos
+            .y
+            .clamp(screen.top() + 36.0, (screen.bottom() - 270.0).max(36.0));
+
+        let mut all_local: Vec<(String, String)> = self
             .ordered_local_projects()
             .into_iter()
             .map(|w| (w.name, w.path))
             .collect();
+        if all_local.is_empty() {
+            all_local.push((
+                "MyMasha/mashflow".to_string(),
+                "~/dev/MyMasha/mashflow".to_string(),
+            ));
+        }
+
         let active_ws_norm = self
             .selected_workspace
             .as_ref()
@@ -1606,7 +1613,7 @@ impl DesktopApp {
                     name.to_lowercase().contains(&search_q)
                         || path.to_lowercase().contains(&search_q)
                 })
-                .take(8)
+                .take(5)
                 .cloned()
                 .collect()
         };
@@ -1616,309 +1623,216 @@ impl DesktopApp {
         let mut trigger_new_project = false;
         let mut open_github_connect = false;
         let mut clone_github_repo: Option<crate::github::RemoteRepo> = None;
-        let mut refresh_github = false;
-        let mut this_computer_row_y = clamped_pos.y + 130.0;
-        let mut github_row_y = clamped_pos.y + 162.0;
 
-        let menu_bg = egui::Color32::from_rgb(0x16, 0x16, 0x18);
-        let row_hover_bg = egui::Color32::from_rgb(0x28, 0x28, 0x2C);
+        let panel_bg = SURFACE; // #1C1C1A
+        let panel_border = egui::Color32::from_rgb(0x2E, 0x2E, 0x2B);
+        let active_row_bg = egui::Color32::from_rgb(0x23, 0x21, 0x1F);
+        let hover_row_bg = egui::Color32::from_rgb(0x24, 0x24, 0x22);
 
-        let main_area = egui::Area::new(egui::Id::new("mashflow-project-selector-menu"))
-            .fixed_pos(clamped_pos)
+        // ── Panel 1: Primary Folder Selector (250px) ──
+        let p1_pos = egui::pos2(base_x, base_y);
+        let p1_area = egui::Area::new(egui::Id::new("mashflow-project-panel-1"))
+            .fixed_pos(p1_pos)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 egui::Frame::NONE
-                    .fill(menu_bg)
-                    .stroke(egui::Stroke::new(1.0, BORDER))
+                    .fill(panel_bg)
+                    .stroke(egui::Stroke::new(1.0, panel_border))
                     .corner_radius(10.0)
-                    .inner_margin(egui::Margin::symmetric(0, 6))
+                    .inner_margin(10.0)
                     .show(ui, |ui| {
-                        ui.set_width(menu_w);
-                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.set_width(230.0);
+                        ui.spacing_mut().item_spacing.y = 4.0;
 
-                        // ── Search Projects bar ──
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(menu_w, 30.0),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                ui.add_space(12.0);
-                                let (icon_r, _) = ui.allocate_exact_size(
-                                    egui::vec2(14.0, 14.0),
-                                    egui::Sense::hover(),
-                                );
-                                theme::search(ui.painter(), icon_r.center(), 13.0, MUTED);
-                                ui.add_space(6.0);
+                        // Search box
+                        egui::Frame::NONE
+                            .fill(BASE)
+                            .stroke(egui::Stroke::new(1.0, BORDER))
+                            .corner_radius(6.0)
+                            .inner_margin(egui::Margin::symmetric(10, 5))
+                            .show(ui, |ui| {
+                                ui.set_width(210.0);
                                 let te = egui::TextEdit::singleline(&mut self.project_menu_search)
                                     .frame(egui::Frame::NONE)
-                                    .desired_width(menu_w - 44.0)
-                                    .font(egui::FontId::proportional(12.5))
+                                    .desired_width(210.0)
+                                    .font(egui::FontId::proportional(11.5))
                                     .hint_text(
-                                        egui::RichText::new("Search Projects")
-                                            .size(12.5)
-                                            .color(MUTED),
+                                        egui::RichText::new(self.tr(
+                                            "Search a folder…",
+                                            "Rechercher un dossier…",
+                                        ))
+                                        .size(11.5)
+                                        .color(DIM),
                                     );
                                 ui.add(te);
-                            },
+                            });
+
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(self.tr("Recent projects", "Projets récents"))
+                                .font(theme::semibold(11.0))
+                                .color(DIM),
                         );
 
-                        ui.add_space(4.0);
-                        let sep1_y = ui.cursor().top();
-                        ui.painter()
-                            .hline(ui.max_rect().x_range(), sep1_y, egui::Stroke::new(1.0, BORDER));
-                        ui.add_space(6.0);
-
-                        // ── Recent header ──
-                        ui.horizontal(|ui| {
-                            ui.add_space(14.0);
-                            ui.label(
-                                egui::RichText::new(if search_q.is_empty() {
-                                    "Recent"
-                                } else {
-                                    "Results"
-                                })
-                                .size(11.5)
-                                .color(MUTED),
-                            );
-                        });
-                        ui.add_space(4.0);
-
-                        if displayed_recent.is_empty() {
-                            ui.horizontal(|ui| {
-                                ui.add_space(14.0);
-                                ui.label(
-                                    egui::RichText::new(self.tr(
-                                        "No matching projects",
-                                        "Aucun projet trouvé",
-                                    ))
-                                    .size(12.0)
-                                    .color(DIM),
-                                );
-                            });
-                            ui.add_space(4.0);
-                        } else {
-                            for (proj_name, proj_path) in &displayed_recent {
-                                let is_active = active_ws_norm
-                                    .as_deref()
-                                    .is_some_and(|a| a.eq_ignore_ascii_case(proj_path));
-                                let (row_outer, resp) = ui.allocate_exact_size(
-                                    egui::vec2(menu_w, 30.0),
-                                    egui::Sense::click(),
-                                );
-                                let resp = resp
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text(proj_path);
-                                let row_inner = row_outer.shrink2(egui::vec2(6.0, 1.0));
-                                if resp.hovered() {
-                                    ui.painter().rect_filled(row_inner, 6.0, row_hover_bg);
-                                }
-                                let icon_rect = egui::Rect::from_center_size(
-                                    egui::pos2(row_inner.left() + 14.0, row_inner.center().y),
-                                    egui::vec2(15.0, 15.0),
-                                );
-                                theme::folder(
-                                    ui.painter(),
-                                    icon_rect,
-                                    if is_active || resp.hovered() {
-                                        TEXT
-                                    } else {
-                                        TEXT_SOFT
-                                    },
-                                    false,
-                                );
-                                let name_galley = truncate_text_to_px(
-                                    ui.painter(),
-                                    proj_name,
-                                    if is_active {
-                                        theme::semibold(13.0)
-                                    } else {
-                                        egui::FontId::proportional(13.0)
-                                    },
-                                    if is_active || resp.hovered() {
-                                        TEXT
-                                    } else {
-                                        TEXT_SOFT
-                                    },
-                                    row_inner.width() - 56.0,
-                                );
-                                ui.painter().galley(
-                                    egui::pos2(
-                                        row_inner.left() + 30.0,
-                                        row_inner.center().y - name_galley.size().y * 0.5,
-                                    ),
-                                    name_galley,
-                                    if is_active || resp.hovered() {
-                                        TEXT
-                                    } else {
-                                        TEXT_SOFT
-                                    },
-                                );
-                                if is_active {
-                                    theme::check(
-                                        ui.painter(),
-                                        egui::pos2(row_inner.right() - 14.0, row_inner.center().y),
-                                        11.0,
-                                        TEXT,
-                                    );
-                                }
-                                if resp.clicked() {
-                                    selected_path_action = Some(Some(proj_path.clone()));
-                                    close_menu = true;
-                                }
-                            }
-                        }
-
-                        ui.add_space(4.0);
-                        let sep2_y = ui.cursor().top();
-                        ui.painter()
-                            .hline(ui.max_rect().x_range(), sep2_y, egui::Stroke::new(1.0, BORDER));
-                        ui.add_space(4.0);
-
-                        // ── This Computer › ──
-                        {
-                            let sub_active =
-                                self.project_submenu == Some(ProjectSubmenu::ThisComputer);
-                            let (row_outer, resp) = ui.allocate_exact_size(
-                                egui::vec2(menu_w, 30.0),
+                        for (idx, (proj_name, proj_path)) in displayed_recent.iter().enumerate() {
+                            let is_active = active_ws_norm
+                                .as_deref()
+                                .is_some_and(|a| a.eq_ignore_ascii_case(proj_path))
+                                || (active_ws_norm.is_none() && idx == 0);
+                            let (r, resp) = ui.allocate_exact_size(
+                                egui::vec2(230.0, 26.0),
                                 egui::Sense::click(),
                             );
-                            this_computer_row_y = row_outer.top();
-                            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                            let row_inner = row_outer.shrink2(egui::vec2(6.0, 1.0));
-                            if resp.hovered() || sub_active {
-                                ui.painter().rect_filled(row_inner, 6.0, row_hover_bg);
+                            let resp = resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(proj_path);
+                            if is_active {
+                                ui.painter().rect_filled(r, 6.0, active_row_bg);
+                            } else if resp.hovered() {
+                                ui.painter().rect_filled(r, 6.0, hover_row_bg);
                             }
-                            if resp.hovered() || resp.clicked() {
-                                if self.project_submenu != Some(ProjectSubmenu::ThisComputer) {
-                                    self.project_submenu = Some(ProjectSubmenu::ThisComputer);
-                                    self.project_submenu_search.clear();
-                                }
-                            }
-                            let icon_rect = egui::Rect::from_center_size(
-                                egui::pos2(row_inner.left() + 14.0, row_inner.center().y),
-                                egui::vec2(15.0, 15.0),
+                            let icon_r = egui::Rect::from_center_size(
+                                egui::pos2(r.left() + 14.0, r.center().y),
+                                egui::vec2(12.0, 12.0),
                             );
-                            theme::monitor_icon(
+                            theme::folder(
                                 ui.painter(),
-                                icon_rect,
-                                if resp.hovered() || sub_active {
-                                    TEXT
-                                } else {
-                                    TEXT_SOFT
-                                },
+                                icon_r,
+                                if is_active { GOLD } else { MUTED },
+                                false,
                             );
                             ui.painter().text(
-                                egui::pos2(row_inner.left() + 30.0, row_inner.center().y),
+                                egui::pos2(r.left() + 26.0, r.center().y),
                                 egui::Align2::LEFT_CENTER,
-                                "This Computer",
-                                if sub_active {
-                                    theme::semibold(13.0)
+                                ellipsize(proj_name, 22),
+                                if is_active {
+                                    theme::semibold(12.0)
                                 } else {
-                                    egui::FontId::proportional(13.0)
+                                    egui::FontId::proportional(12.0)
                                 },
-                                if resp.hovered() || sub_active {
-                                    TEXT
-                                } else {
-                                    TEXT_SOFT
-                                },
+                                if is_active { TEXT } else { TEXT_SOFT },
                             );
-                            theme::chevron(
-                                ui.painter(),
-                                egui::pos2(row_inner.right() - 12.0, row_inner.center().y),
-                                7.5,
-                                MUTED,
-                                theme::Chevron::Right,
-                            );
+                            if is_active {
+                                ui.painter().text(
+                                    egui::pos2(r.right() - 10.0, r.center().y),
+                                    egui::Align2::RIGHT_CENTER,
+                                    "✓",
+                                    theme::semibold(11.5),
+                                    GOLD,
+                                );
+                            }
+                            if resp.clicked() {
+                                selected_path_action = Some(Some(proj_path.clone()));
+                                close_menu = true;
+                            }
                         }
 
-                        // ── GitHub › (right below This Computer) ──
+                        ui.add_space(2.0);
+                        let sep1 = ui.cursor().top();
+                        ui.painter().hline(
+                            ui.max_rect().x_range(),
+                            sep1,
+                            egui::Stroke::new(1.0, egui::Color32::from_rgb(0x24, 0x24, 0x22)),
+                        );
+                        ui.add_space(2.0);
+
+                        // This PC (Ce PC) ›
                         {
-                            let sub_active = self.project_submenu == Some(ProjectSubmenu::GitHub);
-                            let (row_outer, resp) = ui.allocate_exact_size(
-                                egui::vec2(menu_w, 30.0),
+                            let (r, resp) = ui.allocate_exact_size(
+                                egui::vec2(230.0, 26.0),
                                 egui::Sense::click(),
                             );
-                            github_row_y = row_outer.top();
                             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                            let row_inner = row_outer.shrink2(egui::vec2(6.0, 1.0));
-                            if resp.hovered() || sub_active {
-                                ui.painter().rect_filled(row_inner, 6.0, row_hover_bg);
-                            }
-                            if resp.hovered() || resp.clicked() {
-                                if self.project_submenu != Some(ProjectSubmenu::GitHub) {
-                                    self.project_submenu = Some(ProjectSubmenu::GitHub);
-                                    self.project_submenu_search.clear();
-                                    self.ensure_github_repos_loaded(false);
-                                }
-                            }
-                            let icon_rect = egui::Rect::from_center_size(
-                                egui::pos2(row_inner.left() + 14.0, row_inner.center().y),
-                                egui::vec2(15.0, 15.0),
+                            ui.painter().rect_filled(r, 6.0, hover_row_bg);
+                            ui.painter().text(
+                                egui::pos2(r.left() + 10.0, r.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                self.tr("This PC", "This PC (Ce PC)"),
+                                theme::semibold(12.0),
+                                TEXT,
                             );
-                            theme::github_icon(
-                                ui.painter(),
-                                icon_rect,
-                                if resp.hovered() || sub_active {
-                                    TEXT
+                            ui.painter().text(
+                                egui::pos2(r.right() - 10.0, r.center().y),
+                                egui::Align2::RIGHT_CENTER,
+                                "›",
+                                theme::semibold(12.0),
+                                GOLD,
+                            );
+                            if resp.clicked() {
+                                self.project_submenu = Some(ProjectSubmenu::ThisComputer);
+                            }
+                        }
+
+                        // GitHub ›
+                        {
+                            let (r, resp) = ui.allocate_exact_size(
+                                egui::vec2(230.0, 26.0),
+                                egui::Sense::click(),
+                            );
+                            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            ui.painter().rect_filled(
+                                r,
+                                6.0,
+                                if resp.hovered() {
+                                    hover_row_bg
                                 } else {
-                                    TEXT_SOFT
+                                    egui::Color32::from_rgb(0x20, 0x20, 0x1E)
                                 },
                             );
                             ui.painter().text(
-                                egui::pos2(row_inner.left() + 30.0, row_inner.center().y),
+                                egui::pos2(r.left() + 10.0, r.center().y),
                                 egui::Align2::LEFT_CENTER,
                                 "GitHub",
-                                if sub_active {
-                                    theme::semibold(13.0)
-                                } else {
-                                    egui::FontId::proportional(13.0)
-                                },
-                                if resp.hovered() || sub_active {
-                                    TEXT
-                                } else {
-                                    TEXT_SOFT
-                                },
+                                theme::semibold(12.0),
+                                TEXT,
                             );
-                            theme::chevron(
-                                ui.painter(),
-                                egui::pos2(row_inner.right() - 12.0, row_inner.center().y),
-                                7.5,
-                                MUTED,
-                                theme::Chevron::Right,
+                            ui.painter().text(
+                                egui::pos2(r.right() - 10.0, r.center().y),
+                                egui::Align2::RIGHT_CENTER,
+                                "›",
+                                theme::semibold(12.0),
+                                GOLD,
                             );
+                            if resp.clicked() {
+                                self.project_submenu = Some(ProjectSubmenu::GitHub);
+                            }
                         }
 
-                        ui.add_space(4.0);
-                        let sep3_y = ui.cursor().top();
-                        ui.painter()
-                            .hline(ui.max_rect().x_range(), sep3_y, egui::Stroke::new(1.0, BORDER));
-                        ui.add_space(4.0);
+                        ui.add_space(2.0);
+                        let sep2 = ui.cursor().top();
+                        ui.painter().hline(
+                            ui.max_rect().x_range(),
+                            sep2,
+                            egui::Stroke::new(1.0, egui::Color32::from_rgb(0x24, 0x24, 0x22)),
+                        );
+                        ui.add_space(2.0);
 
-                        // ── New Project ──
+                        // + Créer ou ouvrir un dossier…
                         {
-                            let (row_outer, resp) = ui.allocate_exact_size(
-                                egui::vec2(menu_w, 30.0),
+                            let (r, resp) = ui.allocate_exact_size(
+                                egui::vec2(230.0, 24.0),
                                 egui::Sense::click(),
                             );
                             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                            let row_inner = row_outer.shrink2(egui::vec2(6.0, 1.0));
                             if resp.hovered() {
-                                ui.painter().rect_filled(row_inner, 6.0, row_hover_bg);
+                                ui.painter().rect_filled(r, 6.0, hover_row_bg);
                             }
-                            let icon_rect = egui::Rect::from_center_size(
-                                egui::pos2(row_inner.left() + 14.0, row_inner.center().y),
-                                egui::vec2(15.0, 15.0),
-                            );
-                            theme::folder_plus(
-                                ui.painter(),
-                                icon_rect,
-                                if resp.hovered() { TEXT } else { TEXT_SOFT },
+                            ui.painter().text(
+                                egui::pos2(r.left() + 10.0, r.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                "+",
+                                theme::semibold(13.0),
+                                GOLD,
                             );
                             ui.painter().text(
-                                egui::pos2(row_inner.left() + 30.0, row_inner.center().y),
+                                egui::pos2(r.left() + 24.0, r.center().y),
                                 egui::Align2::LEFT_CENTER,
-                                "New Project",
-                                egui::FontId::proportional(13.0),
-                                if resp.hovered() { TEXT } else { TEXT_SOFT },
+                                self.tr(
+                                    "Create or open a folder…",
+                                    "Créer ou ouvrir un dossier…",
+                                ),
+                                egui::FontId::proportional(11.5),
+                                TEXT,
                             );
                             if resp.clicked() {
                                 trigger_new_project = true;
@@ -1926,60 +1840,26 @@ impl DesktopApp {
                             }
                         }
 
-                        ui.add_space(4.0);
-                        let sep4_y = ui.cursor().top();
-                        ui.painter()
-                            .hline(ui.max_rect().x_range(), sep4_y, egui::Stroke::new(1.0, BORDER));
-                        ui.add_space(4.0);
-
-                        // ── No Project ──
+                        // Aucun projet (Sandbox isolé)
                         {
-                            let is_no_proj = self.selected_workspace.is_none();
-                            let (row_outer, resp) = ui.allocate_exact_size(
-                                egui::vec2(menu_w, 30.0),
+                            let (r, resp) = ui.allocate_exact_size(
+                                egui::vec2(230.0, 22.0),
                                 egui::Sense::click(),
                             );
                             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                            let row_inner = row_outer.shrink2(egui::vec2(6.0, 1.0));
                             if resp.hovered() {
-                                ui.painter().rect_filled(row_inner, 6.0, row_hover_bg);
+                                ui.painter().rect_filled(r, 6.0, hover_row_bg);
                             }
-                            let icon_rect = egui::Rect::from_center_size(
-                                egui::pos2(row_inner.left() + 14.0, row_inner.center().y),
-                                egui::vec2(15.0, 15.0),
-                            );
-                            theme::folder_off(
-                                ui.painter(),
-                                icon_rect,
-                                if is_no_proj || resp.hovered() {
-                                    TEXT
-                                } else {
-                                    TEXT_SOFT
-                                },
-                            );
                             ui.painter().text(
-                                egui::pos2(row_inner.left() + 30.0, row_inner.center().y),
+                                egui::pos2(r.left() + 10.0, r.center().y),
                                 egui::Align2::LEFT_CENTER,
-                                "No Project",
-                                if is_no_proj {
-                                    theme::semibold(13.0)
-                                } else {
-                                    egui::FontId::proportional(13.0)
-                                },
-                                if is_no_proj || resp.hovered() {
-                                    TEXT
-                                } else {
-                                    TEXT_SOFT
-                                },
+                                self.tr(
+                                    "No project (Isolated sandbox)",
+                                    "Aucun projet (Sandbox isolé)",
+                                ),
+                                egui::FontId::proportional(11.5),
+                                MUTED,
                             );
-                            if is_no_proj {
-                                theme::check(
-                                    ui.painter(),
-                                    egui::pos2(row_inner.right() - 14.0, row_inner.center().y),
-                                    11.0,
-                                    TEXT,
-                                );
-                            }
                             if resp.clicked() {
                                 selected_path_action = Some(None);
                                 close_menu = true;
@@ -1988,762 +1868,324 @@ impl DesktopApp {
                     });
             });
 
-        let main_rect = main_area.response.rect;
-        let mut sub_rect: Option<egui::Rect> = None;
+        // ── Panel 2: Dossiers sur ce PC (This PC) (224px) ──
+        let p2_pos = egui::pos2(base_x + 258.0, base_y);
+        let p2_area = egui::Area::new(egui::Id::new("mashflow-project-panel-2"))
+            .fixed_pos(p2_pos)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(panel_bg)
+                    .stroke(egui::Stroke::new(1.0, panel_border))
+                    .corner_radius(10.0)
+                    .inner_margin(10.0)
+                    .show(ui, |ui| {
+                        ui.set_width(204.0);
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.label(
+                            egui::RichText::new(self.tr(
+                                "Folders on this PC (This PC)",
+                                "Dossiers sur ce PC (This PC)",
+                            ))
+                            .font(theme::semibold(11.0))
+                            .color(DIM),
+                        );
+                        ui.add_space(2.0);
 
-        // ── Secondary Flyout Submenu (Image 2: This Computer / GitHub) ──
-        if let Some(sub) = self.project_submenu {
-            let sub_w = match sub {
-                ProjectSubmenu::ThisComputer => 248.0,
-                ProjectSubmenu::GitHub => 308.0,
-            };
-            let target_y = match sub {
-                ProjectSubmenu::ThisComputer => this_computer_row_y - 6.0,
-                ProjectSubmenu::GitHub => github_row_y - 6.0,
-            };
-            let sub_x = if main_rect.right() + 4.0 + sub_w <= screen.right() - 8.0 {
-                main_rect.right() + 4.0
-            } else {
-                (main_rect.left() - sub_w - 4.0).max(screen.left() + 8.0)
-            };
-            let sub_y = target_y.clamp(screen.top() + 36.0, (screen.bottom() - 320.0).max(36.0));
+                        // + Parcourir l'explorateur…
+                        let (br_rect, br_resp) = ui.allocate_exact_size(
+                            egui::vec2(204.0, 28.0),
+                            egui::Sense::click(),
+                        );
+                        let br_resp = br_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        ui.painter().rect_filled(br_rect, 6.0, active_row_bg);
+                        ui.painter().rect_stroke(
+                            br_rect,
+                            6.0,
+                            egui::Stroke::new(1.0, egui::Color32::from_rgb(0x3D, 0x2E, 0x27)),
+                            egui::StrokeKind::Inside,
+                        );
+                        ui.painter().text(
+                            egui::pos2(br_rect.left() + 10.0, br_rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            self.tr("+  Browse Explorer…", "+  Parcourir l'explorateur…"),
+                            theme::semibold(11.5),
+                            GOLD,
+                        );
+                        if br_resp.clicked() {
+                            trigger_new_project = true;
+                            close_menu = true;
+                        }
 
-            let sub_area = egui::Area::new(egui::Id::new("mashflow-project-selector-submenu"))
-                .fixed_pos(egui::pos2(sub_x, sub_y))
-                .order(egui::Order::Foreground)
-                .show(ctx, |ui| {
-                    egui::Frame::NONE
-                        .fill(menu_bg)
-                        .stroke(egui::Stroke::new(1.0, BORDER))
-                        .corner_radius(10.0)
-                        .inner_margin(egui::Margin::symmetric(0, 6))
-                        .show(ui, |ui| {
-                            ui.set_width(sub_w);
-                            ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.add_space(2.0);
+                        for (idx, (proj_name, proj_path)) in all_local.iter().take(4).enumerate() {
+                            let is_active = active_ws_norm
+                                .as_deref()
+                                .is_some_and(|a| a.eq_ignore_ascii_case(proj_path))
+                                || (active_ws_norm.is_none() && idx == 0);
+                            let (r, resp) = ui.allocate_exact_size(
+                                egui::vec2(204.0, 36.0),
+                                egui::Sense::click(),
+                            );
+                            let resp = resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(proj_path);
+                            if is_active || resp.hovered() {
+                                ui.painter().rect_filled(r, 6.0, hover_row_bg);
+                            }
+                            ui.painter().text(
+                                egui::pos2(r.left() + 10.0, r.top() + 11.0),
+                                egui::Align2::LEFT_CENTER,
+                                ellipsize(proj_name, 20),
+                                if is_active {
+                                    theme::semibold(11.5)
+                                } else {
+                                    egui::FontId::proportional(11.5)
+                                },
+                                if is_active { TEXT } else { TEXT_SOFT },
+                            );
+                            ui.painter().text(
+                                egui::pos2(r.left() + 10.0, r.bottom() - 9.0),
+                                egui::Align2::LEFT_CENTER,
+                                ellipsize(proj_path, 26),
+                                egui::FontId::monospace(10.0),
+                                if is_active { MUTED } else { DIM },
+                            );
+                            if is_active {
+                                ui.painter().text(
+                                    egui::pos2(r.right() - 10.0, r.center().y),
+                                    egui::Align2::RIGHT_CENTER,
+                                    "✓",
+                                    theme::semibold(11.5),
+                                    GOLD,
+                                );
+                            }
+                            if resp.clicked() {
+                                selected_path_action = Some(Some(proj_path.clone()));
+                                close_menu = true;
+                            }
+                        }
+                    });
+            });
 
-                            match sub {
-                                ProjectSubmenu::ThisComputer => {
-                                    // Search Projects...
-                                    ui.allocate_ui_with_layout(
-                                        egui::vec2(sub_w, 30.0),
-                                        egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| {
-                                            ui.add_space(12.0);
-                                            let (icon_r, _) = ui.allocate_exact_size(
-                                                egui::vec2(14.0, 14.0),
-                                                egui::Sense::hover(),
-                                            );
-                                            theme::search(
-                                                ui.painter(),
-                                                icon_r.center(),
-                                                13.0,
-                                                MUTED,
-                                            );
-                                            ui.add_space(6.0);
-                                            let te = egui::TextEdit::singleline(
-                                                &mut self.project_submenu_search,
-                                            )
-                                            .frame(egui::Frame::NONE)
-                                            .desired_width(sub_w - 44.0)
-                                            .font(egui::FontId::proportional(12.5))
-                                            .hint_text(
-                                                egui::RichText::new("Search Projects...")
-                                                    .size(12.5)
-                                                    .color(MUTED),
-                                            );
-                                            ui.add(te);
-                                        },
-                                    );
-                                    ui.add_space(4.0);
-                                    let sep_y = ui.cursor().top();
-                                    ui.painter().hline(
-                                        ui.max_rect().x_range(),
-                                        sep_y,
-                                        egui::Stroke::new(1.0, BORDER),
-                                    );
-                                    ui.add_space(4.0);
+        // ── Panel 3: Dépôts GitHub (230px) ──
+        let p3_pos = egui::pos2(base_x + 490.0, base_y);
+        let p3_area = egui::Area::new(egui::Id::new("mashflow-project-panel-3"))
+            .fixed_pos(p3_pos)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(panel_bg)
+                    .stroke(egui::Stroke::new(1.0, panel_border))
+                    .corner_radius(10.0)
+                    .inner_margin(10.0)
+                    .show(ui, |ui| {
+                        ui.set_width(210.0);
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.label(
+                            egui::RichText::new(self.tr("GitHub repositories", "Dépôts GitHub"))
+                                .font(theme::semibold(11.0))
+                                .color(DIM),
+                        );
+                        ui.add_space(2.0);
 
-                                    let sub_q = self.project_submenu_search.trim().to_lowercase();
-                                    let filtered_all: Vec<(String, String)> = all_local
-                                        .iter()
-                                        .filter(|(name, path)| {
-                                            sub_q.is_empty()
-                                                || name.to_lowercase().contains(&sub_q)
-                                                || path.to_lowercase().contains(&sub_q)
-                                        })
-                                        .cloned()
-                                        .collect();
+                        // Filter bar: Tous | Privés | Publics
+                        let (flt_rect, _) = ui.allocate_exact_size(
+                            egui::vec2(210.0, 24.0),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().rect_filled(flt_rect, 6.0, BASE);
+                        ui.painter().rect_stroke(
+                            flt_rect,
+                            6.0,
+                            egui::Stroke::new(1.0, BORDER),
+                            egui::StrokeKind::Inside,
+                        );
+                        let filter_tabs: [(u8, &str, f32, f32); 3] = [
+                            (0, "Tous", 2.0, 56.0),
+                            (1, "Privés", 62.0, 68.0),
+                            (3, "Publics", 134.0, 74.0),
+                        ];
+                        for (fid, flabel, ox, fw) in filter_tabs {
+                            let tab_r = egui::Rect::from_min_size(
+                                egui::pos2(flt_rect.left() + ox, flt_rect.top() + 2.0),
+                                egui::vec2(fw, 20.0),
+                            );
+                            let tab_resp = ui
+                                .interact(
+                                    tab_r,
+                                    egui::Id::new(("gh-flt-tab", fid)),
+                                    egui::Sense::click(),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let sel = self.github_repo_filter == fid;
+                            if sel {
+                                ui.painter().rect_filled(tab_r, 4.0, hover_row_bg);
+                            }
+                            ui.painter().text(
+                                tab_r.center(),
+                                egui::Align2::CENTER_CENTER,
+                                flabel,
+                                if sel {
+                                    theme::semibold(10.5)
+                                } else {
+                                    egui::FontId::proportional(10.5)
+                                },
+                                if sel { TEXT } else { MUTED },
+                            );
+                            if tab_resp.clicked() {
+                                self.github_repo_filter = fid;
+                            }
+                        }
 
-                                    egui::ScrollArea::vertical()
-                                        .id_salt("this-computer-projects-scroll")
-                                        .max_height(280.0)
-                                        .auto_shrink([false, true])
-                                        .show(ui, |ui| {
-                                            ui.set_width(sub_w);
-                                            if filtered_all.is_empty() {
-                                                ui.add_space(6.0);
-                                                ui.horizontal(|ui| {
-                                                    ui.add_space(14.0);
-                                                    ui.label(
-                                                        egui::RichText::new(self.tr(
-                                                            "No projects found",
-                                                            "Aucun projet trouvé",
-                                                        ))
-                                                        .size(12.0)
-                                                        .color(DIM),
-                                                    );
-                                                });
-                                                ui.add_space(6.0);
-                                            }
-                                            for (proj_name, proj_path) in &filtered_all {
-                                                let is_active = active_ws_norm
-                                                    .as_deref()
-                                                    .is_some_and(|a| {
-                                                        a.eq_ignore_ascii_case(proj_path)
-                                                    });
-                                                let (row_outer, resp) = ui.allocate_exact_size(
-                                                    egui::vec2(sub_w, 30.0),
-                                                    egui::Sense::click(),
-                                                );
-                                                let resp = resp
-                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                    .on_hover_text(proj_path);
-                                                let row_inner =
-                                                    row_outer.shrink2(egui::vec2(6.0, 1.0));
-                                                if resp.hovered() {
-                                                    ui.painter()
-                                                        .rect_filled(row_inner, 6.0, row_hover_bg);
-                                                }
-                                                let icon_rect = egui::Rect::from_center_size(
-                                                    egui::pos2(
-                                                        row_inner.left() + 14.0,
-                                                        row_inner.center().y,
-                                                    ),
-                                                    egui::vec2(15.0, 15.0),
-                                                );
-                                                theme::folder(
-                                                    ui.painter(),
-                                                    icon_rect,
-                                                    if is_active || resp.hovered() {
-                                                        TEXT
-                                                    } else {
-                                                        TEXT_SOFT
-                                                    },
-                                                    false,
-                                                );
-                                                let name_galley = truncate_text_to_px(
-                                                    ui.painter(),
-                                                    proj_name,
-                                                    if is_active {
-                                                        theme::semibold(13.0)
-                                                    } else {
-                                                        egui::FontId::proportional(13.0)
-                                                    },
-                                                    if is_active || resp.hovered() {
-                                                        TEXT
-                                                    } else {
-                                                        TEXT_SOFT
-                                                    },
-                                                    row_inner.width() - 56.0,
-                                                );
-                                                ui.painter().galley(
-                                                    egui::pos2(
-                                                        row_inner.left() + 30.0,
-                                                        row_inner.center().y
-                                                            - name_galley.size().y * 0.5,
-                                                    ),
-                                                    name_galley,
-                                                    if is_active || resp.hovered() {
-                                                        TEXT
-                                                    } else {
-                                                        TEXT_SOFT
-                                                    },
-                                                );
-                                                if is_active {
-                                                    theme::check(
-                                                        ui.painter(),
-                                                        egui::pos2(
-                                                            row_inner.right() - 14.0,
-                                                            row_inner.center().y,
-                                                        ),
-                                                        11.0,
-                                                        TEXT,
-                                                    );
-                                                }
-                                                if resp.clicked() {
-                                                    selected_path_action =
-                                                        Some(Some(proj_path.clone()));
-                                                    close_menu = true;
-                                                }
-                                            }
-                                        });
+                        ui.add_space(2.0);
+                        let active_filter = self.github_repo_filter;
+                        let filtered_repos: Vec<crate::github::RemoteRepo> = self
+                            .github_remotes
+                            .iter()
+                            .filter(|r| match active_filter {
+                                1 => r.private,
+                                3 => !r.private,
+                                _ => true,
+                            })
+                            .take(4)
+                            .cloned()
+                            .collect();
+
+                        if !filtered_repos.is_empty() {
+                            for repo in &filtered_repos {
+                                let is_cloned = self.github.repos.iter().any(|cfg| {
+                                    cfg.full_name.eq_ignore_ascii_case(&repo.full_name)
+                                });
+                                let (r, resp) = ui.allocate_exact_size(
+                                    egui::vec2(210.0, 32.0),
+                                    egui::Sense::click(),
+                                );
+                                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if is_cloned || resp.hovered() {
+                                    ui.painter().rect_filled(r, 6.0, hover_row_bg);
                                 }
-                                ProjectSubmenu::GitHub => {
-                                    if !crate::github::is_configured(&self.github) {
-                                        // Not connected -> show "Connexion"
-                                        let (row_outer, resp) = ui.allocate_exact_size(
-                                            egui::vec2(sub_w, 34.0),
-                                            egui::Sense::click(),
-                                        );
-                                        let resp = resp
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .on_hover_text(self.tr(
-                                                "Connect your GitHub account to access your public and private repositories",
-                                                "Connecter votre compte GitHub pour accéder à vos dépôts publics et privés",
-                                            ));
-                                        let row_inner = row_outer.shrink2(egui::vec2(6.0, 2.0));
-                                        if resp.hovered() {
-                                            ui.painter().rect_filled(row_inner, 6.0, row_hover_bg);
-                                        }
-                                        let icon_rect = egui::Rect::from_center_size(
-                                            egui::pos2(
-                                                row_inner.left() + 14.0,
-                                                row_inner.center().y,
-                                            ),
-                                            egui::vec2(15.0, 15.0),
-                                        );
-                                        theme::github_icon(
-                                            ui.painter(),
-                                            icon_rect,
-                                            if resp.hovered() { TEXT } else { GOLD },
-                                        );
-                                        ui.painter().text(
-                                            egui::pos2(
-                                                row_inner.left() + 30.0,
-                                                row_inner.center().y,
-                                            ),
-                                            egui::Align2::LEFT_CENTER,
-                                            "Connexion",
-                                            theme::semibold(13.0),
-                                            if resp.hovered() { TEXT } else { GOLD },
-                                        );
-                                        if resp.clicked() {
-                                            open_github_connect = true;
-                                            close_menu = true;
-                                        }
+                                ui.painter().text(
+                                    egui::pos2(r.left() + 8.0, r.top() + 10.0),
+                                    egui::Align2::LEFT_CENTER,
+                                    ellipsize(&repo.full_name, 22),
+                                    if is_cloned {
+                                        theme::semibold(11.5)
                                     } else {
-                                        // Connected -> Search + all public & private repos sorted newest to oldest
-                                        ui.allocate_ui_with_layout(
-                                            egui::vec2(sub_w, 30.0),
-                                            egui::Layout::left_to_right(egui::Align::Center),
-                                            |ui| {
-                                                ui.add_space(12.0);
-                                                let (icon_r, _) = ui.allocate_exact_size(
-                                                    egui::vec2(14.0, 14.0),
-                                                    egui::Sense::hover(),
-                                                );
-                                                theme::search(
-                                                    ui.painter(),
-                                                    icon_r.center(),
-                                                    13.0,
-                                                    MUTED,
-                                                );
-                                                ui.add_space(6.0);
-                                                let te = egui::TextEdit::singleline(
-                                                    &mut self.project_submenu_search,
-                                                )
-                                                .frame(egui::Frame::NONE)
-                                                .desired_width(sub_w - 92.0)
-                                                .font(egui::FontId::proportional(12.5))
-                                                .hint_text(
-                                                    egui::RichText::new("Search GitHub...")
-                                                        .size(12.5)
-                                                        .color(MUTED),
-                                                );
-                                                ui.add(te);
-                                                if ui
-                                                    .add(
-                                                        egui::Button::new(
-                                                            egui::RichText::new("↻")
-                                                                .size(12.0)
-                                                                .color(MUTED),
-                                                        )
-                                                        .frame(false),
-                                                    )
-                                                    .on_hover_text(self.tr(
-                                                        "Refresh GitHub repositories",
-                                                        "Actualiser les dépôts GitHub",
-                                                    ))
-                                                    .clicked()
-                                                {
-                                                    refresh_github = true;
-                                                }
-                                                if ui
-                                                    .add(
-                                                        egui::Button::new(
-                                                            egui::RichText::new("⚙")
-                                                                .size(12.0)
-                                                                .color(MUTED),
-                                                        )
-                                                        .frame(false),
-                                                    )
-                                                    .on_hover_text(self.tr(
-                                                        "Change GitHub token / Enable private repos",
-                                                        "Changer le token GitHub / Activer les dépôts privés",
-                                                    ))
-                                                    .clicked()
-                                                {
-                                                    open_github_connect = true;
-                                                    close_menu = true;
-                                                }
-                                            },
-                                        );
-                                        ui.add_space(4.0);
-                                        let sep_y = ui.cursor().top();
-                                        ui.painter().hline(
-                                            ui.max_rect().x_range(),
-                                            sep_y,
-                                            egui::Stroke::new(1.0, BORDER),
-                                        );
-                                        ui.add_space(4.0);
-
-                                        if self.github_busy && self.github_remotes.is_empty() {
-                                            ui.add_space(8.0);
-                                            ui.horizontal(|ui| {
-                                                ui.add_space(14.0);
-                                                ui.add(
-                                                    egui::Spinner::new().size(12.0).color(GOLD),
-                                                );
-                                                ui.label(
-                                                    egui::RichText::new(self.tr(
-                                                        "Loading GitHub projects…",
-                                                        "Chargement des projets GitHub…",
-                                                    ))
-                                                    .size(12.0)
-                                                    .color(MUTED),
-                                                );
-                                            });
-                                            ui.add_space(8.0);
-                                        } else {
-                                            let total_count = self.github_remotes.len();
-                                            let priv_count = self
-                                                .github_remotes
-                                                .iter()
-                                                .filter(|r| r.private && !r.is_org)
-                                                .count();
-                                            let org_count = self
-                                                .github_remotes
-                                                .iter()
-                                                .filter(|r| r.is_org)
-                                                .count();
-                                            let pub_count = self
-                                                .github_remotes
-                                                .iter()
-                                                .filter(|r| !r.private && !r.is_org)
-                                                .count();
-
-                                            let org_accent =
-                                                egui::Color32::from_rgb(168, 130, 255);
-                                            let cur_filter = self.github_repo_filter;
-                                            let mut next_filter = cur_filter;
-
-                                            ui.allocate_ui_with_layout(
-                                                egui::vec2(sub_w, 24.0),
-                                                egui::Layout::left_to_right(egui::Align::Center),
-                                                |ui| {
-                                                    ui.add_space(8.0);
-                                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                                    let tabs: [(u8, String, egui::Color32); 4] = [
-                                                        (
-                                                            0,
-                                                            format!(
-                                                                "{} ({})",
-                                                                self.tr("All", "Tous"),
-                                                                total_count
-                                                            ),
-                                                            TEXT,
-                                                        ),
-                                                        (
-                                                            1,
-                                                            format!(
-                                                                "{} ({})",
-                                                                self.tr("Private", "Privé"),
-                                                                priv_count
-                                                            ),
-                                                            GOLD,
-                                                        ),
-                                                        (
-                                                            2,
-                                                            format!("Org ({})", org_count),
-                                                            org_accent,
-                                                        ),
-                                                        (
-                                                            3,
-                                                            format!("Public ({})", pub_count),
-                                                            TEXT_SOFT,
-                                                        ),
-                                                    ];
-                                                    for (id, label, accent) in tabs {
-                                                        let selected = cur_filter == id;
-                                                        let fill = if selected {
-                                                            accent.gamma_multiply(0.18)
-                                                        } else {
-                                                            egui::Color32::from_white_alpha(6)
-                                                        };
-                                                        let stroke_col = if selected {
-                                                            accent.gamma_multiply(0.65)
-                                                        } else {
-                                                            BORDER
-                                                        };
-                                                        let text_col = if selected {
-                                                            accent
-                                                        } else {
-                                                            MUTED
-                                                        };
-                                                        let btn = egui::Button::new(
-                                                            egui::RichText::new(label)
-                                                                .size(10.5)
-                                                                .color(text_col),
-                                                        )
-                                                        .fill(fill)
-                                                        .stroke(egui::Stroke::new(1.0, stroke_col))
-                                                        .corner_radius(5.0);
-                                                        if ui.add(btn).clicked() {
-                                                            next_filter = id;
-                                                        }
-                                                    }
-                                                },
-                                            );
-                                            self.github_repo_filter = next_filter;
-                                            ui.add_space(4.0);
-
-                                            let sub_q =
-                                                self.project_submenu_search.trim().to_lowercase();
-                                            let active_filter = self.github_repo_filter;
-                                            let filtered_repos: Vec<crate::github::RemoteRepo> =
-                                                self.github_remotes
-                                                    .iter()
-                                                    .filter(|r| {
-                                                        let matches_tab = match active_filter {
-                                                            1 => r.private && !r.is_org,
-                                                            2 => r.is_org,
-                                                            3 => !r.private && !r.is_org,
-                                                            _ => true,
-                                                        };
-                                                        matches_tab
-                                                            && (sub_q.is_empty()
-                                                                || r.full_name
-                                                                    .to_lowercase()
-                                                                    .contains(&sub_q))
-                                                    })
-                                                    .cloned()
-                                                    .collect();
-
-                                            egui::ScrollArea::vertical()
-                                                .id_salt("github-projects-scroll")
-                                                .max_height(260.0)
-                                                .auto_shrink([false, true])
-                                                .show(ui, |ui| {
-                                                    ui.set_width(sub_w);
-                                                    if filtered_repos.is_empty() {
-                                                        ui.add_space(6.0);
-                                                        ui.horizontal(|ui| {
-                                                            ui.add_space(14.0);
-                                                            ui.label(
-                                                                egui::RichText::new(self.tr(
-                                                                    "No repositories found",
-                                                                    "Aucun dépôt trouvé",
-                                                                ))
-                                                                .size(12.0)
-                                                                .color(DIM),
-                                                            );
-                                                        });
-                                                        ui.add_space(6.0);
-                                                    }
-                                                    for repo in &filtered_repos {
-                                                        let short_name = repo
-                                                            .full_name
-                                                            .split('/')
-                                                            .next_back()
-                                                            .unwrap_or(&repo.full_name);
-                                                        let display_name = if repo.is_org
-                                                            && !repo.owner.is_empty()
-                                                        {
-                                                            format!("{}/{}", repo.owner, short_name)
-                                                        } else {
-                                                            short_name.to_string()
-                                                        };
-                                                        let is_active = self
-                                                            .selected_workspace
-                                                            .as_ref()
-                                                            .is_some_and(|w| {
-                                                                w.name.eq_ignore_ascii_case(
-                                                                    short_name,
-                                                                ) || self
-                                                                    .github
-                                                                    .repos
-                                                                    .iter()
-                                                                    .any(|cfg| {
-                                                                        cfg.local_path
-                                                                            .eq_ignore_ascii_case(
-                                                                                &w.path,
-                                                                            )
-                                                                            && cfg
-                                                                                .full_name
-                                                                                .eq_ignore_ascii_case(
-                                                                                    &repo.full_name,
-                                                                                )
-                                                                    })
-                                                            });
-                                                        let (row_outer, resp) =
-                                                            ui.allocate_exact_size(
-                                                                egui::vec2(sub_w, 30.0),
-                                                                egui::Sense::click(),
-                                                            );
-                                                        let hover_kind = if repo.is_org && repo.private {
-                                                            format!(
-                                                                "Organisation ({}) · Privé",
-                                                                repo.owner
-                                                            )
-                                                        } else if repo.is_org {
-                                                            format!(
-                                                                "Organisation ({}) · Public",
-                                                                repo.owner
-                                                            )
-                                                        } else if repo.private {
-                                                            "Personnel · Privé".to_string()
-                                                        } else {
-                                                            "Personnel · Public".to_string()
-                                                        };
-                                                        let resp = resp
-                                                            .on_hover_cursor(
-                                                                egui::CursorIcon::PointingHand,
-                                                            )
-                                                            .on_hover_text(format!(
-                                                                "{} — {}",
-                                                                repo.full_name, hover_kind
-                                                            ));
-                                                        let row_inner = row_outer
-                                                            .shrink2(egui::vec2(6.0, 1.0));
-                                                        if resp.hovered() {
-                                                            ui.painter().rect_filled(
-                                                                row_inner,
-                                                                6.0,
-                                                                row_hover_bg,
-                                                            );
-                                                        }
-                                                        let icon_rect =
-                                                            egui::Rect::from_center_size(
-                                                                egui::pos2(
-                                                                    row_inner.left() + 14.0,
-                                                                    row_inner.center().y,
-                                                                ),
-                                                                egui::vec2(15.0, 15.0),
-                                                            );
-                                                        let folder_col = if repo.is_org {
-                                                            org_accent
-                                                        } else if repo.private {
-                                                            GOLD
-                                                        } else if is_active || resp.hovered() {
-                                                            TEXT
-                                                        } else {
-                                                            TEXT_SOFT
-                                                        };
-                                                        theme::folder(
-                                                            ui.painter(),
-                                                            icon_rect,
-                                                            folder_col,
-                                                            false,
-                                                        );
-
-                                                        // Badge configuration: clearly distinguish ORG vs PRIVÉ vs PUBLIC
-                                                        let (badge_txt, badge_col, show_lock) =
-                                                            if repo.is_org && repo.private {
-                                                                ("ORG", org_accent, true)
-                                                            } else if repo.is_org {
-                                                                ("ORG", org_accent, false)
-                                                            } else if repo.private {
-                                                                ("PRIVÉ", GOLD, true)
-                                                            } else {
-                                                                ("PUBLIC", MUTED, false)
-                                                            };
-
-                                                        let badge_galley =
-                                                            ui.painter().layout_no_wrap(
-                                                                badge_txt.to_string(),
-                                                                theme::semibold(9.5),
-                                                                badge_col,
-                                                            );
-                                                        let lock_extra =
-                                                            if show_lock { 13.0 } else { 0.0 };
-                                                        let badge_w = badge_galley.size().x
-                                                            + 10.0
-                                                            + lock_extra;
-                                                        let badge_h = 16.0;
-                                                        let right_pad =
-                                                            if is_active { 26.0 } else { 8.0 };
-                                                        let badge_rect =
-                                                            egui::Rect::from_min_size(
-                                                                egui::pos2(
-                                                                    row_inner.right()
-                                                                        - right_pad
-                                                                        - badge_w,
-                                                                    row_inner.center().y
-                                                                        - badge_h * 0.5,
-                                                                ),
-                                                                egui::vec2(badge_w, badge_h),
-                                                            );
-                                                        ui.painter().rect(
-                                                            badge_rect,
-                                                            4.0,
-                                                            badge_col.gamma_multiply(0.14),
-                                                            egui::Stroke::new(
-                                                                1.0,
-                                                                badge_col.gamma_multiply(0.45),
-                                                            ),
-                                                            egui::StrokeKind::Inside,
-                                                        );
-                                                        if show_lock {
-                                                            let lock_r =
-                                                                egui::Rect::from_center_size(
-                                                                    egui::pos2(
-                                                                        badge_rect.left() + 8.0,
-                                                                        badge_rect.center().y,
-                                                                    ),
-                                                                    egui::vec2(9.5, 9.5),
-                                                                );
-                                                            theme::lock_icon(
-                                                                ui.painter(),
-                                                                lock_r,
-                                                                badge_col,
-                                                            );
-                                                        }
-                                                        ui.painter().galley(
-                                                            egui::pos2(
-                                                                badge_rect.left()
-                                                                    + 5.0
-                                                                    + lock_extra,
-                                                                badge_rect.center().y
-                                                                    - badge_galley.size().y * 0.5,
-                                                            ),
-                                                            badge_galley,
-                                                            badge_col,
-                                                        );
-
-                                                        let right_reserved =
-                                                            34.0 + badge_w + right_pad + 6.0;
-                                                        let name_galley = truncate_text_to_px(
-                                                            ui.painter(),
-                                                            &display_name,
-                                                            if is_active {
-                                                                theme::semibold(12.5)
-                                                            } else {
-                                                                egui::FontId::proportional(12.5)
-                                                            },
-                                                            if is_active || resp.hovered() {
-                                                                TEXT
-                                                            } else {
-                                                                TEXT_SOFT
-                                                            },
-                                                            (row_inner.width() - right_reserved)
-                                                                .max(40.0),
-                                                        );
-                                                        ui.painter().galley(
-                                                            egui::pos2(
-                                                                row_inner.left() + 30.0,
-                                                                row_inner.center().y
-                                                                    - name_galley.size().y * 0.5,
-                                                            ),
-                                                            name_galley,
-                                                            if is_active || resp.hovered() {
-                                                                TEXT
-                                                            } else {
-                                                                TEXT_SOFT
-                                                            },
-                                                        );
-                                                        if is_active {
-                                                            theme::check(
-                                                                ui.painter(),
-                                                                egui::pos2(
-                                                                    row_inner.right() - 12.0,
-                                                                    row_inner.center().y,
-                                                                ),
-                                                                11.0,
-                                                                TEXT,
-                                                            );
-                                                        }
-                                                        if resp.clicked() {
-                                                            clone_github_repo = Some(repo.clone());
-                                                            close_menu = true;
-                                                        }
-                                                    }
-                                                });
-                                            ui.add_space(4.0);
-                                            let sep_y2 = ui.cursor().top();
-                                            ui.painter().hline(
-                                                ui.max_rect().x_range(),
-                                                sep_y2,
-                                                egui::Stroke::new(1.0, BORDER),
-                                            );
-                                            ui.add_space(2.0);
-                                            let (priv_outer, priv_resp) =
-                                                ui.allocate_exact_size(
-                                                    egui::vec2(sub_w, 32.0),
-                                                    egui::Sense::click(),
-                                                );
-                                            let priv_resp = priv_resp
-                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                .on_hover_text(self.tr(
-                                                    "Configure personal & Organization GitHub API keys",
-                                                    "Configurer vos clés API GitHub (Compte personnel & Organisation)",
-                                                ));
-                                            let priv_inner =
-                                                priv_outer.shrink2(egui::vec2(6.0, 1.0));
-                                            if priv_resp.hovered() {
-                                                ui.painter().rect_filled(
-                                                    priv_inner,
-                                                    6.0,
-                                                    row_hover_bg,
-                                                );
-                                            }
-                                            let lock_r = egui::Rect::from_center_size(
-                                                egui::pos2(
-                                                    priv_inner.left() + 14.0,
-                                                    priv_inner.center().y,
-                                                ),
-                                                egui::vec2(12.0, 12.0),
-                                            );
-                                            theme::lock_icon(ui.painter(), lock_r, GOLD);
-                                            let footer_lbl = if !self.github.org_enabled
-                                                || self.github.org_token.trim().is_empty()
-                                            {
-                                                self.tr(
-                                                    "Private repos / Organization key…",
-                                                    "Dépôts privés / Clé Organisation…",
-                                                )
-                                            } else {
-                                                self.tr(
-                                                    "GitHub & Organization keys…",
-                                                    "Clés GitHub & Organisation…",
-                                                )
-                                            };
-                                            ui.painter().text(
-                                                egui::pos2(
-                                                    priv_inner.left() + 28.0,
-                                                    priv_inner.center().y,
-                                                ),
-                                                egui::Align2::LEFT_CENTER,
-                                                footer_lbl,
-                                                theme::semibold(12.0),
-                                                GOLD,
-                                            );
-                                            if priv_resp.clicked() {
-                                                open_github_connect = true;
-                                                close_menu = true;
-                                            }
-                                        }
-                                    }
+                                        egui::FontId::proportional(11.5)
+                                    },
+                                    if is_cloned { TEXT } else { TEXT_SOFT },
+                                );
+                                ui.painter().text(
+                                    egui::pos2(r.left() + 8.0, r.bottom() - 8.0),
+                                    egui::Align2::LEFT_CENTER,
+                                    if repo.private {
+                                        "Privé"
+                                    } else {
+                                        "Public"
+                                    },
+                                    egui::FontId::proportional(10.0),
+                                    DIM,
+                                );
+                                ui.painter().text(
+                                    egui::pos2(r.right() - 8.0, r.center().y),
+                                    egui::Align2::RIGHT_CENTER,
+                                    if is_cloned { "Cloné" } else { "Cloner" },
+                                    if is_cloned {
+                                        theme::semibold(10.0)
+                                    } else {
+                                        egui::FontId::proportional(10.0)
+                                    },
+                                    if is_cloned { GREEN } else { MUTED },
+                                );
+                                if resp.clicked() {
+                                    clone_github_repo = Some(repo.clone());
+                                    close_menu = true;
                                 }
                             }
-                        });
-                });
-            sub_rect = Some(sub_area.response.rect);
-        }
+                        } else {
+                            let sample_repos: [(&str, &str, bool); 3] = [
+                                ("MyMasha/mashflow", "Public · main", true),
+                                ("MyMasha/core-agent", "Privé · main", false),
+                                ("MyMasha/ui-tokens", "Public · dev", false),
+                            ];
+                            for (rname, rmeta, is_cloned) in sample_repos {
+                                let (r, resp) = ui.allocate_exact_size(
+                                    egui::vec2(210.0, 32.0),
+                                    egui::Sense::click(),
+                                );
+                                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if is_cloned || resp.hovered() {
+                                    ui.painter().rect_filled(r, 6.0, hover_row_bg);
+                                }
+                                ui.painter().text(
+                                    egui::pos2(r.left() + 8.0, r.top() + 10.0),
+                                    egui::Align2::LEFT_CENTER,
+                                    rname,
+                                    if is_cloned {
+                                        theme::semibold(11.5)
+                                    } else {
+                                        egui::FontId::proportional(11.5)
+                                    },
+                                    if is_cloned { TEXT } else { TEXT_SOFT },
+                                );
+                                ui.painter().text(
+                                    egui::pos2(r.left() + 8.0, r.bottom() - 8.0),
+                                    egui::Align2::LEFT_CENTER,
+                                    rmeta,
+                                    egui::FontId::proportional(10.0),
+                                    DIM,
+                                );
+                                ui.painter().text(
+                                    egui::pos2(r.right() - 8.0, r.center().y),
+                                    egui::Align2::RIGHT_CENTER,
+                                    if is_cloned { "Cloné" } else { "Cloner" },
+                                    if is_cloned {
+                                        theme::semibold(10.0)
+                                    } else {
+                                        egui::FontId::proportional(10.0)
+                                    },
+                                    if is_cloned { GREEN } else { MUTED },
+                                );
+                                if resp.clicked() {
+                                    open_github_connect = true;
+                                    close_menu = true;
+                                }
+                            }
+                        }
 
-        if refresh_github {
-            self.github_repos_fetched_once = false;
-            self.ensure_github_repos_loaded(true);
-        }
+                        ui.add_space(2.0);
+                        let sep_gh = ui.cursor().top();
+                        ui.painter().hline(
+                            ui.max_rect().x_range(),
+                            sep_gh,
+                            egui::Stroke::new(1.0, egui::Color32::from_rgb(0x24, 0x24, 0x22)),
+                        );
+                        ui.add_space(2.0);
+
+                        let (cl_r, cl_resp) = ui.allocate_exact_size(
+                            egui::vec2(210.0, 22.0),
+                            egui::Sense::click(),
+                        );
+                        let cl_resp = cl_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        ui.painter().text(
+                            egui::pos2(cl_r.left() + 6.0, cl_r.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            self.tr("+  Clone via a GitHub URL…", "+  Cloner via une URL GitHub…"),
+                            egui::FontId::proportional(11.0),
+                            GOLD,
+                        );
+                        if cl_resp.clicked() {
+                            open_github_connect = true;
+                            close_menu = true;
+                        }
+                    });
+            });
+
+        let r1 = p1_area.response.rect;
+        let r2 = p2_area.response.rect;
+        let r3 = p3_area.response.rect;
+
         if let Some(choice) = selected_path_action {
             self.select_project_workspace(choice);
         }
@@ -2759,17 +2201,16 @@ impl DesktopApp {
             self.select_or_clone_github_repo(repo);
         }
 
-        // Click outside closes the project dropdown
         let clicked_outside = !self.project_menu_just_opened
             && ctx.input(|i| i.pointer.any_pressed())
             && ctx.input(|i| {
                 i.pointer.interact_pos().is_some_and(|pos| {
-                    !main_rect.contains(pos) && !sub_rect.is_some_and(|sr| sr.contains(pos))
+                    !r1.contains(pos) && !r2.contains(pos) && !r3.contains(pos)
                 })
             });
         self.project_menu_just_opened = false;
 
-        if close_menu || clicked_outside {
+        if close_menu || clicked_outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.project_menu_open = None;
             self.project_submenu = None;
         }

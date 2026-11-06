@@ -2246,8 +2246,8 @@ impl DesktopApp {
                     false
                 };
                 let chat_hint = self.tr(
-                    "Ask anything, @ to mention, / for actions",
-                    "Ask anything, @ to mention, / for actions",
+                    "Ask a question or describe a change…",
+                    "Posez une question ou décrivez une modification…",
                 );
                 let input_font = egui::FontId::proportional(INPUT_FONT_SIZE);
                 let input_wrap_w = (composer_rect.width() - 32.0).max(120.0);
@@ -2287,36 +2287,38 @@ impl DesktopApp {
                 );
                 actions.spacing_mut().item_spacing.x = 8.0;
 
-                // ── Left controls: `+`, `<Model> ⌃`, and subtle `✨` Enhance ──
+                // ── Left controls: `[+]`, `[Model ▾]`, `[Effort : Élevé ▾]` ──
                 let plus_rect = egui::Rect::from_center_size(
-                    egui::pos2(actions_rect.left() + 12.0, actions_rect.center().y),
-                    egui::vec2(26.0, 26.0),
+                    egui::pos2(actions_rect.left() + 14.0, actions_rect.center().y),
+                    egui::vec2(28.0, 28.0),
                 );
                 let plus_resp = actions
                     .interact(plus_rect, egui::Id::new("chat-attach"), egui::Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text(self.tr(
-                        "Attach files or share a folder (+)",
-                        "Joindre des fichiers ou partager un dossier (+)",
+                        "Add files, folder, URL or image (+)",
+                        "Ajouter des fichiers, un dossier, une URL ou une image (+)",
                     ));
-                let plus_t = theme::animate_hover(
-                    actions.ctx(),
-                    egui::Id::new("chat-plus-hover"),
-                    plus_resp.hovered() || self.composer_menu_open.is_some(),
+                let plus_active = plus_resp.hovered() || self.composer_menu_open.is_some();
+                actions.painter().rect_filled(
+                    plus_rect,
+                    7.0,
+                    egui::Color32::from_rgb(0x22, 0x22, 0x20),
                 );
-                if plus_t > 0.01 {
-                    actions.painter().rect_filled(
-                        plus_rect,
-                        6.0,
-                        SURFACE_RAISED.gamma_multiply(plus_t),
-                    );
-                }
-                theme::plus(
-                    actions.painter(),
-                    plus_rect.shrink(6.0),
-                    theme::lerp_color(MUTED, TEXT, plus_t),
-                    11.5 + plus_t * 1.0,
+                actions.painter().rect_stroke(
+                    plus_rect,
+                    7.0,
+                    egui::Stroke::new(
+                        1.0,
+                        if plus_active {
+                            GOLD
+                        } else {
+                            egui::Color32::from_rgb(0x2E, 0x2E, 0x2B)
+                        },
+                    ),
+                    egui::StrokeKind::Inside,
                 );
+                theme::plus(actions.painter(), plus_rect, TEXT, 12.0);
                 if plus_resp.clicked() {
                     if self.composer_menu_open.is_some() {
                         self.composer_menu_open = None;
@@ -2329,60 +2331,15 @@ impl DesktopApp {
                 let model_rect = self.draw_model_selector_pill(
                     &mut actions,
                     "chat-model-pill",
-                    plus_rect.right() + 6.0,
+                    plus_rect.right() + 8.0,
                     actions_rect.center().y,
                 );
                 let effort_rect = self.draw_effort_selector_pill(
                     &mut actions,
                     "chat-effort-pill",
-                    model_rect.right() + 4.0,
+                    model_rect.right() + 8.0,
                     actions_rect.center().y,
                 );
-
-                let enh_label = if self.is_enhancing(false) {
-                    "✨ ...".to_string()
-                } else {
-                    "✨".to_string()
-                };
-                let enh_galley = actions.painter().layout_no_wrap(
-                    enh_label,
-                    egui::FontId::proportional(12.5),
-                    if self.is_enhancing(false) { GOLD } else { MUTED },
-                );
-                let enh_rect = egui::Rect::from_center_size(
-                    egui::pos2(effort_rect.right() + 16.0, actions_rect.center().y),
-                    egui::vec2(26.0, 24.0),
-                );
-                let enh_resp = actions
-                    .interact(enh_rect, egui::Id::new("chat-enhance"), egui::Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(self.tr(
-                        "Rewrite & enrich your prompt with AI before sending",
-                        "Réécrire et enrichir votre prompt avec l'IA avant l'envoi",
-                    ));
-                let enh_t = theme::animate_hover(
-                    actions.ctx(),
-                    egui::Id::new("chat-enh-hover"),
-                    enh_resp.hovered() || self.is_enhancing(false),
-                );
-                if enh_t > 0.01 {
-                    actions.painter().rect_filled(
-                        enh_rect,
-                        6.0,
-                        SURFACE_RAISED.gamma_multiply(enh_t),
-                    );
-                }
-                actions.painter().galley(
-                    egui::pos2(
-                        enh_rect.center().x - enh_galley.size().x / 2.0,
-                        enh_rect.center().y - enh_galley.size().y / 2.0,
-                    ),
-                    enh_galley,
-                    theme::lerp_color(MUTED, GOLD, enh_t),
-                );
-                if enh_resp.clicked() && !self.is_enhancing(false) {
-                    self.trigger_enhance_prompt(false);
-                }
 
                 let can_send = (!self.chat_input.trim().is_empty()
                     || !self.current_images().is_empty())
@@ -2390,12 +2347,12 @@ impl DesktopApp {
                 let running = self.engines.contains_key(&conversation_id);
                 if running && can_send {
                     let q_btn_gal = actions.painter().layout_no_wrap(
-                        "⏳ + File".to_string(),
+                        "+ File".to_string(),
                         egui::FontId::proportional(11.5),
                         GOLD,
                     );
                     let q_btn_rect = egui::Rect::from_min_size(
-                        egui::pos2(enh_rect.right() + 6.0, actions_rect.center().y - 12.0),
+                        egui::pos2(effort_rect.right() + 8.0, actions_rect.center().y - 12.0),
                         egui::vec2(q_btn_gal.size().x + 16.0, 24.0),
                     );
                     let q_btn_resp = actions
@@ -2426,10 +2383,10 @@ impl DesktopApp {
                     }
                 }
 
-                // ── Right controls: `🛡 Mode ⌃`, Context Ring, `🎤` Mic, and circular `→` Send ──
+                // ── Right control: Circular Terracotta `#D97757` `↑` Send / Stop button ──
                 let send_rect = egui::Rect::from_center_size(
-                    egui::pos2(actions_rect.right() - 14.0, actions_rect.center().y),
-                    egui::vec2(28.0, 28.0),
+                    egui::pos2(actions_rect.right() - 15.0, actions_rect.center().y),
+                    egui::vec2(30.0, 30.0),
                 );
                 if running {
                     let stop_resp = actions
@@ -2442,12 +2399,12 @@ impl DesktopApp {
                     );
                     actions.painter().circle_filled(
                         send_rect.center(),
-                        13.5 + 1.0 * stop_t,
-                        theme::lerp_color(SURFACE, SURFACE_RAISED, stop_t),
+                        14.0,
+                        theme::lerp_color(SURFACE_RAISED, BORDER_STRONG, stop_t),
                     );
                     actions.painter().circle_stroke(
                         send_rect.center(),
-                        13.5 + 1.0 * stop_t,
+                        14.0,
                         egui::Stroke::new(1.4, theme::lerp_color(MUTED, TEXT, stop_t)),
                     );
                     actions.painter().rect_filled(
@@ -2458,7 +2415,7 @@ impl DesktopApp {
                     if stop_resp.clicked() {
                         self.pause(conversation_id.clone());
                         self.toast(
-                            self.tr("Stopping conversation.", "Arret de la conversation."),
+                            self.tr("Stopping conversation.", "Arrêt de la conversation."),
                             false,
                         );
                     }
@@ -2478,137 +2435,25 @@ impl DesktopApp {
                         } else {
                             egui::CursorIcon::Default
                         });
-                    let send_t = theme::animate_hover(
-                        actions.ctx(),
-                        egui::Id::new("chat-send-hover"),
-                        can_send && send_resp.hovered(),
-                    );
-                    let bg_fill = if can_send {
-                        theme::lerp_color(SURFACE_RAISED, BORDER_STRONG, send_t)
-                    } else {
-                        SURFACE_RAISED
-                    };
-                    let fg_col = if can_send {
-                        theme::lerp_color(TEXT_SOFT, TEXT, send_t)
-                    } else {
-                        DIM
-                    };
-                    let radius = 13.5 + 1.2 * send_t;
-                    actions.painter().circle_filled(send_rect.center(), radius, bg_fill);
-                    if can_send {
-                        actions.painter().circle_stroke(
-                            send_rect.center(),
-                            radius,
-                            egui::Stroke::new(
-                                1.0,
-                                theme::lerp_color(BORDER_STRONG, TEXT_SOFT, send_t * 0.5),
-                            ),
-                        );
-                    }
-                    let arrow_c =
-                        egui::pos2(send_rect.center().x + 1.5 * send_t, send_rect.center().y);
-                    let stroke = egui::Stroke::new(1.8, fg_col);
+                    actions.painter().circle_filled(send_rect.center(), 15.0, GOLD);
+                    let c = send_rect.center();
+                    let arrow_stroke = egui::Stroke::new(1.9, BASE);
                     actions.painter().line_segment(
-                        [
-                            egui::pos2(arrow_c.x - 4.5, arrow_c.y),
-                            egui::pos2(arrow_c.x + 4.0, arrow_c.y),
-                        ],
-                        stroke,
+                        [egui::pos2(c.x, c.y + 5.0), egui::pos2(c.x, c.y - 5.0)],
+                        arrow_stroke,
                     );
                     actions.painter().line_segment(
-                        [
-                            egui::pos2(arrow_c.x + 0.5, arrow_c.y - 3.8),
-                            egui::pos2(arrow_c.x + 4.5, arrow_c.y),
-                        ],
-                        stroke,
+                        [egui::pos2(c.x - 4.2, c.y - 1.0), egui::pos2(c.x, c.y - 5.2)],
+                        arrow_stroke,
                     );
                     actions.painter().line_segment(
-                        [
-                            egui::pos2(arrow_c.x + 0.5, arrow_c.y + 3.8),
-                            egui::pos2(arrow_c.x + 4.5, arrow_c.y),
-                        ],
-                        stroke,
+                        [egui::pos2(c.x + 4.2, c.y - 1.0), egui::pos2(c.x, c.y - 5.2)],
+                        arrow_stroke,
                     );
                     if send_resp.clicked() && can_send {
                         self.send_chat();
                     }
                 }
-
-                let mic_rect = egui::Rect::from_center_size(
-                    egui::pos2(send_rect.left() - 18.0, actions_rect.center().y),
-                    egui::vec2(26.0, 26.0),
-                );
-                let mic_resp = actions
-                    .interact(mic_rect, egui::Id::new("chat-mic"), egui::Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(if self.listening {
-                        self.tr("Stop voice dictation", "Arrêter la dictée vocale")
-                    } else {
-                        self.tr("Voice dictation (Speech-to-Text)", "Dictée vocale (Speech-to-Text)")
-                    });
-                let mic_t = theme::animate_hover(
-                    actions.ctx(),
-                    egui::Id::new("chat-mic-hover"),
-                    mic_resp.hovered(),
-                );
-                if self.listening {
-                    let pulse = ((actions.input(|i| i.time) * 6.0).sin() as f32 * 0.5 + 0.5) * 3.0;
-                    actions.painter().circle_filled(
-                        mic_rect.center(),
-                        12.0 + pulse,
-                        egui::Color32::from_rgba_unmultiplied(0xE5, 0x48, 0x4D, 50),
-                    );
-                } else if mic_t > 0.01 {
-                    actions.painter().rect_filled(
-                        mic_rect,
-                        6.0,
-                        SURFACE_RAISED.gamma_multiply(mic_t),
-                    );
-                }
-                theme::mic(
-                    actions.painter(),
-                    mic_rect.center(),
-                    13.0,
-                    if self.listening {
-                        RED
-                    } else {
-                        theme::lerp_color(MUTED, TEXT, mic_t)
-                    },
-                );
-                if mic_resp.clicked() {
-                    self.toggle_speech(false);
-                }
-
-                let ring_center = egui::pos2(mic_rect.left() - 16.0, actions_rect.center().y);
-                let ring_rect = egui::Rect::from_center_size(ring_center, egui::vec2(26.0, 26.0));
-                let ring_resp =
-                    actions.interact(ring_rect, egui::Id::new("chat-context"), egui::Sense::click());
-                let ring_t = theme::animate_hover(
-                    actions.ctx(),
-                    egui::Id::new("chat-ring-hover"),
-                    ring_resp.hovered() || self.context_open,
-                );
-                let limit = self.context_limit();
-                let fraction = (self.context_tokens() as f32 / limit as f32).clamp(0.0, 1.0);
-                let ring_color = if fraction >= 0.9 {
-                    RED
-                } else if fraction >= 0.7 {
-                    GOLD
-                } else {
-                    theme::lerp_color(MUTED, TEXT, ring_t)
-                };
-                theme::context_ring(actions.painter(), ring_center, 11.0, fraction, ring_color);
-                if ring_resp.clicked() {
-                    let next = !self.context_open;
-                    self.set_right_panel_open(next, true);
-                }
-
-                let _ = self.draw_mode_selector_pill(
-                    &mut actions,
-                    "chat-mode-pill",
-                    ring_rect.left() - 6.0,
-                    actions_rect.center().y,
-                );
 
                 if enter && can_send {
                     let slash_items = self.matching_slash_items(&self.chat_input);

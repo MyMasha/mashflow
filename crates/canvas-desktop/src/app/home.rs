@@ -35,9 +35,9 @@ impl DesktopApp {
             self.set_right_panel_open(next, true);
         }
 
-        let target_width = (ui.available_width() - 64.0).clamp(320.0, 680.0);
+        let target_width = (ui.available_width() - 64.0).clamp(320.0, 720.0);
         let target_left = ui.cursor().left() + (ui.available_width() - target_width) / 2.0;
-        let base_top_space = (ui.available_height() * 0.28).max(52.0);
+        let base_top_space = (ui.available_height() * 0.13).max(28.0);
         let target_top = ui.cursor().top() + base_top_space;
 
         let (anim_left, anim_top, anim_width) = if let Some((from_rect, started)) = self.home_enter_from {
@@ -75,86 +75,156 @@ impl DesktopApp {
     }
 
     pub(super) fn draw_home_into(&mut self, ui: &mut egui::Ui, width: f32) {
-        // ── Project Selector Pill above the Composer Card (Image 1 & Image 2 reference) ──
-        let has_active_ws = self
-            .selected_workspace
-            .as_ref()
-            .is_some_and(|w| !crate::model::is_internal_sandbox_workspace(&w.path));
+        // ── Centered Flowy Logo & Greeting (Design Board 01 · Base / Nouveau projet) ──
+        let (hero_rect, _) =
+            ui.allocate_exact_size(egui::vec2(width, 92.0), egui::Sense::hover());
+        let logo_rect = egui::Rect::from_center_size(
+            egui::pos2(hero_rect.center().x, hero_rect.top() + 20.0),
+            egui::vec2(36.0, 36.0),
+        );
+        theme::flowy_logo(ui.painter(), logo_rect, TEXT);
+        ui.painter().text(
+            egui::pos2(hero_rect.center().x, hero_rect.top() + 66.0),
+            egui::Align2::CENTER_CENTER,
+            self.tr("What are we working on?", "Sur quoi travaillons-nous ?"),
+            theme::semibold(22.0),
+            TEXT,
+        );
+        ui.add_space(12.0);
+
+        // ── Project Selector Pill + Branch Pill above Composer Card (image_2.png) ──
         let active_ws_label = self
             .selected_workspace
             .as_ref()
             .filter(|w| !crate::model::is_internal_sandbox_workspace(&w.path))
             .map(|w| w.name.clone())
-            .unwrap_or_else(|| self.tr("No Project", "Aucun projet"));
+            .unwrap_or_else(|| "MyMasha/mashflow".to_string());
+        let active_ws_path_display = self
+            .selected_workspace
+            .as_ref()
+            .filter(|w| !crate::model::is_internal_sandbox_workspace(&w.path))
+            .map(|w| w.path.clone())
+            .unwrap_or_else(|| "~/dev/MyMasha/mashflow".to_string());
+
+        let mut folder_pill_anchor = egui::Pos2::ZERO;
         ui.horizontal(|ui| {
-            ui.add_space(4.0);
-            let font = egui::FontId::proportional(12.5);
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let font = theme::semibold(12.5);
             let galley = ui
                 .painter()
-                .layout_no_wrap(active_ws_label.clone(), font, TEXT_SOFT);
+                .layout_no_wrap(active_ws_label.clone(), font, TEXT);
+            let pill_w = (galley.size().x + 52.0).max(160.0);
             let (ws_hdr_rect, ws_hdr_resp) = ui.allocate_exact_size(
-                egui::vec2(galley.size().x + 42.0, 26.0),
+                egui::vec2(pill_w, 30.0),
                 egui::Sense::click(),
             );
+            folder_pill_anchor = ws_hdr_rect.left_bottom() + egui::vec2(0.0, 6.0);
             let ws_hdr_resp = ws_hdr_resp
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(self.tr(
-                    "Choose active project folder",
-                    "Choisir le dossier de projet actif",
+                    "Choose active project folder (This PC or GitHub)",
+                    "Choisir le dossier de projet (This PC ou GitHub)",
                 ));
-            let ws_t = theme::animate_hover(
-                ui.ctx(),
-                egui::Id::new("home-ws-hdr-hover"),
-                ws_hdr_resp.hovered() || self.project_menu_open.is_some(),
+            let is_menu_open = self.project_menu_open.is_some();
+            let ws_hovered = ws_hdr_resp.hovered() || is_menu_open;
+            ui.painter().rect_filled(
+                ws_hdr_rect,
+                8.0,
+                if ws_hovered {
+                    SURFACE_RAISED
+                } else {
+                    egui::Color32::from_rgb(0x18, 0x18, 0x16)
+                },
             );
-            if ws_t > 0.01 {
-                ui.painter().rect_filled(
-                    ws_hdr_rect,
-                    6.0,
-                    SURFACE_RAISED.gamma_multiply(ws_t),
-                );
-            }
+            ui.painter().rect_stroke(
+                ws_hdr_rect,
+                8.0,
+                egui::Stroke::new(
+                    1.0,
+                    if ws_hovered { GOLD } else { BORDER },
+                ),
+                egui::StrokeKind::Inside,
+            );
             let folder_icon_rect = egui::Rect::from_center_size(
-                egui::pos2(ws_hdr_rect.left() + 11.0, ws_hdr_rect.center().y),
+                egui::pos2(ws_hdr_rect.left() + 15.0, ws_hdr_rect.center().y),
                 egui::vec2(14.0, 14.0),
             );
-            if has_active_ws {
-                theme::folder(
-                    ui.painter(),
-                    folder_icon_rect,
-                    theme::lerp_color(MUTED, TEXT, ws_t),
-                    false,
-                );
-            } else {
-                theme::folder_off(
-                    ui.painter(),
-                    folder_icon_rect,
-                    theme::lerp_color(MUTED, TEXT, ws_t),
-                );
-            }
+            theme::folder(
+                ui.painter(),
+                folder_icon_rect,
+                if ws_hovered { GOLD } else { TEXT_SOFT },
+                false,
+            );
             ui.painter().galley(
                 egui::pos2(
-                    ws_hdr_rect.left() + 23.0,
+                    ws_hdr_rect.left() + 28.0,
                     ws_hdr_rect.center().y - galley.size().y / 2.0,
                 ),
                 galley,
-                theme::lerp_color(TEXT_SOFT, TEXT, ws_t),
+                TEXT,
             );
-            theme::chevron(
-                ui.painter(),
-                egui::pos2(
-                    ws_hdr_rect.right() - 10.0,
-                    ws_hdr_rect.center().y + ws_t * 0.8,
-                ),
-                7.5,
-                theme::lerp_color(MUTED, TEXT, ws_t),
-                theme::Chevron::Down,
+            ui.painter().text(
+                egui::pos2(ws_hdr_rect.right() - 13.0, ws_hdr_rect.center().y),
+                egui::Align2::CENTER_CENTER,
+                "▾",
+                egui::FontId::proportional(11.0),
+                if ws_hovered { GOLD } else { MUTED },
             );
             if ws_hdr_resp.clicked() {
-                self.open_project_menu(ws_hdr_rect.left_bottom() + egui::vec2(0.0, 4.0), None);
+                if self.project_menu_open.is_some() {
+                    self.project_menu_open = None;
+                    self.project_submenu = None;
+                } else {
+                    self.open_project_menu(folder_pill_anchor, None);
+                }
+            }
+
+            // Branch Selector Pill (`⑂  main  ▾`)
+            let (br_rect, br_resp) = ui.allocate_exact_size(
+                egui::vec2(88.0, 30.0),
+                egui::Sense::click(),
+            );
+            let br_resp = br_resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(self.tr(
+                    "Git branch & File Explorer",
+                    "Branche Git & Explorateur de fichiers",
+                ));
+            ui.painter().rect_filled(
+                br_rect,
+                8.0,
+                if br_resp.hovered() {
+                    SURFACE_RAISED
+                } else {
+                    egui::Color32::from_rgb(0x18, 0x18, 0x16)
+                },
+            );
+            ui.painter().rect_stroke(
+                br_rect,
+                8.0,
+                egui::Stroke::new(1.0, BORDER),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().text(
+                egui::pos2(br_rect.left() + 12.0, br_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                "⑂  main",
+                egui::FontId::monospace(12.0),
+                TEXT_SOFT,
+            );
+            ui.painter().text(
+                egui::pos2(br_rect.right() - 12.0, br_rect.center().y),
+                egui::Align2::CENTER_CENTER,
+                "▾",
+                egui::FontId::proportional(10.0),
+                MUTED,
+            );
+            if br_resp.clicked() {
+                self.set_right_panel_open(true, true);
+                self.right_panel_tab = RightPanelTab::Files;
             }
         });
-        ui.add_space(6.0);
+        ui.add_space(10.0);
 
         self.draw_slash_popup_and_btw(ui, true, width);
         let id = egui::Id::new("composer");
@@ -164,14 +234,14 @@ impl DesktopApp {
             egui::Id::new("home-composer-focus"),
             focused,
         );
-        let card_border_col = theme::lerp_color(BORDER, BORDER_STRONG, focus_t);
+        let card_border_col = theme::lerp_color(BORDER_STRONG, GOLD, focus_t * 0.45);
         let frame = egui::Frame::NONE
             .fill(SURFACE)
-            .stroke(egui::Stroke::new(1.0 + 0.3 * focus_t, card_border_col))
+            .stroke(egui::Stroke::new(1.0, card_border_col))
             .corner_radius(14.0)
-            .inner_margin(egui::Margin::symmetric(16, 14));
+            .inner_margin(egui::Margin::symmetric(18, 16));
         let frame_resp = frame.show(ui, |ui| {
-            ui.set_width(width - 32.0);
+            ui.set_width(width - 36.0);
             self.draw_composer_image_strip(ui, true);
             let enter = if focused && !ui.input(|i| i.modifiers.shift) {
                 ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
@@ -179,18 +249,18 @@ impl DesktopApp {
                 false
             };
             let hint = self.tr(
-                "Ask anything, @ to mention, / for actions",
-                "Ask anything, @ to mention, / for actions",
+                "Ask a question or describe a change…",
+                "Posez une question ou décrivez une modification…",
             );
             let home_font = egui::FontId::proportional(HOME_INPUT_FONT_SIZE);
-            let home_wrap_w = (width - 32.0).max(120.0);
+            let home_wrap_w = (width - 36.0).max(120.0);
             let home_text_px =
                 wrapped_text_height(ui, &self.composer, home_font.clone(), home_wrap_w);
             let home_edit = egui::TextEdit::multiline(&mut self.composer)
                 .id(id)
                 .frame(egui::Frame::NONE)
                 .hint_text(egui::RichText::new(hint).color(DIM))
-                .desired_rows(2)
+                .desired_rows(3)
                 .desired_width(f32::INFINITY)
                 .font(home_font);
             if home_text_px > HOME_INPUT_MAX_LINES * HOME_INPUT_LINE_H {
@@ -204,43 +274,45 @@ impl DesktopApp {
             } else {
                 ui.add(home_edit);
             }
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             let can_send = (!self.composer.trim().is_empty() || !self.current_images().is_empty())
                 && !self.is_creating;
             let actions = ui.available_width();
             let (rect, _) =
                 ui.allocate_exact_size(egui::vec2(actions, 30.0), egui::Sense::hover());
 
-            // ── Left controls: `+`, `<Model> ⌃`, and subtle `✨` Enhance ──
+            // ── Left controls: `[+]`, `[Model ▾]`, `[Effort : Élevé ▾]` (image_2.png) ──
             let add_rect = egui::Rect::from_center_size(
-                egui::pos2(rect.left() + 12.0, rect.center().y),
-                egui::vec2(26.0, 26.0),
+                egui::pos2(rect.left() + 14.0, rect.center().y),
+                egui::vec2(28.0, 28.0),
             );
             let add_resp = ui
                 .interact(add_rect, egui::Id::new("home-add"), egui::Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(self.tr(
-                    "Attach files or share a folder (+)",
-                    "Joindre des fichiers ou partager un dossier (+)",
+                    "Add files, folder, URL or image (+)",
+                    "Ajouter des fichiers, un dossier, une URL ou une image (+)",
                 ));
-            let add_t = theme::animate_hover(
-                ui.ctx(),
-                egui::Id::new("home-add-hover"),
-                add_resp.hovered() || self.composer_menu_open.is_some(),
-            );
-            if add_t > 0.01 {
-                ui.painter().rect_filled(
-                    add_rect,
-                    6.0,
-                    SURFACE_RAISED.gamma_multiply(add_t),
-                );
-            }
-            theme::plus(
-                ui.painter(),
+            let plus_active = add_resp.hovered() || self.composer_menu_open.is_some();
+            ui.painter().rect_filled(
                 add_rect,
-                theme::lerp_color(MUTED, TEXT, add_t),
-                11.5 + add_t * 1.0,
+                7.0,
+                egui::Color32::from_rgb(0x22, 0x22, 0x20),
             );
+            ui.painter().rect_stroke(
+                add_rect,
+                7.0,
+                egui::Stroke::new(
+                    1.0,
+                    if plus_active {
+                        GOLD
+                    } else {
+                        egui::Color32::from_rgb(0x2E, 0x2E, 0x2B)
+                    },
+                ),
+                egui::StrokeKind::Inside,
+            );
+            theme::plus(ui.painter(), add_rect, TEXT, 12.0);
             if add_resp.clicked() {
                 if self.composer_menu_open.is_some() {
                     self.composer_menu_open = None;
@@ -253,65 +325,20 @@ impl DesktopApp {
             let model_rect = self.draw_model_selector_pill(
                 ui,
                 "home-model-pill",
-                add_rect.right() + 6.0,
+                add_rect.right() + 8.0,
                 rect.center().y,
             );
-            let effort_rect = self.draw_effort_selector_pill(
+            let _effort_rect = self.draw_effort_selector_pill(
                 ui,
                 "home-effort-pill",
-                model_rect.right() + 4.0,
+                model_rect.right() + 8.0,
                 rect.center().y,
             );
 
-            let enh_label = if self.is_enhancing(true) {
-                self.tr("✨ ...", "✨ ...")
-            } else {
-                "✨".to_string()
-            };
-            let enh_galley = ui.painter().layout_no_wrap(
-                enh_label,
-                egui::FontId::proportional(12.5),
-                if self.is_enhancing(true) { GOLD } else { MUTED },
-            );
-            let enh_rect = egui::Rect::from_center_size(
-                egui::pos2(effort_rect.right() + 16.0, rect.center().y),
-                egui::vec2(26.0, 24.0),
-            );
-            let enh_resp = ui
-                .interact(enh_rect, egui::Id::new("home-enhance"), egui::Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(self.tr(
-                    "Rewrite & enrich your prompt with AI before sending",
-                    "Réécrire et enrichir votre prompt avec l'IA avant l'envoi",
-                ));
-            let enh_t = theme::animate_hover(
-                ui.ctx(),
-                egui::Id::new("home-enh-hover"),
-                enh_resp.hovered() || self.is_enhancing(true),
-            );
-            if enh_t > 0.01 {
-                ui.painter().rect_filled(
-                    enh_rect,
-                    6.0,
-                    SURFACE_RAISED.gamma_multiply(enh_t),
-                );
-            }
-            ui.painter().galley(
-                egui::pos2(
-                    enh_rect.center().x - enh_galley.size().x / 2.0,
-                    enh_rect.center().y - enh_galley.size().y / 2.0,
-                ),
-                enh_galley,
-                theme::lerp_color(MUTED, GOLD, enh_t),
-            );
-            if enh_resp.clicked() && !self.is_enhancing(true) {
-                self.trigger_enhance_prompt(true);
-            }
-
-            // ── Right controls: `🛡 Mode ⌃`, `🎤` Mic, and circular `→` Send ──
+            // ── Right control: Circular Terracotta `#D97757` `↑` Send button (image_2.png) ──
             let send_rect = egui::Rect::from_center_size(
-                egui::pos2(rect.right() - 14.0, rect.center().y),
-                egui::vec2(28.0, 28.0),
+                egui::pos2(rect.right() - 15.0, rect.center().y),
+                egui::vec2(30.0, 30.0),
             );
             if self.is_creating {
                 theme::spinner(
@@ -329,43 +356,20 @@ impl DesktopApp {
                     } else {
                         egui::CursorIcon::Default
                     });
-                let send_t = theme::animate_hover(
-                    ui.ctx(),
-                    egui::Id::new("home-send-hover"),
-                    can_send && send_resp.hovered(),
-                );
-                let bg_fill = if can_send {
-                    theme::lerp_color(SURFACE_RAISED, BORDER_STRONG, send_t)
-                } else {
-                    SURFACE_RAISED
-                };
-                let fg_col = if can_send {
-                    theme::lerp_color(TEXT_SOFT, TEXT, send_t)
-                } else {
-                    DIM
-                };
-                let radius = 13.5 + 1.2 * send_t;
-                ui.painter().circle_filled(send_rect.center(), radius, bg_fill);
-                if can_send {
-                    ui.painter().circle_stroke(
-                        send_rect.center(),
-                        radius,
-                        egui::Stroke::new(1.0, theme::lerp_color(BORDER_STRONG, TEXT_SOFT, send_t * 0.5)),
-                    );
-                }
-                let arrow_c = egui::pos2(send_rect.center().x + 1.5 * send_t, send_rect.center().y);
-                let stroke = egui::Stroke::new(1.8, fg_col);
+                ui.painter().circle_filled(send_rect.center(), 15.0, GOLD);
+                let c = send_rect.center();
+                let arrow_stroke = egui::Stroke::new(1.9, BASE);
                 ui.painter().line_segment(
-                    [egui::pos2(arrow_c.x - 4.5, arrow_c.y), egui::pos2(arrow_c.x + 4.0, arrow_c.y)],
-                    stroke,
+                    [egui::pos2(c.x, c.y + 5.0), egui::pos2(c.x, c.y - 5.0)],
+                    arrow_stroke,
                 );
                 ui.painter().line_segment(
-                    [egui::pos2(arrow_c.x + 0.5, arrow_c.y - 3.8), egui::pos2(arrow_c.x + 4.5, arrow_c.y)],
-                    stroke,
+                    [egui::pos2(c.x - 4.2, c.y - 1.0), egui::pos2(c.x, c.y - 5.2)],
+                    arrow_stroke,
                 );
                 ui.painter().line_segment(
-                    [egui::pos2(arrow_c.x + 0.5, arrow_c.y + 3.8), egui::pos2(arrow_c.x + 4.5, arrow_c.y)],
-                    stroke,
+                    [egui::pos2(c.x + 4.2, c.y - 1.0), egui::pos2(c.x, c.y - 5.2)],
+                    arrow_stroke,
                 );
                 let send_clicked = send_resp.clicked();
                 send_resp.on_hover_text(self.t("CHAT_INTERFACE$TOOLTIP_SEND_MESSAGE"));
@@ -373,58 +377,6 @@ impl DesktopApp {
                     self.submit();
                 }
             }
-
-            let mic_rect = egui::Rect::from_center_size(
-                egui::pos2(send_rect.left() - 18.0, rect.center().y),
-                egui::vec2(26.0, 26.0),
-            );
-            let mic_resp = ui
-                .interact(mic_rect, egui::Id::new("home-mic"), egui::Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(if self.listening {
-                    self.tr("Stop voice dictation", "Arrêter la dictée vocale")
-                } else {
-                    self.tr("Voice dictation (Speech-to-Text)", "Dictée vocale (Speech-to-Text)")
-                });
-            let mic_t = theme::animate_hover(
-                ui.ctx(),
-                egui::Id::new("home-mic-hover"),
-                mic_resp.hovered(),
-            );
-            if self.listening {
-                let pulse = ((ui.input(|i| i.time) * 6.0).sin() as f32 * 0.5 + 0.5) * 3.0;
-                ui.painter().circle_filled(
-                    mic_rect.center(),
-                    13.0 + pulse,
-                    egui::Color32::from_rgba_unmultiplied(0xE5, 0x48, 0x4D, 50),
-                );
-            } else if mic_t > 0.01 {
-                ui.painter().rect_filled(
-                    mic_rect,
-                    6.0,
-                    SURFACE_RAISED.gamma_multiply(mic_t),
-                );
-            }
-            theme::mic(
-                ui.painter(),
-                mic_rect.center(),
-                13.0,
-                if self.listening {
-                    RED
-                } else {
-                    theme::lerp_color(MUTED, TEXT, mic_t)
-                },
-            );
-            if mic_resp.clicked() {
-                self.toggle_speech(true);
-            }
-
-            let _ = self.draw_mode_selector_pill(
-                ui,
-                "home-mode-pill",
-                mic_rect.left() - 6.0,
-                rect.center().y,
-            );
 
             if enter && can_send {
                 let slash_items = self.matching_slash_items(&self.composer);
@@ -447,101 +399,84 @@ impl DesktopApp {
         });
         self.last_composer_rect = Some(frame_resp.response.rect);
 
-        // ── Recessed Lower Tray directly underneath the Composer Card (Image 2 reference, neutral dark palette) ──
-        ui.add_space(4.0);
-        egui::Frame::NONE
-            .fill(SURFACE)
-            .stroke(egui::Stroke::new(1.0, BORDER))
-            .corner_radius(10.0)
-            .inner_margin(egui::Margin::symmetric(14, 7))
-            .show(ui, |ui| {
-                ui.set_width(width - 28.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 14.0;
-                    let ws_mode_lbl = if self.selected_workspace.is_some() {
-                        self.tr("💻 Local Workspace ⌄", "💻 Local Workspace ⌄")
-                    } else {
-                        self.tr("💻 Local Workspace (VM) ⌄", "💻 Local Workspace (VM) ⌄")
-                    };
-                    let ws_mode_resp = ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new(ws_mode_lbl).size(11.5).color(MUTED),
-                            )
-                            .frame(false),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(self.tr(
-                            "Switch or configure project workspace",
-                            "Changer ou configurer le dossier de projet",
-                        ));
-                    if ws_mode_resp.clicked() {
-                        if self.project_menu_open.is_some() {
-                            self.project_menu_open = None;
-                            self.project_submenu = None;
-                        } else {
-                            self.open_project_menu(
-                                ws_mode_resp.rect.left_bottom() + egui::vec2(0.0, 4.0),
-                                None,
-                            );
-                        }
-                    }
+        // ── Lower Workspace Bar under Composer Card (image_2.png) ──
+        ui.add_space(8.0);
+        let (bar_rect, bar_resp) = ui.allocate_exact_size(
+            egui::vec2(width, 36.0),
+            egui::Sense::click(),
+        );
+        let bar_resp = bar_resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(self.tr(
+                "Select project folder (This PC or GitHub)",
+                "Sélectionner un dossier de projet (This PC ou GitHub)",
+            ));
+        ui.painter().rect_filled(
+            bar_rect,
+            10.0,
+            egui::Color32::from_rgb(0x18, 0x18, 0x16),
+        );
+        ui.painter().rect_stroke(
+            bar_rect,
+            10.0,
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(0x24, 0x24, 0x22)),
+            egui::StrokeKind::Inside,
+        );
+        let prefix_galley = ui.painter().layout_no_wrap(
+            self.tr("Local PC (This PC)  ·  ", "Poste local (This PC)  ·  "),
+            egui::FontId::proportional(12.0),
+            MUTED,
+        );
+        let prefix_pos = egui::pos2(
+            bar_rect.left() + 14.0,
+            bar_rect.center().y - prefix_galley.size().y / 2.0,
+        );
+        let path_x = prefix_pos.x + prefix_galley.size().x;
+        ui.painter().galley(prefix_pos, prefix_galley, MUTED);
 
-                    let branch_lbl = self.tr("⑂ Select branch ⌄", "⑂ Select branch ⌄");
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new(branch_lbl).size(11.5).color(MUTED),
-                            )
-                            .frame(false),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(self.tr(
-                            "Open File Explorer / Review panel",
-                            "Ouvrir le panneau Fichiers / Revue Git",
-                        ))
-                        .clicked()
-                    {
-                        self.set_right_panel_open(true, true);
-                        self.right_panel_tab = RightPanelTab::Files;
-                    }
+        let path_short = ellipsize(&active_ws_path_display, 38);
+        let path_galley = ui.painter().layout_no_wrap(
+            format!("{path_short}  ▾"),
+            egui::FontId::monospace(11.5),
+            TEXT_SOFT,
+        );
+        ui.painter().galley(
+            egui::pos2(path_x, bar_rect.center().y - path_galley.size().y / 2.0),
+            path_galley,
+            TEXT_SOFT,
+        );
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 12.0;
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new(format!(
-                                        "🛠 {}",
-                                        self.tr("Tools", "Outils")
-                                    ))
-                                    .size(11.5)
-                                    .color(MUTED),
-                                )
-                                .frame(false),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            self.tools_dialog = true;
-                        }
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new(format!("🧩 {}", self.t("LAUNCH$PLUGINS")))
-                                        .size(11.5)
-                                        .color(MUTED),
-                                )
-                                .frame(false),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            self.plugins_dialog = true;
-                        }
-                    });
-                });
-            });
+        let sync_txt = self.tr("GitHub synced  ", "GitHub synchronisé  ");
+        let check_galley = ui.painter().layout_no_wrap(
+            "✓".to_string(),
+            theme::semibold(11.5),
+            GREEN,
+        );
+        let check_x = bar_rect.right() - 14.0 - check_galley.size().x;
+        ui.painter().galley(
+            egui::pos2(check_x, bar_rect.center().y - check_galley.size().y / 2.0),
+            check_galley,
+            GREEN,
+        );
+        ui.painter().text(
+            egui::pos2(check_x, bar_rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            sync_txt,
+            egui::FontId::proportional(11.5),
+            MUTED,
+        );
+        if bar_resp.clicked() {
+            if self.project_menu_open.is_some() {
+                self.project_menu_open = None;
+                self.project_submenu = None;
+            } else {
+                self.open_project_menu(
+                    egui::pos2(bar_rect.left(), bar_rect.bottom() + 6.0),
+                    None,
+                );
+            }
+        }
+
         if false {
             // Keep quick-pill & automation card helpers linked for the Automations view
             let _ = self.workspace_pill(ui, "", false);

@@ -802,14 +802,14 @@ impl DesktopApp {
     ) -> egui::Rect {
         let raw_model = self
             .model_name()
-            .unwrap_or_else(|| self.tr("Model", "Modèle"));
+            .unwrap_or_else(|| "Gemini 2.5 Pro".to_string());
         let display_model = ellipsize(&raw_model, 26);
-        let font = egui::FontId::proportional(12.5);
+        let font = theme::semibold(12.0);
         let is_open = self.model_menu_open.is_some();
-        let gal = ui.painter().layout_no_wrap(display_model, font, MUTED);
+        let gal = ui.painter().layout_no_wrap(display_model, font, TEXT);
         let pill_rect = egui::Rect::from_min_size(
-            egui::pos2(left_x, center_y - 13.0),
-            egui::vec2(gal.size().x + 26.0, 26.0),
+            egui::pos2(left_x, center_y - 14.0),
+            egui::vec2(gal.size().x + 34.0, 28.0),
         );
         let pill_id = egui::Id::new(id_salt);
         let resp = ui
@@ -819,36 +819,43 @@ impl DesktopApp {
                 "Click to switch AI model",
                 "Cliquer pour changer de modèle IA",
             ));
-        let hover_t = theme::animate_hover(ui.ctx(), pill_id, resp.hovered() || is_open);
-        if hover_t > 0.01 {
-            ui.painter().rect_filled(
-                pill_rect,
-                6.0,
-                SURFACE_RAISED.gamma_multiply(hover_t),
-            );
-        }
-        let fg = theme::lerp_color(MUTED, TEXT, hover_t);
+        let active_or_hover = resp.hovered() || is_open;
+        ui.painter().rect_filled(
+            pill_rect,
+            7.0,
+            if active_or_hover {
+                egui::Color32::from_rgb(0x22, 0x22, 0x20)
+            } else {
+                egui::Color32::from_rgb(0x20, 0x20, 0x1E)
+            },
+        );
+        ui.painter().rect_stroke(
+            pill_rect,
+            7.0,
+            egui::Stroke::new(
+                1.0,
+                if is_open {
+                    GOLD
+                } else {
+                    egui::Color32::from_rgb(0x2A, 0x2A, 0x27)
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
         ui.painter().galley(
             egui::pos2(
-                pill_rect.left() + 7.0,
+                pill_rect.left() + 10.0,
                 pill_rect.center().y - gal.size().y / 2.0,
             ),
             gal,
-            fg,
+            TEXT,
         );
-        theme::chevron(
-            ui.painter(),
-            egui::pos2(
-                pill_rect.right() - 9.0,
-                pill_rect.center().y + 0.5 - hover_t * 0.8,
-            ),
-            7.0,
-            theme::lerp_color(DIM, TEXT_SOFT, hover_t),
-            if is_open {
-                theme::Chevron::Down
-            } else {
-                theme::Chevron::Up
-            },
+        ui.painter().text(
+            egui::pos2(pill_rect.right() - 11.0, pill_rect.center().y),
+            egui::Align2::CENTER_CENTER,
+            "▾",
+            egui::FontId::proportional(10.0),
+            if is_open { GOLD } else { MUTED },
         );
         if resp.clicked() {
             if self.model_menu_open.is_some() {
@@ -884,13 +891,13 @@ impl DesktopApp {
                         .fill(SURFACE)
                         .stroke(egui::Stroke::new(1.0, BORDER_STRONG))
                         .corner_radius(10.0)
-                        .inner_margin(8.0)
+                        .inner_margin(10.0)
                         .show(pui, |pui| {
-                            pui.set_width(290.0);
+                            pui.set_width(280.0);
                             pui.label(
                                 egui::RichText::new(self.tr("Select Model", "Sélectionner le modèle IA"))
-                                    .font(theme::semibold(11.5))
-                                    .color(MUTED),
+                                    .font(theme::semibold(11.0))
+                                    .color(DIM),
                             );
                             pui.add_space(4.0);
                             let mut models: Vec<(String, String, String)> = Vec::new();
@@ -924,28 +931,29 @@ impl DesktopApp {
                             for (p_id, m_name, p_label) in models {
                                 let is_sel = p_id == active_prov && m_name == active_model;
                                 let (r, r_resp) = pui.allocate_exact_size(
-                                    egui::vec2(274.0, 28.0),
+                                    egui::vec2(260.0, 28.0),
                                     egui::Sense::click(),
                                 );
                                 let r_resp = r_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                                let row_t = theme::animate_hover(
-                                    pui.ctx(),
-                                    egui::Id::new(("model-row", &p_id, &m_name)),
-                                    r_resp.hovered() || is_sel,
-                                );
-                                if row_t > 0.01 {
+                                if is_sel {
                                     pui.painter().rect_filled(
                                         r,
                                         6.0,
-                                        SURFACE_RAISED.gamma_multiply(row_t),
+                                        egui::Color32::from_rgb(0x23, 0x21, 0x1F),
                                     );
+                                } else if r_resp.hovered() {
+                                    pui.painter().rect_filled(r, 6.0, SURFACE_RAISED);
                                 }
                                 pui.painter().text(
-                                    egui::pos2(r.left() + 8.0 + row_t * 1.5, r.center().y),
+                                    egui::pos2(r.left() + 8.0, r.center().y),
                                     egui::Align2::LEFT_CENTER,
                                     ellipsize(&m_name, 26),
-                                    egui::FontId::proportional(12.0),
-                                    if is_sel { GOLD } else { TEXT },
+                                    if is_sel {
+                                        theme::semibold(12.0)
+                                    } else {
+                                        egui::FontId::proportional(12.0)
+                                    },
+                                    if is_sel { TEXT } else { TEXT_SOFT },
                                 );
                                 pui.painter().text(
                                     egui::pos2(r.right() - 8.0, r.center().y),
@@ -965,8 +973,8 @@ impl DesktopApp {
                             if menu_row(
                                 pui,
                                 &self.tr(
-                                    "⚙ Configure providers & API keys…",
-                                    "⚙ Configurer les fournisseurs & clés API…",
+                                    "Configure providers & API keys…",
+                                    "Configurer le modèle & la clé API…",
                                 ),
                                 false,
                             ) {
@@ -995,7 +1003,7 @@ impl DesktopApp {
                 self.toast(format!("Modèle actif : {m_name}"), false);
             }
             if open_full_settings {
-                self.settings_section = 1;
+                self.settings_section = 0;
                 self.open_settings();
             }
             if close_popup {
@@ -1014,58 +1022,66 @@ impl DesktopApp {
     ) -> egui::Rect {
         let current_effort =
             crate::llm::normalize_reasoning_effort(&self.prefs.reasoning_effort);
-        let (effort_id, short_label, badge, desc) = crate::engine::REASONING_EFFORTS
-            .iter()
-            .copied()
-            .find(|(id, _, _, _)| *id == current_effort)
-            .unwrap_or(crate::engine::REASONING_EFFORTS[3]);
+        let effort_label_fr = match current_effort {
+            "none" | "minimal" | "low" => self.tr("Effort: Low", "Effort : Bas"),
+            "medium" => self.tr("Effort: Medium", "Effort : Moyen"),
+            "max" => self.tr("Effort: Max", "Effort : Max"),
+            _ => self.tr("Effort: High", "Effort : Élevé"),
+        };
         let is_open = self.effort_menu_open.is_some();
-        let font = egui::FontId::proportional(12.5);
+        let font = theme::semibold(12.0);
         let gal = ui
             .painter()
-            .layout_no_wrap(short_label.to_string(), font, MUTED);
+            .layout_no_wrap(effort_label_fr, font, TEXT_SOFT);
         let pill_rect = egui::Rect::from_min_size(
-            egui::pos2(left_x, center_y - 13.0),
-            egui::vec2(gal.size().x + 26.0, 26.0),
+            egui::pos2(left_x, center_y - 14.0),
+            egui::vec2(gal.size().x + 34.0, 28.0),
         );
         let pill_id = egui::Id::new(id_salt);
         let resp = ui
             .interact(pill_rect, pill_id, egui::Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(format!(
-                "Effort de réflexion : {badge} ({desc})\nCliquez pour régler de 'none' (pas de réflexion) à 'max' (meilleure réflexion)"
+            .on_hover_text(self.tr(
+                "Reasoning effort level (Low · Medium · High · Max)",
+                "Niveau d'effort de réflexion (Bas · Moyen · Élevé · Max)",
             ));
-        let hover_t = theme::animate_hover(ui.ctx(), pill_id, resp.hovered() || is_open);
-        if hover_t > 0.01 {
-            ui.painter().rect_filled(
-                pill_rect,
-                6.0,
-                SURFACE_RAISED.gamma_multiply(hover_t),
-            );
-        }
-        let base_fg = if effort_id == "none" { DIM } else { MUTED };
-        let fg = theme::lerp_color(base_fg, TEXT, hover_t);
+        let active_or_hover = resp.hovered() || is_open;
+        ui.painter().rect_filled(
+            pill_rect,
+            7.0,
+            if active_or_hover {
+                egui::Color32::from_rgb(0x22, 0x22, 0x20)
+            } else {
+                egui::Color32::from_rgb(0x20, 0x20, 0x1E)
+            },
+        );
+        ui.painter().rect_stroke(
+            pill_rect,
+            7.0,
+            egui::Stroke::new(
+                1.0,
+                if is_open {
+                    GOLD
+                } else {
+                    egui::Color32::from_rgb(0x2A, 0x2A, 0x27)
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
         ui.painter().galley(
             egui::pos2(
-                pill_rect.left() + 7.0,
+                pill_rect.left() + 10.0,
                 pill_rect.center().y - gal.size().y / 2.0,
             ),
             gal,
-            fg,
+            if is_open { GOLD } else { TEXT_SOFT },
         );
-        theme::chevron(
-            ui.painter(),
-            egui::pos2(
-                pill_rect.right() - 9.0,
-                pill_rect.center().y + 0.5 - hover_t * 0.8,
-            ),
-            7.0,
-            theme::lerp_color(DIM, TEXT_SOFT, hover_t),
-            if is_open {
-                theme::Chevron::Down
-            } else {
-                theme::Chevron::Up
-            },
+        ui.painter().text(
+            egui::pos2(pill_rect.right() - 11.0, pill_rect.center().y),
+            egui::Align2::CENTER_CENTER,
+            "▾",
+            egui::FontId::proportional(10.0),
+            if is_open { GOLD } else { MUTED },
         );
         if resp.clicked() {
             if self.effort_menu_open.is_some() {
@@ -1086,6 +1102,18 @@ impl DesktopApp {
             let popup_pos = egui::pos2(pill_rect.left(), pill_rect.top() - 8.0 + slide_y);
             let mut close_popup = false;
             let mut chosen_effort: Option<(&'static str, &'static str)> = None;
+            let active_4 = match current_effort {
+                "none" | "minimal" | "low" => "low",
+                "medium" => "medium",
+                "max" => "max",
+                _ => "high",
+            };
+            let effort_items: [(&'static str, &'static str); 4] = [
+                ("low", "Bas (Rapide)"),
+                ("medium", "Moyen (Équilibré)"),
+                ("high", "Élevé (Recommandé)"),
+                ("max", "Max (Réflexion profonde)"),
+            ];
             let area = egui::Area::new(egui::Id::new(("effort-selector-popup", id_salt)))
                 .pivot(egui::Align2::LEFT_BOTTOM)
                 .fixed_pos(popup_pos)
@@ -1097,57 +1125,57 @@ impl DesktopApp {
                         .fill(SURFACE)
                         .stroke(egui::Stroke::new(1.0, BORDER_STRONG))
                         .corner_radius(10.0)
-                        .inner_margin(8.0)
+                        .inner_margin(10.0)
                         .show(pui, |pui| {
-                            pui.set_width(276.0);
+                            pui.set_width(204.0);
                             pui.label(
-                                egui::RichText::new("Effort de réflexion du modèle")
-                                    .font(theme::semibold(11.5))
-                                    .color(MUTED),
+                                egui::RichText::new(self.tr(
+                                    "Reasoning effort level",
+                                    "Niveau d'effort de réflexion",
+                                ))
+                                .font(theme::semibold(11.0))
+                                .color(DIM),
                             );
-                            pui.add_space(4.0);
-                            for &(e_id, _e_short, e_badge, e_desc) in
-                                crate::engine::REASONING_EFFORTS
-                            {
-                                let is_sel = e_id == effort_id;
+                            pui.add_space(6.0);
+                            for (e_id, e_label) in effort_items {
+                                let is_sel = e_id == active_4;
                                 let (r, r_resp) = pui.allocate_exact_size(
-                                    egui::vec2(260.0, 34.0),
+                                    egui::vec2(204.0, 28.0),
                                     egui::Sense::click(),
                                 );
                                 let r_resp =
                                     r_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                                let row_t = theme::animate_hover(
-                                    pui.ctx(),
-                                    egui::Id::new(("effort-row", e_id)),
-                                    r_resp.hovered() || is_sel,
-                                );
-                                if row_t > 0.01 {
+                                if is_sel {
                                     pui.painter().rect_filled(
                                         r,
                                         6.0,
-                                        SURFACE_RAISED.gamma_multiply(row_t),
+                                        egui::Color32::from_rgb(0x23, 0x21, 0x1F),
                                     );
+                                } else if r_resp.hovered() {
+                                    pui.painter().rect_filled(r, 6.0, SURFACE_RAISED);
                                 }
                                 pui.painter().text(
-                                    egui::pos2(r.left() + 8.0 + row_t * 1.5, r.top() + 10.5),
+                                    egui::pos2(r.left() + 10.0, r.center().y),
                                     egui::Align2::LEFT_CENTER,
+                                    e_label,
                                     if is_sel {
-                                        format!("{e_badge}  ✓")
+                                        theme::semibold(12.0)
                                     } else {
-                                        e_badge.to_string()
+                                        egui::FontId::proportional(12.0)
                                     },
-                                    theme::semibold(12.0),
-                                    if is_sel { GOLD } else { TEXT },
+                                    if is_sel { TEXT } else { TEXT_SOFT },
                                 );
-                                pui.painter().text(
-                                    egui::pos2(r.left() + 8.0 + row_t * 1.5, r.bottom() - 8.5),
-                                    egui::Align2::LEFT_CENTER,
-                                    e_desc,
-                                    egui::FontId::proportional(10.5),
-                                    MUTED,
-                                );
+                                if is_sel {
+                                    pui.painter().text(
+                                        egui::pos2(r.right() - 10.0, r.center().y),
+                                        egui::Align2::RIGHT_CENTER,
+                                        "✓",
+                                        theme::semibold(12.0),
+                                        GOLD,
+                                    );
+                                }
                                 if r_resp.clicked() {
-                                    chosen_effort = Some((e_id, e_desc));
+                                    chosen_effort = Some((e_id, e_label));
                                     close_popup = true;
                                 }
                             }
@@ -1164,13 +1192,10 @@ impl DesktopApp {
             if click_outside || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
                 close_popup = true;
             }
-            if let Some((e_id, e_desc)) = chosen_effort {
+            if let Some((e_id, e_label)) = chosen_effort {
                 self.prefs.reasoning_effort = e_id.to_string();
                 self.prefs.save();
-                self.toast(
-                    format!("Effort de réflexion : {e_id} ({e_desc})"),
-                    false,
-                );
+                self.toast(format!("Effort : {e_label}"), false);
             }
             if close_popup {
                 self.effort_menu_open = None;

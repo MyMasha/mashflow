@@ -5,21 +5,23 @@ impl DesktopApp {
         let width = if self.prefs.collapsed {
             SIDEBAR_COLLAPSED_W
         } else {
-            self.left_sidebar_width.clamp(170.0, 440.0)
+            self.left_sidebar_width.clamp(210.0, 320.0)
         };
         let rect = ui.max_rect();
         ui.shrink_clip_rect(rect);
-        ui.painter().rect_filled(rect, 0.0, BASE);
+        let sidebar_bg = egui::Color32::from_rgb(0x10, 0x10, 0x0F);
+        let sidebar_border = egui::Color32::from_rgb(0x20, 0x20, 0x1E);
+        ui.painter().rect_filled(rect, 0.0, sidebar_bg);
         ui.painter().vline(
             rect.right() - 0.5,
             rect.y_range(),
-            egui::Stroke::new(1.0, BORDER),
+            egui::Stroke::new(1.0, sidebar_border),
         );
         let collapsed = self.prefs.collapsed;
         let mut y = rect.top();
 
-        // Top Bar: Logo + [sidebar_toggle] [←] [→] [🔍]
-        let header = egui::Rect::from_min_size(rect.left_top(), egui::vec2(width, 42.0));
+        // Top Bar: Flowy Logo + "MashFlow"
+        let header = egui::Rect::from_min_size(rect.left_top(), egui::vec2(width, 48.0));
         let hovered = ui.rect_contains_pointer(header);
         if collapsed {
             if hovered {
@@ -40,119 +42,62 @@ impl DesktopApp {
                     self.save_prefs();
                 }
             } else {
-                let logo_rect = egui::Rect::from_center_size(header.center(), egui::vec2(28.0, 24.0));
+                let logo_rect = egui::Rect::from_center_size(header.center(), egui::vec2(22.0, 22.0));
                 ui.put(
                     logo_rect,
                     egui::Image::new(egui::include_image!(
                         "../../../../assets/svg/branding/openhands-logo.svg"
                     ))
-                    .fit_to_exact_size(egui::vec2(28.0, 24.0)),
+                    .fit_to_exact_size(egui::vec2(22.0, 22.0)),
                 );
             }
         } else {
             let logo_rect = egui::Rect::from_min_size(
-                header.left_top() + egui::vec2(12.0, 7.5),
-                egui::vec2(32.0, 27.0),
+                header.left_top() + egui::vec2(18.0, 14.0),
+                egui::vec2(22.0, 22.0),
             );
             ui.put(
                 logo_rect,
                 egui::Image::new(egui::include_image!(
                     "../../../../assets/svg/branding/openhands-logo.svg"
                 ))
-                .fit_to_exact_size(egui::vec2(32.0, 27.0)),
+                .fit_to_exact_size(egui::vec2(22.0, 22.0)),
+            );
+            ui.painter().text(
+                egui::pos2(rect.left() + 48.0, header.center().y + 1.0),
+                egui::Align2::LEFT_CENTER,
+                "MashFlow",
+                theme::semibold(13.5),
+                TEXT,
             );
 
-            let btn_size = egui::vec2(26.0, 26.0);
-            let cy = header.center().y;
-            let search_rect = egui::Rect::from_center_size(egui::pos2(header.right() - 20.0, cy), btn_size);
-            let fwd_rect = egui::Rect::from_center_size(egui::pos2(header.right() - 48.0, cy), btn_size);
-            let back_rect = egui::Rect::from_center_size(egui::pos2(header.right() - 76.0, cy), btn_size);
-            let toggle_rect = egui::Rect::from_center_size(egui::pos2(header.right() - 104.0, cy), btn_size);
-
-            let toggle_resp = ui
-                .interact(toggle_rect, egui::Id::new("collapse-sidebar"), egui::Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(self.tr("Toggle sidebar", "Réduire la barre latérale"));
-            if toggle_resp.hovered() {
-                ui.painter().rect_filled(toggle_rect, 6.0, SURFACE_RAISED);
-            }
-            theme::sidebar_toggle(
-                ui.painter(),
-                egui::Rect::from_center_size(toggle_rect.center(), egui::vec2(16.0, 14.0)),
-                if toggle_resp.hovered() { TEXT } else { MUTED },
-            );
-            if toggle_resp.clicked() {
-                self.prefs.collapsed = true;
-                self.save_prefs();
-            }
-
-            let can_back = !self.nav_back.is_empty();
-            let back_resp = ui
-                .interact(back_rect, egui::Id::new("sidebar-back"), egui::Sense::click())
-                .on_hover_text(self.tr("Back", "Précédent"));
-            if back_resp.hovered() && can_back {
-                ui.painter().rect_filled(back_rect, 6.0, SURFACE_RAISED);
-            }
-            theme::back_arrow(
-                ui.painter(),
-                back_rect.center(),
-                14.0,
-                if !can_back {
-                    DIM
-                } else if back_resp.hovered() {
-                    TEXT
-                } else {
-                    MUTED
-                },
-            );
-            if back_resp.clicked() && can_back {
-                self.go_back();
-            }
-
-            let can_fwd = !self.nav_forward.is_empty();
-            let fwd_resp = ui
-                .interact(fwd_rect, egui::Id::new("sidebar-forward"), egui::Sense::click())
-                .on_hover_text(self.tr("Forward", "Suivant"));
-            if fwd_resp.hovered() && can_fwd {
-                ui.painter().rect_filled(fwd_rect, 6.0, SURFACE_RAISED);
-            }
-            theme::forward_arrow(
-                ui.painter(),
-                fwd_rect.center(),
-                14.0,
-                if !can_fwd {
-                    DIM
-                } else if fwd_resp.hovered() {
-                    TEXT
-                } else {
-                    MUTED
-                },
-            );
-            if fwd_resp.clicked() && can_fwd {
-                self.go_forward();
-            }
-
-            let search_resp = ui
-                .interact(search_rect, egui::Id::new("sidebar-search"), egui::Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(format!("{} (Ctrl+K)", self.t("COMMAND_MENU$OPEN_LABEL")));
-            if search_resp.hovered() {
-                ui.painter().rect_filled(search_rect, 6.0, SURFACE_RAISED);
-            }
-            theme::search(
-                ui.painter(),
-                search_rect.center(),
-                14.0,
-                if search_resp.hovered() { TEXT } else { MUTED },
-            );
-            if search_resp.clicked() {
-                self.open_command_menu();
+            if hovered {
+                let btn_size = egui::vec2(24.0, 24.0);
+                let cy = header.center().y;
+                let toggle_rect =
+                    egui::Rect::from_center_size(egui::pos2(header.right() - 22.0, cy), btn_size);
+                let toggle_resp = ui
+                    .interact(toggle_rect, egui::Id::new("collapse-sidebar"), egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(self.tr("Toggle sidebar", "Réduire la barre latérale"));
+                if toggle_resp.hovered() {
+                    ui.painter().rect_filled(toggle_rect, 6.0, SURFACE_RAISED);
+                }
+                theme::sidebar_toggle(
+                    ui.painter(),
+                    egui::Rect::from_center_size(toggle_rect.center(), egui::vec2(15.0, 13.0)),
+                    if toggle_resp.hovered() { TEXT } else { MUTED },
+                );
+                if toggle_resp.clicked() {
+                    self.prefs.collapsed = true;
+                    self.save_prefs();
+                }
             }
         }
-        y += 44.0;
+        y += 52.0;
 
-        // "+ New Conversation" bordered button + 3 Navigation rows
-        let nav_h = if collapsed { NAV_ROW_H * 4.0 } else { 44.0 + NAV_ROW_H * 3.0 + 6.0 };
+        // "+ Nouveau chat" bordered button + 3 minimal navigation rows
+        let nav_h = if collapsed { NAV_ROW_H * 4.0 } else { 44.0 + 34.0 * 3.0 + 8.0 };
         let nav_rect = egui::Rect::from_min_size(
             egui::pos2(rect.left(), y),
             egui::vec2(width, nav_h),
@@ -163,13 +108,14 @@ impl DesktopApp {
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
 
+        let is_home = matches!(self.screen, Screen::Home);
         if collapsed {
             if self.nav_row(
                 &mut nav_ui,
                 "new-chat",
                 true,
-                matches!(self.screen, Screen::Home),
-                self.tr("New Conversation", "Nouvelle conversation"),
+                is_home,
+                self.tr("New chat", "Nouveau chat"),
                 |p, r| theme::plus(p, r, MUTED, 12.0),
             ) {
                 self.navigate_to(Screen::Home);
@@ -177,44 +123,37 @@ impl DesktopApp {
             }
         } else {
             let btn_outer = egui::Rect::from_min_size(
-                egui::pos2(rect.left() + 10.0, y + 2.0),
-                egui::vec2(width - 20.0, 34.0),
+                egui::pos2(rect.left() + 14.0, y),
+                egui::vec2(width - 28.0, 34.0),
             );
-            let (_, btn_resp) = nav_ui.allocate_exact_size(egui::vec2(width, 40.0), egui::Sense::hover());
-            let _ = btn_resp;
+            let (_, _) = nav_ui.allocate_exact_size(egui::vec2(width, 42.0), egui::Sense::hover());
             let click_resp = nav_ui
                 .interact(btn_outer, egui::Id::new("new-conv-btn"), egui::Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
-            nav_ui.painter().rect_filled(
-                btn_outer,
-                8.0,
-                if click_resp.hovered() {
-                    SURFACE_RAISED
-                } else {
-                    SURFACE
-                },
-            );
+            let btn_fill = if click_resp.hovered() {
+                SURFACE_RAISED
+            } else if is_home {
+                egui::Color32::from_rgb(0x1F, 0x1F, 0x1D)
+            } else {
+                egui::Color32::from_rgb(0x18, 0x18, 0x16)
+            };
+            nav_ui.painter().rect_filled(btn_outer, 8.0, btn_fill);
             nav_ui.painter().rect_stroke(
                 btn_outer,
                 8.0,
-                egui::Stroke::new(1.0, BORDER_STRONG),
+                egui::Stroke::new(1.0, BORDER),
                 egui::StrokeKind::Inside,
             );
             let plus_rect = egui::Rect::from_center_size(
                 egui::pos2(btn_outer.left() + 18.0, btn_outer.center().y),
-                egui::vec2(14.0, 14.0),
+                egui::vec2(10.0, 10.0),
             );
-            theme::plus(
-                nav_ui.painter(),
-                plus_rect,
-                if click_resp.hovered() { TEXT } else { TEXT_SOFT },
-                11.0,
-            );
+            theme::plus(nav_ui.painter(), plus_rect, TEXT, 9.0);
             nav_ui.painter().text(
-                egui::pos2(btn_outer.left() + 34.0, btn_outer.center().y),
+                egui::pos2(btn_outer.left() + 30.0, btn_outer.center().y),
                 egui::Align2::LEFT_CENTER,
-                self.tr("New Conversation", "Nouvelle conversation"),
-                theme::semibold(13.0),
+                self.tr("New chat", "Nouveau chat"),
+                theme::semibold(12.5),
                 TEXT,
             );
             if click_resp.clicked() {
@@ -224,49 +163,80 @@ impl DesktopApp {
             nav_ui.add_space(4.0);
         }
 
-        let is_history = matches!(self.screen, Screen::History);
-        if self.nav_row(
-            &mut nav_ui,
-            "history",
-            collapsed,
-            is_history,
-            self.tr("Conversation History", "Historique des conversations"),
-            |p, r| {
-                theme::history_icon(p, r.center(), 14.0, if is_history { TEXT } else { MUTED });
-            },
-        ) {
-            self.navigate_to(Screen::History);
-        }
+        let nav_items = [
+            (
+                "history",
+                matches!(self.screen, Screen::History),
+                self.tr("Projects & history", "Projets & historique"),
+                Screen::History,
+            ),
+            (
+                "automate",
+                matches!(self.screen, Screen::Automations),
+                self.tr("Automations", "Automatisations"),
+                Screen::Automations,
+            ),
+            (
+                "customize",
+                matches!(self.screen, Screen::Customize),
+                self.tr("Extensions", "Extensions"),
+                Screen::Customize,
+            ),
+        ];
 
-        let is_auto = matches!(self.screen, Screen::Automations);
-        if self.nav_row(
-            &mut nav_ui,
-            "automate",
-            collapsed,
-            is_auto,
-            self.tr("Automations", "Automatisations"),
-            |p, r| {
-                theme::clock_icon(p, r.center(), 14.0, if is_auto { TEXT } else { MUTED });
-            },
-        ) {
-            self.refresh_automations();
-            self.navigate_to(Screen::Automations);
+        for (id, active, label, target_screen) in nav_items {
+            if collapsed {
+                if self.nav_row(&mut nav_ui, id, true, active, label, |p, r| {
+                    ui.painter()
+                        .circle_filled(r.center(), 3.0, if active { TEXT } else { MUTED });
+                    let _ = p;
+                }) {
+                    if matches!(target_screen, Screen::Automations) {
+                        self.refresh_automations();
+                    }
+                    self.navigate_to(target_screen);
+                }
+            } else {
+                let row_rect = egui::Rect::from_min_size(
+                    egui::pos2(rect.left() + 14.0, nav_ui.cursor().top()),
+                    egui::vec2(width - 28.0, 30.0),
+                );
+                let (_, resp) = nav_ui.allocate_exact_size(
+                    egui::vec2(width, 34.0),
+                    egui::Sense::click(),
+                );
+                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                if active {
+                    nav_ui.painter().rect_filled(row_rect, 6.0, SURFACE);
+                } else if resp.hovered() {
+                    nav_ui
+                        .painter()
+                        .rect_filled(row_rect, 6.0, egui::Color32::from_rgb(0x18, 0x18, 0x16));
+                }
+                nav_ui.painter().text(
+                    egui::pos2(rect.left() + 26.0, row_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    &label,
+                    if active {
+                        theme::semibold(12.5)
+                    } else {
+                        egui::FontId::proportional(12.5)
+                    },
+                    if active || resp.hovered() {
+                        TEXT
+                    } else {
+                        MUTED
+                    },
+                );
+                if resp.clicked() {
+                    if matches!(target_screen, Screen::Automations) {
+                        self.refresh_automations();
+                    }
+                    self.navigate_to(target_screen);
+                }
+            }
         }
-
-        let is_cust = matches!(self.screen, Screen::Customize);
-        if self.nav_row(
-            &mut nav_ui,
-            "customize",
-            collapsed,
-            is_cust,
-            self.tr("Customizations", "Personnalisations"),
-            |p, r| {
-                theme::toolbox_icon(p, r.center(), 14.0, if is_cust { TEXT } else { MUTED });
-            },
-        ) {
-            self.navigate_to(Screen::Customize);
-        }
-        y += nav_h + 4.0;
+        y += nav_h + 12.0;
 
         if collapsed {
             self.draw_footer(
@@ -280,12 +250,10 @@ impl DesktopApp {
             return;
         }
 
-        let footer_h = 44.0;
-        let onboarding_h = if self.prefs.show_onboarding { 48.0 } else { 0.0 };
-        let bottom_h = footer_h + onboarding_h;
+        let footer_h = 46.0;
         let list_rect = egui::Rect::from_min_size(
             egui::pos2(rect.left(), y),
-            egui::vec2(width, (rect.bottom() - bottom_h - y).max(0.0)),
+            egui::vec2(width, (rect.bottom() - footer_h - y).max(0.0)),
         );
         let mut list_ui = ui.new_child(
             egui::UiBuilder::new()
@@ -293,16 +261,6 @@ impl DesktopApp {
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
         self.draw_conversation_panel(&mut list_ui);
-
-        if self.prefs.show_onboarding {
-            self.draw_onboarding_card(
-                ui,
-                egui::Rect::from_min_size(
-                    egui::pos2(rect.left(), rect.bottom() - bottom_h),
-                    egui::vec2(width, onboarding_h),
-                ),
-            );
-        }
 
         self.draw_footer(
             ui,
@@ -564,615 +522,54 @@ impl DesktopApp {
             });
     }
 
-    pub(super) fn draw_list(&mut self, ui: &mut egui::Ui, width: f32, list_rect: egui::Rect) {
+    pub(super) fn draw_list(&mut self, ui: &mut egui::Ui, width: f32, _list_rect: egui::Rect) {
         if self.loading && self.conversations.is_empty() {
             for _ in 0..4 {
                 let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(width - 20.0, CARD_H), egui::Sense::hover());
+                    ui.allocate_exact_size(egui::vec2(width - 24.0, 28.0), egui::Sense::hover());
                 ui.painter().rect_filled(rect, 6.0, SURFACE);
             }
             return;
         }
 
         self.drag_hovered_project = None;
-        let is_dragging = self.dragging_conversation_id.is_some();
-        let pointer_pos = ui.ctx().input(|i| i.pointer.latest_pos());
 
-        // Favorites / Pinned conversations (if any)
-        let pinned = self.pinned();
-        if !pinned.is_empty() {
-            let fav_title = self.tr("Favorites", "Favoris");
-            self.draw_section_title(ui, &fav_title, true);
-            for conversation in pinned {
-                self.draw_card(ui, width, &conversation, false);
-            }
-            ui.add_space(6.0);
-        }
-
-        // Projects Section Header (matches reference screenshot: "Projects" on left, Filter + FolderPlus on right)
-        let header_h = 28.0;
+        // Section Header: "Récents" (matches Design Board 01/02/03/04)
         let (header_rect, _) =
-            ui.allocate_exact_size(egui::vec2(width, header_h), egui::Sense::hover());
+            ui.allocate_exact_size(egui::vec2(width, 24.0), egui::Sense::hover());
         ui.painter().text(
-            egui::pos2(header_rect.left() + 14.0, header_rect.center().y),
+            egui::pos2(header_rect.left() + 22.0, header_rect.center().y),
             egui::Align2::LEFT_CENTER,
-            self.tr("Projects", "Projets"),
-            egui::FontId::proportional(12.0),
-            MUTED,
+            self.tr("Recents", "Récents"),
+            theme::semibold(11.0),
+            DIM,
         );
+        ui.add_space(2.0);
 
-        let days_badge_label = if self.prefs.sidebar_max_days == 0 {
-            "∞".to_string()
-        } else {
-            format!("≤{}j", self.prefs.sidebar_max_days)
-        };
-        let badge_rect = egui::Rect::from_center_size(
-            egui::pos2(header_rect.right() - 80.0, header_rect.center().y),
-            egui::vec2(34.0, 20.0),
-        );
-        let badge_resp = ui
-            .interact(badge_rect, egui::Id::new("days-filter-badge"), egui::Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(self.tr(
-                "Auto-hide history older than N days (click to change)",
-                "Masquer automatiquement l'historique plus ancien que N jours (cliquer pour modifier)",
-            ));
-        ui.painter().rect_filled(
-            badge_rect,
-            5.0,
-            if badge_resp.hovered() {
-                SURFACE_RAISED
-            } else {
-                SURFACE
-            },
-        );
-        ui.painter().rect_stroke(
-            badge_rect,
-            5.0,
-            egui::Stroke::new(
-                1.0,
-                if self.prefs.sidebar_max_days > 0 {
-                    GOLD.gamma_multiply(0.55)
-                } else {
-                    BORDER
-                },
-            ),
-            egui::StrokeKind::Inside,
-        );
-        ui.painter().text(
-            badge_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            days_badge_label,
-            theme::semibold(10.5),
-            if self.prefs.sidebar_max_days > 0 {
-                GOLD
-            } else {
-                MUTED
-            },
-        );
-
-        let filter_rect = egui::Rect::from_center_size(
-            egui::pos2(header_rect.right() - 48.0, header_rect.center().y),
-            egui::vec2(24.0, 24.0),
-        );
-        let filter_resp = ui
-            .interact(filter_rect, egui::Id::new("filter-panel"), egui::Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(self.tr("Sort, projects & date retention", "Tri, projets & rétention par date"));
-        if filter_resp.hovered() {
-            ui.painter().rect_filled(filter_rect, 5.0, SURFACE_RAISED);
-        }
-        theme::filter(
-            ui.painter(),
-            filter_rect,
-            if filter_resp.hovered() { TEXT } else { MUTED },
-        );
-        if filter_resp.clicked() || badge_resp.clicked() {
-            self.popup = Some(Popup::Filter(filter_resp.rect.left_bottom()));
-            self.popup_just_opened = true;
+        let pinned = self.pinned();
+        for conversation in &pinned {
+            self.draw_card(ui, width, conversation, false);
         }
 
-        let new_proj_rect = egui::Rect::from_center_size(
-            egui::pos2(header_rect.right() - 20.0, header_rect.center().y),
-            egui::vec2(24.0, 24.0),
-        );
-        let new_proj_resp = ui
-            .interact(new_proj_rect, egui::Id::new("new-project-btn"), egui::Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(self.tr("Add project folder", "Ajouter un dossier de projet"));
-        if new_proj_resp.hovered() {
-            ui.painter().rect_filled(new_proj_rect, 5.0, SURFACE_RAISED);
-        }
-        theme::folder_plus(
-            ui.painter(),
-            new_proj_rect,
-            if new_proj_resp.hovered() { TEXT } else { MUTED },
-        );
-        if new_proj_resp.clicked() {
-            let ctx = ui.ctx().clone();
-            self.open_folder_picker(&ctx, false);
-        } else if new_proj_resp.secondary_clicked() {
-            self.open_project_menu(new_proj_resp.rect.left_bottom(), None);
-        }
+        let recent = self.conversations_by_recent();
+        let unpinned: Vec<Conversation> = recent
+            .into_iter()
+            .filter(|c| !pinned.iter().any(|p| p.id == c.id))
+            .collect();
 
-        if self.prefs.grouped {
-            let all_projects = self.project_groups();
-            let total_projects_count = all_projects.len();
-            let active_ws_norm = self
-                .selected_workspace
-                .as_ref()
-                .map(|w| crate::model::normalize_workspace_path(&w.path).to_lowercase());
-            let max_unpinned_projects = if self.prefs.sidebar_max_projects == 0 {
-                usize::MAX
-            } else {
-                self.prefs.sidebar_max_projects
-            };
-            let mut recent_unpinned_count = 0usize;
-            let projects: Vec<(String, String, Vec<Conversation>, String)> = all_projects
-                .into_iter()
-                .filter(|(_, _, _, proj_path)| {
-                    let is_pinned = self.is_project_pinned(proj_path);
-                    let is_active = active_ws_norm
-                        .as_deref()
-                        .is_some_and(|a| a.eq_ignore_ascii_case(proj_path));
-                    if is_pinned || is_active {
-                        true
-                    } else if recent_unpinned_count < max_unpinned_projects {
-                        recent_unpinned_count += 1;
-                        true
-                    } else {
-                        false
-                    }
-                })
-                .collect();
-            let hidden_projects_count = total_projects_count.saturating_sub(projects.len());
-            for (key, label, list, proj_path) in projects {
-                let collapsed = self.collapsed_folders.contains(&key);
-                let proj_pinned = self.is_project_pinned(&proj_path);
-                let is_active_proj = active_ws_norm
-                    .as_deref()
-                    .is_some_and(|a| a.eq_ignore_ascii_case(&proj_path));
-                let group_top = ui.cursor().top();
-                let row_rect = egui::Rect::from_min_size(
-                    egui::pos2(ui.cursor().left() + 6.0, ui.cursor().top()),
-                    egui::vec2(width - 12.0, 30.0),
-                );
-                let (_, response) =
-                    ui.allocate_exact_size(egui::vec2(width, 30.0), egui::Sense::click());
-                let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-                let hovered = ui.rect_contains_pointer(row_rect);
-                if hovered && !is_dragging {
-                    ui.painter().rect_filled(row_rect, 6.0, SURFACE_RAISED);
-                }
-                let folder_rect = egui::Rect::from_center_size(
-                    egui::pos2(row_rect.left() + 14.0, row_rect.center().y),
-                    egui::vec2(16.0, 16.0),
-                );
-                theme::folder(
-                    ui.painter(),
-                    folder_rect,
-                    if proj_pinned {
-                        GOLD
-                    } else if hovered || is_active_proj {
-                        TEXT
-                    } else {
-                        TEXT_SOFT
-                    },
-                    !collapsed,
-                );
-                let right_reserve = if proj_pinned || is_active_proj { 44.0 } else { 28.0 };
-                let title_rect = egui::Rect::from_min_max(
-                    egui::pos2(row_rect.left() + 28.0, row_rect.top() + 2.0),
-                    egui::pos2(row_rect.right() - right_reserve, row_rect.bottom() - 2.0),
-                );
-                self.draw_truncated(
-                    ui,
-                    title_rect,
-                    &label,
-                    13.0,
-                    if hovered || proj_pinned || is_active_proj {
-                        TEXT
-                    } else {
-                        TEXT_SOFT
-                    },
-                );
-                if proj_pinned && !is_dragging {
-                    theme::pin(
-                        ui.painter(),
-                        egui::pos2(row_rect.right() - 32.0, row_rect.center().y),
-                        9.5,
-                        GOLD,
-                    );
-                } else if is_active_proj && !is_dragging {
-                    theme::check(
-                        ui.painter(),
-                        egui::pos2(row_rect.right() - 32.0, row_rect.center().y),
-                        10.5,
-                        TEXT,
-                    );
-                }
-
-                let plus_rect = egui::Rect::from_center_size(
-                    egui::pos2(row_rect.right() - 14.0, row_rect.center().y),
-                    egui::vec2(20.0, 20.0),
-                );
-                let plus_resp = ui
-                    .interact(
-                        plus_rect,
-                        egui::Id::new(("proj-plus", &key)),
-                        egui::Sense::click(),
-                    )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(self.tr(
-                        "New conversation in this project",
-                        "Nouvelle conversation dans ce projet",
-                    ));
-                if (hovered || plus_resp.hovered()) && !is_dragging {
-                    if plus_resp.hovered() {
-                        ui.painter()
-                            .rect_filled(plus_rect, 4.0, egui::Color32::from_white_alpha(20));
-                    }
-                    theme::plus(
-                        ui.painter(),
-                        plus_rect,
-                        if plus_resp.hovered() { TEXT } else { MUTED },
-                        10.0,
-                    );
-                }
-                if !is_dragging && plus_resp.clicked() {
-                    self.select_project_workspace(Some(proj_path.clone()));
-                    self.collapsed_folders.remove(&key);
-                    self.create_conversation(None, Some(proj_path));
-                    return;
-                }
-                if !is_dragging && response.secondary_clicked() {
-                    self.toggle_pin_project(Some(proj_path.clone()));
-                } else if !is_dragging && response.clicked() {
-                    self.select_project_workspace(Some(proj_path.clone()));
-                    if collapsed {
-                        self.collapsed_folders.remove(&key);
-                    } else {
-                        self.collapsed_folders.insert(key.clone());
-                    }
-                }
-
-                if !collapsed {
-                    if list.is_empty() {
-                        let (empty_r, _) =
-                            ui.allocate_exact_size(egui::vec2(width, 24.0), egui::Sense::hover());
-                        ui.painter().text(
-                            egui::pos2(empty_r.left() + 34.0, empty_r.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            self.tr("No conversations yet", "Aucune conversation"),
-                            egui::FontId::proportional(12.0),
-                            DIM,
-                        );
-                    } else {
-                        let expanded = self.expanded_folders.contains(&key);
-                        let limit = if expanded {
-                            list.len()
-                        } else {
-                            list.len().min(8)
-                        };
-                        for conversation in list.iter().take(limit) {
-                            self.draw_card(ui, width, conversation, true);
-                        }
-                        if list.len() > 8 {
-                            let more = if expanded {
-                                self.t("CONVERSATION_PANEL$LESS")
-                            } else {
-                                self.t("CONVERSATION_PANEL$MORE")
-                            };
-                            let (m_rect, m_resp) = ui.allocate_exact_size(
-                                egui::vec2(width - 20.0, 22.0),
-                                egui::Sense::click(),
-                            );
-                            ui.painter().text(
-                                egui::pos2(m_rect.left() + 34.0, m_rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                more,
-                                egui::FontId::proportional(11.5),
-                                if m_resp.hovered() { TEXT } else { DIM },
-                            );
-                            if m_resp.clicked() {
-                                if expanded {
-                                    self.expanded_folders.remove(&key);
-                                } else {
-                                    self.expanded_folders.insert(key.clone());
-                                }
-                            }
-                        }
-                    }
-                }
-
-                let group_bottom = ui.cursor().top().max(row_rect.bottom());
-                let group_rect = egui::Rect::from_min_max(
-                    egui::pos2(row_rect.left(), group_top),
-                    egui::pos2(row_rect.right(), group_bottom),
-                );
-                if is_dragging
-                    && pointer_pos.is_some_and(|p| list_rect.contains(p) && group_rect.contains(p))
-                {
-                    self.drag_hovered_project = Some(Some(proj_path.clone()));
-                    ui.painter()
-                        .rect_filled(row_rect, 6.0, GOLD.gamma_multiply(0.18));
-                    ui.painter().rect_stroke(
-                        row_rect,
-                        6.0,
-                        egui::Stroke::new(1.5, GOLD),
-                        egui::StrokeKind::Inside,
-                    );
-                    if !collapsed && group_bottom > row_rect.bottom() + 4.0 {
-                        ui.painter().rect_stroke(
-                            group_rect,
-                            6.0,
-                            egui::Stroke::new(1.0, GOLD.gamma_multiply(0.45)),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-                    let drop_txt = self.tr("Drop", "Déposer");
-                    let drop_font = theme::semibold(10.0);
-                    let drop_galley = ui.painter().layout_no_wrap(drop_txt, drop_font, GOLD);
-                    let badge_w = drop_galley.size().x + 12.0;
-                    let badge_rect = egui::Rect::from_min_size(
-                        egui::pos2(row_rect.right() - badge_w - 6.0, row_rect.center().y - 8.5),
-                        egui::vec2(badge_w, 17.0),
-                    );
-                    ui.painter()
-                        .rect_filled(badge_rect, 4.0, SURFACE_RAISED);
-                    ui.painter().galley(
-                        egui::pos2(
-                            badge_rect.left() + 6.0,
-                            badge_rect.center().y - drop_galley.size().y / 2.0,
-                        ),
-                        drop_galley,
-                        GOLD,
-                    );
-                }
-            }
-
-            if hidden_projects_count > 0 {
-                let more_proj_rect = egui::Rect::from_min_size(
-                    egui::pos2(ui.cursor().left() + 6.0, ui.cursor().top()),
-                    egui::vec2(width - 12.0, 26.0),
-                );
-                let (_, mp_resp) =
-                    ui.allocate_exact_size(egui::vec2(width, 26.0), egui::Sense::click());
-                let mp_resp = mp_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                if mp_resp.hovered() {
-                    ui.painter().rect_filled(more_proj_rect, 6.0, SURFACE_RAISED);
-                }
-                ui.painter().text(
-                    egui::pos2(more_proj_rect.left() + 28.0, more_proj_rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    format!(
-                        "+ {} {}",
-                        hidden_projects_count,
-                        self.tr("more projects…", "autres projets…")
-                    ),
-                    theme::semibold(11.5),
-                    GOLD,
-                );
-                if mp_resp.clicked() {
-                    self.prefs.sidebar_max_projects = 0;
-                    self.save_prefs();
-                }
-            }
-
-            // Sidebar quick entries: "This Computer >" and "GitHub >" right below recent projects
-            let tc_row_rect = egui::Rect::from_min_size(
-                egui::pos2(ui.cursor().left() + 6.0, ui.cursor().top()),
-                egui::vec2(width - 12.0, 28.0),
-            );
-            let (_, tc_resp) =
-                ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
-            let tc_resp = tc_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-            let tc_hovered = ui.rect_contains_pointer(tc_row_rect);
-            if tc_hovered && !is_dragging {
-                ui.painter().rect_filled(tc_row_rect, 6.0, SURFACE_RAISED);
-            }
-            let tc_icon_rect = egui::Rect::from_center_size(
-                egui::pos2(tc_row_rect.left() + 14.0, tc_row_rect.center().y),
-                egui::vec2(15.0, 15.0),
-            );
-            theme::monitor_icon(
-                ui.painter(),
-                tc_icon_rect,
-                if tc_hovered { TEXT } else { MUTED },
-            );
+        if pinned.is_empty() && unpinned.is_empty() {
+            let (empty_r, _) =
+                ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::hover());
             ui.painter().text(
-                egui::pos2(tc_row_rect.left() + 28.0, tc_row_rect.center().y),
+                egui::pos2(empty_r.left() + 22.0, empty_r.center().y),
                 egui::Align2::LEFT_CENTER,
-                self.tr("This Computer", "Cet ordinateur"),
-                egui::FontId::proportional(12.5),
-                if tc_hovered { TEXT } else { TEXT_SOFT },
-            );
-            theme::chevron(
-                ui.painter(),
-                egui::pos2(tc_row_rect.right() - 12.0, tc_row_rect.center().y),
-                7.5,
-                if tc_hovered { TEXT } else { MUTED },
-                theme::Chevron::Right,
-            );
-            if !is_dragging && tc_resp.clicked() {
-                self.open_project_menu(
-                    egui::pos2(tc_row_rect.left(), tc_row_rect.top()),
-                    Some(ProjectSubmenu::ThisComputer),
-                );
-            }
-
-            let gh_row_rect = egui::Rect::from_min_size(
-                egui::pos2(ui.cursor().left() + 6.0, ui.cursor().top()),
-                egui::vec2(width - 12.0, 28.0),
-            );
-            let (_, gh_resp) =
-                ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
-            let gh_resp = gh_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-            let gh_hovered = ui.rect_contains_pointer(gh_row_rect);
-            if gh_hovered && !is_dragging {
-                ui.painter().rect_filled(gh_row_rect, 6.0, SURFACE_RAISED);
-            }
-            let gh_icon_rect = egui::Rect::from_center_size(
-                egui::pos2(gh_row_rect.left() + 14.0, gh_row_rect.center().y),
-                egui::vec2(15.0, 15.0),
-            );
-            theme::github_icon(
-                ui.painter(),
-                gh_icon_rect,
-                if gh_hovered { TEXT } else { MUTED },
-            );
-            ui.painter().text(
-                egui::pos2(gh_row_rect.left() + 28.0, gh_row_rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                "GitHub",
-                egui::FontId::proportional(12.5),
-                if gh_hovered { TEXT } else { TEXT_SOFT },
-            );
-            theme::chevron(
-                ui.painter(),
-                egui::pos2(gh_row_rect.right() - 12.0, gh_row_rect.center().y),
-                7.5,
-                if gh_hovered { TEXT } else { MUTED },
-                theme::Chevron::Right,
-            );
-            if !is_dragging && gh_resp.clicked() {
-                self.open_project_menu(
-                    egui::pos2(gh_row_rect.left(), gh_row_rect.top()),
-                    Some(ProjectSubmenu::GitHub),
-                );
-            }
-
-            // General / Unassigned Conversations Section at the bottom
-            let unassigned = self.unassigned_conversations();
-            ui.add_space(10.0);
-            let unass_top = ui.cursor().top();
-            let (conv_hdr, _) =
-                ui.allocate_exact_size(egui::vec2(width, 26.0), egui::Sense::hover());
-            ui.painter().text(
-                egui::pos2(conv_hdr.left() + 14.0, conv_hdr.center().y),
-                egui::Align2::LEFT_CENTER,
-                self.t("SIDEBAR$CONVERSATIONS"),
+                self.tr("No recent chats", "Aucune conversation"),
                 egui::FontId::proportional(12.0),
-                MUTED,
+                DIM,
             );
-            let add_conv_rect = egui::Rect::from_center_size(
-                egui::pos2(conv_hdr.right() - 20.0, conv_hdr.center().y),
-                egui::vec2(22.0, 22.0),
-            );
-            let add_conv_resp = ui
-                .interact(add_conv_rect, egui::Id::new("add-unassigned-conv"), egui::Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(self.tr("New general conversation", "Nouvelle conversation générale"));
-            if add_conv_resp.hovered() && !is_dragging {
-                ui.painter().rect_filled(add_conv_rect, 4.0, SURFACE_RAISED);
-            }
-            theme::plus(
-                ui.painter(),
-                add_conv_rect,
-                if add_conv_resp.hovered() { TEXT } else { MUTED },
-                10.0,
-            );
-            if !is_dragging && add_conv_resp.clicked() {
-                self.create_conversation(None, None);
-                return;
-            }
-
-            if unassigned.is_empty() {
-                let (empty_r, _) =
-                    ui.allocate_exact_size(egui::vec2(width, 24.0), egui::Sense::hover());
-                ui.painter().text(
-                    egui::pos2(empty_r.left() + 16.0, empty_r.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    self.tr("No conversations yet", "Aucune conversation"),
-                    egui::FontId::proportional(12.0),
-                    DIM,
-                );
-            } else {
-                for conversation in unassigned {
-                    self.draw_card(ui, width, &conversation, false);
-                }
-            }
-
-            let unass_bottom = ui.cursor().top().max(conv_hdr.bottom() + 24.0);
-            let unass_rect = egui::Rect::from_min_max(
-                egui::pos2(conv_hdr.left() + 6.0, unass_top),
-                egui::pos2(conv_hdr.right() - 6.0, unass_bottom),
-            );
-            if is_dragging
-                && self.drag_hovered_project.is_none()
-                && pointer_pos.is_some_and(|p| list_rect.contains(p) && unass_rect.contains(p))
-            {
-                self.drag_hovered_project = Some(None);
-                let hdr_box = egui::Rect::from_min_max(
-                    egui::pos2(conv_hdr.left() + 6.0, conv_hdr.top()),
-                    egui::pos2(conv_hdr.right() - 6.0, conv_hdr.bottom()),
-                );
-                ui.painter()
-                    .rect_filled(hdr_box, 6.0, GOLD.gamma_multiply(0.16));
-                ui.painter().rect_stroke(
-                    hdr_box,
-                    6.0,
-                    egui::Stroke::new(1.5, GOLD),
-                    egui::StrokeKind::Inside,
-                );
-            }
         } else {
-            let list = self.conversations_by_recent();
-            if list.is_empty() {
-                self.draw_empty(ui);
-            }
-            for conversation in list {
+            for conversation in unpinned {
                 self.draw_card(ui, width, &conversation, false);
-            }
-        }
-
-        if let Some(dragged_id) = self.dragging_conversation_id.clone() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-            if let Some(pos) = pointer_pos {
-                let conv_title = self
-                    .conversations
-                    .iter()
-                    .find(|c| c.id == dragged_id)
-                    .map(|c| ellipsize(&crate::model::clean_display_title(&c.title), 28))
-                    .unwrap_or_else(|| "Conversation".to_string());
-                let target_label = match &self.drag_hovered_project {
-                    Some(Some(path)) => format!("➔ 📁 {}", crate::model::workspace_label(path)),
-                    Some(None) => self.tr("➔ No project", "➔ Sans projet"),
-                    None => self.tr("Drag to a project folder...", "Glisser vers un dossier..."),
-                };
-                let has_target = self.drag_hovered_project.is_some();
-                egui::Area::new(egui::Id::new("conv-drag-ghost"))
-                    .fixed_pos(pos + egui::vec2(14.0, 10.0))
-                    .order(egui::Order::Tooltip)
-                    .interactable(false)
-                    .show(ui.ctx(), |ui| {
-                        egui::Frame::popup(ui.style())
-                            .fill(SURFACE_RAISED)
-                            .stroke(egui::Stroke::new(
-                                1.2,
-                                if has_target { GOLD } else { BORDER_STRONG },
-                            ))
-                            .corner_radius(7.0)
-                            .inner_margin(egui::Margin::symmetric(10, 6))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    egui::RichText::new(conv_title)
-                                        .font(theme::semibold(12.0))
-                                        .color(TEXT),
-                                );
-                                ui.label(
-                                    egui::RichText::new(target_label)
-                                        .size(11.0)
-                                        .color(if has_target { GOLD } else { MUTED }),
-                                );
-                            });
-                    });
-            }
-            if !ui.ctx().input(|i| i.pointer.primary_down()) {
-                self.dragging_conversation_id = None;
-                if let Some(target_ws) = self.drag_hovered_project.take() {
-                    self.move_conversation_to_project(dragged_id, target_ws);
-                }
             }
         }
     }
@@ -1218,13 +615,13 @@ impl DesktopApp {
         conversation: &Conversation,
         indented: bool,
     ) {
-        let left_pad = if indented { 18.0 } else { 6.0 };
+        let left_pad = if indented { 22.0 } else { 12.0 };
         let row_rect = egui::Rect::from_min_size(
             egui::pos2(ui.cursor().left() + left_pad, ui.cursor().top()),
-            egui::vec2((width - left_pad - 6.0).max(40.0), CARD_H),
+            egui::vec2((width - left_pad - 12.0).max(40.0), 28.0),
         );
         let (_, response) =
-            ui.allocate_exact_size(egui::vec2(width, CARD_H), egui::Sense::click_and_drag());
+            ui.allocate_exact_size(egui::vec2(width, 30.0), egui::Sense::click_and_drag());
         let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
         let active = matches!(&self.screen, Screen::Conversation(id) if id == &conversation.id);
         let is_being_dragged =
@@ -1241,79 +638,56 @@ impl DesktopApp {
                 egui::StrokeKind::Inside,
             );
         } else if active {
-            ui.painter().rect_filled(row_rect, 6.0, SURFACE_RAISED);
-        } else if hovered {
             ui.painter().rect_filled(row_rect, 6.0, SURFACE);
+        } else if hovered {
+            ui.painter().rect_filled(
+                row_rect,
+                6.0,
+                egui::Color32::from_rgb(0x18, 0x18, 0x16),
+            );
         }
         let is_running = self.engines.contains_key(&conversation.id)
             || conversation.execution_status.as_deref() == Some("running");
-        if is_running || active {
+        if is_running {
             draw_status_dot(
                 ui.painter(),
-                egui::pos2(row_rect.left() + 10.0, row_rect.center().y),
-                if is_running {
-                    DotStatus::Working
-                } else {
-                    conversation.status_dot()
-                },
+                egui::pos2(row_rect.left() + 8.0, row_rect.center().y),
+                DotStatus::Working,
                 conversation.sandbox_status.as_deref(),
             );
         }
-        let text_left = if is_running || active {
-            row_rect.left() + 20.0
+        let text_left = if is_running {
+            row_rect.left() + 18.0
         } else {
             row_rect.left() + 10.0
         };
         let title_color = if conversation.is_archived_status() {
-            MUTED
+            DIM
         } else if active || hovered {
             TEXT
         } else {
-            TEXT_SOFT
+            MUTED
         };
         let title_rect = egui::Rect::from_min_max(
-            egui::pos2(text_left, row_rect.top() + 4.0),
+            egui::pos2(text_left, row_rect.top() + 3.0),
             egui::pos2(
                 if hovered {
-                    row_rect.right() - 52.0
+                    row_rect.right() - 48.0
                 } else {
-                    row_rect.right() - 36.0
+                    row_rect.right() - 8.0
                 },
-                row_rect.bottom() - 4.0,
+                row_rect.bottom() - 3.0,
             ),
         );
         let clean_title = crate::model::clean_display_title(&conversation.title);
-        self.draw_truncated(ui, title_rect, &clean_title, 13.0, title_color);
-
-        let is_error = conversation.execution_status.as_deref() == Some("error")
-            || conversation.sandbox_status.as_deref() == Some("ERROR");
-        let mut right_x = row_rect.right() - 8.0;
-        if is_error && !hovered {
-            let label = self.t("COMMON$ERROR");
-            let font = egui::FontId::proportional(9.5);
-            let galley =
-                ui.painter()
-                    .layout_no_wrap(label, font, egui::Color32::WHITE);
-            let w = galley.size().x + 12.0;
-            let badge = egui::Rect::from_min_size(
-                egui::pos2(right_x - w, row_rect.center().y - 7.5),
-                egui::vec2(w, 15.0),
-            );
-            ui.painter().rect_filled(badge, 7.0, RED);
-            ui.painter().galley(
-                egui::pos2(badge.left() + 6.0, badge.center().y - 5.5),
-                galley,
-                egui::Color32::WHITE,
-            );
-            right_x -= w + 6.0;
-        }
+        self.draw_truncated(ui, title_rect, &clean_title, 12.5, title_color);
 
         let mut pin_clicked = false;
         let mut menu_clicked = false;
         let mut over_action_btn = false;
         if hovered {
             let pin_rect = egui::Rect::from_center_size(
-                egui::pos2(row_rect.right() - 38.0, row_rect.center().y),
+                egui::pos2(row_rect.right() - 36.0, row_rect.center().y),
                 egui::vec2(20.0, 20.0),
             );
             let pin_resp = ui.interact(
@@ -1341,7 +715,7 @@ impl DesktopApp {
             });
 
             let menu_rect = egui::Rect::from_center_size(
-                egui::pos2(row_rect.right() - 16.0, row_rect.center().y),
+                egui::pos2(row_rect.right() - 14.0, row_rect.center().y),
                 egui::vec2(20.0, 20.0),
             );
             let menu_resp = ui.interact(
@@ -1361,17 +735,6 @@ impl DesktopApp {
             );
             menu_clicked = menu_resp.clicked();
             menu_resp.on_hover_text(self.t("COMMON$MORE_OPTIONS"));
-        } else {
-            let time = relative_time(&conversation.updated_at);
-            if !time.is_empty() {
-                ui.painter().text(
-                    egui::pos2(right_x, row_rect.center().y),
-                    egui::Align2::RIGHT_CENTER,
-                    time,
-                    egui::FontId::proportional(10.5),
-                    DIM,
-                );
-            }
         }
 
         if !over_action_btn
@@ -1407,259 +770,6 @@ impl DesktopApp {
             self.show_conversation(conversation.id.clone());
             self.popup = None;
         }
-
-        // Render spawned sub-agents directly under the conversation in the left sidebar
-        let subagents = crate::engine::list_subagent_summaries(&conversation.id);
-        if !subagents.is_empty() {
-            let running_subs = subagents.iter().filter(|s| s.status == "running").count();
-            let done_subs = subagents
-                .iter()
-                .filter(|s| s.status == "finished" || s.status == "done")
-                .count();
-            let any_sub_selected = subagents.iter().any(|sub| {
-                matches!(&self.screen, Screen::Conversation(cur) if cur == &sub.id)
-                    || (self.context_open
-                        && self.right_panel_tab == RightPanelTab::Subagents
-                        && self.selected_subagent_id.as_deref() == Some(sub.id.as_str()))
-            });
-            // Auto-collapse finished sub-agent swarms on inactive conversations unless user expanded them
-            let group_collapsed = if self.collapsed_subagents.contains(&conversation.id) {
-                true
-            } else if self.expanded_subagents.contains(&conversation.id)
-                || running_subs > 0
-                || active
-                || any_sub_selected
-            {
-                false
-            } else {
-                subagents.len() >= 3 && running_subs == 0
-            };
-
-            // Compact collapsible sub-agents group header pill
-            let (grp_outer, grp_resp) = ui.allocate_exact_size(
-                egui::vec2(width, 22.0),
-                egui::Sense::click(),
-            );
-            let grp_resp = grp_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-            let grp_rect = egui::Rect::from_min_max(
-                egui::pos2(grp_outer.left() + 18.0, grp_outer.top() + 1.0),
-                egui::pos2(grp_outer.right() - 6.0, grp_outer.bottom() - 1.0),
-            );
-            if grp_resp.hovered() {
-                ui.painter().rect_filled(grp_rect, 4.0, SURFACE);
-            }
-            ui.painter().vline(
-                grp_outer.left() + 13.0,
-                grp_outer.top()..=grp_outer.bottom(),
-                egui::Stroke::new(1.0, BORDER),
-            );
-            theme::chevron(
-                ui.painter(),
-                egui::pos2(grp_rect.left() + 7.0, grp_rect.center().y),
-                6.5,
-                if running_subs > 0 { GOLD } else { MUTED },
-                if group_collapsed {
-                    theme::Chevron::Right
-                } else {
-                    theme::Chevron::Down
-                },
-            );
-            let summary_txt = if running_subs > 0 {
-                format!(
-                    "{} {} · {} {}",
-                    subagents.len(),
-                    self.tr("sub-agents", "sous-agents"),
-                    running_subs,
-                    self.tr("active", "en cours")
-                )
-            } else {
-                format!(
-                    "{} {} · {done_subs} ✓",
-                    subagents.len(),
-                    self.tr("sub-agents", "sous-agents")
-                )
-            };
-            let sum_clip = egui::Rect::from_min_max(
-                egui::pos2(grp_rect.left() + 16.0, grp_rect.top()),
-                egui::pos2(grp_rect.right() - 6.0, grp_rect.bottom()),
-            );
-            self.draw_truncated(
-                ui,
-                sum_clip,
-                &summary_txt,
-                10.8,
-                if running_subs > 0 {
-                    GOLD
-                } else if grp_resp.hovered() {
-                    TEXT_SOFT
-                } else {
-                    MUTED
-                },
-            );
-            if grp_resp.clicked() {
-                if group_collapsed {
-                    self.collapsed_subagents.remove(&conversation.id);
-                    self.expanded_subagents.insert(conversation.id.clone());
-                } else {
-                    self.expanded_subagents.remove(&conversation.id);
-                    self.collapsed_subagents.insert(conversation.id.clone());
-                }
-            }
-
-            if !group_collapsed {
-                let show_all_subs = self.expanded_subagents.contains(&conversation.id);
-                let visible_limit = if show_all_subs {
-                    subagents.len()
-                } else {
-                    subagents.len().min(4)
-                };
-                for sub in subagents.iter().take(visible_limit) {
-                    let (sub_outer, sub_resp) = ui.allocate_exact_size(
-                        egui::vec2(width, 23.0),
-                        egui::Sense::click(),
-                    );
-                    let sub_resp = sub_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                    let sub_selected =
-                        matches!(&self.screen, Screen::Conversation(cur) if cur == &sub.id)
-                            || (self.context_open
-                                && self.right_panel_tab == RightPanelTab::Subagents
-                                && self.selected_subagent_id.as_deref() == Some(sub.id.as_str()));
-                    let sub_rect = egui::Rect::from_min_max(
-                        egui::pos2(sub_outer.left() + 22.0, sub_outer.top() + 1.0),
-                        egui::pos2(sub_outer.right() - 6.0, sub_outer.bottom() - 1.0),
-                    );
-                    if sub_selected || sub_resp.hovered() {
-                        ui.painter().rect_filled(
-                            sub_rect,
-                            5.0,
-                            if sub_selected {
-                                SURFACE_RAISED
-                            } else {
-                                egui::Color32::from_rgba_unmultiplied(0x1C, 0x1C, 0x1C, 190)
-                            },
-                        );
-                    }
-                    // Vertical branch guide line
-                    ui.painter().vline(
-                        sub_outer.left() + 13.0,
-                        sub_outer.top()..=sub_outer.bottom(),
-                        egui::Stroke::new(1.0, BORDER),
-                    );
-                    let dot_col = if sub.status == "running" {
-                        GOLD
-                    } else if sub.status == "finished" || sub.status == "done" {
-                        GREEN
-                    } else {
-                        RED
-                    };
-                    ui.painter().circle_filled(
-                        egui::pos2(sub_rect.left() + 8.0, sub_rect.center().y),
-                        2.8,
-                        dot_col,
-                    );
-                    let display_name = if sub.name.trim().is_empty() {
-                        &sub.role
-                    } else {
-                        &sub.name
-                    };
-                    let step_short = if sub.status == "finished" || sub.status == "done" {
-                        "✓".to_string()
-                    } else if sub.status == "error" {
-                        "✕".to_string()
-                    } else {
-                        ellipsize(sub.last_step.trim(), 10)
-                    };
-                    let right_status_reserve = if step_short.chars().count() <= 2 {
-                        22.0
-                    } else {
-                        54.0
-                    };
-                    let name_rect = egui::Rect::from_min_max(
-                        egui::pos2(sub_rect.left() + 16.0, sub_rect.top()),
-                        egui::pos2(
-                            (sub_rect.right() - right_status_reserve).max(sub_rect.left() + 36.0),
-                            sub_rect.bottom(),
-                        ),
-                    );
-                    self.draw_truncated(
-                        ui,
-                        name_rect,
-                        display_name,
-                        11.3,
-                        if sub_selected || sub_resp.hovered() {
-                            TEXT
-                        } else {
-                            TEXT_SOFT
-                        },
-                    );
-                    ui.painter().text(
-                        egui::pos2(sub_rect.right() - 6.0, sub_rect.center().y),
-                        egui::Align2::RIGHT_CENTER,
-                        step_short,
-                        egui::FontId::proportional(9.5),
-                        if sub.status == "finished" || sub.status == "done" {
-                            GREEN
-                        } else if sub.status == "running" {
-                            GOLD
-                        } else {
-                            MUTED
-                        },
-                    );
-                    let clicked_sub = sub_resp.clicked();
-                    sub_resp.on_hover_text(format!(
-                        "🤖 {}\nRôle : {} [{}]\nAction : {}\n({} messages/actions — cliquer pour ouvrir son chat)",
-                        display_name,
-                        sub.role,
-                        sub.mode,
-                        sub.last_step,
-                        sub.message_count
-                    ));
-                    if clicked_sub {
-                        if !self.conversations.iter().any(|c| c.id == sub.id) {
-                            if let Some(fresh) = store::read_conversation(&sub.id) {
-                                self.conversations.insert(0, fresh);
-                            }
-                        }
-                        if self.events_for.as_deref() != Some(conversation.id.as_str()) {
-                            self.show_conversation(conversation.id.clone());
-                        }
-                        self.selected_subagent_id = Some(sub.id.clone());
-                        self.right_panel_tab = RightPanelTab::Subagents;
-                        self.right_tab_anim_start = std::time::Instant::now();
-                        if self.right_panel_width < 580.0 {
-                            self.right_panel_width = 620.0;
-                        }
-                        self.set_right_panel_open(true, true);
-                    }
-                }
-                if subagents.len() > 4 && !show_all_subs {
-                    let (more_r, more_resp) = ui.allocate_exact_size(
-                        egui::vec2(width, 20.0),
-                        egui::Sense::click(),
-                    );
-                    let more_resp = more_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                    ui.painter().vline(
-                        more_r.left() + 13.0,
-                        more_r.top()..=more_r.bottom(),
-                        egui::Stroke::new(1.0, BORDER),
-                    );
-                    ui.painter().text(
-                        egui::pos2(more_r.left() + 30.0, more_r.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        format!(
-                            "+ {} {}…",
-                            subagents.len() - 4,
-                            self.tr("more sub-agents", "autres sous-agents")
-                        ),
-                        egui::FontId::proportional(10.5),
-                        if more_resp.hovered() { GOLD } else { DIM },
-                    );
-                    if more_resp.clicked() {
-                        self.expanded_subagents.insert(conversation.id.clone());
-                    }
-                }
-            }
-        }
     }
 
     pub(super) fn draw_truncated(
@@ -1680,9 +790,12 @@ impl DesktopApp {
     }
 
     pub(super) fn draw_footer(&mut self, ui: &mut egui::Ui, rect: egui::Rect, collapsed: bool) {
-        ui.painter().rect_filled(rect, 0.0, BASE);
-        ui.painter()
-            .hline(rect.x_range(), rect.top(), egui::Stroke::new(1.0, BORDER));
+        ui.painter().rect_filled(rect, 0.0, SIDEBAR_BG);
+        ui.painter().hline(
+            (rect.left() + 14.0)..=(rect.right() - 14.0),
+            rect.top(),
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(0x1E, 0x1E, 0x1C)),
+        );
         let is_settings = matches!(self.screen, Screen::Settings);
         if collapsed {
             let gear_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(36.0, 32.0));
@@ -1695,7 +808,7 @@ impl DesktopApp {
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(self.t("SIDEBAR$SETTINGS"));
             if gear_resp.hovered() || is_settings {
-                ui.painter().rect_filled(gear_rect, 6.0, SURFACE_RAISED);
+                ui.painter().rect_filled(gear_rect, 6.0, SURFACE);
             }
             theme::gear(
                 ui.painter(),
@@ -1714,19 +827,30 @@ impl DesktopApp {
         }
 
         let row_rect = egui::Rect::from_min_size(
-            egui::pos2(rect.left() + 6.0, rect.top() + 5.0),
-            egui::vec2(rect.width() - 12.0, rect.height() - 10.0),
+            egui::pos2(rect.left() + 12.0, rect.top() + 8.0),
+            egui::vec2(rect.width() - 24.0, 28.0),
         );
         let resp = ui
             .interact(row_rect, egui::Id::new("sidebar-settings-row"), egui::Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
-        if resp.hovered() || is_settings {
-            ui.painter().rect_filled(row_rect, 6.0, SURFACE_RAISED);
+        if is_settings {
+            ui.painter().rect_filled(row_rect, 6.0, SURFACE);
+        } else if resp.hovered() {
+            ui.painter().rect_filled(
+                row_rect,
+                6.0,
+                egui::Color32::from_rgb(0x18, 0x18, 0x16),
+            );
         }
-        theme::gear(
-            ui.painter(),
-            egui::pos2(row_rect.left() + 14.0, row_rect.center().y),
-            8.5,
+        ui.painter().text(
+            egui::pos2(row_rect.left() + 10.0, row_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            self.tr("Settings", "Paramètres"),
+            if is_settings {
+                theme::semibold(12.5)
+            } else {
+                egui::FontId::proportional(12.5)
+            },
             if resp.hovered() || is_settings {
                 TEXT
             } else {
@@ -1734,22 +858,11 @@ impl DesktopApp {
             },
         );
         ui.painter().text(
-            egui::pos2(row_rect.left() + 30.0, row_rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            self.t("SIDEBAR$SETTINGS"),
-            egui::FontId::proportional(13.0),
-            if resp.hovered() || is_settings {
-                TEXT
-            } else {
-                TEXT_SOFT
-            },
-        );
-        let has_key = self.llm.api_key().is_some();
-        let dot_color = if has_key { GREEN } else { GOLD };
-        ui.painter().circle_filled(
-            egui::pos2(row_rect.right() - 12.0, row_rect.center().y),
-            3.5,
-            dot_color,
+            egui::pos2(row_rect.right() - 10.0, row_rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            "v1.0.8",
+            egui::FontId::monospace(11.0),
+            DIM,
         );
         if resp.clicked() {
             self.open_settings();

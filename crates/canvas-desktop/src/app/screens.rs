@@ -49,127 +49,111 @@ impl DesktopApp {
     }
 
     pub(super) fn draw_history(&mut self, ui: &mut egui::Ui) {
-        let title = self.tr("Conversation History", "Historique des conversations");
-        let body = self.page_header(ui, &title);
-        let mut body_ui = self.page_body(ui, body);
-        let width = (body_ui.available_width() - 80.0).min(820.0).max(320.0);
-        let padding = ((body_ui.available_width() - width) / 2.0).max(0.0);
         let mut open_id: Option<String> = None;
-        let mut pin_id: Option<String> = None;
-        let mut archive_item: Option<(String, String, bool)> = None;
         let mut delete_item: Option<(String, String)> = None;
-        let mut move_item: Option<(String, Option<String>)> = None;
 
         egui::ScrollArea::vertical()
             .id_salt("history-scroll")
-            .show(&mut body_ui, |ui| {
-                ui.add_space(20.0);
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(54.0);
                 ui.horizontal(|ui| {
-                    ui.add_space(padding);
+                    ui.add_space(80.0);
+                    let content_w = (ui.available_width() - 80.0).min(1040.0).max(360.0);
                     ui.vertical(|ui| {
-                        ui.set_width(width);
-                        egui::Frame::NONE
-                            .fill(SURFACE)
-                            .stroke(egui::Stroke::new(1.0, BORDER))
-                            .corner_radius(10.0)
-                            .inner_margin(14.0)
-                            .show(ui, |ui| {
-                                ui.set_width(width - 28.0);
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 10.0;
-                                    let search_hint = self.tr(
-                                        "Search conversations by title or folder...",
-                                        "Rechercher par titre ou dossier...",
-                                    );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.history_query)
-                                            .desired_width(280.0)
-                                            .hint_text(search_hint),
-                                    );
-                                    let selected_proj_label = if self.history_project_filter.is_empty() {
-                                        self.tr("All projects", "Tous les projets")
-                                    } else if self.history_project_filter == "__unassigned" {
-                                        self.tr("Unassigned", "Sans projet")
-                                    } else {
-                                        crate::model::workspace_label(&self.history_project_filter)
-                                    };
-                                    egui::ComboBox::from_id_salt("history-proj-filter")
-                                        .width(180.0)
-                                        .selected_text(selected_proj_label)
-                                        .show_ui(ui, |ui| {
-                                            if ui
-                                                .selectable_label(
-                                                    self.history_project_filter.is_empty(),
-                                                    self.tr("All projects", "Tous les projets"),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.history_project_filter.clear();
-                                            }
-                                            if ui
-                                                .selectable_label(
-                                                    self.history_project_filter == "__unassigned",
-                                                    self.tr("Unassigned", "Sans projet"),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.history_project_filter = "__unassigned".into();
-                                            }
-                                            for ws in &self.workspaces {
-                                                if ui
-                                                    .selectable_label(
-                                                        self.history_project_filter.eq_ignore_ascii_case(&ws.path),
-                                                        &ws.name,
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    self.history_project_filter = ws.path.clone();
-                                                }
-                                            }
-                                        });
-                                    for (code, label) in [
-                                        ("all", self.tr("All", "Tout")),
-                                        ("active", self.tr("Active", "Actives")),
-                                        ("pinned", self.tr("Pinned", "Epinglees")),
-                                        ("archived", self.tr("Archived", "Archivees")),
-                                    ] {
-                                        let active = self.history_status_filter == code;
-                                        if ui.selectable_label(active, label).clicked() {
-                                            self.history_status_filter = code.to_string();
-                                        }
-                                    }
-                                });
-                            });
+                        ui.set_width(content_w);
 
-                        ui.add_space(14.0);
+                        // Header row: "Projets & conversations" + "+ Ouvrir un dossier"
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(self.tr(
+                                    "Projects & conversations",
+                                    "Projets & conversations",
+                                ))
+                                .font(theme::semibold(20.0))
+                                .color(TEXT),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let btn = egui::Button::new(
+                                        egui::RichText::new(self.tr(
+                                            "+ Open folder…",
+                                            "+ Ouvrir un dossier…",
+                                        ))
+                                        .font(theme::semibold(12.0))
+                                        .color(egui::Color32::from_rgb(0x14, 0x14, 0x13)),
+                                    )
+                                    .fill(GOLD)
+                                    .corner_radius(7.0);
+                                    if ui.add(btn).clicked() {
+                                        self.open_workspace_picker();
+                                    }
+                                },
+                            );
+                        });
+
+                        ui.add_space(18.0);
+
+                        // Search bar (height 40, rx 8, fill #1C1C1A, stroke #282825)
+                        let (search_rect, _) = ui.allocate_exact_size(
+                            egui::vec2(content_w, 40.0),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().rect_filled(
+                            search_rect,
+                            8.0,
+                            egui::Color32::from_rgb(0x1C, 0x1C, 0x1A),
+                        );
+                        ui.painter().rect_stroke(
+                            search_rect,
+                            8.0,
+                            egui::Stroke::new(1.0, egui::Color32::from_rgb(0x28, 0x28, 0x25)),
+                            egui::StrokeKind::Inside,
+                        );
+                        let mut search_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(search_rect.shrink2(egui::vec2(14.0, 8.0)))
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        );
+                        let search_hint = self.tr(
+                            "Search a conversation or repository…",
+                            "Rechercher une conversation ou un dépôt…",
+                        );
+                        search_ui.add(
+                            egui::TextEdit::singleline(&mut self.history_query)
+                                .frame(false)
+                                .desired_width(content_w - 32.0)
+                                .font(egui::FontId::proportional(13.0))
+                                .text_color(TEXT)
+                                .hint_text(
+                                    egui::RichText::new(search_hint)
+                                        .size(13.0)
+                                        .color(DIM),
+                                ),
+                        );
+
+                        ui.add_space(28.0);
+
+                        // Section label: "Aujourd'hui" / "Conversations"
+                        ui.label(
+                            egui::RichText::new(self.tr("Recent", "Aujourd'hui"))
+                                .font(theme::semibold(11.5))
+                                .color(DIM),
+                        );
+                        ui.add_space(8.0);
+                        let sep_y = ui.cursor().top();
+                        ui.painter().hline(
+                            ui.max_rect().left()..=(ui.max_rect().left() + content_w),
+                            sep_y,
+                            egui::Stroke::new(1.0, BORDER),
+                        );
+
                         let q = self.history_query.trim().to_lowercase();
                         let mut filtered: Vec<Conversation> = self
                             .conversations
                             .iter()
                             .filter(|c| {
-                                let is_archived = self.prefs.archived.iter().any(|a| a == &c.id);
-                                let is_pinned = self.prefs.pinned.iter().any(|p| p == &c.id);
-                                match self.history_status_filter.as_str() {
-                                    "active" if is_archived => return false,
-                                    "pinned" if !is_pinned => return false,
-                                    "archived" if !is_archived => return false,
-                                    _ => {}
-                                }
-                                if !self.history_project_filter.is_empty() {
-                                    if self.history_project_filter == "__unassigned" {
-                                        if c.normalized_workspace().is_some() {
-                                            return false;
-                                        }
-                                    } else {
-                                        let matches_proj = c
-                                            .normalized_workspace()
-                                            .map(|w| w.eq_ignore_ascii_case(&self.history_project_filter))
-                                            .unwrap_or(false);
-                                        if !matches_proj {
-                                            return false;
-                                        }
-                                    }
-                                }
                                 if !q.is_empty() {
                                     let in_title = c.title.to_lowercase().contains(&q);
                                     let in_ws = c
@@ -190,8 +174,8 @@ impl DesktopApp {
                             ui.add_space(24.0);
                             ui.label(
                                 egui::RichText::new(self.tr(
-                                    "No conversations match your filters.",
-                                    "Aucune conversation ne correspond aux filtres.",
+                                    "No conversations yet.",
+                                    "Aucune conversation trouvée.",
                                 ))
                                 .size(13.0)
                                 .color(MUTED),
@@ -199,137 +183,95 @@ impl DesktopApp {
                         }
 
                         for conv in filtered {
-                            let is_archived = self.prefs.archived.iter().any(|a| a == &conv.id);
-                            let is_pinned = self.prefs.pinned.iter().any(|p| p == &conv.id);
                             let proj_label = conv
                                 .normalized_workspace()
                                 .map(|w| crate::model::workspace_label(&w))
-                                .unwrap_or_else(|| self.tr("Conversations", "Conversations"));
-                            ui.add_space(6.0);
-                            egui::Frame::NONE
-                                .fill(SURFACE)
-                                .stroke(egui::Stroke::new(1.0, BORDER))
-                                .corner_radius(8.0)
-                                .inner_margin(12.0)
-                                .show(ui, |ui| {
-                                    ui.set_width(width - 24.0);
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 8.0;
-                                        let (dot_rect, _) = ui.allocate_exact_size(
-                                            egui::vec2(12.0, 18.0),
-                                            egui::Sense::hover(),
-                                        );
-                                        draw_status_dot(
-                                            ui.painter(),
-                                            dot_rect.center(),
-                                            conv.status_dot(),
-                                            conv.sandbox_status.as_deref(),
-                                        );
-                                        if ui
-                                            .add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(&conv.title)
-                                                        .font(theme::semibold(13.5))
-                                                        .color(TEXT),
-                                                )
-                                                .sense(egui::Sense::click()),
-                                            )
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .clicked()
-                                        {
-                                            open_id = Some(conv.id.clone());
-                                        }
-                                        egui::Frame::NONE
-                                            .fill(SURFACE_RAISED)
-                                            .corner_radius(4.0)
-                                            .inner_margin(egui::Margin::symmetric(6, 2))
-                                            .show(ui, |ui| {
-                                                ui.label(
-                                                    egui::RichText::new(format!("📁 {proj_label}"))
-                                                        .size(11.0)
-                                                        .color(TEXT_SOFT),
-                                                );
-                                            });
-                                        let rel = relative_time(&conv.updated_at);
-                                        if !rel.is_empty() {
-                                            ui.label(egui::RichText::new(rel).size(11.0).color(DIM));
-                                        }
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                ui.spacing_mut().item_spacing.x = 6.0;
-                                                if ui
-                                                    .button(self.tr("Delete", "Supprimer"))
-                                                    .clicked()
-                                                {
-                                                    delete_item =
-                                                        Some((conv.id.clone(), conv.title.clone()));
-                                                }
-                                                if ui
-                                                    .button(if is_archived {
-                                                        self.tr("Unarchive", "Desarchiver")
-                                                    } else {
-                                                        self.tr("Archive", "Archiver")
-                                                    })
-                                                    .clicked()
-                                                {
-                                                    archive_item = Some((
-                                                        conv.id.clone(),
-                                                        conv.title.clone(),
-                                                        is_archived,
-                                                    ));
-                                                }
-                                                if ui
-                                                    .button(if is_pinned {
-                                                        self.tr("Unpin", "Desepingler")
-                                                    } else {
-                                                        self.tr("Pin", "Epingler")
-                                                    })
-                                                    .clicked()
-                                                {
-                                                    pin_id = Some(conv.id.clone());
-                                                }
-                                                egui::ComboBox::from_id_salt((
-                                                    "hist-move",
-                                                    conv.id.clone(),
-                                                ))
-                                                .width(120.0)
-                                                .selected_text(self.tr("Move to...", "Deplacer..."))
-                                                .show_ui(ui, |ui| {
-                                                    if ui
-                                                        .selectable_label(
-                                                            conv.normalized_workspace().is_none(),
-                                                            self.tr("No project", "Sans projet"),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        move_item = Some((conv.id.clone(), None));
-                                                    }
-                                                    for ws in &self.workspaces {
-                                                        let current = conv
-                                                            .normalized_workspace()
-                                                            .map(|w| w.eq_ignore_ascii_case(&ws.path))
-                                                            .unwrap_or(false);
-                                                        if ui
-                                                            .selectable_label(current, &ws.name)
-                                                            .clicked()
-                                                        {
-                                                            move_item = Some((
-                                                                conv.id.clone(),
-                                                                Some(ws.path.clone()),
-                                                            ));
-                                                        }
-                                                    }
-                                                });
-                                                if ui.button(self.tr("Open", "Ouvrir")).clicked() {
-                                                    open_id = Some(conv.id.clone());
-                                                }
-                                            },
-                                        );
-                                    });
-                                });
+                                .unwrap_or_else(|| "Sandbox".to_string());
+                            let rel = relative_time(&conv.updated_at);
+
+                            let (row_rect, row_resp) = ui.allocate_exact_size(
+                                egui::vec2(content_w, 54.0),
+                                egui::Sense::click(),
+                            );
+                            let row_resp = row_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let del_rect = egui::Rect::from_center_size(
+                                egui::pos2(row_rect.right() - 14.0, row_rect.center().y),
+                                egui::vec2(22.0, 22.0),
+                            );
+                            let del_resp = ui
+                                .interact(
+                                    del_rect,
+                                    egui::Id::new(("hist-del", conv.id.as_str())),
+                                    egui::Sense::click(),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+                            if row_resp.hovered() || del_resp.hovered() {
+                                ui.painter().rect_filled(
+                                    row_rect,
+                                    6.0,
+                                    egui::Color32::from_rgb(0x18, 0x18, 0x16),
+                                );
+                            }
+
+                            let title_txt = if conv.title.trim().is_empty() {
+                                self.tr("Untitled", "Sans titre")
+                            } else {
+                                conv.title.clone()
+                            };
+                            ui.painter().text(
+                                egui::pos2(row_rect.left() + 6.0, row_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                truncate(&title_txt, 68),
+                                egui::FontId::proportional(13.5),
+                                TEXT,
+                            );
+
+                            let ws_x = (row_rect.left() + content_w * 0.72).max(row_rect.left() + 260.0);
+                            ui.painter().text(
+                                egui::pos2(ws_x, row_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                truncate(&proj_label, 28),
+                                egui::FontId::proportional(12.5),
+                                DIM,
+                            );
+
+                            let time_right = if row_resp.hovered() || del_resp.hovered() {
+                                row_rect.right() - 32.0
+                            } else {
+                                row_rect.right() - 6.0
+                            };
+                            ui.painter().text(
+                                egui::pos2(time_right, row_rect.center().y),
+                                egui::Align2::RIGHT_CENTER,
+                                rel,
+                                egui::FontId::proportional(12.5),
+                                DIM,
+                            );
+
+                            if row_resp.hovered() || del_resp.hovered() {
+                                ui.painter().text(
+                                    del_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "✕",
+                                    egui::FontId::proportional(11.5),
+                                    if del_resp.hovered() { RED } else { MUTED },
+                                );
+                            }
+
+                            ui.painter().hline(
+                                row_rect.x_range(),
+                                row_rect.bottom(),
+                                egui::Stroke::new(1.0, egui::Color32::from_rgb(0x1E, 0x1E, 0x1C)),
+                            );
+
+                            if del_resp.clicked() {
+                                delete_item = Some((conv.id.clone(), conv.title.clone()));
+                            } else if row_resp.clicked() {
+                                open_id = Some(conv.id.clone());
+                            }
                         }
-                        ui.add_space(24.0);
+                        ui.add_space(32.0);
                     });
                 });
             });
@@ -337,22 +279,8 @@ impl DesktopApp {
         if let Some(id) = open_id {
             self.show_conversation(id);
         }
-        if let Some(id) = pin_id {
-            self.toggle_pin(id);
-        }
-        if let Some((id, title, is_archived)) = archive_item {
-            if is_archived {
-                self.prefs.archived.retain(|a| a != &id);
-                self.save_prefs();
-            } else {
-                self.confirm = Some(ConfirmKind::Archive { id, title });
-            }
-        }
         if let Some((id, title)) = delete_item {
             self.confirm = Some(ConfirmKind::Delete { id, title });
-        }
-        if let Some((id, ws)) = move_item {
-            self.move_conversation_to_project(id, ws);
         }
     }
 
@@ -1596,2263 +1524,825 @@ impl DesktopApp {
         closed
     }
     pub(super) fn draw_settings(&mut self, ui: &mut egui::Ui) {
-        let body = self.page_header(ui, &self.t("SIDEBAR$SETTINGS"));
-        let mut body_ui = self.page_body(ui, body);
-        let nav_w = 240.0;
-        let sections = [
-            (
-                self.tr("Agent", "Agent"),
-                self.tr("Profiles & behavior", "Profils & comportement"),
-            ),
-            (
-                self.tr("LLM", "LLM"),
-                self.tr("Providers, models & keys", "Fournisseurs, modèles & clés"),
-            ),
-            (
-                self.tr("Model router", "Routeur de modèles"),
-                self.tr("Auto-route fast vs deep", "Routage rapide vs complexe"),
-            ),
-            (
-                self.tr("Condenser", "Condenseur"),
-                self.tr("Context compaction", "Compression du contexte"),
-            ),
-            (
-                self.tr("Agent context", "Contexte de l'agent"),
-                self.tr("System prompt & rules", "Prompt système & règles"),
-            ),
-            (
-                self.tr("Verification", "Vérification"),
-                self.tr("Safety & guardrails", "Sécurité & garde-fous"),
-            ),
-            (
-                self.tr("Application", "Application"),
-                self.tr("Language, Git & UI", "Langue, Git & interface"),
-            ),
-            (
-                self.tr("Secrets", "Secrets"),
-                self.tr("Encrypted keys & env", "Clés chiffrées & variables"),
-            ),
-            (
-                self.tr("MCP", "MCP"),
-                self.tr("Tool servers", "Serveurs d'outils"),
-            ),
-            (
-                self.tr("GitHub", "GitHub"),
-                self.tr(
-                    "Repository access & code updates",
-                    "Accès dépôt & mise à jour du code",
-                ),
-            ),
-        ];
-        let nav_rect = egui::Rect::from_min_size(
-            body_ui.max_rect().left_top(),
-            egui::vec2(nav_w, body_ui.max_rect().height()),
-        );
-        body_ui.painter().vline(
-            nav_rect.right(),
-            nav_rect.y_range(),
-            egui::Stroke::new(1.0, BORDER),
-        );
-        let content_rect = egui::Rect::from_min_max(
-            egui::pos2(nav_rect.right() + 28.0, body_ui.max_rect().top() + 20.0),
-            egui::pos2(body_ui.max_rect().right() - 28.0, body_ui.max_rect().bottom()),
-        );
-        let mut nav = body_ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(nav_rect.shrink2(egui::vec2(12.0, 14.0)))
-                .layout(egui::Layout::top_down(egui::Align::Min)),
-        );
-        for (index, (label, subtitle)) in sections.iter().enumerate() {
-            let (rect, response) =
-                nav.allocate_exact_size(egui::vec2(nav.available_width(), 44.0), egui::Sense::click());
-            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-            let active = index == self.settings_section;
-            if active {
-                nav.painter().rect_filled(rect, 8.0, SURFACE_RAISED);
-                nav.painter().rect_stroke(
-                    rect,
-                    8.0,
-                    egui::Stroke::new(1.0, BORDER_STRONG),
-                    egui::StrokeKind::Inside,
-                );
-                let pill = egui::Rect::from_min_size(
-                    egui::pos2(rect.left() + 3.0, rect.center().y - 10.0),
-                    egui::vec2(3.0, 20.0),
-                );
-                nav.painter().rect_filled(pill, 1.5, GOLD);
-            } else if response.hovered() {
-                nav.painter().rect_filled(rect, 8.0, SURFACE);
-            }
-            nav.painter().text(
-                egui::pos2(rect.left() + 14.0, rect.top() + 14.0),
-                egui::Align2::LEFT_CENTER,
-                label,
-                theme::semibold(13.0),
-                if active { TEXT } else { TEXT_SOFT },
-            );
-            nav.painter().text(
-                egui::pos2(rect.left() + 14.0, rect.top() + 30.0),
-                egui::Align2::LEFT_CENTER,
-                subtitle,
-                egui::FontId::proportional(11.0),
-                MUTED,
-            );
-            if response.clicked() {
-                self.settings_section = index;
-            }
-            nav.add_space(2.0);
+        // Normalize legacy section indices: 9 -> 1 (GitHub), >2 -> 0 (Modèle IA)
+        if self.settings_section == 9 {
+            self.settings_section = 1;
+        } else if self.settings_section > 2 {
+            self.settings_section = 0;
         }
-        nav.add_space(12.0);
-        let card = egui::Rect::from_min_size(
-            egui::pos2(nav.max_rect().left(), nav.cursor().top()),
-            egui::vec2(nav.available_width(), 58.0),
-        );
-        nav.painter().rect_filled(card, 8.0, SURFACE);
-        nav.painter().rect_stroke(
-            card,
-            8.0,
-            egui::Stroke::new(1.0, BORDER),
-            egui::StrokeKind::Inside,
-        );
-        nav.painter().text(
-            egui::pos2(card.left() + 12.0, card.top() + 18.0),
-            egui::Align2::LEFT_CENTER,
-            "MashFlow",
-            theme::semibold(12.5),
-            TEXT_SOFT,
-        );
-        nav.painter().text(
-            egui::pos2(card.left() + 12.0, card.top() + 36.0),
-            egui::Align2::LEFT_CENTER,
-            format!("Version {}", env!("CARGO_PKG_VERSION")),
-            egui::FontId::proportional(11.0),
-            MUTED,
-        );
-        nav.painter().text(
-            egui::pos2(card.right() - 12.0, card.center().y),
-            egui::Align2::RIGHT_CENTER,
-            self.tr("About", "À propos"),
-            egui::FontId::proportional(11.0),
-            GOLD,
-        );
-        let card_resp = nav.interact(card, egui::Id::new("settings-about"), egui::Sense::click());
-        if card_resp.clicked() {
-            self.about_open = true;
-        }
-        nav.add_space(64.0);
-        nav.label(
-            egui::RichText::new(format!(
-                "{} {}",
-                self.tr("Stored in", "Stocké dans"),
-                store::data_dir().display()
-            ))
-            .size(10.5)
-            .color(MUTED),
-        );
 
-        let mut content = body_ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(content_rect)
-                .layout(egui::Layout::top_down(egui::Align::Min)),
-        );
+        // Keep settings_api_key synced with active provider if not currently focused
+        if self.settings_provider != self.llm.active {
+            self.settings_provider = self.llm.active.clone();
+            let entry = self.llm.entry_mut(&self.llm.active.clone()).clone();
+            self.settings_api_key = entry.api_key;
+            self.settings_model = if entry.model.is_empty() {
+                self.llm.info().default_model.to_string()
+            } else {
+                entry.model
+            };
+            self.settings_base_url = entry.base_url;
+        }
+
         egui::ScrollArea::vertical()
             .id_salt("settings-content")
             .auto_shrink([false, false])
-            .show(&mut content, |ui| {
-                let max_w = ui.available_width().min(720.0);
-                ui.set_max_width(max_w);
-                match self.settings_section {
-                    0 => {
+            .show(ui, |ui| {
+                ui.add_space(54.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(80.0);
+                    let content_w = (ui.available_width() - 80.0).min(720.0).max(360.0);
+                    ui.vertical(|ui| {
+                        ui.set_width(content_w);
+
+                        // Title & Subtitle matching 04 · Paramètres (image_4.png)
                         ui.label(
-                            egui::RichText::new(self.tr("Agent Configuration", "Configuration de l'agent"))
+                            egui::RichText::new(self.tr("Settings", "Paramètres"))
                                 .font(theme::semibold(20.0))
                                 .color(TEXT),
                         );
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                         ui.label(
                             egui::RichText::new(self.tr(
-                                "Manage reusable agent profiles, execution limits, and run-time behavior.",
-                                "Gérez les profils d'agent réutilisables, les limites d'exécution et le comportement en cours d'exécution.",
+                                "Configure your AI model, default reasoning effort, and GitHub.",
+                                "Configuration du modèle, du niveau d'effort par défaut et de GitHub.",
                             ))
                             .size(13.0)
                             .color(MUTED),
                         );
-                        ui.add_space(18.0);
 
-                        egui::Frame::NONE
-                            .fill(SURFACE)
-                            .stroke(egui::Stroke::new(1.0, BORDER))
-                            .corner_radius(10.0)
-                            .inner_margin(16.0)
-                            .show(ui, |ui| {
-                                ui.set_width(max_w - 34.0);
-                                ui.label(
-                                    egui::RichText::new(self.tr("Active LLM Profile", "Profil LLM actif"))
-                                        .font(theme::semibold(14.0))
-                                        .color(TEXT),
-                                );
-                                ui.add_space(8.0);
-                                ui.horizontal(|ui| {
-                                    let has_key = self.llm.api_key().is_some();
-                                    let dot_color = if has_key { GREEN } else { GOLD };
-                                    let (dot_r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                                    ui.painter().circle_filled(dot_r.center(), 4.0, dot_color);
-                                    ui.label(
-                                        egui::RichText::new(self.llm.info().label)
-                                            .font(theme::semibold(13.5))
-                                            .color(TEXT),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(format!("• {}", self.llm.model()))
-                                            .size(13.0)
-                                            .monospace()
-                                            .color(TEXT_SOFT),
-                                    );
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if ui
-                                            .button(self.tr("Configure LLM →", "Configurer le LLM →"))
-                                            .clicked()
-                                        {
-                                            self.settings_section = 1;
-                                        }
-                                    });
-                                });
+                        ui.add_space(28.0);
 
-                                if !self.prefs.agent_profiles.is_empty() {
-                                    ui.add_space(12.0);
-                                    ui.separator();
-                                    ui.add_space(8.0);
-                                    ui.label(
-                                        egui::RichText::new(self.tr("Saved Profiles", "Profils enregistrés"))
-                                            .size(12.0)
-                                            .color(MUTED),
-                                    );
-                                    ui.add_space(6.0);
-                                    let mut apply_idx: Option<usize> = None;
-                                    let mut delete_idx: Option<usize> = None;
-                                    for (idx, profile) in self.prefs.agent_profiles.iter().enumerate() {
-                                        let is_active = self.llm.active == profile.provider
-                                            && self.llm.model() == profile.model;
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                egui::RichText::new(&profile.name)
-                                                    .font(theme::semibold(13.0))
-                                                    .color(if is_active { GOLD } else { TEXT }),
-                                            );
-                                            ui.label(
-                                                egui::RichText::new(format!(
-                                                    "({} / {})",
-                                                    providers::provider(&profile.provider).label,
-                                                    profile.model
-                                                ))
-                                                .size(12.0)
-                                                .color(MUTED),
-                                            );
-                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                if ui.small_button(self.tr("Delete", "Supprimer")).clicked() {
-                                                    delete_idx = Some(idx);
-                                                }
-                                                if !is_active
-                                                    && ui.small_button(self.tr("Activate", "Activer")).clicked()
-                                                {
-                                                    apply_idx = Some(idx);
-                                                }
-                                            });
-                                        });
-                                        ui.add_space(4.0);
-                                    }
-                                    if let Some(idx) = apply_idx {
-                                        if let Some(p) = self.prefs.agent_profiles.get(idx).cloned() {
-                                            self.llm.active = p.provider.clone();
-                                            self.llm.entry_mut(&p.provider).model = p.model.clone();
-                                            self.llm.save();
-                                            self.settings_draft = self.llm.clone();
-                                            self.settings_provider = p.provider;
-                                            self.settings_model = p.model;
-                                            self.prefs.max_iterations = p.max_iterations;
-                                            if !p.system_prompt.is_empty() {
-                                                self.prefs.custom_system_prompt = p.system_prompt;
-                                            }
-                                            self.prefs.disabled_tools = p.disabled_tools;
-                                            self.save_prefs();
-                                            self.sync_active_model_to_conversation();
-                                            self.toast(
-                                                self.tr("Profile activated.", "Profil activé."),
-                                                false,
-                                            );
-                                        }
-                                    }
-                                    if let Some(idx) = delete_idx {
-                                        self.prefs.agent_profiles.remove(idx);
-                                        self.save_prefs();
-                                    }
-                                }
-
-                                ui.add_space(10.0);
-                                let profile_hint = self.tr("New profile name...", "Nom du nouveau profil...");
-                                ui.horizontal(|ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.new_profile_name)
-                                            .desired_width(220.0)
-                                            .hint_text(profile_hint),
-                                    );
-                                    if ui
-                                        .button(self.tr("Save current as profile", "Enregistrer comme profil"))
-                                        .clicked()
-                                    {
-                                        let name = if self.new_profile_name.trim().is_empty() {
-                                            format!("{} - {}", self.llm.info().label, self.llm.model())
-                                        } else {
-                                            self.new_profile_name.trim().to_string()
-                                        };
-                                        self.prefs.agent_profiles.push(crate::model::AgentProfile {
-                                            id: format!("profile-{}", self.prefs.agent_profiles.len() + 1),
-                                            name,
-                                            provider: self.llm.active.clone(),
-                                            model: self.llm.model(),
-                                            system_prompt: self.prefs.custom_system_prompt.clone(),
-                                            max_iterations: self.prefs.max_iterations,
-                                            disabled_tools: self.prefs.disabled_tools.clone(),
-                                        });
-                                        self.new_profile_name.clear();
-                                        self.save_prefs();
-                                        self.toast(self.tr("Profile saved.", "Profil enregistré."), false);
-                                    }
-                                });
-                            });
-
-                        ui.add_space(16.0);
-                        egui::Frame::NONE
-                            .fill(SURFACE)
-                            .stroke(egui::Stroke::new(1.0, BORDER))
-                            .corner_radius(10.0)
-                            .inner_margin(16.0)
-                            .show(ui, |ui| {
-                                ui.set_width(max_w - 34.0);
-                                ui.label(
-                                    egui::RichText::new(self.tr("Execution & Behavior", "Exécution & Comportement"))
-                                        .font(theme::semibold(14.0))
-                                        .color(TEXT),
-                                );
-                                ui.add_space(12.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.0;
-                                    ui.label(
-                                        egui::RichText::new(self.tr(
-                                            "Max tool iterations per turn:",
-                                            "Nombre max d'itérations d'outils par tour :",
-                                        ))
-                                        .size(13.0)
-                                        .color(TEXT_SOFT),
-                                    );
-                                    let mut max_iter = self.prefs.max_iterations.min(1_000_000);
-                                    let inf_label = self.tr("∞ Infinite", "∞ Illimité");
-                                    let slider = egui::Slider::new(&mut max_iter, 0..=1_000_000)
-                                        .logarithmic(true)
-                                        .custom_formatter(move |n, _| {
-                                            if n < 1.0 {
-                                                inf_label.clone()
-                                            } else {
-                                                format!("{} steps", n as usize)
-                                            }
-                                        });
-                                    if ui.add(slider).changed() {
-                                        self.prefs.max_iterations = max_iter;
-                                        self.save_prefs();
-                                    }
-                                });
-                                ui.add_space(6.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    let presets: [(usize, String); 6] = [
-                                        (0, self.tr("∞ Infinite", "∞ Illimité")),
-                                        (100, "100".to_string()),
-                                        (1_000, "1 000".to_string()),
-                                        (10_000, "10 000".to_string()),
-                                        (100_000, "100 000".to_string()),
-                                        (1_000_000, "1 000 000".to_string()),
-                                    ];
-                                    for (val, label) in presets {
-                                        let active = self.prefs.max_iterations == val;
-                                        let btn = egui::Button::new(
-                                            egui::RichText::new(label)
-                                                .size(11.5)
-                                                .font(theme::semibold(11.5))
-                                                .color(if active { BASE } else { TEXT_SOFT }),
-                                        )
-                                        .fill(if active { GOLD } else { SURFACE_RAISED })
-                                        .stroke(egui::Stroke::new(
-                                            1.0,
-                                            if active { GOLD } else { BORDER_STRONG },
-                                        ))
-                                        .corner_radius(6.0);
-                                        if ui.add(btn).clicked() {
-                                            self.prefs.max_iterations = val;
-                                            self.save_prefs();
-                                        }
-                                    }
-                                });
-                                ui.add_space(10.0);
-                                ui.horizontal(|ui| {
-                                    let mut auto_title = self.prefs.auto_title;
-                                    if Self::toggle_switch(ui, &mut auto_title) {
-                                        self.prefs.auto_title = auto_title;
-                                        self.save_prefs();
-                                    }
-                                    ui.label(
-                                        egui::RichText::new(self.tr(
-                                            "Automatically title new conversations from the first message",
-                                            "Renommer automatiquement les nouvelles conversations dès le premier message",
-                                        ))
-                                        .size(13.0)
-                                        .color(TEXT_SOFT),
-                                    );
-                                });
-                                ui.add_space(14.0);
-                                ui.label(
-                                    egui::RichText::new(self.tr("Message during a run", "Message pendant une exécution"))
-                                        .font(theme::semibold(13.0))
-                                        .color(TEXT),
-                                );
-                                ui.add_space(4.0);
-                                let mut wait = self.send_mode() != "direct";
-                                if ui
-                                    .radio_value(
-                                        &mut wait,
-                                        true,
-                                        self.tr(
-                                            "Wait for the current run (queued)",
-                                            "Attendre la fin de l'exécution (mise en file)",
-                                        ),
-                                    )
-                                    .changed()
-                                {
-                                    self.prefs.send_mode = if wait { "queue".into() } else { "direct".into() };
-                                    self.save_prefs();
-                                }
-                                if ui
-                                    .radio_value(
-                                        &mut wait,
-                                        false,
-                                        self.tr(
-                                            "Stop the agent and send now (direct)",
-                                            "Arrêter l'agent et envoyer immédiatement (direct)",
-                                        ),
-                                    )
-                                    .changed()
-                                {
-                                    self.prefs.send_mode = if wait { "queue".into() } else { "direct".into() };
-                                    self.save_prefs();
-                                }
-                                ui.add_space(16.0);
-                                ui.separator();
-                                ui.add_space(12.0);
-                                ui.label(
-                                    egui::RichText::new(self.tr(
-                                        "Crash & App-Close Auto-Recovery",
-                                        "Reprise Automatique après Fermeture ou Crash",
-                                    ))
-                                    .font(theme::semibold(13.5))
-                                    .color(TEXT),
-                                );
-                                ui.add_space(6.0);
-                                ui.horizontal(|ui| {
-                                    let mut auto_resume = self.prefs.auto_resume_interrupted;
-                                    if Self::toggle_switch(ui, &mut auto_resume) {
-                                        self.prefs.auto_resume_interrupted = auto_resume;
-                                        self.save_prefs();
-                                    }
-                                    ui.label(
-                                        egui::RichText::new(self.tr(
-                                            "Automatically resume interrupted tasks on startup when the app closes or crashes",
-                                            "Reprendre automatiquement les tâches en cours au démarrage après une fermeture ou un crash",
-                                        ))
-                                        .size(13.0)
-                                        .color(TEXT_SOFT),
-                                    );
-                                });
-                                ui.add_space(8.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(self.tr(
-                                            "Auto-Continue Recovery Prompt (sent to the AI on restart):",
-                                            "Prompt de reprise autonome (envoyé à l'IA au redémarrage) :",
-                                        ))
-                                        .size(12.5)
-                                        .color(MUTED),
-                                    );
-                                    if !self.prefs.crash_recovery_prompt.trim().is_empty()
-                                        && ui
-                                            .small_button(self.tr("Reset to default", "Réinitialiser par défaut"))
-                                            .clicked()
-                                    {
-                                        self.prefs.crash_recovery_prompt.clear();
-                                        self.save_prefs();
-                                    }
-                                });
-                                ui.add_space(4.0);
-                                let mut prompt_buf = if self.prefs.crash_recovery_prompt.trim().is_empty() {
-                                    engine::CRASH_RECOVERY_PROMPT.to_string()
-                                } else {
-                                    self.prefs.crash_recovery_prompt.clone()
-                                };
-                                if ui
-                                    .add(
-                                        egui::TextEdit::multiline(&mut prompt_buf)
-                                            .desired_rows(5)
-                                            .desired_width(f32::INFINITY)
-                                            .font(egui::TextStyle::Monospace),
-                                    )
-                                    .changed()
-                                {
-                                    if prompt_buf.trim() == engine::CRASH_RECOVERY_PROMPT.trim() {
-                                        self.prefs.crash_recovery_prompt.clear();
-                                    } else {
-                                        self.prefs.crash_recovery_prompt = prompt_buf;
-                                    }
-                                    self.save_prefs();
-                                }
-                            });
-                    }
-                    1 => {
-                        ui.label(
-                            egui::RichText::new(self.tr("LLM Provider & Model", "Fournisseur LLM & Modèle"))
-                                .font(theme::semibold(20.0))
-                                .color(TEXT),
+                        // Horizontal underline tabs: Modèle IA | GitHub | Apparence
+                        let tabs = [
+                            (0usize, self.tr("AI Model", "Modèle IA")),
+                            (1usize, self.tr("GitHub", "GitHub")),
+                            (2usize, self.tr("Appearance", "Apparence")),
+                        ];
+                        let (tabs_rect, _) = ui.allocate_exact_size(
+                            egui::vec2(content_w, 30.0),
+                            egui::Sense::hover(),
                         );
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(self.tr(
-                                "Configure your AI provider, API key (encrypted at rest), custom endpoint, and model.",
-                                "Configurez votre fournisseur IA, clé API (chiffrée localement), URL personnalisée et modèle.",
-                            ))
-                            .size(13.0)
-                            .color(MUTED),
+                        ui.painter().hline(
+                            tabs_rect.x_range(),
+                            tabs_rect.bottom(),
+                            egui::Stroke::new(1.0, BORDER),
                         );
-                        ui.add_space(18.0);
 
-                        egui::Frame::NONE
-                            .fill(SURFACE)
-                            .stroke(egui::Stroke::new(1.0, BORDER))
-                            .corner_radius(10.0)
-                            .inner_margin(18.0)
-                            .show(ui, |ui| {
-                                ui.set_width(max_w - 38.0);
-                                ui.label(
-                                    egui::RichText::new(self.tr("Select Provider", "Choisir un fournisseur"))
-                                        .font(theme::semibold(13.0))
-                                        .color(TEXT_SOFT),
+                        let mut tab_x = tabs_rect.left();
+                        for (idx, label) in tabs {
+                            let active = self.settings_section == idx;
+                            let font = if active {
+                                theme::semibold(13.0)
+                            } else {
+                                egui::FontId::proportional(13.0)
+                            };
+                            let galley = ui.painter().layout_no_wrap(
+                                label.clone(),
+                                font.clone(),
+                                if active { TEXT } else { MUTED },
+                            );
+                            let tab_w = galley.size().x + 4.0;
+                            let item_rect = egui::Rect::from_min_max(
+                                egui::pos2(tab_x, tabs_rect.top()),
+                                egui::pos2(tab_x + tab_w, tabs_rect.bottom()),
+                            );
+                            let resp = ui
+                                .interact(
+                                    item_rect.expand2(egui::vec2(6.0, 2.0)),
+                                    egui::Id::new(("settings-tab", idx)),
+                                    egui::Sense::click(),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let col = if active || resp.hovered() { TEXT } else { MUTED };
+                            ui.painter().text(
+                                egui::pos2(tab_x, tabs_rect.top() + 10.0),
+                                egui::Align2::LEFT_CENTER,
+                                &label,
+                                font,
+                                col,
+                            );
+                            if active {
+                                ui.painter().hline(
+                                    tab_x..=(tab_x + galley.size().x),
+                                    tabs_rect.bottom() - 1.0,
+                                    egui::Stroke::new(2.0, GOLD),
                                 );
-                                ui.add_space(8.0);
-
-                                let mut picked: Option<&'static str> = None;
-                                ui.horizontal_wrapped(|ui| {
-                                    for info in providers::PROVIDERS {
-                                        let is_selected = self.settings_provider == info.id;
-                                        let has_key = self
-                                            .settings_draft
-                                            .providers
-                                            .get(info.id)
-                                            .map(|e| !e.api_key.trim().is_empty())
-                                            .unwrap_or(false)
-                                            || info.id == "ollama";
-                                        let label = if has_key {
-                                            format!("● {}", info.label)
-                                        } else {
-                                            info.label.to_string()
-                                        };
-                                        let btn = egui::Button::new(
-                                            egui::RichText::new(label).size(12.5).color(if is_selected {
-                                                egui::Color32::from_rgb(0x1A, 0x1A, 0x1A)
-                                            } else {
-                                                TEXT_SOFT
-                                            }),
-                                        )
-                                        .fill(if is_selected { GOLD } else { SURFACE_RAISED })
-                                        .stroke(egui::Stroke::new(
-                                            1.0,
-                                            if is_selected { GOLD } else { BORDER_STRONG },
-                                        ))
-                                        .corner_radius(6.0);
-                                        if ui.add(btn).clicked() {
-                                            picked = Some(info.id);
-                                        }
-                                    }
-                                });
-
-                                if let Some(id) = picked {
-                                    let current = self.settings_provider.clone();
-                                    let entry = self.settings_draft.entry_mut(&current);
-                                    entry.api_key = self.settings_api_key.trim().to_string();
-                                    entry.model = self.settings_model.trim().to_string();
-                                    entry.base_url = self.settings_base_url.trim().to_string();
-                                    self.settings_provider = id.to_string();
-                                    let next = self.settings_draft.entry_mut(id).clone();
-                                    self.settings_api_key = next.api_key;
-                                    self.settings_model = if next.model.is_empty() {
-                                        providers::provider(id).default_model.to_string()
-                                    } else {
-                                        next.model
-                                    };
-                                    self.settings_base_url = next.base_url;
-                                    self.connection_status = None;
-                                }
-
-                                let info = providers::provider(&self.settings_provider);
-                                ui.add_space(16.0);
-                                ui.label(
-                                    egui::RichText::new(if info.id == "ollama" {
-                                        self.tr("API Key (optional for local Ollama)", "Clé API (optionnelle pour Ollama local)")
-                                    } else {
-                                        self.tr("API Key (encrypted at rest)", "Clé API (chiffrée sur le disque)")
-                                    })
-                                    .size(12.5)
-                                    .color(MUTED),
-                                );
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.settings_api_key)
-                                            .password(!self.settings_show_key)
-                                            .desired_width(420.0)
-                                            .hint_text(if info.id == "ollama" {
-                                                "ollama (optional)"
-                                            } else {
-                                                "sk-..."
-                                            }),
-                                    );
-                                    if ui
-                                        .button(if self.settings_show_key {
-                                            self.tr("Hide", "Masquer")
-                                        } else {
-                                            self.tr("Show", "Afficher")
-                                        })
-                                        .clicked()
-                                    {
-                                        self.settings_show_key = !self.settings_show_key;
-                                    }
-                                });
-
-                                ui.add_space(14.0);
-                                ui.label(
-                                    egui::RichText::new(self.tr("Model ID", "Identifiant du modèle"))
-                                        .size(12.5)
-                                        .color(MUTED),
-                                );
-                                ui.add_space(4.0);
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.settings_model)
-                                        .desired_width(420.0)
-                                        .hint_text(info.default_model),
-                                );
-                                let popular = providers::popular_models(info.id);
-                                if !popular.is_empty() {
-                                    ui.add_space(6.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(self.tr("Suggestions:", "Suggestions :"))
-                                                .size(11.5)
-                                                .color(DIM),
-                                        );
-                                        for &m in popular {
-                                            let active = self.settings_model.trim() == m;
-                                            let chip = egui::Button::new(
-                                                egui::RichText::new(m)
-                                                    .size(11.0)
-                                                    .monospace()
-                                                    .color(if active { GOLD } else { TEXT_SOFT }),
-                                            )
-                                            .fill(SURFACE_RAISED)
-                                            .stroke(egui::Stroke::new(
-                                                1.0,
-                                                if active { GOLD } else { BORDER },
-                                            ))
-                                            .corner_radius(5.0);
-                                            if ui.add(chip).clicked() {
-                                                self.settings_model = m.to_string();
-                                            }
-                                        }
-                                    });
-                                }
-
-                                ui.add_space(14.0);
-                                ui.label(
-                                    egui::RichText::new(self.tr(
-                                        "Custom Base URL (leave empty for default endpoint)",
-                                        "URL de base personnalisée (laisser vide par défaut)",
-                                    ))
-                                    .size(12.5)
-                                    .color(MUTED),
-                                );
-                                ui.add_space(4.0);
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.settings_base_url)
-                                        .desired_width(420.0)
-                                        .hint_text(info.base_url),
-                                );
-
-                                ui.add_space(18.0);
-                                ui.horizontal(|ui| {
-                                    if Self::gold_button(ui, &self.tr("Save & Activate", "Enregistrer & Activer")) {
-                                        let current = self.settings_provider.clone();
-                                        let entry = self.settings_draft.entry_mut(&current);
-                                        entry.api_key = self.settings_api_key.trim().to_string();
-                                        entry.model = if self.settings_model.trim().is_empty() {
-                                            info.default_model.to_string()
-                                        } else {
-                                            self.settings_model.trim().to_string()
-                                        };
-                                        entry.base_url = self.settings_base_url.trim().to_string();
-                                        self.settings_draft.active = current;
-                                        self.llm = self.settings_draft.clone();
-                                        self.llm.save();
-                                        // `context_limit()` reads the conversation's model: without
-                                        // this the ring and the Session panel kept the previous
-                                        // model's window (1M model still shown as 128k).
-                                        self.sync_active_model_to_conversation();
-                                        self.toast(
-                                            self.tr("LLM settings saved.", "Paramètres LLM enregistrés."),
-                                            false,
-                                        );
-                                    }
-                                    ui.add_space(8.0);
-                                    let test_btn = ui.add_enabled(
-                                        !self.testing_connection,
-                                        egui::Button::new(if self.testing_connection {
-                                            self.tr("Testing...", "Test en cours...")
-                                        } else {
-                                            self.tr("Test connection", "Tester la connexion")
-                                        }),
-                                    );
-                                    if test_btn.clicked() {
-                                        self.testing_connection = true;
-                                        self.connection_status = None;
-                                        let base_url = if self.settings_base_url.trim().is_empty() {
-                                            info.base_url.to_string()
-                                        } else {
-                                            self.settings_base_url.trim().to_string()
-                                        };
-                                        let api_key = self.settings_api_key.trim().to_string();
-                                        let model = if self.settings_model.trim().is_empty() {
-                                            info.default_model.to_string()
-                                        } else {
-                                            self.settings_model.trim().to_string()
-                                        };
-                                        let tx = self.tx.clone();
-                                        std::thread::spawn(move || {
-                                            let res = crate::llm::test_connection(&base_url, &api_key, &model);
-                                            let _ = tx.send(Msg::ConnectionTest(res));
-                                        });
-                                    }
-                                });
-
-                                if let Some((ok, msg)) = &self.connection_status {
-                                    ui.add_space(10.0);
-                                    ui.label(
-                                        egui::RichText::new(msg)
-                                            .size(12.5)
-                                            .color(if *ok { GREEN } else { RED }),
-                                    );
-                                }
-                            });
-                    }
-                    2 => {
-                        ui.label(
-                            egui::RichText::new(self.tr("Adaptive Model & Skill Router", "Routeur Cognitif de Modèles & Skills"))
-                                .font(theme::semibold(20.0))
-                                .color(TEXT),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(self.tr(
-                                "Choose your routing strategy (Fast, Balance, Perf, Price, or AI Auto) and configure the model for each tier.",
-                                "Choisissez votre stratégie de routage (Fast, Balance, Perf, Price ou AI Auto) et configurez le modèle adapté à chaque besoin.",
-                            ))
-                            .size(13.0)
-                            .color(MUTED),
-                        );
-                        ui.add_space(18.0);
-
-                        egui::Frame::NONE
-                            .fill(SURFACE)
-                            .stroke(egui::Stroke::new(1.0, BORDER))
-                            .corner_radius(10.0)
-                            .inner_margin(18.0)
-                            .show(ui, |ui| {
-                                ui.set_width(max_w - 38.0);
-                                ui.horizontal(|ui| {
-                                    let mut enabled = self.prefs.router_enabled;
-                                    if Self::toggle_switch(ui, &mut enabled) {
-                                        self.prefs.router_enabled = enabled;
-                                        self.save_prefs();
-                                    }
-                                    ui.label(
-                                        egui::RichText::new(self.tr(
-                                            "Enable adaptive model routing",
-                                            "Activer le routage adaptatif de modèles",
-                                        ))
-                                        .font(theme::semibold(13.5))
-                                        .color(TEXT),
-                                    );
-                                });
-                                ui.add_space(8.0);
-                                ui.horizontal(|ui| {
-                                    let mut auto_skills = self.prefs.router_auto_skills;
-                                    if Self::toggle_switch(ui, &mut auto_skills) {
-                                        self.prefs.router_auto_skills = auto_skills;
-                                        self.save_prefs();
-                                    }
-                                    ui.label(
-                                        egui::RichText::new(self.tr(
-                                            "Automatically inject matching Skills (<active_skills>) into the system prompt",
-                                            "Activer automatiquement les Skills pertinents (<active_skills>) selon la demande",
-                                        ))
-                                        .size(13.0)
-                                        .color(TEXT_SOFT),
-                                    );
-                                });
-
-                                ui.add_space(16.0);
-                                ui.label(
-                                    egui::RichText::new(self.tr(
-                                        "Routing Preference (Strategy)",
-                                        "Préférence de routage (Stratégie)",
-                                    ))
-                                    .font(theme::semibold(13.5))
-                                    .color(TEXT),
-                                );
-                                ui.add_space(8.0);
-
-                                let modes = [
-                                    (
-                                        "fast",
-                                        self.tr("Fast", "Fast (Vitesse)"),
-                                        self.tr("Lowest latency, prefers Fast tier", "Latence minimale, privilégie le modèle rapide"),
-                                    ),
-                                    (
-                                        "balance",
-                                        self.tr("Balance", "Balance (Équilibre)"),
-                                        self.tr("Smart mix of Fast, Balanced & Deep", "Compromis optimal vitesse / qualité / coût"),
-                                    ),
-                                    (
-                                        "perf",
-                                        self.tr("Perf", "Perf (Qualité Max)"),
-                                        self.tr("Deep reasoning & mandatory verification", "Raisonnement profond & auto-vérification"),
-                                    ),
-                                    (
-                                        "price",
-                                        self.tr("Price", "Price (Économie)"),
-                                        self.tr("Minimum cost, escalates only on error", "Coût minimal, escalade uniquement sur erreur"),
-                                    ),
-                                    (
-                                        "ai",
-                                        self.tr("AI Auto", "AI Auto (Cognitif)"),
-                                        self.tr("LLM classifier picks tier & skills in JSON", "L'IA analyse le besoin et choisit palier & skills"),
-                                    ),
-                                ];
-
-                                ui.horizontal_wrapped(|ui| {
-                                    for (code, title, desc) in modes {
-                                        let active = self.prefs.router_preference == code
-                                            || (self.prefs.router_preference.is_empty() && code == "balance");
-                                        let btn_text = format!("{title}\n{desc}");
-                                        let btn = egui::Button::new(
-                                            egui::RichText::new(btn_text).size(12.0).color(if active {
-                                                egui::Color32::from_rgb(0x1A, 0x1A, 0x1A)
-                                            } else {
-                                                TEXT_SOFT
-                                            }),
-                                        )
-                                        .fill(if active { GOLD } else { SURFACE_RAISED })
-                                        .stroke(egui::Stroke::new(
-                                            1.0,
-                                            if active { GOLD } else { BORDER_STRONG },
-                                        ))
-                                        .corner_radius(8.0);
-                                        if ui.add_sized([155.0, 50.0], btn).clicked() {
-                                            self.prefs.router_preference = code.to_string();
-                                            self.save_prefs();
-                                        }
-                                    }
-                                });
-
-                                ui.add_space(14.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(self.tr(
-                                            "Short prompt threshold (for Balance mode):",
-                                            "Seuil de prompt court (mode Balance) :",
-                                        ))
-                                        .size(13.0)
-                                        .color(TEXT_SOFT),
-                                    );
-                                    let mut thresh = self.prefs.router_threshold_chars.max(40);
-                                    if ui
-                                        .add(egui::Slider::new(&mut thresh, 40..=1200).suffix(" chars"))
-                                        .changed()
-                                    {
-                                        self.prefs.router_threshold_chars = thresh;
-                                        self.save_prefs();
-                                    }
-                                });
-                            });
-
-                        ui.add_space(16.0);
-                        egui::Frame::NONE
-                            .fill(SURFACE)
-                            .stroke(egui::Stroke::new(1.0, BORDER))
-                            .corner_radius(10.0)
-                            .inner_margin(18.0)
-                            .show(ui, |ui| {
-                                ui.set_width(max_w - 38.0);
-                                ui.label(
-                                    egui::RichText::new(self.tr(
-                                        "Models by Capability Tier",
-                                        "Modèles par palier de besoin",
-                                    ))
-                                    .font(theme::semibold(14.5))
-                                    .color(TEXT),
-                                );
-                                ui.add_space(12.0);
-
-                                // 1. Fast Tier
-                                ui.label(
-                                    egui::RichText::new(self.tr(
-                                        "1. Fast & Price Tier (Quick answers, Prompt Enhancer, Condenser)",
-                                        "1. Palier Fast & Price (Réponses rapides, Améliorateur de prompt, Condenseur)",
-                                    ))
-                                    .font(theme::semibold(13.0))
-                                    .color(GOLD),
-                                );
-                                ui.add_space(6.0);
-                                ui.horizontal(|ui| {
-                                    egui::ComboBox::from_id_salt("router-fast-provider")
-                                        .width(190.0)
-                                        .selected_text(providers::provider(&self.prefs.router_fast_provider).label)
-                                        .show_ui(ui, |ui| {
-                                            for info in providers::PROVIDERS {
-                                                if ui
-                                                    .selectable_label(
-                                                        self.prefs.router_fast_provider == info.id,
-                                                        info.label,
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    self.prefs.router_fast_provider = info.id.to_string();
-                                                    self.prefs.router_fast_model = info.default_model.to_string();
-                                                    self.save_prefs();
-                                                }
-                                            }
-                                        });
-                                    let fast_hint = providers::provider(&self.prefs.router_fast_provider).default_model;
-                                    if ui
-                                        .add(
-                                            egui::TextEdit::singleline(&mut self.prefs.router_fast_model)
-                                                .desired_width(280.0)
-                                                .hint_text(fast_hint),
-                                        )
-                                        .changed()
-                                    {
-                                        self.save_prefs();
-                                    }
-                                });
-                                let fast_pop = providers::popular_models(&self.prefs.router_fast_provider);
-                                if !fast_pop.is_empty() {
-                                    ui.add_space(4.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        for &m in fast_pop {
-                                            let active = self.prefs.router_fast_model.trim() == m;
-                                            if ui.selectable_label(active, egui::RichText::new(m).size(11.0).monospace()).clicked() {
-                                                self.prefs.router_fast_model = m.to_string();
-                                                self.save_prefs();
-                                            }
-                                        }
-                                    });
-                                }
-
-                                ui.add_space(14.0);
-                                ui.separator();
-                                ui.add_space(10.0);
-
-                                // 2. Balanced Tier
-                                ui.label(
-                                    egui::RichText::new(self.tr(
-                                        "2. Balanced Coding Tier (Leave empty to use primary LLM)",
-                                        "2. Palier Balanced / Code Standard (Laisser vide pour utiliser le LLM principal)",
-                                    ))
-                                    .font(theme::semibold(13.0))
-                                    .color(TEXT),
-                                );
-                                ui.add_space(6.0);
-                                let bal_label = if self.prefs.router_balanced_provider.trim().is_empty() {
-                                    self.tr("Use Primary LLM", "Utiliser le LLM principal")
-                                } else {
-                                    providers::provider(&self.prefs.router_balanced_provider).label.to_string()
-                                };
-                                ui.horizontal(|ui| {
-                                    egui::ComboBox::from_id_salt("router-bal-provider")
-                                        .width(190.0)
-                                        .selected_text(bal_label)
-                                        .show_ui(ui, |ui| {
-                                            if ui
-                                                .selectable_label(
-                                                    self.prefs.router_balanced_provider.is_empty(),
-                                                    self.tr("Use Primary LLM", "Utiliser le LLM principal"),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.prefs.router_balanced_provider.clear();
-                                                self.prefs.router_balanced_model.clear();
-                                                self.save_prefs();
-                                            }
-                                            for info in providers::PROVIDERS {
-                                                if ui
-                                                    .selectable_label(
-                                                        self.prefs.router_balanced_provider == info.id,
-                                                        info.label,
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    self.prefs.router_balanced_provider = info.id.to_string();
-                                                    self.prefs.router_balanced_model = info.default_model.to_string();
-                                                    self.save_prefs();
-                                                }
-                                            }
-                                        });
-                                    let bal_hint = if self.prefs.router_balanced_provider.is_empty() {
-                                        self.llm.model()
-                                    } else {
-                                        providers::provider(&self.prefs.router_balanced_provider).default_model.to_string()
-                                    };
-                                    if ui
-                                        .add(
-                                            egui::TextEdit::singleline(&mut self.prefs.router_balanced_model)
-                                                .desired_width(280.0)
-                                                .hint_text(bal_hint),
-                                        )
-                                        .changed()
-                                    {
-                                        self.save_prefs();
-                                    }
-                                });
-
-                                ui.add_space(14.0);
-                                ui.separator();
-                                ui.add_space(10.0);
-
-                                // 3. Deep Reasoning / Perf Tier
-                                ui.label(
-                                    egui::RichText::new(self.tr(
-                                        "3. Deep Reasoning & Perf Tier (Architecture, Multi-file Refactoring, Security Audit)",
-                                        "3. Palier Perf & Raisonnement Profond (Architecture, Refactoring complexe, Audit)",
-                                    ))
-                                    .font(theme::semibold(13.0))
-                                    .color(GREEN),
-                                );
-                                ui.add_space(6.0);
-                                ui.horizontal(|ui| {
-                                    egui::ComboBox::from_id_salt("router-deep-provider")
-                                        .width(190.0)
-                                        .selected_text(providers::provider(&self.prefs.router_deep_provider).label)
-                                        .show_ui(ui, |ui| {
-                                            for info in providers::PROVIDERS {
-                                                if ui
-                                                    .selectable_label(
-                                                        self.prefs.router_deep_provider == info.id,
-                                                        info.label,
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    self.prefs.router_deep_provider = info.id.to_string();
-                                                    self.prefs.router_deep_model = info.default_model.to_string();
-                                                    self.save_prefs();
-                                                }
-                                            }
-                                        });
-                                    let deep_hint = providers::provider(&self.prefs.router_deep_provider).default_model;
-                                    if ui
-                                        .add(
-                                            egui::TextEdit::singleline(&mut self.prefs.router_deep_model)
-                                                .desired_width(280.0)
-                                                .hint_text(deep_hint),
-                                        )
-                                        .changed()
-                                    {
-                                        self.save_prefs();
-                                    }
-                                });
-                                let deep_pop = providers::popular_models(&self.prefs.router_deep_provider);
-                                if !deep_pop.is_empty() {
-                                    ui.add_space(4.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        for &m in deep_pop {
-                                            let active = self.prefs.router_deep_model.trim() == m;
-                                            if ui.selectable_label(active, egui::RichText::new(m).size(11.0).monospace()).clicked() {
-                                                self.prefs.router_deep_model = m.to_string();
-                                                self.save_prefs();
-                                            }
-                                        }
-                                    });
-                                }
-
-                                ui.add_space(14.0);
-                                ui.separator();
-                                ui.add_space(10.0);
-
-                                // 4. Vision Tier
-                                ui.label(
-                                    egui::RichText::new(self.tr(
-                                        "4. Vision & Multimodal Tier (Used when screenshots/images are attached)",
-                                        "4. Palier Vision & Multimodal (Utilisé quand une image/capture est jointe)",
-                                    ))
-                                    .font(theme::semibold(13.0))
-                                    .color(TEXT),
-                                );
-                                ui.add_space(6.0);
-                                let vis_label = if self.prefs.router_vision_provider.trim().is_empty() {
-                                    self.tr("Use Primary LLM", "Utiliser le LLM principal")
-                                } else {
-                                    providers::provider(&self.prefs.router_vision_provider).label.to_string()
-                                };
-                                ui.horizontal(|ui| {
-                                    egui::ComboBox::from_id_salt("router-vis-provider")
-                                        .width(190.0)
-                                        .selected_text(vis_label)
-                                        .show_ui(ui, |ui| {
-                                            if ui
-                                                .selectable_label(
-                                                    self.prefs.router_vision_provider.is_empty(),
-                                                    self.tr("Use Primary LLM", "Utiliser le LLM principal"),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.prefs.router_vision_provider.clear();
-                                                self.prefs.router_vision_model.clear();
-                                                self.save_prefs();
-                                            }
-                                            for info in providers::PROVIDERS {
-                                                if ui
-                                                    .selectable_label(
-                                                        self.prefs.router_vision_provider == info.id,
-                                                        info.label,
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    self.prefs.router_vision_provider = info.id.to_string();
-                                                    self.prefs.router_vision_model = info.default_model.to_string();
-                                                    self.save_prefs();
-                                                }
-                                            }
-                                        });
-                                    let vis_hint = if self.prefs.router_vision_provider.is_empty() {
-                                        self.llm.model()
-                                    } else {
-                                        providers::provider(&self.prefs.router_vision_provider).default_model.to_string()
-                                    };
-                                    if ui
-                                        .add(
-                                            egui::TextEdit::singleline(&mut self.prefs.router_vision_model)
-                                                .desired_width(280.0)
-                                                .hint_text(vis_hint),
-                                        )
-                                        .changed()
-                                    {
-                                        self.save_prefs();
-                                    }
-                                });
-                            });
-                    }
-                    3 => {
-                        ui.label(
-                            egui::RichText::new(self.tr("Context Condenser", "Condenseur de contexte"))
-                                .font(theme::semibold(20.0))
-                                .color(TEXT),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(self.tr(
-                                "Compress old conversation turns into a structured 6-section <compressed_session_state> and truncate bulky tool outputs.",
-                                "Compresse les anciens échanges en un état technique structuré (<compressed_session_state>) en 6 sections et tronque les sorties d'outils.",
-                            ))
-                            .size(13.0)
-                            .color(MUTED),
-                        );
-                        ui.add_space(18.0);
-
-                        egui::Frame::NONE
-                            .fill(SURFACE)
-                            .stroke(egui::Stroke::new(1.0, BORDER))
-                            .corner_radius(10.0)
-                            .inner_margin(18.0)
-                            .show(ui, |ui| {
-                                ui.set_width(max_w - 38.0);
-                                ui.horizontal(|ui| {
-                                    let mut enabled = self.prefs.condenser_enabled;
-                                    if Self::toggle_switch(ui, &mut enabled) {
-                                        self.prefs.condenser_enabled = enabled;
-                                        self.save_prefs();
-                                    }
-                                    ui.label(
-                                        egui::RichText::new(self.tr(
-                                            "Enable automatic context condensation",
-                                            "Activer la condensation automatique du contexte",
-                                        ))
-                                        .font(theme::semibold(13.5))
-                                        .color(TEXT),
-                                    );
-                                });
-                                ui.add_space(8.0);
-                                ui.horizontal(|ui| {
-                                    let mut use_llm = self.prefs.condenser_use_llm;
-                                    if Self::toggle_switch(ui, &mut use_llm) {
-                                        self.prefs.condenser_use_llm = use_llm;
-                                        self.save_prefs();
-                                    }
-                                    ui.label(
-                                        egui::RichText::new(self.tr(
-                                            "Use AI Summarizer (<compressed_session_state> anti-loop engineering summary)",
-                                            "Utiliser le résumeur IA (<compressed_session_state> avec journal des fichiers & anti-boucle)",
-                                        ))
-                                        .size(13.0)
-                                        .color(TEXT_SOFT),
-                                    );
-                                });
-                                ui.add_space(14.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(self.tr(
-                                            "Auto-compact trigger: 90% of the full model context window (unlimited output tokens)",
-                                            "Déclenchement auto : à 90 % de la fenêtre de contexte complète du modèle (aucune limite de tokens en sortie)",
-                                        ))
-                                        .size(12.5)
-                                        .color(GOLD),
-                                    );
-                                });
-                                ui.add_space(10.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(self.tr(
-                                            "Recent messages kept verbatim:",
-                                            "Messages récents conservés intacts :",
-                                        ))
-                                        .size(13.0)
-                                        .color(TEXT_SOFT),
-                                    );
-                                    let mut tail = self.prefs.condenser_keep_tail.max(4);
-                                    if ui
-                                        .add(egui::Slider::new(&mut tail, 4..=60).suffix(" msgs"))
-                                        .changed()
-                                    {
-                                        self.prefs.condenser_keep_tail = tail;
-                                        self.save_prefs();
-                                    }
-                                });
-                                ui.add_space(10.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(self.tr(
-                                            "Max chars per tool output in history:",
-                                            "Caractères max par sortie d'outil :",
-                                        ))
-                                        .size(13.0)
-                                        .color(TEXT_SOFT),
-                                    );
-                                    let mut max_chars = self.prefs.condenser_max_tool_chars.max(500);
-                                    if ui
-                                        .add(egui::Slider::new(&mut max_chars, 500..=32000).suffix(" chars"))
-                                        .changed()
-                                    {
-                                        self.prefs.condenser_max_tool_chars = max_chars;
-                                        self.save_prefs();
-                                    }
-                                });
-                            });
-                    }
-                    4 => {
-                        ui.label(
-                            egui::RichText::new(self.tr("Agent Context & Adaptive Prompt", "Contexte & System Prompt Adaptatif"))
-                                .font(theme::semibold(20.0))
-                                .color(TEXT),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(self.tr(
-                                "Dynamic 5-layer system prompt (Identity, Workspace Stack, MCP Tool Hierarchy, Lazy Skills, and Guardrails).",
-                                "Prompt système adaptatif en 5 couches (Identité, Stack du projet, Hiérarchie MCP, Skills à la demande et Garde-fous).",
-                            ))
-                            .size(13.0)
-                            .color(MUTED),
-                        );
-                        ui.add_space(18.0);
-
-                        egui::Frame::NONE
-                            .fill(SURFACE)
-                            .stroke(egui::Stroke::new(1.0, BORDER))
-                            .corner_radius(10.0)
-                            .inner_margin(18.0)
-                            .show(ui, |ui| {
-                                ui.set_width(max_w - 38.0);
-                                ui.horizontal(|ui| {
-                                    let mut adaptive = self.prefs.adaptive_prompt_enabled;
-                                    if Self::toggle_switch(ui, &mut adaptive) {
-                                        self.prefs.adaptive_prompt_enabled = adaptive;
-                                        self.save_prefs();
-                                    }
-                                    ui.label(
-                                        egui::RichText::new(self.tr(
-                                            "Enable 5-Layer Adaptive System Prompt (Skills, MCP, Git & Stack probe)",
-                                            "Activer le System Prompt Adaptatif en 5 couches (Skills, MCP, Git & détection de stack)",
-                                        ))
-                                        .font(theme::semibold(13.5))
-                                        .color(TEXT),
-                                    );
-                                });
-                                ui.add_space(14.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(self.tr(
-                                            "Custom Core Identity Override (leave empty for default MashFlow identity)",
-                                            "Remplacement de l'identité de base (laisser vide par défaut)",
-                                        ))
-                                        .font(theme::semibold(13.0))
-                                        .color(TEXT),
-                                    );
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if ui
-                                            .small_button(self.tr("Reset to default", "Réinitialiser"))
-                                            .clicked()
-                                        {
-                                            self.prefs.custom_system_prompt.clear();
-                                            self.save_prefs();
-                                        }
-                                    });
-                                });
-                                ui.add_space(6.0);
-                                let default_preview = crate::engine::system_prompt(std::path::Path::new("."));
-                                if ui
-                                    .add(
-                                        egui::TextEdit::multiline(&mut self.prefs.custom_system_prompt)
-                                            .desired_rows(6)
-                                            .desired_width(f32::INFINITY)
-                                            .hint_text(default_preview),
-                                    )
-                                    .changed()
-                                {
-                                    self.save_prefs();
-                                }
-                                ui.add_space(14.0);
-                                ui.label(
-                                    egui::RichText::new(self.tr(
-                                        "Global Instructions (appended to every system prompt)",
-                                        "Instructions globales (ajoutées à chaque prompt système)",
-                                    ))
-                                    .font(theme::semibold(13.0))
-                                    .color(TEXT),
-                                );
-                                ui.add_space(6.0);
-                                let global_hint = self.tr(
-                                    "e.g., Always respond in French. Prefer clean, modular Rust and TypeScript code...",
-                                    "ex: Réponds toujours en français. Privilégie un code modulaire et typé...",
-                                );
-                                if ui
-                                    .add(
-                                        egui::TextEdit::multiline(&mut self.prefs.global_instructions)
-                                            .desired_rows(5)
-                                            .desired_width(f32::INFINITY)
-                                            .hint_text(global_hint),
-                                    )
-                                    .changed()
-                                {
-                                    self.save_prefs();
-                                }
-                            });
-                    }
-                    5 => {
-                        ui.label(
-                            egui::RichText::new(self.tr("Verification & Security Guardrails", "Vérification & Garde-fous de sécurité"))
-                                .font(theme::semibold(20.0))
-                                .color(TEXT),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(self.tr(
-                                "Protect your machine and workspace with built-in security policies and self-verification.",
-                                "Protégez votre machine et vos projets grâce aux politiques de sécurité intégrées et à l'auto-vérification.",
-                            ))
-                            .size(13.0)
-                            .color(MUTED),
-                        );
-                        ui.add_space(18.0);
-
-                        egui::Frame::NONE
-                            .fill(SURFACE)
-                            .stroke(egui::Stroke::new(1.0, BORDER))
-                            .corner_radius(10.0)
-                            .inner_margin(18.0)
-                            .show(ui, |ui| {
-                                ui.set_width(max_w - 38.0);
-                                let mut block_cmd = self.prefs.block_dangerous_commands;
-                                ui.horizontal(|ui| {
-                                    if Self::toggle_switch(ui, &mut block_cmd) {
-                                        self.prefs.block_dangerous_commands = block_cmd;
-                                        self.save_prefs();
-                                    }
-                                    ui.vertical(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(self.tr(
-                                                "Block destructive shell commands",
-                                                "Bloquer les commandes shell destructrices",
-                                            ))
-                                            .font(theme::semibold(13.5))
-                                            .color(TEXT),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new(self.tr(
-                                                "Prevents rm -rf /, disk formatting, fork bombs, and system shutdown commands.",
-                                                "Empêche rm -rf /, le formatage de disque, les fork bombs et l'arrêt système.",
-                                            ))
-                                            .size(12.0)
-                                            .color(MUTED),
-                                        );
-                                    });
-                                });
-                                ui.add_space(12.0);
-                                let mut restrict_ws = self.prefs.restrict_to_workspace;
-                                ui.horizontal(|ui| {
-                                    if Self::toggle_switch(ui, &mut restrict_ws) {
-                                        self.prefs.restrict_to_workspace = restrict_ws;
-                                        self.save_prefs();
-                                    }
-                                    ui.vertical(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(self.tr(
-                                                "Restrict file writes to active project workspace",
-                                                "Restreindre l'écriture de fichiers au dossier du projet actif",
-                                            ))
-                                            .font(theme::semibold(13.5))
-                                            .color(TEXT),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new(self.tr(
-                                                "Blocks write_file / edit_file from modifying files outside the project directory. (.MashFlow is hidden from the file tools; terminal commands still run with your Windows user privileges.)",
-                                                "Empêche write_file / edit_file de modifier des fichiers hors du projet. (.MashFlow est inaccessible aux outils fichiers ; le terminal s'exécute avec vos privilèges utilisateur.)",
-                                            ))
-                                            .size(12.0)
-                                            .color(MUTED),
-                                        );
-                                    });
-                                });
-                                ui.add_space(12.0);
-                                let mut critic = self.prefs.critic_enabled;
-                                ui.horizontal(|ui| {
-                                    if Self::toggle_switch(ui, &mut critic) {
-                                        self.prefs.critic_enabled = critic;
-                                        self.save_prefs();
-                                    }
-                                    ui.vertical(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(self.tr(
-                                                "Enable self-verification & test check prompt",
-                                                "Activer l'auto-vérification avant la fin d'une tâche",
-                                            ))
-                                            .font(theme::semibold(13.5))
-                                            .color(TEXT),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new(self.tr(
-                                                "Instructs the agent to verify compilation, edge cases, and security before concluding.",
-                                                "Demande à l'agent de vérifier la compilation, les cas limites et la sécurité avant de conclure.",
-                                            ))
-                                            .size(12.0)
-                                            .color(MUTED),
-                                        );
-                                    });
-                                });
-                                ui.add_space(12.0);
-                                let mut refine = self.prefs.iterative_refinement;
-                                ui.horizontal(|ui| {
-                                    if Self::toggle_switch(ui, &mut refine) {
-                                        self.prefs.iterative_refinement = refine;
-                                        self.save_prefs();
-                                    }
-                                    ui.vertical(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(self.tr(
-                                                "Iterative refinement on tool errors",
-                                                "Raffinement itératif en cas d'erreur d'outil",
-                                            ))
-                                            .font(theme::semibold(13.5))
-                                            .color(TEXT),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new(self.tr(
-                                                "Encourages the agent to diagnose and fix command/edit errors automatically.",
-                                                "Encourage l'agent à diagnostiquer et corriger automatiquement les erreurs de commande ou d'édition.",
-                                            ))
-                                            .size(12.0)
-                                            .color(MUTED),
-                                        );
-                                    });
-                                });
-                            });
-                    }
-                    6 => {
-                        ui.label(
-                            egui::RichText::new(self.tr("Application Preferences", "Préférences de l'application"))
-                                .font(theme::semibold(20.0))
-                                .color(TEXT),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(self.tr(
-                                "Configure interface language, onboarding cards, Git author identity, and local storage.",
-                                "Configurez la langue de l'interface, la carte de démarrage, l'identité Git et le stockage local.",
-                            ))
-                            .size(13.0)
-                            .color(MUTED),
-                        );
-                        ui.add_space(18.0);
-
-                        egui::Frame::NONE
-                            .fill(SURFACE)
-                            .stroke(egui::Stroke::new(1.0, BORDER))
-                            .corner_radius(10.0)
-                            .inner_margin(18.0)
-                            .show(ui, |ui| {
-                                ui.set_width(max_w - 38.0);
-                                ui.label(
-                                    egui::RichText::new(self.tr("Interface Language", "Langue de l'interface"))
-                                        .font(theme::semibold(13.5))
-                                        .color(TEXT),
-                                );
-                                ui.add_space(6.0);
-                                ui.horizontal(|ui| {
-                                    for (code, label) in [
-                                        ("auto", self.tr("System Default", "Par défaut (Système)")),
-                                        ("fr", "Français".to_string()),
-                                        ("en", "English".to_string()),
-                                    ] {
-                                        let active = self.prefs.language == code
-                                            || (self.prefs.language.is_empty() && code == "auto");
-                                        if ui.selectable_label(active, label).clicked() {
-                                            self.prefs.language = code.to_string();
-                                            self.i18n.set_preference(code);
-                                            self.save_prefs();
-                                        }
-                                    }
-                                });
-
-                                ui.add_space(14.0);
-                                let mut show_onb = self.prefs.show_onboarding;
-                                ui.horizontal(|ui| {
-                                    if Self::toggle_switch(ui, &mut show_onb) {
-                                        self.prefs.show_onboarding = show_onb;
-                                        self.save_prefs();
-                                    }
-                                    ui.label(
-                                        egui::RichText::new(self.tr(
-                                            "Show 'Getting started' checklist in sidebar",
-                                            "Afficher la carte 'Premiers pas' dans la barre latérale",
-                                        ))
-                                        .size(13.0)
-                                        .color(TEXT_SOFT),
-                                    );
-                                });
-
-                                ui.add_space(14.0);
-                                ui.separator();
-                                ui.add_space(10.0);
-                                ui.label(
-                                    egui::RichText::new(self.tr("Git Author Identity", "Identité Git"))
-                                        .font(theme::semibold(13.5))
-                                        .color(TEXT),
-                                );
-                                ui.add_space(6.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new(self.tr("Name:", "Nom :")).size(12.5).color(MUTED));
-                                    if ui
-                                        .add(
-                                            egui::TextEdit::singleline(&mut self.prefs.git_user_name)
-                                                .desired_width(220.0)
-                                                .hint_text("MashFlow User"),
-                                        )
-                                        .changed()
-                                    {
-                                        self.save_prefs();
-                                    }
-                                    ui.add_space(12.0);
-                                    ui.label(egui::RichText::new("Email:").size(12.5).color(MUTED));
-                                    if ui
-                                        .add(
-                                            egui::TextEdit::singleline(&mut self.prefs.git_user_email)
-                                                .desired_width(240.0)
-                                                .hint_text("user@example.com"),
-                                        )
-                                        .changed()
-                                    {
-                                        self.save_prefs();
-                                    }
-                                });
-
-                                ui.add_space(14.0);
-                                ui.separator();
-                                ui.add_space(10.0);
-                                for (label, value) in [
-                                    (self.tr("Version", "Version"), env!("CARGO_PKG_VERSION").to_string()),
-                                    (
-                                        self.tr("Data folder", "Dossier de données"),
-                                        store::data_dir().display().to_string(),
-                                    ),
-                                    (
-                                        self.tr("Projects", "Projets"),
-                                        self.project_groups().len().to_string(),
-                                    ),
-                                    (
-                                        self.tr("Conversations", "Conversations"),
-                                        self.conversations.len().to_string(),
-                                    ),
-                                ] {
-                                    ui.horizontal(|ui| {
-                                        ui.label(egui::RichText::new(label).size(12.5).color(MUTED));
-                                        ui.label(egui::RichText::new(value).size(12.5).color(TEXT_SOFT));
-                                    });
-                                    ui.add_space(4.0);
-                                }
-                                ui.add_space(8.0);
-                                if ui.button(self.tr("Open data folder", "Ouvrir le dossier de données")).clicked() {
-                                    let _ = std::process::Command::new("explorer").arg(store::data_dir()).spawn();
-                                }
-                            });
+                            }
+                            if resp.clicked() {
+                                self.settings_section = idx;
+                            }
+                            tab_x += tab_w + 28.0;
+                        }
 
                         ui.add_space(16.0);
 
-                        // ── Auto-Updater Card (https://github.com/MyMasha/mashflow, branch main) ──
-                        egui::Frame::NONE
-                            .fill(SURFACE)
-                            .stroke(egui::Stroke::new(1.0, BORDER))
-                            .corner_radius(10.0)
-                            .inner_margin(18.0)
-                            .show(ui, |ui| {
-                                ui.set_width(max_w - 38.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(self.tr(
-                                            "Auto-Updater (GitHub · main)",
-                                            "Mises à jour automatiques (Auto-Updater · main)",
-                                        ))
-                                        .font(theme::semibold(14.5))
-                                        .color(TEXT),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui
-                                                .link(
-                                                    egui::RichText::new(
-                                                        "↗ github.com/MyMasha/mashflow (main)",
-                                                    )
-                                                    .size(11.5)
-                                                    .color(GOLD),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.ctx.open_url(egui::OpenUrl::new_tab(
-                                                    "https://github.com/MyMasha/mashflow/tree/main",
-                                                ));
-                                            }
+                        let box_w = 300.0f32.min(content_w * 0.48);
+                        let box_h = 38.0;
+                        let box_bg = egui::Color32::from_rgb(0x1C, 0x1C, 0x1A);
+                        let box_border = egui::Color32::from_rgb(0x2A, 0x2A, 0x27);
+                        let sep_col = egui::Color32::from_rgb(0x1E, 0x1E, 0x1C);
+
+                        match self.settings_section {
+                            0 => {
+                                // ── Row 1: Fournisseur & Modèle ─────────────────────────────
+                                let (r1, _) = ui.allocate_exact_size(
+                                    egui::vec2(content_w, 68.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().text(
+                                    egui::pos2(r1.left(), r1.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    self.tr("Provider & Model", "Fournisseur & Modèle"),
+                                    theme::semibold(13.5),
+                                    TEXT,
+                                );
+                                let b1 = egui::Rect::from_min_size(
+                                    egui::pos2(r1.right() - box_w, r1.center().y - box_h / 2.0),
+                                    egui::vec2(box_w, box_h),
+                                );
+                                let b1_resp = ui
+                                    .interact(
+                                        b1,
+                                        egui::Id::new("settings-row-provider-model"),
+                                        egui::Sense::click(),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                let model_popup_open =
+                                    self.model_menu_open.as_deref() == Some("settings-model");
+                                ui.painter().rect_filled(b1, 8.0, box_bg);
+                                ui.painter().rect_stroke(
+                                    b1,
+                                    8.0,
+                                    egui::Stroke::new(
+                                        1.0,
+                                        if model_popup_open || b1_resp.hovered() {
+                                            GOLD
+                                        } else {
+                                            box_border
                                         },
-                                    );
-                                });
-                                ui.add_space(6.0);
-                                ui.label(
-                                    egui::RichText::new(self.tr(
-                                        "Checks https://github.com/MyMasha/mashflow (branch main) and updates MashFlow automatically.",
-                                        "Vérifie le dépôt https://github.com/MyMasha/mashflow (branche main) et met à jour MashFlow en un clic ou automatiquement au démarrage.",
-                                    ))
-                                    .size(12.0)
-                                    .color(MUTED),
+                                    ),
+                                    egui::StrokeKind::Inside,
                                 );
-                                ui.add_space(10.0);
-
-                                let mut auto_chk = self.updater.auto_check;
-                                ui.horizontal(|ui| {
-                                    if Self::toggle_switch(ui, &mut auto_chk) {
-                                        self.updater.auto_check = auto_chk;
-                                        let _ = crate::updater::save_settings(&self.updater);
-                                    }
-                                    ui.label(
-                                        egui::RichText::new(self.tr(
-                                            "Automatically check for updates on startup (branch main)",
-                                            "Vérifier automatiquement les mises à jour au démarrage (branche main)",
-                                        ))
-                                        .size(13.0)
-                                        .color(TEXT),
-                                    );
-                                });
-                                ui.add_space(6.0);
-                                let mut auto_inst = self.updater.auto_install;
-                                ui.horizontal(|ui| {
-                                    if Self::toggle_switch(ui, &mut auto_inst) {
-                                        self.updater.auto_install = auto_inst;
-                                        let _ = crate::updater::save_settings(&self.updater);
-                                    }
-                                    ui.label(
-                                        egui::RichText::new(self.tr(
-                                            "Automatically install updates and restart when available",
-                                            "Installer et redémarrer automatiquement dès qu'une mise à jour est disponible",
-                                        ))
-                                        .size(13.0)
-                                        .color(TEXT_SOFT),
-                                    );
-                                });
-
-                                ui.add_space(12.0);
-                                if self.updater_checking {
-                                    ui.horizontal(|ui| {
-                                        ui.add(egui::Spinner::new().size(13.0).color(GOLD));
-                                        ui.label(
-                                            egui::RichText::new(self.tr(
-                                                "Checking MyMasha/mashflow (main)…",
-                                                "Vérification de MyMasha/mashflow (branche main)…",
-                                            ))
-                                            .size(12.5)
-                                            .color(GOLD),
-                                        );
-                                    });
-                                } else if self.updater_installing {
-                                    ui.horizontal(|ui| {
-                                        ui.add(egui::Spinner::new().size(13.0).color(GOLD));
-                                        ui.label(
-                                            egui::RichText::new(self.tr(
-                                                "Downloading & installing update from main…",
-                                                "Téléchargement et installation de la mise à jour depuis main…",
-                                            ))
-                                            .size(12.5)
-                                            .color(GOLD),
-                                        );
-                                    });
-                                } else if let Some(ref err) = self.updater_error.clone() {
-                                    ui.label(
-                                        egui::RichText::new(format!("⚠ {err}"))
-                                            .size(12.0)
-                                            .color(RED),
-                                    );
-                                    ui.add_space(4.0);
-                                    if ui
-                                        .small_button(self.tr(
-                                            "Configure GitHub / Organization key →",
-                                            "Configurer la clé API GitHub / Organisation →",
-                                        ))
-                                        .clicked()
-                                    {
-                                        self.settings_section = 9;
-                                    }
-                                } else if let Some(ref info) = self.updater_last_check {
-                                    let status_col = if info.update_available { GOLD } else { GREEN };
-                                    let status_txt = if info.update_available {
-                                        self.tr(
-                                            &format!(
-                                                "⬆ Update available on {}/{} ({}) — {}",
-                                                info.repo, info.branch, info.short_sha, info.commit_message
-                                            ),
-                                            &format!(
-                                                "⬆ Mise à jour disponible sur {}/{} ({}) — {}",
-                                                info.repo, info.branch, info.short_sha, info.commit_message
-                                            ),
-                                        )
+                                let prov_label = self.llm.info().label;
+                                let model_name = self.llm.model();
+                                let display_str = format!("{prov_label}  ({model_name})");
+                                ui.painter().text(
+                                    egui::pos2(b1.left() + 14.0, b1.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    truncate(&display_str, 34),
+                                    egui::FontId::proportional(13.0),
+                                    TEXT,
+                                );
+                                if b1_resp.clicked() {
+                                    if model_popup_open {
+                                        self.model_menu_open = None;
                                     } else {
-                                        self.tr(
-                                            &format!(
-                                                "✓ Up to date with {}/{} (commit {} · {})",
-                                                info.repo, info.branch, info.short_sha, info.commit_message
-                                            ),
-                                            &format!(
-                                                "✓ À jour avec {}/{} (commit {} · {})",
-                                                info.repo, info.branch, info.short_sha, info.commit_message
-                                            ),
-                                        )
-                                    };
-                                    ui.label(
-                                        egui::RichText::new(status_txt)
-                                            .font(theme::semibold(12.5))
-                                            .color(status_col),
-                                    );
+                                        self.model_menu_open = Some("settings-model".to_string());
+                                    }
                                 }
-
-                                ui.add_space(10.0);
-                                ui.horizontal(|ui| {
-                                    let busy = self.updater_checking || self.updater_installing;
-                                    if ui
-                                        .add_enabled(
-                                            !busy,
-                                            egui::Button::new(self.tr(
-                                                "↻ Check for updates",
-                                                "↻ Vérifier les mises à jour",
-                                            )),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.trigger_update_check(true);
-                                    }
-                                    let has_update = self
-                                        .updater_last_check
-                                        .as_ref()
-                                        .is_some_and(|u| u.update_available);
-                                    let install_lbl = if has_update {
-                                        self.tr(
-                                            "⬆ Update now from main",
-                                            "⬆ Mettre à jour maintenant (main)",
-                                        )
-                                    } else {
-                                        self.tr(
-                                            "⬇ Force reinstall from main",
-                                            "⬇ Forcer la mise à jour depuis main",
-                                        )
-                                    };
-                                    let btn = egui::Button::new(
-                                        egui::RichText::new(install_lbl).color(if has_update {
-                                            BASE
-                                        } else {
-                                            TEXT
-                                        }),
-                                    )
-                                    .fill(if has_update { GOLD } else { SURFACE_RAISED });
-                                    if ui
-                                        .add_enabled(
-                                            !busy && self.updater_last_check.is_some(),
-                                            btn,
-                                        )
-                                        .clicked()
-                                    {
-                                        self.trigger_apply_update();
-                                    }
-                                });
-                            });
-                    }
-                    7 => {
-                        ui.label(
-                            egui::RichText::new(self.tr("Secrets & API Keys", "Secrets & Clés API"))
-                                .font(theme::semibold(20.0))
-                                .color(TEXT),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(self.tr(
-                                "All secrets are encrypted at rest with Fernet (AES-128-CBC + HMAC-SHA256) and automatically redacted from command outputs.",
-                                "Tous les secrets sont chiffrés sur le disque avec Fernet (AES-128-CBC + HMAC-SHA256) et masqués dans les sorties de commandes.",
-                            ))
-                            .size(13.0)
-                            .color(MUTED),
-                        );
-                        ui.add_space(18.0);
-
-                        egui::Frame::NONE
-                            .fill(SURFACE)
-                            .stroke(egui::Stroke::new(1.0, BORDER))
-                            .corner_radius(10.0)
-                            .inner_margin(18.0)
-                            .show(ui, |ui| {
-                                ui.set_width(max_w - 38.0);
-                                ui.label(
-                                    egui::RichText::new(self.tr("Provider API Keys", "Clés API des fournisseurs"))
-                                        .font(theme::semibold(14.0))
-                                        .color(TEXT),
+                                ui.painter().hline(
+                                    r1.x_range(),
+                                    r1.bottom(),
+                                    egui::Stroke::new(1.0, sep_col),
                                 );
-                                ui.add_space(10.0);
-                                let mut clear_provider: Option<&'static str> = None;
-                                let mut edit_provider: Option<&'static str> = None;
-                                for info in providers::PROVIDERS {
-                                    let key = self
-                                        .llm
-                                        .providers
-                                        .get(info.id)
-                                        .map(|e| e.api_key.trim().to_string())
-                                        .unwrap_or_default();
-                                    let has_key = !key.is_empty();
-                                    let suffix: String = key
-                                        .chars()
-                                        .rev()
-                                        .take(4)
-                                        .collect::<Vec<_>>()
-                                        .into_iter()
-                                        .rev()
-                                        .collect();
-                                    ui.horizontal(|ui| {
-                                        ui.add_sized(
-                                            egui::vec2(170.0, 22.0),
-                                            egui::Label::new(
-                                                egui::RichText::new(info.label).size(13.0).color(TEXT),
-                                            ),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new(if has_key {
-                                                format!("••••••••{suffix}")
-                                            } else {
-                                                self.tr("Not configured", "Non configurée")
-                                            })
-                                            .size(12.5)
-                                            .monospace()
-                                            .color(if has_key { GREEN } else { MUTED }),
-                                        );
-                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            if has_key
-                                                && ui.small_button(self.tr("Clear", "Effacer")).clicked()
-                                            {
-                                                clear_provider = Some(info.id);
-                                            }
-                                            if ui.small_button(self.tr("Edit", "Modifier")).clicked() {
-                                                edit_provider = Some(info.id);
-                                            }
+
+                                // Popover for selecting Provider & Model
+                                if model_popup_open {
+                                    let popup_pos = egui::pos2(b1.left(), b1.bottom() + 6.0);
+                                    let mut close_popup = false;
+                                    let mut chosen: Option<(String, String)> = None;
+                                    let area = egui::Area::new(egui::Id::new("settings-model-popover"))
+                                        .order(egui::Order::Foreground)
+                                        .fixed_pos(popup_pos)
+                                        .show(ui.ctx(), |pui| {
+                                            egui::Frame::NONE
+                                                .fill(egui::Color32::from_rgb(0x18, 0x18, 0x16))
+                                                .stroke(egui::Stroke::new(
+                                                    1.0,
+                                                    egui::Color32::from_rgb(0x2E, 0x2E, 0x2B),
+                                                ))
+                                                .corner_radius(12.0)
+                                                .inner_margin(egui::Margin::symmetric(12, 12))
+                                                .show(pui, |pui| {
+                                                    pui.set_width(box_w - 24.0);
+                                                    pui.label(
+                                                        egui::RichText::new(self.tr(
+                                                            "Choose Provider",
+                                                            "Choisir le fournisseur",
+                                                        ))
+                                                        .font(theme::semibold(11.0))
+                                                        .color(DIM),
+                                                    );
+                                                    pui.add_space(6.0);
+                                                    pui.horizontal_wrapped(|pui| {
+                                                        pui.spacing_mut().item_spacing =
+                                                            egui::vec2(6.0, 6.0);
+                                                        for info in providers::PROVIDERS {
+                                                            let is_p = self.llm.active == info.id;
+                                                            let btn = egui::Button::new(
+                                                                egui::RichText::new(info.label)
+                                                                    .size(11.5)
+                                                                    .color(if is_p {
+                                                                        egui::Color32::from_rgb(0x14, 0x14, 0x13)
+                                                                    } else {
+                                                                        TEXT_SOFT
+                                                                    }),
+                                                            )
+                                                            .fill(if is_p { GOLD } else { box_bg })
+                                                            .stroke(egui::Stroke::new(
+                                                                1.0,
+                                                                if is_p { GOLD } else { box_border },
+                                                            ))
+                                                            .corner_radius(6.0);
+                                                            if pui.add(btn).clicked() {
+                                                                let m = {
+                                                                    let e = self.llm.entry_mut(info.id);
+                                                                    if e.model.trim().is_empty() {
+                                                                        info.default_model.to_string()
+                                                                    } else {
+                                                                        e.model.clone()
+                                                                    }
+                                                                };
+                                                                chosen = Some((info.id.to_string(), m));
+                                                            }
+                                                        }
+                                                    });
+
+                                                    pui.add_space(10.0);
+                                                    pui.label(
+                                                        egui::RichText::new(self.tr(
+                                                            "Suggested Models",
+                                                            "Modèles disponibles",
+                                                        ))
+                                                        .font(theme::semibold(11.0))
+                                                        .color(DIM),
+                                                    );
+                                                    pui.add_space(4.0);
+                                                    let cur_p = self.llm.active.clone();
+                                                    let cur_m = self.llm.model();
+                                                    for &m in providers::popular_models(&cur_p) {
+                                                        let is_m = cur_m == m;
+                                                        let (mr, m_resp) = pui.allocate_exact_size(
+                                                            egui::vec2(box_w - 24.0, 28.0),
+                                                            egui::Sense::click(),
+                                                        );
+                                                        let m_resp = m_resp.on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        );
+                                                        if is_m {
+                                                            pui.painter().rect_filled(
+                                                                mr,
+                                                                6.0,
+                                                                egui::Color32::from_rgb(0x22, 0x22, 0x20),
+                                                            );
+                                                        } else if m_resp.hovered() {
+                                                            pui.painter().rect_filled(
+                                                                mr,
+                                                                6.0,
+                                                                egui::Color32::from_rgb(0x1E, 0x1E, 0x1C),
+                                                            );
+                                                        }
+                                                        pui.painter().text(
+                                                            egui::pos2(mr.left() + 10.0, mr.center().y),
+                                                            egui::Align2::LEFT_CENTER,
+                                                            m,
+                                                            if is_m {
+                                                                theme::semibold(12.0)
+                                                            } else {
+                                                                egui::FontId::proportional(12.0)
+                                                            },
+                                                            if is_m { TEXT } else { TEXT_SOFT },
+                                                        );
+                                                        if is_m {
+                                                            pui.painter().text(
+                                                                egui::pos2(mr.right() - 10.0, mr.center().y),
+                                                                egui::Align2::RIGHT_CENTER,
+                                                                "✓",
+                                                                egui::FontId::proportional(12.0),
+                                                                GOLD,
+                                                            );
+                                                        }
+                                                        if m_resp.clicked() {
+                                                            chosen = Some((cur_p.clone(), m.to_string()));
+                                                            close_popup = true;
+                                                        }
+                                                    }
+
+                                                    pui.add_space(8.0);
+                                                    pui.label(
+                                                        egui::RichText::new(self.tr(
+                                                            "Custom Model ID",
+                                                            "Identifiant personnalisé",
+                                                        ))
+                                                        .font(theme::semibold(11.0))
+                                                        .color(DIM),
+                                                    );
+                                                    pui.add_space(4.0);
+                                                    let resp = pui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.settings_model,
+                                                        )
+                                                        .desired_width(box_w - 24.0)
+                                                        .font(egui::FontId::monospace(12.0)),
+                                                    );
+                                                    if resp.changed()
+                                                        && !self.settings_model.trim().is_empty()
+                                                    {
+                                                        let p = self.llm.active.clone();
+                                                        let m = self.settings_model.trim().to_string();
+                                                        self.llm.entry_mut(&p).model = m.clone();
+                                                        self.llm.save();
+                                                        self.sync_active_model_to_conversation();
+                                                    }
+                                                });
                                         });
+                                    let menu_rect = area.response.rect;
+                                    let click_outside = ui.ctx().input(|i| {
+                                        i.pointer.primary_pressed()
+                                            && i.pointer.interact_pos().is_some_and(|pos| {
+                                                !menu_rect.expand(2.0).contains(pos)
+                                                    && !b1.expand(4.0).contains(pos)
+                                            })
                                     });
-                                    ui.add_space(4.0);
+                                    if click_outside
+                                        || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape))
+                                    {
+                                        close_popup = true;
+                                    }
+                                    if let Some((p_id, m_name)) = chosen {
+                                        self.llm.active = p_id.clone();
+                                        self.llm.entry_mut(&p_id).model = m_name.clone();
+                                        self.llm.save();
+                                        self.settings_provider = p_id.clone();
+                                        self.settings_model = m_name;
+                                        self.settings_api_key =
+                                            self.llm.entry_mut(&p_id).api_key.clone();
+                                        self.sync_active_model_to_conversation();
+                                    }
+                                    if close_popup {
+                                        self.model_menu_open = None;
+                                    }
                                 }
-                                if let Some(id) = clear_provider {
-                                    self.llm.entry_mut(id).api_key.clear();
+
+                                // ── Row 2: Niveau d'effort par défaut ──────────────────────
+                                let (r2, _) = ui.allocate_exact_size(
+                                    egui::vec2(content_w, 76.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().text(
+                                    egui::pos2(r2.left(), r2.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    self.tr(
+                                        "Default effort level",
+                                        "Niveau d'effort par défaut",
+                                    ),
+                                    theme::semibold(13.5),
+                                    TEXT,
+                                );
+                                let b2 = egui::Rect::from_min_size(
+                                    egui::pos2(r2.right() - box_w, r2.center().y - box_h / 2.0),
+                                    egui::vec2(box_w, box_h),
+                                );
+                                let b2_resp = ui
+                                    .interact(
+                                        b2,
+                                        egui::Id::new("settings-row-effort"),
+                                        egui::Sense::click(),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                let effort_popup_open =
+                                    self.effort_menu_open.as_deref() == Some("settings-effort");
+                                ui.painter().rect_filled(b2, 8.0, box_bg);
+                                ui.painter().rect_stroke(
+                                    b2,
+                                    8.0,
+                                    egui::Stroke::new(
+                                        1.0,
+                                        if effort_popup_open || b2_resp.hovered() {
+                                            GOLD
+                                        } else {
+                                            box_border
+                                        },
+                                    ),
+                                    egui::StrokeKind::Inside,
+                                );
+                                let cur_effort = crate::llm::normalize_reasoning_effort(
+                                    &self.prefs.reasoning_effort,
+                                );
+                                let effort_fr = match cur_effort {
+                                    "low" => self.tr("Low", "Bas"),
+                                    "medium" => self.tr("Medium", "Moyen"),
+                                    "max" => self.tr("Max", "Max"),
+                                    _ => self.tr("High", "Élevé"),
+                                };
+                                let effort_display = format!(
+                                    "{effort_fr}  ({})",
+                                    self.tr(
+                                        "Low · Medium · High · Max",
+                                        "Bas · Moyen · Élevé · Max",
+                                    )
+                                );
+                                ui.painter().text(
+                                    egui::pos2(b2.left() + 14.0, b2.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    effort_display,
+                                    egui::FontId::proportional(13.0),
+                                    TEXT,
+                                );
+                                if b2_resp.clicked() {
+                                    let next = match cur_effort {
+                                        "low" => "medium",
+                                        "medium" => "high",
+                                        "high" => "max",
+                                        _ => "low",
+                                    };
+                                    self.prefs.reasoning_effort = next.to_string();
+                                    self.save_prefs();
+                                }
+                                ui.painter().hline(
+                                    r2.x_range(),
+                                    r2.bottom(),
+                                    egui::Stroke::new(1.0, sep_col),
+                                );
+
+                                // ── Row 3: Clé API ─────────────────────────────────────────
+                                let (r3, _) = ui.allocate_exact_size(
+                                    egui::vec2(content_w, 76.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().text(
+                                    egui::pos2(r3.left(), r3.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    self.tr("API Key", "Clé API"),
+                                    theme::semibold(13.5),
+                                    TEXT,
+                                );
+                                let b3 = egui::Rect::from_min_size(
+                                    egui::pos2(r3.right() - box_w, r3.center().y - box_h / 2.0),
+                                    egui::vec2(box_w, box_h),
+                                );
+                                ui.painter().rect_filled(b3, 8.0, box_bg);
+                                ui.painter().rect_stroke(
+                                    b3,
+                                    8.0,
+                                    egui::Stroke::new(1.0, box_border),
+                                    egui::StrokeKind::Inside,
+                                );
+                                let mut key_ui = ui.new_child(
+                                    egui::UiBuilder::new()
+                                        .max_rect(b3.shrink2(egui::vec2(14.0, 8.0)))
+                                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                                );
+                                let key_resp = key_ui.add(
+                                    egui::TextEdit::singleline(&mut self.settings_api_key)
+                                        .frame(false)
+                                        .password(!self.settings_show_key)
+                                        .desired_width(box_w - 28.0)
+                                        .font(egui::FontId::monospace(12.5))
+                                        .text_color(TEXT)
+                                        .hint_text(
+                                            egui::RichText::new("AIzaSy••••••••••••••••92K")
+                                                .monospace()
+                                                .size(12.5)
+                                                .color(DIM),
+                                        ),
+                                );
+                                if key_resp.changed() {
+                                    let active_p = self.llm.active.clone();
+                                    self.llm.entry_mut(&active_p).api_key =
+                                        self.settings_api_key.trim().to_string();
                                     self.llm.save();
                                     self.settings_draft = self.llm.clone();
-                                    if self.settings_provider == id {
-                                        self.settings_api_key.clear();
-                                    }
                                 }
-                                if let Some(id) = edit_provider {
-                                    self.settings_provider = id.to_string();
-                                    let e = self.settings_draft.entry_mut(id).clone();
-                                    self.settings_api_key = e.api_key;
-                                    self.settings_model = e.model;
-                                    self.settings_base_url = e.base_url;
-                                    self.settings_section = 1;
-                                }
-                            });
-
-                        ui.add_space(16.0);
-                        egui::Frame::NONE
-                            .fill(SURFACE)
-                            .stroke(egui::Stroke::new(1.0, BORDER))
-                            .corner_radius(10.0)
-                            .inner_margin(18.0)
-                            .show(ui, |ui| {
-                                ui.set_width(max_w - 38.0);
-                                ui.label(
-                                    egui::RichText::new(self.tr(
-                                        "Custom Environment Secrets (injected into bash & MCP)",
-                                        "Variables secrètes personnalisées (injectées dans bash & MCP)",
-                                    ))
-                                    .font(theme::semibold(14.0))
-                                    .color(TEXT),
+                            }
+                            1 => {
+                                // ── Onglet GitHub (même structure sobre à 3 lignes) ─────────
+                                // Row 1: Jeton d'accès personnel (PAT)
+                                let (r1, _) = ui.allocate_exact_size(
+                                    egui::vec2(content_w, 68.0),
+                                    egui::Sense::hover(),
                                 );
-                                ui.add_space(10.0);
-                                let mut remove_key: Option<String> = None;
-                                for (k, v) in &self.prefs.custom_secrets {
-                                    let suffix: String = v
-                                        .chars()
-                                        .rev()
-                                        .take(3)
-                                        .collect::<Vec<_>>()
-                                        .into_iter()
-                                        .rev()
-                                        .collect();
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(k)
-                                                .font(egui::FontId::monospace(12.5))
-                                                .color(GOLD),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new(format!("••••••{suffix}"))
+                                ui.painter().text(
+                                    egui::pos2(r1.left(), r1.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    self.tr(
+                                        "Personal Access Token (PAT)",
+                                        "Jeton d'accès personnel (PAT)",
+                                    ),
+                                    theme::semibold(13.5),
+                                    TEXT,
+                                );
+                                let b1 = egui::Rect::from_min_size(
+                                    egui::pos2(r1.right() - box_w, r1.center().y - box_h / 2.0),
+                                    egui::vec2(box_w, box_h),
+                                );
+                                ui.painter().rect_filled(b1, 8.0, box_bg);
+                                ui.painter().rect_stroke(
+                                    b1,
+                                    8.0,
+                                    egui::Stroke::new(1.0, box_border),
+                                    egui::StrokeKind::Inside,
+                                );
+                                let mut pat_ui = ui.new_child(
+                                    egui::UiBuilder::new()
+                                        .max_rect(b1.shrink2(egui::vec2(14.0, 8.0)))
+                                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                                );
+                                let pat_resp = pat_ui.add(
+                                    egui::TextEdit::singleline(&mut self.github_token_input)
+                                        .frame(false)
+                                        .password(true)
+                                        .desired_width(box_w - 28.0)
+                                        .font(egui::FontId::monospace(12.5))
+                                        .text_color(TEXT)
+                                        .hint_text(
+                                            egui::RichText::new("ghp_••••••••••••••••••••")
                                                 .monospace()
-                                                .size(12.0)
-                                                .color(MUTED),
-                                        );
-                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            if ui.small_button(self.tr("Delete", "Supprimer")).clicked() {
-                                                remove_key = Some(k.clone());
-                                            }
-                                        });
-                                    });
-                                    ui.add_space(4.0);
+                                                .size(12.5)
+                                                .color(DIM),
+                                        ),
+                                );
+                                if pat_resp.changed() {
+                                    self.github.token = self.github_token_input.trim().to_string();
+                                    self.github.enabled = !self.github.token.is_empty();
+                                    let _ = crate::github::save_settings(&self.github);
                                 }
-                                if let Some(k) = remove_key {
-                                    self.prefs.custom_secrets.remove(&k);
+                                ui.painter().hline(
+                                    r1.x_range(),
+                                    r1.bottom(),
+                                    egui::Stroke::new(1.0, sep_col),
+                                );
+
+                                // Row 2: Jeton Organisation (optionnel)
+                                let (r2, _) = ui.allocate_exact_size(
+                                    egui::vec2(content_w, 76.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().text(
+                                    egui::pos2(r2.left(), r2.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    self.tr(
+                                        "Organization Token (optional)",
+                                        "Jeton Organisation (optionnel)",
+                                    ),
+                                    theme::semibold(13.5),
+                                    TEXT,
+                                );
+                                let b2 = egui::Rect::from_min_size(
+                                    egui::pos2(r2.right() - box_w, r2.center().y - box_h / 2.0),
+                                    egui::vec2(box_w, box_h),
+                                );
+                                ui.painter().rect_filled(b2, 8.0, box_bg);
+                                ui.painter().rect_stroke(
+                                    b2,
+                                    8.0,
+                                    egui::Stroke::new(1.0, box_border),
+                                    egui::StrokeKind::Inside,
+                                );
+                                let mut org_ui = ui.new_child(
+                                    egui::UiBuilder::new()
+                                        .max_rect(b2.shrink2(egui::vec2(14.0, 8.0)))
+                                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                                );
+                                let org_resp = org_ui.add(
+                                    egui::TextEdit::singleline(&mut self.github_org_token_input)
+                                        .frame(false)
+                                        .password(true)
+                                        .desired_width(box_w - 28.0)
+                                        .font(egui::FontId::monospace(12.5))
+                                        .text_color(TEXT)
+                                        .hint_text(
+                                            egui::RichText::new("github_pat_•••••••••••••")
+                                                .monospace()
+                                                .size(12.5)
+                                                .color(DIM),
+                                        ),
+                                );
+                                if org_resp.changed() {
+                                    self.github.org_token =
+                                        self.github_org_token_input.trim().to_string();
+                                    self.github.org_enabled = !self.github.org_token.is_empty();
+                                    let _ = crate::github::save_settings(&self.github);
+                                }
+                                ui.painter().hline(
+                                    r2.x_range(),
+                                    r2.bottom(),
+                                    egui::Stroke::new(1.0, sep_col),
+                                );
+
+                                // Row 3: Dépôts GitHub synchronisés
+                                let (r3, _) = ui.allocate_exact_size(
+                                    egui::vec2(content_w, 76.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().text(
+                                    egui::pos2(r3.left(), r3.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    self.tr("GitHub Repositories", "Dépôts GitHub synchronisés"),
+                                    theme::semibold(13.5),
+                                    TEXT,
+                                );
+                                let b3 = egui::Rect::from_min_size(
+                                    egui::pos2(r3.right() - box_w, r3.center().y - box_h / 2.0),
+                                    egui::vec2(box_w, box_h),
+                                );
+                                let b3_resp = ui
+                                    .interact(
+                                        b3,
+                                        egui::Id::new("settings-gh-sync"),
+                                        egui::Sense::click(),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                ui.painter().rect_filled(b3, 8.0, box_bg);
+                                ui.painter().rect_stroke(
+                                    b3,
+                                    8.0,
+                                    egui::Stroke::new(
+                                        1.0,
+                                        if b3_resp.hovered() { GOLD } else { box_border },
+                                    ),
+                                    egui::StrokeKind::Inside,
+                                );
+                                let repo_status = if self.github_loading_repos {
+                                    self.tr("Syncing repositories…", "Synchronisation en cours…")
+                                } else if !self.github_repos.is_empty() {
+                                    format!(
+                                        "✓ {} {}  (Actualiser ↻)",
+                                        self.github_repos.len(),
+                                        self.tr("repositories", "dépôts")
+                                    )
+                                } else {
+                                    self.tr(
+                                        "Sync my GitHub repositories  ↻",
+                                        "Synchroniser mes dépôts GitHub  ↻",
+                                    )
+                                };
+                                ui.painter().text(
+                                    egui::pos2(b3.left() + 14.0, b3.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    repo_status,
+                                    egui::FontId::proportional(13.0),
+                                    TEXT,
+                                );
+                                if b3_resp.clicked() {
+                                    self.refresh_github_repos(true);
+                                }
+                            }
+                            _ => {
+                                // ── Onglet Apparence (même structure sobre à 3 lignes) ─────
+                                // Row 1: Thème de couleurs
+                                let (r1, _) = ui.allocate_exact_size(
+                                    egui::vec2(content_w, 68.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().text(
+                                    egui::pos2(r1.left(), r1.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    self.tr("Color Theme", "Thème de couleurs"),
+                                    theme::semibold(13.5),
+                                    TEXT,
+                                );
+                                let b1 = egui::Rect::from_min_size(
+                                    egui::pos2(r1.right() - box_w, r1.center().y - box_h / 2.0),
+                                    egui::vec2(box_w, box_h),
+                                );
+                                ui.painter().rect_filled(b1, 8.0, box_bg);
+                                ui.painter().rect_stroke(
+                                    b1,
+                                    8.0,
+                                    egui::Stroke::new(1.0, box_border),
+                                    egui::StrokeKind::Inside,
+                                );
+                                ui.painter().text(
+                                    egui::pos2(b1.left() + 14.0, b1.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    "Pierre chaude  (#141413 · #D97757)",
+                                    egui::FontId::proportional(13.0),
+                                    TEXT,
+                                );
+                                ui.painter().hline(
+                                    r1.x_range(),
+                                    r1.bottom(),
+                                    egui::Stroke::new(1.0, sep_col),
+                                );
+
+                                // Row 2: Langue de l'interface
+                                let (r2, _) = ui.allocate_exact_size(
+                                    egui::vec2(content_w, 76.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().text(
+                                    egui::pos2(r2.left(), r2.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    self.tr("Interface Language", "Langue de l'interface"),
+                                    theme::semibold(13.5),
+                                    TEXT,
+                                );
+                                let b2 = egui::Rect::from_min_size(
+                                    egui::pos2(r2.right() - box_w, r2.center().y - box_h / 2.0),
+                                    egui::vec2(box_w, box_h),
+                                );
+                                let b2_resp = ui
+                                    .interact(
+                                        b2,
+                                        egui::Id::new("settings-row-lang"),
+                                        egui::Sense::click(),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                ui.painter().rect_filled(b2, 8.0, box_bg);
+                                ui.painter().rect_stroke(
+                                    b2,
+                                    8.0,
+                                    egui::Stroke::new(
+                                        1.0,
+                                        if b2_resp.hovered() { GOLD } else { box_border },
+                                    ),
+                                    egui::StrokeKind::Inside,
+                                );
+                                let is_en = self.prefs.language == "en";
+                                let lang_txt = if is_en {
+                                    "English  (Français · English)"
+                                } else {
+                                    "Français  (Français · English)"
+                                };
+                                ui.painter().text(
+                                    egui::pos2(b2.left() + 14.0, b2.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    lang_txt,
+                                    egui::FontId::proportional(13.0),
+                                    TEXT,
+                                );
+                                if b2_resp.clicked() {
+                                    let next_lang = if is_en { "fr" } else { "en" };
+                                    self.prefs.language = next_lang.to_string();
+                                    self.i18n.set_preference(next_lang);
                                     self.save_prefs();
                                 }
-                                ui.add_space(8.0);
-                                let secret_hint = self.tr("Secret value...", "Valeur secrète...");
-                                ui.horizontal(|ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.new_secret_key)
-                                            .desired_width(180.0)
-                                            .hint_text("GITHUB_TOKEN"),
-                                    );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.new_secret_value)
-                                            .password(true)
-                                            .desired_width(240.0)
-                                            .hint_text(secret_hint),
-                                    );
-                                    if ui.button(self.tr("Add secret", "Ajouter")).clicked() {
-                                        let k = self.new_secret_key.trim().to_string();
-                                        let v = self.new_secret_value.trim().to_string();
-                                        if !k.is_empty() && !v.is_empty() {
-                                            self.prefs.custom_secrets.insert(k, v);
-                                            self.new_secret_key.clear();
-                                            self.new_secret_value.clear();
-                                            self.save_prefs();
-                                            self.toast(self.tr("Secret saved.", "Secret enregistré."), false);
-                                        }
-                                    }
-                                });
-                            });
-                    }
-                8 => {
-                        ui.label(
-                            egui::RichText::new(self.tr("MCP Tool Servers", "Serveurs d'outils MCP"))
-                                .font(theme::semibold(20.0))
-                                .color(TEXT),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(self.tr(
-                                "Model Context Protocol servers (Stdio, SSE & Streamable HTTP) hot-reload dynamically without restarting the app or AI.",
-                                "Les serveurs Model Context Protocol (Stdio, SSE & Streamable HTTP) se rechargent à chaud sans relancer l'application ni l'IA.",
-                            ))
-                            .size(13.0)
-                            .color(MUTED),
-                        );
-                        ui.add_space(18.0);
-
-                        let mut config = crate::mcp::McpConfig::load();
-                        let mut changed = false;
-
-                        egui::Frame::NONE
-                            .fill(SURFACE)
-                            .stroke(egui::Stroke::new(1.0, BORDER))
-                            .corner_radius(10.0)
-                            .inner_margin(18.0)
-                            .show(ui, |ui| {
-                                ui.set_width(max_w - 38.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(self.tr("Configured Servers", "Serveurs configurés"))
-                                            .font(theme::semibold(14.0))
-                                            .color(TEXT),
-                                    );
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if ui
-                                            .small_button(self.tr("📂 Open mcp.json", "📂 Ouvrir mcp.json"))
-                                            .clicked()
-                                        {
-                                            let path = crate::mcp::McpConfig::path();
-                                            if !path.exists() {
-                                                let _ = config.save();
-                                            }
-                                            let _ = std::process::Command::new("explorer")
-                                                .arg(format!("/select,{}", path.display()))
-                                                .spawn();
-                                        }
-                                    });
-                                });
-                                ui.add_space(10.0);
-                                if config.servers.is_empty() {
-                                    ui.label(
-                                        egui::RichText::new(self.tr(
-                                            "No MCP server configured yet. Add a command, SSE URL, or paste a JSON snippet below.",
-                                            "Aucun serveur MCP configuré. Ajoutez une commande, une URL SSE ou collez un snippet JSON ci-dessous.",
-                                        ))
-                                        .size(12.5)
-                                        .color(MUTED),
-                                    );
-                                } else {
-                                    let names: Vec<String> = config.servers.keys().cloned().collect();
-                                    let mut to_remove: Option<String> = None;
-                                    for name in names {
-                                        if let Some(srv) = config.servers.get_mut(&name) {
-                                            ui.horizontal(|ui| {
-                                                if Self::toggle_switch(ui, &mut srv.enabled) {
-                                                    changed = true;
-                                                }
-                                                ui.label(
-                                                    egui::RichText::new(&name)
-                                                        .font(theme::semibold(13.0))
-                                                        .color(TEXT),
-                                                );
-                                                ui.label(
-                                                    egui::RichText::new(srv.display_target())
-                                                        .size(12.0)
-                                                        .monospace()
-                                                        .color(if srv.effective_url().is_some() { GOLD } else { MUTED }),
-                                                );
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(egui::Align::Center),
-                                                    |ui| {
-                                                        if ui
-                                                            .small_button(self.tr("Delete", "Supprimer"))
-                                                            .clicked()
-                                                        {
-                                                            to_remove = Some(name.clone());
-                                                        }
-                                                    },
-                                                );
-                                            });
-                                            ui.add_space(6.0);
-                                        }
-                                    }
-                                    if let Some(rem) = to_remove {
-                                        config.servers.remove(&rem);
-                                        changed = true;
-                                    }
-                                }
-
-                                ui.add_space(12.0);
-                                ui.separator();
-                                ui.add_space(10.0);
-                                ui.label(
-                                    egui::RichText::new(self.tr(
-                                        "Add MCP Server (Command, SSE/HTTP URL, or JSON snippet)",
-                                        "Ajouter un serveur MCP (Commande, URL SSE/HTTP ou snippet JSON)",
-                                    ))
-                                    .font(theme::semibold(13.5))
-                                    .color(TEXT),
+                                ui.painter().hline(
+                                    r2.x_range(),
+                                    r2.bottom(),
+                                    egui::Stroke::new(1.0, sep_col),
                                 );
-                                ui.add_space(8.0);
-                                let mcp_name_hint = self.tr("Name (e.g. Figma)", "Nom (ex: Figma)");
-                                ui.horizontal(|ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.new_mcp_name)
-                                            .desired_width(120.0)
-                                            .hint_text(mcp_name_hint),
-                                    );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.new_mcp_command)
-                                            .desired_width(170.0)
-                                            .hint_text("npx / uvx / https://mcp..."),
-                                    );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.new_mcp_args)
-                                            .desired_width(220.0)
-                                            .hint_text("args ou JSON {\"mcpServers\": ...}"),
-                                    );
-                                    if ui.button(self.tr("Add", "Ajouter")).clicked() {
-                                        let name = self.new_mcp_name.trim().to_string();
-                                        let cmd = self.new_mcp_command.trim().to_string();
-                                        let raw_args = self.new_mcp_args.trim().to_string();
-                                        let json_or_url_candidate = if cmd.starts_with('{')
-                                            || cmd.starts_with("http://")
-                                            || cmd.starts_with("https://")
-                                        {
-                                            Some(cmd.as_str())
-                                        } else if raw_args.starts_with('{')
-                                            || raw_args.starts_with("http://")
-                                            || raw_args.starts_with("https://")
-                                        {
-                                            Some(raw_args.as_str())
-                                        } else {
-                                            None
-                                        };
-                                        if let Some(snippet) = json_or_url_candidate {
-                                            match config.import_json_or_url(&name, snippet) {
-                                                Ok(_) => {
-                                                    self.new_mcp_name.clear();
-                                                    self.new_mcp_command.clear();
-                                                    self.new_mcp_args.clear();
-                                                    changed = true;
-                                                }
-                                                Err(err) => self.toast(err, true),
-                                            }
-                                        } else if !name.is_empty() && !cmd.is_empty() {
-                                            let args: Vec<String> = raw_args
-                                                .split_whitespace()
-                                                .map(|s| s.to_string())
-                                                .collect();
-                                            config.servers.insert(
-                                                name,
-                                                crate::mcp::ServerConfig {
-                                                    command: cmd,
-                                                    args,
-                                                    url: None,
-                                                    headers: std::collections::BTreeMap::new(),
-                                                    env: std::collections::BTreeMap::new(),
-                                                    enabled: true,
-                                                },
-                                            );
-                                            self.new_mcp_name.clear();
-                                            self.new_mcp_command.clear();
-                                            self.new_mcp_args.clear();
-                                            changed = true;
-                                        }
-                                    }
-                                });
 
-                                ui.add_space(12.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(self.tr("Quick presets:", "Préréglages :"))
-                                            .size(12.0)
-                                            .color(MUTED),
-                                    );
-                                    if ui.small_button("+ Figma (SSE)").clicked() {
-                                        config.servers.insert(
-                                            "Figma".to_string(),
-                                            crate::mcp::ServerConfig {
-                                                command: String::new(),
-                                                args: Vec::new(),
-                                                url: Some("https://mcp.figma.com/mcp".to_string()),
-                                                headers: std::collections::BTreeMap::new(),
-                                                env: std::collections::BTreeMap::new(),
-                                                enabled: true,
-                                            },
-                                        );
-                                        changed = true;
-                                    }
-                                    for (preset_name, cmd, args) in [
-                                        (
-                                            "filesystem",
-                                            "npx",
-                                            vec!["-y", "@modelcontextprotocol/server-filesystem", "."],
-                                        ),
-                                        (
-                                            "memory",
-                                            "npx",
-                                            vec!["-y", "@modelcontextprotocol/server-memory"],
-                                        ),
-                                        (
-                                            "fetch",
-                                            "uvx",
-                                            vec!["mcp-server-fetch"],
-                                        ),
-                                    ] {
-                                        if ui.small_button(format!("+ {preset_name}")).clicked() {
-                                            config.servers.insert(
-                                                preset_name.to_string(),
-                                                crate::mcp::ServerConfig {
-                                                    command: cmd.to_string(),
-                                                    args: args.into_iter().map(String::from).collect(),
-                                                    url: None,
-                                                    headers: std::collections::BTreeMap::new(),
-                                                    env: std::collections::BTreeMap::new(),
-                                                    enabled: true,
-                                                },
-                                            );
-                                            changed = true;
-                                        }
-                                    }
-                                });
-                            });
-
-                        if changed {
-                            if let Err(err) = config.save() {
-                                self.toast(err, true);
-                            } else {
-                                self.toast(self.tr("MCP config saved (live reloaded).", "Configuration MCP enregistrée (rechargée à chaud)."), false);
+                                // Row 3: Version & Mises à jour
+                                let (r3, _) = ui.allocate_exact_size(
+                                    egui::vec2(content_w, 76.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().text(
+                                    egui::pos2(r3.left(), r3.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    self.tr("Version & Updates", "Version & Mises à jour"),
+                                    theme::semibold(13.5),
+                                    TEXT,
+                                );
+                                let b3 = egui::Rect::from_min_size(
+                                    egui::pos2(r3.right() - box_w, r3.center().y - box_h / 2.0),
+                                    egui::vec2(box_w, box_h),
+                                );
+                                let b3_resp = ui
+                                    .interact(
+                                        b3,
+                                        egui::Id::new("settings-row-updater"),
+                                        egui::Sense::click(),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                ui.painter().rect_filled(b3, 8.0, box_bg);
+                                ui.painter().rect_stroke(
+                                    b3,
+                                    8.0,
+                                    egui::Stroke::new(
+                                        1.0,
+                                        if b3_resp.hovered() { GOLD } else { box_border },
+                                    ),
+                                    egui::StrokeKind::Inside,
+                                );
+                                let ver_label = if self.updater_checking {
+                                    self.tr("Checking updates…", "Vérification en cours…")
+                                } else {
+                                    format!(
+                                        "MashFlow v{}  ·  {}",
+                                        env!("CARGO_PKG_VERSION"),
+                                        self.tr("Check ↻", "Vérifier ↻")
+                                    )
+                                };
+                                ui.painter().text(
+                                    egui::pos2(b3.left() + 14.0, b3.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    ver_label,
+                                    egui::FontId::proportional(13.0),
+                                    TEXT,
+                                );
+                                if b3_resp.clicked() && !self.updater_checking {
+                                    self.trigger_update_check(true);
+                                }
                             }
                         }
-                    }
-                    9 => {
-                        self.draw_github_settings(ui, max_w);
-                    }
-                    _ => {}
-                }
-                ui.add_space(32.0);
+
+                        ui.add_space(40.0);
+                    });
+                });
             });
     }
 }

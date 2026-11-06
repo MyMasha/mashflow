@@ -2535,36 +2535,45 @@ impl DesktopApp {
             .constrain(true)
             .show(ctx, |ui| {
                 egui::Frame::NONE
-                    .fill(egui::Color32::from_rgb(0x18, 0x18, 0x16))
+                    .fill(SURFACE)
                     .stroke(egui::Stroke::new(1.0, BORDER_STRONG))
                     .corner_radius(10.0)
-                    .inner_margin(6.0)
+                    .inner_margin(10.0)
                     .show(ui, |ui| {
-                        ui.set_width(248.0);
+                        ui.set_width(228.0);
+                        ui.label(
+                            egui::RichText::new(self.tr(
+                                "Add to context (+)",
+                                "Ajouter au contexte (+)",
+                            ))
+                            .font(theme::semibold(11.0))
+                            .color(DIM),
+                        );
+                        ui.add_space(6.0);
                         if menu_row(
                             ui,
-                            &self.tr("Attach files…", "Joindre des fichiers…"),
+                            &self.tr("Attach a file…", "Joindre un fichier…"),
                             false,
                         ) {
                             pick_files = true;
                         }
                         if menu_row(
                             ui,
-                            &self.tr("Add folder for the agent…", "Ajouter un dossier à l'agent…"),
+                            &self.tr("Add a folder…", "Ajouter un dossier…"),
                             false,
                         ) {
                             pick_folder = true;
                         }
                         if menu_row(
                             ui,
-                            &self.tr("Import URL / web page…", "Importer une URL / page web…"),
+                            &self.tr("Import a URL / web link…", "Importer une URL / lien web…"),
                             false,
                         ) {
                             insert_url = true;
                         }
                         if menu_row(
                             ui,
-                            &self.tr("Paste screenshot / clipboard", "Coller une capture / presse-papiers"),
+                            &self.tr("Capture / add an image…", "Capturer / ajouter une image…"),
                             false,
                         ) {
                             paste_clip = true;
@@ -2586,7 +2595,7 @@ impl DesktopApp {
                                         .map(|n| n.to_string_lossy().into_owned())
                                         .unwrap_or_else(|| folder.clone());
                                     ui.label(
-                                        egui::RichText::new(format!("📁 {}", ellipsize(&name, 22)))
+                                        egui::RichText::new(ellipsize(&name, 22))
                                             .size(11.5)
                                             .color(TEXT_SOFT),
                                     )
@@ -2604,15 +2613,6 @@ impl DesktopApp {
                                 });
                             }
                         }
-                        ui.separator();
-                        ui.label(
-                            egui::RichText::new(self.tr(
-                                "The agent can also ask for a folder itself.",
-                                "L'agent peut aussi demander un dossier lui-même.",
-                            ))
-                            .size(10.5)
-                            .color(DIM),
-                        );
                     });
             });
         let menu_rect = area.response.rect;
@@ -3028,7 +3028,7 @@ try {{ \
                 ),
                 true,
             );
-            self.settings_section = 1;
+            self.settings_section = 0;
             self.open_settings();
             return;
         }
@@ -4323,7 +4323,9 @@ impl eframe::App for DesktopApp {
                         .and_then(store::read_pending_question)
                         .is_some(),
             );
-            self.flowy.show(&ctx);
+            if std::env::var("MASHFLOW_SHOW_3D_MASCOT").as_deref() == Ok("1") {
+                self.flowy.show(&ctx);
+            }
         }
         let hovered_files_count = ctx.input(|i| i.raw.hovered_files.len());
         let dragging_into_chat = hovered_files_count > 0 || self.explorer_drag_source.is_some();
