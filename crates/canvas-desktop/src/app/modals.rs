@@ -1645,6 +1645,7 @@ impl DesktopApp {
                         ui.spacing_mut().item_spacing.y = 4.0;
 
                         // Search box
+                        let search_hint = self.tr("Search a folder…", "Rechercher un dossier…");
                         egui::Frame::NONE
                             .fill(BASE)
                             .stroke(egui::Stroke::new(1.0, BORDER))
@@ -1657,12 +1658,9 @@ impl DesktopApp {
                                     .desired_width(210.0)
                                     .font(egui::FontId::proportional(11.5))
                                     .hint_text(
-                                        egui::RichText::new(self.tr(
-                                            "Search a folder…",
-                                            "Rechercher un dossier…",
-                                        ))
-                                        .size(11.5)
-                                        .color(DIM),
+                                        egui::RichText::new(search_hint)
+                                            .size(11.5)
+                                            .color(DIM),
                                     );
                                 ui.add(te);
                             });

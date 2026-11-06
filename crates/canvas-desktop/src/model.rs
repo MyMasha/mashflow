@@ -695,7 +695,7 @@ fn action_detail(action: &Value) -> String {
 }
 
 /// Converts raw Agent Server events into renderable chat entries.
-fn truncate(text: &str, max: usize) -> String {
+pub(crate) fn truncate(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         text.to_string()
     } else {

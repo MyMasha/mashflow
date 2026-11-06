@@ -87,7 +87,8 @@ impl DesktopApp {
                                     .fill(GOLD)
                                     .corner_radius(7.0);
                                     if ui.add(btn).clicked() {
-                                        self.open_workspace_picker();
+                                        let ctx_clone = ui.ctx().clone();
+                                        self.open_folder_picker(&ctx_clone, false);
                                     }
                                 },
                             );
@@ -122,7 +123,7 @@ impl DesktopApp {
                         );
                         search_ui.add(
                             egui::TextEdit::singleline(&mut self.history_query)
-                                .frame(false)
+                                .frame(egui::Frame::NONE)
                                 .desired_width(content_w - 32.0)
                                 .font(egui::FontId::proportional(13.0))
                                 .text_color(TEXT)
@@ -222,7 +223,7 @@ impl DesktopApp {
                             ui.painter().text(
                                 egui::pos2(row_rect.left() + 6.0, row_rect.center().y),
                                 egui::Align2::LEFT_CENTER,
-                                truncate(&title_txt, 68),
+                                crate::model::truncate(&title_txt, 68),
                                 egui::FontId::proportional(13.5),
                                 TEXT,
                             );
@@ -231,7 +232,7 @@ impl DesktopApp {
                             ui.painter().text(
                                 egui::pos2(ws_x, row_rect.center().y),
                                 egui::Align2::LEFT_CENTER,
-                                truncate(&proj_label, 28),
+                                crate::model::truncate(&proj_label, 28),
                                 egui::FontId::proportional(12.5),
                                 DIM,
                             );
@@ -1668,8 +1669,7 @@ impl DesktopApp {
                                         egui::Sense::click(),
                                     )
                                     .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                let model_popup_open =
-                                    self.model_menu_open.as_deref() == Some("settings-model");
+                                let model_popup_open = self.model_menu_open.is_some();
                                 ui.painter().rect_filled(b1, 8.0, box_bg);
                                 ui.painter().rect_stroke(
                                     b1,
@@ -1690,7 +1690,7 @@ impl DesktopApp {
                                 ui.painter().text(
                                     egui::pos2(b1.left() + 14.0, b1.center().y),
                                     egui::Align2::LEFT_CENTER,
-                                    truncate(&display_str, 34),
+                                    crate::model::truncate(&display_str, 34),
                                     egui::FontId::proportional(13.0),
                                     TEXT,
                                 );
@@ -1698,7 +1698,7 @@ impl DesktopApp {
                                     if model_popup_open {
                                         self.model_menu_open = None;
                                     } else {
-                                        self.model_menu_open = Some("settings-model".to_string());
+                                        self.model_menu_open = Some(b1.left_bottom());
                                     }
                                 }
                                 ui.painter().hline(
@@ -1911,8 +1911,7 @@ impl DesktopApp {
                                         egui::Sense::click(),
                                     )
                                     .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                let effort_popup_open =
-                                    self.effort_menu_open.as_deref() == Some("settings-effort");
+                                let effort_popup_open = self.effort_menu_open.is_some();
                                 ui.painter().rect_filled(b2, 8.0, box_bg);
                                 ui.painter().rect_stroke(
                                     b2,
@@ -1996,7 +1995,7 @@ impl DesktopApp {
                                 );
                                 let key_resp = key_ui.add(
                                     egui::TextEdit::singleline(&mut self.settings_api_key)
-                                        .frame(false)
+                                        .frame(egui::Frame::NONE)
                                         .password(!self.settings_show_key)
                                         .desired_width(box_w - 28.0)
                                         .font(egui::FontId::monospace(12.5))
@@ -2051,7 +2050,7 @@ impl DesktopApp {
                                 );
                                 let pat_resp = pat_ui.add(
                                     egui::TextEdit::singleline(&mut self.github_token_input)
-                                        .frame(false)
+                                        .frame(egui::Frame::NONE)
                                         .password(true)
                                         .desired_width(box_w - 28.0)
                                         .font(egui::FontId::monospace(12.5))
@@ -2107,7 +2106,7 @@ impl DesktopApp {
                                 );
                                 let org_resp = org_ui.add(
                                     egui::TextEdit::singleline(&mut self.github_org_token_input)
-                                        .frame(false)
+                                        .frame(egui::Frame::NONE)
                                         .password(true)
                                         .desired_width(box_w - 28.0)
                                         .font(egui::FontId::monospace(12.5))
@@ -2164,12 +2163,12 @@ impl DesktopApp {
                                     ),
                                     egui::StrokeKind::Inside,
                                 );
-                                let repo_status = if self.github_loading_repos {
+                                let repo_status = if self.github_busy {
                                     self.tr("Syncing repositories…", "Synchronisation en cours…")
-                                } else if !self.github_repos.is_empty() {
+                                } else if !self.github_remotes.is_empty() {
                                     format!(
                                         "✓ {} {}  (Actualiser ↻)",
-                                        self.github_repos.len(),
+                                        self.github_remotes.len(),
                                         self.tr("repositories", "dépôts")
                                     )
                                 } else {
@@ -2186,7 +2185,7 @@ impl DesktopApp {
                                     TEXT,
                                 );
                                 if b3_resp.clicked() {
-                                    self.refresh_github_repos(true);
+                                    self.ensure_github_repos_loaded(true);
                                 }
                             }
                             _ => {

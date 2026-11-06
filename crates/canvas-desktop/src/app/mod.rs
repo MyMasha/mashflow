@@ -1224,7 +1224,7 @@ impl DesktopApp {
         }
     }
 
-    fn ensure_github_repos_loaded(&mut self, force: bool) {
+    pub(super) fn ensure_github_repos_loaded(&mut self, force: bool) {
         if !crate::github::is_configured(&self.github) || self.github_busy {
             return;
         }

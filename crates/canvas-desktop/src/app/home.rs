@@ -82,7 +82,13 @@ impl DesktopApp {
             egui::pos2(hero_rect.center().x, hero_rect.top() + 20.0),
             egui::vec2(36.0, 36.0),
         );
-        theme::flowy_logo(ui.painter(), logo_rect, TEXT);
+        ui.put(
+            logo_rect,
+            egui::Image::new(egui::include_image!(
+                "../../../../assets/svg/branding/openhands-logo.svg"
+            ))
+            .fit_to_exact_size(egui::vec2(36.0, 36.0)),
+        );
         ui.painter().text(
             egui::pos2(hero_rect.center().x, hero_rect.top() + 66.0),
             egui::Align2::CENTER_CENTER,

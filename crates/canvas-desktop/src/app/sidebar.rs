@@ -790,7 +790,8 @@ impl DesktopApp {
     }
 
     pub(super) fn draw_footer(&mut self, ui: &mut egui::Ui, rect: egui::Rect, collapsed: bool) {
-        ui.painter().rect_filled(rect, 0.0, SIDEBAR_BG);
+        ui.painter()
+            .rect_filled(rect, 0.0, egui::Color32::from_rgb(0x10, 0x10, 0x0F));
         ui.painter().hline(
             (rect.left() + 14.0)..=(rect.right() - 14.0),
             rect.top(),
