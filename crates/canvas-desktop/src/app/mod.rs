@@ -1266,7 +1266,7 @@ impl DesktopApp {
         }
     }
 
-    fn select_or_clone_github_repo(&mut self, repo: crate::github::RemoteRepo) {
+    pub(super) fn select_or_clone_github_repo(&mut self, repo: crate::github::RemoteRepo) {
         // 1. Check if already registered in `self.github.repos` with an existing local path
         if let Some(existing) = self
             .github
@@ -1315,6 +1315,35 @@ impl DesktopApp {
             let res = crate::github::clone_or_open_repo(&settings, &full_name, &default_branch);
             deliver(&tx, &ctx, Msg::GitHubRepoCloned(res));
         });
+    }
+
+    pub(super) fn clone_github_url(&mut self, raw_url: &str) -> bool {
+        let norm = match crate::github::parse_repo_url(raw_url) {
+            Ok(n) => n,
+            Err(_) => {
+                self.toast(
+                    self.tr(
+                        "Enter a valid GitHub URL or owner/repo (e.g. https://github.com/owner/repo).",
+                        "Entrez une URL GitHub valide ou owner/repo (ex : https://github.com/owner/repo).",
+                    ),
+                    true,
+                );
+                return false;
+            }
+        };
+        let owner = norm.split('/').next().unwrap_or_default().to_string();
+        let repo = crate::github::RemoteRepo {
+            full_name: norm,
+            owner,
+            private: false,
+            default_branch: "main".to_string(),
+            description: String::new(),
+            updated_at: String::new(),
+            is_org: false,
+            can_push: true,
+        };
+        self.select_or_clone_github_repo(repo);
+        true
     }
 
     pub(super) fn trigger_update_check(&mut self, manual: bool) {

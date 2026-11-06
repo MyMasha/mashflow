@@ -4,7 +4,7 @@
 ; ————————————————————————————————————————————————
 
 #define AppName "MashFlow"
-#define AppVersion "1.0.9"
+#define AppVersion "1.0.10"
 #define AppPublisher "MashFlow"
 #define AppExe "MashFlow.exe"
 #define AppURL "https://github.com/MyMasha/mashflow"
@@ -32,7 +32,7 @@ DisableWelcomePage=no
 UsePreviousAppDir=yes
 PrivilegesRequired=lowest
 OutputDir=..\release\desktop
-OutputBaseFilename={#AppName}-Setup-1.0.0
+OutputBaseFilename={#AppName}-Setup-{#AppVersion}
 SetupIconFile={#SrcIcon}
 WizardImageFile=wizard-large.bmp
 WizardSmallImageFile=wizard-small.bmp

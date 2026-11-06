@@ -18,8 +18,36 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub const DEFAULT_UPDATE_REPO: &str = "MyMasha/mashflow";
 pub const DEFAULT_UPDATE_BRANCH: &str = "main";
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const GITHUB_API_BASE: &str = "https://api.github.com";
 const USER_AGENT: &str = "MashFlow-AutoUpdater/1.0";
+
+pub fn parse_semver(raw: &str) -> (u32, u32, u32) {
+    let clean = raw
+        .trim()
+        .trim_start_matches('v')
+        .trim_start_matches('V')
+        .trim_start_matches("version-");
+    let mut parts = clean.split(|c: char| !c.is_ascii_digit());
+    let major = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
+    let minor = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    (major, minor, patch)
+}
+
+fn extract_setup_version(path_or_name: &str) -> (u32, u32, u32) {
+    let lower = path_or_name.to_ascii_lowercase();
+    if let Some(idx) = lower.find("mashflow-setup-") {
+        let rest = &lower[idx + "mashflow-setup-".len()..];
+        let ver_str = rest.trim_end_matches(".exe");
+        // Ignore legacy 1.26.3 alias so real 1.0.x versions are preferred
+        if ver_str == "1.26.3" {
+            return (0, 0, 1);
+        }
+        return parse_semver(ver_str);
+    }
+    (0, 0, 0)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -32,6 +60,8 @@ pub struct UpdaterSettings {
     pub repo: String,
     /// Target Git branch. Defaults to `main`.
     pub branch: String,
+    /// Last semantic version installed (`1.0.10`, etc.).
+    pub installed_version: String,
     /// Last commit SHA installed by the updater.
     pub installed_commit_sha: String,
     /// Last binary blob SHA installed by the updater.
@@ -47,6 +77,7 @@ impl Default for UpdaterSettings {
             auto_install: false,
             repo: DEFAULT_UPDATE_REPO.to_string(),
             branch: DEFAULT_UPDATE_BRANCH.to_string(),
+            installed_version: CURRENT_VERSION.to_string(),
             installed_commit_sha: String::new(),
             installed_blob_sha: String::new(),
             last_checked_at: String::new(),
@@ -86,6 +117,7 @@ pub enum UpdateArtifact {
 pub struct UpdateCheckResult {
     pub repo: String,
     pub branch: String,
+    pub remote_version: String,
     pub remote_sha: String,
     pub short_sha: String,
     pub commit_message: String,
@@ -110,6 +142,9 @@ pub fn load_settings() -> UpdaterSettings {
     }
     if cfg.branch.trim().is_empty() {
         cfg.branch = DEFAULT_UPDATE_BRANCH.to_string();
+    }
+    if parse_semver(&cfg.installed_version) < parse_semver(CURRENT_VERSION) {
+        cfg.installed_version = CURRENT_VERSION.to_string();
     }
     cfg
 }
@@ -194,7 +229,7 @@ fn get_json_with_tokens(
     Err(last_err)
 }
 
-/// Checks `https://github.com/MyMasha/mashflow` (branch `main`) for updates.
+/// Checks `https://github.com/MyMasha/mashflow` (branch `main` + latest release) for updates.
 pub fn check_for_update(
     settings: &UpdaterSettings,
     gh: &crate::github::GitHubSettings,
@@ -266,13 +301,68 @@ pub fn check_for_update(
         .to_string();
 
     let single_tok = vec![working_token.clone()];
+    let mut detected_remote_version = CURRENT_VERSION.to_string();
 
-    // 2. Inspect the `main` branch tree for prebuilt installers/binaries
-    let mut best_artifact: Option<UpdateArtifact> = None;
+    // 2. Check GitHub Releases (`/releases/latest`) first for official release tag & installer asset
+    let mut release_artifact: Option<UpdateArtifact> = None;
+    let rel_url = format!("{GITHUB_API_BASE}/repos/{repo}/releases/latest");
+    if let Ok((rel_json, _)) = get_json_with_tokens(&client, &rel_url, &single_tok) {
+        if let Some(tag) = rel_json.get("tag_name").and_then(Value::as_str) {
+            let clean_tag = tag.trim().trim_start_matches('v').trim_start_matches('V');
+            if parse_semver(clean_tag) > parse_semver(&detected_remote_version) {
+                detected_remote_version = clean_tag.to_string();
+            }
+        }
+        if let Some(assets) = rel_json.get("assets").and_then(Value::as_array) {
+            let mut exe_assets: Vec<&Value> = assets
+                .iter()
+                .filter(|a| {
+                    a.get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".exe"))
+                })
+                .collect();
+            exe_assets.sort_by(|a, b| {
+                let na = a.get("name").and_then(Value::as_str).unwrap_or("");
+                let nb = b.get("name").and_then(Value::as_str).unwrap_or("");
+                extract_setup_version(nb).cmp(&extract_setup_version(na))
+            });
+            if let Some(asset) = exe_assets.into_iter().next() {
+                let name = asset
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let lower = name.to_ascii_lowercase();
+                let asset_api_url = asset
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let browser_download_url = asset
+                    .get("browser_download_url")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let size = asset.get("size").and_then(Value::as_u64).unwrap_or(0);
+                let is_installer = lower.contains("setup") || lower.contains("install");
+                release_artifact = Some(UpdateArtifact::ReleaseAsset {
+                    repo: repo.to_string(),
+                    asset_api_url,
+                    browser_download_url,
+                    name,
+                    size,
+                    is_installer,
+                });
+            }
+        }
+    }
+
+    // 3. Inspect the `main` branch tree for `version-*` files and prebuilt installers/binaries
+    let mut tree_artifact: Option<UpdateArtifact> = None;
     let tree_url = format!("{GITHUB_API_BASE}/repos/{repo}/git/trees/{remote_sha}?recursive=1");
     if let Ok((tree_json, _)) = get_json_with_tokens(&client, &tree_url, &single_tok) {
         if let Some(entries) = tree_json.get("tree").and_then(Value::as_array) {
-            // Priority A: `release/desktop/MashFlow-Setup-*.exe` or `dist/MashFlow-Setup-*.exe` or `MashFlow-Setup-*.exe`
             let mut installer_candidates: Vec<(String, String, u64)> = Vec::new();
             let mut exe_candidates: Vec<(String, String, u64)> = Vec::new();
 
@@ -294,6 +384,11 @@ pub fn check_for_update(
                 if path.is_empty() || sha.is_empty() {
                     continue;
                 }
+                if let Some(ver_part) = path.strip_prefix("version-") {
+                    if !ver_part.contains('/') && parse_semver(ver_part) > parse_semver(&detected_remote_version) {
+                        detected_remote_version = ver_part.trim().to_string();
+                    }
+                }
                 let lower = path.to_ascii_lowercase();
                 if lower.ends_with(".exe") && lower.contains("mashflow-setup") {
                     installer_candidates.push((path, sha, size));
@@ -302,15 +397,21 @@ pub fn check_for_update(
                 }
             }
 
-            // Prefer `release/desktop/MashFlow-Setup-1.0.0.exe` or `dist/MashFlow-Setup-1.0.0.exe`
+            // Sort installer candidates by highest version (`MashFlow-Setup-1.0.10.exe` > `1.0.0`)
             installer_candidates.sort_by(|a, b| {
-                let a_pref = a.0.contains("1.0.0") || a.0.starts_with("release/desktop/");
-                let b_pref = b.0.contains("1.0.0") || b.0.starts_with("release/desktop/");
-                b_pref.cmp(&a_pref).then_with(|| a.0.cmp(&b.0))
+                let va = extract_setup_version(&a.0);
+                let vb = extract_setup_version(&b.0);
+                vb.cmp(&va)
+                    .then_with(|| {
+                        let a_rel = a.0.starts_with("release/desktop/");
+                        let b_rel = b.0.starts_with("release/desktop/");
+                        b_rel.cmp(&a_rel)
+                    })
+                    .then_with(|| a.0.cmp(&b.0))
             });
 
             if let Some((path, blob_sha, size)) = installer_candidates.into_iter().next() {
-                best_artifact = Some(UpdateArtifact::GitBlob {
+                tree_artifact = Some(UpdateArtifact::GitBlob {
                     repo: repo.to_string(),
                     branch: branch.to_string(),
                     path,
@@ -319,7 +420,7 @@ pub fn check_for_update(
                     is_installer: true,
                 });
             } else if let Some((path, blob_sha, size)) = exe_candidates.into_iter().next() {
-                best_artifact = Some(UpdateArtifact::GitBlob {
+                tree_artifact = Some(UpdateArtifact::GitBlob {
                     repo: repo.to_string(),
                     branch: branch.to_string(),
                     path,
@@ -331,58 +432,24 @@ pub fn check_for_update(
         }
     }
 
-    // 3. Also check GitHub Releases (`/releases/latest`) if no blob was found in tree
-    if best_artifact.is_none() {
-        let rel_url = format!("{GITHUB_API_BASE}/repos/{repo}/releases/latest");
-        if let Ok((rel_json, _)) = get_json_with_tokens(&client, &rel_url, &single_tok) {
-            if let Some(assets) = rel_json.get("assets").and_then(Value::as_array) {
-                for asset in assets {
-                    let name = asset
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    let lower = name.to_ascii_lowercase();
-                    if lower.ends_with(".exe") {
-                        let asset_api_url = asset
-                            .get("url")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
-                        let browser_download_url = asset
-                            .get("browser_download_url")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
-                        let size = asset.get("size").and_then(Value::as_u64).unwrap_or(0);
-                        let is_installer = lower.contains("setup") || lower.contains("install");
-                        best_artifact = Some(UpdateArtifact::ReleaseAsset {
-                            repo: repo.to_string(),
-                            asset_api_url,
-                            browser_download_url,
-                            name,
-                            size,
-                            is_installer,
-                        });
-                        break;
-                    }
-                }
-            }
-        }
-    }
+    // Prefer ReleaseAsset if available, otherwise GitBlob in tree, otherwise SourceBranch
+    let artifact = release_artifact
+        .or(tree_artifact)
+        .unwrap_or_else(|| UpdateArtifact::SourceBranch {
+            repo: repo.to_string(),
+            branch: branch.to_string(),
+            commit_sha: remote_sha.clone(),
+        });
 
-    let artifact = best_artifact.unwrap_or_else(|| UpdateArtifact::SourceBranch {
-        repo: repo.to_string(),
-        branch: branch.to_string(),
-        commit_sha: remote_sha.clone(),
-    });
-
-    // 4. Determine whether an update is available compared to the local installation
-    let update_available = is_remote_newer(settings, &remote_sha, &commit_date, &artifact);
+    // 4. Determine whether an update is available by comparing semantic versions!
+    // An update is ONLY available if the remote version on GitHub is strictly greater than
+    // the currently running binary's `CURRENT_VERSION` (`env!("CARGO_PKG_VERSION")`).
+    let update_available = parse_semver(&detected_remote_version) > parse_semver(CURRENT_VERSION);
 
     Ok(UpdateCheckResult {
         repo: repo.to_string(),
         branch: branch.to_string(),
+        remote_version: detected_remote_version,
         remote_sha,
         short_sha,
         commit_message,
@@ -391,48 +458,6 @@ pub fn check_for_update(
         update_available,
         artifact,
     })
-}
-
-fn is_remote_newer(
-    settings: &UpdaterSettings,
-    remote_sha: &str,
-    commit_date: &str,
-    artifact: &UpdateArtifact,
-) -> bool {
-    if !settings.installed_commit_sha.trim().is_empty() {
-        return !settings
-            .installed_commit_sha
-            .trim()
-            .eq_ignore_ascii_case(remote_sha.trim());
-    }
-
-    if let UpdateArtifact::GitBlob { blob_sha, .. } = artifact {
-        if !settings.installed_blob_sha.trim().is_empty()
-            && settings
-                .installed_blob_sha
-                .trim()
-                .eq_ignore_ascii_case(blob_sha.trim())
-        {
-            return false;
-        }
-    }
-
-    // Compare commit date with the running executable's modification timestamp
-    if let (Ok(remote_dt), Ok(exe_path)) = (
-        chrono::DateTime::parse_from_rfc3339(commit_date),
-        std::env::current_exe(),
-    ) {
-        if let Ok(meta) = fs::metadata(exe_path) {
-            if let Ok(mtime) = meta.modified() {
-                let local_dt = chrono::DateTime::<chrono::Utc>::from(mtime);
-                let remote_utc = remote_dt.with_timezone(&chrono::Utc);
-                // Give a 60s grace window for local builds
-                return remote_utc.timestamp() > local_dt.timestamp() + 60;
-            }
-        }
-    }
-
-    false
 }
 
 /// Downloads and applies the update from `MyMasha/mashflow` (`main`), then spawns the
@@ -460,14 +485,15 @@ pub fn download_and_apply_update(
             validate_pe_executable(&bytes)?;
 
             let filename = if *is_installer {
-                format!("MashFlow-Setup-{}.exe", info.short_sha)
+                format!("MashFlow-Setup-{}.exe", info.remote_version)
             } else {
-                format!("MashFlow-{}.exe", info.short_sha)
+                format!("MashFlow-{}.exe", info.remote_version)
             };
             let dest_path = update_dir.join(filename);
             fs::write(&dest_path, &bytes)
                 .map_err(|e| format!("Écriture du fichier de mise à jour : {e}"))?;
 
+            settings.installed_version = info.remote_version.clone();
             settings.installed_commit_sha = info.remote_sha.clone();
             settings.installed_blob_sha = blob_sha.clone();
             settings.last_checked_at = chrono::Utc::now().to_rfc3339();
@@ -476,15 +502,15 @@ pub fn download_and_apply_update(
             if *is_installer {
                 spawn_installer_and_relaunch(&dest_path)?;
                 Ok(format!(
-                    "Mise à jour {} téléchargée ({:.1} Mo). Installation et redémarrage en cours…",
-                    info.short_sha,
+                    "Mise à jour v{} téléchargée ({:.1} Mo). Installation et redémarrage en cours…",
+                    info.remote_version,
                     bytes.len() as f64 / (1024.0 * 1024.0)
                 ))
             } else {
                 swap_running_exe_and_relaunch(&dest_path)?;
                 Ok(format!(
-                    "Exécutable MashFlow {} mis à jour ({:.1} Mo). Redémarrage…",
-                    info.short_sha,
+                    "Exécutable MashFlow v{} mis à jour ({:.1} Mo). Redémarrage…",
+                    info.remote_version,
                     bytes.len() as f64 / (1024.0 * 1024.0)
                 ))
             }
@@ -510,6 +536,7 @@ pub fn download_and_apply_update(
             fs::write(&dest_path, &bytes)
                 .map_err(|e| format!("Écriture du fichier de mise à jour : {e}"))?;
 
+            settings.installed_version = info.remote_version.clone();
             settings.installed_commit_sha = info.remote_sha.clone();
             settings.last_checked_at = chrono::Utc::now().to_rfc3339();
             let _ = save_settings(&settings);
@@ -520,8 +547,8 @@ pub fn download_and_apply_update(
                 swap_running_exe_and_relaunch(&dest_path)?;
             }
             Ok(format!(
-                "Mise à jour {} installée. Redémarrage de MashFlow…",
-                info.short_sha
+                "Mise à jour v{} installée. Redémarrage de MashFlow…",
+                info.remote_version
             ))
         }
         UpdateArtifact::SourceBranch {
@@ -540,7 +567,6 @@ pub fn download_and_apply_update(
             {
                 return Err(format!("Nom de branche invalide : « {branch} »."));
             }
-            // Pull or clone `https://github.com/{repo}.git` (`main` branch) and build/apply
             let src_dir = update_dir.join("repo-main");
             let auth_tok = tokens.iter().flatten().next().cloned().unwrap_or_default();
             let remote_url = format!("https://github.com/{repo}.git");
@@ -599,28 +625,33 @@ pub fn download_and_apply_update(
                 }
             }
 
-            // Check if the cloned repo contains a prebuilt installer or binary
-            let prebuilt_installer = src_dir.join("release").join("desktop").join("MashFlow-Setup-1.0.0.exe");
-            let prebuilt_dist = src_dir.join("dist").join("MashFlow-Setup-1.0.0.exe");
-            if prebuilt_installer.is_file() {
-                settings.installed_commit_sha = commit_sha.clone();
-                settings.last_checked_at = chrono::Utc::now().to_rfc3339();
-                let _ = save_settings(&settings);
-                spawn_installer_and_relaunch(&prebuilt_installer)?;
-                return Ok(format!(
-                    "Mise à jour {} installée depuis {repo}@{branch}. Redémarrage…",
-                    info.short_sha
-                ));
-            }
-            if prebuilt_dist.is_file() {
-                settings.installed_commit_sha = commit_sha.clone();
-                settings.last_checked_at = chrono::Utc::now().to_rfc3339();
-                let _ = save_settings(&settings);
-                spawn_installer_and_relaunch(&prebuilt_dist)?;
-                return Ok(format!(
-                    "Mise à jour {} installée depuis {repo}@{branch}. Redémarrage…",
-                    info.short_sha
-                ));
+            // Check if the cloned repo contains any prebuilt installer in `release/desktop`
+            let rel_desk = src_dir.join("release").join("desktop");
+            if let Ok(rd) = fs::read_dir(&rel_desk) {
+                let mut installers: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.extension()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+                    })
+                    .collect();
+                installers.sort_by(|a, b| {
+                    extract_setup_version(&b.to_string_lossy())
+                        .cmp(&extract_setup_version(&a.to_string_lossy()))
+                });
+                if let Some(best_inst) = installers.into_iter().next() {
+                    settings.installed_version = info.remote_version.clone();
+                    settings.installed_commit_sha = commit_sha.clone();
+                    settings.last_checked_at = chrono::Utc::now().to_rfc3339();
+                    let _ = save_settings(&settings);
+                    spawn_installer_and_relaunch(&best_inst)?;
+                    return Ok(format!(
+                        "Mise à jour v{} installée depuis {repo}@{branch}. Redémarrage…",
+                        info.remote_version
+                    ));
+                }
             }
 
             // Otherwise compile from source using cargo if available
@@ -784,7 +815,7 @@ fn validate_pe_executable(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn spawn_installer_and_relaunch(installer_path: & std::path::Path) -> Result<(), String> {
+fn spawn_installer_and_relaunch(installer_path: &std::path::Path) -> Result<(), String> {
     let current_exe = std::env::current_exe()
         .unwrap_or_else(|_| PathBuf::from(r"C:\Program Files\MashFlow\MashFlow.exe"));
     let installed_exe = std::env::var("LOCALAPPDATA")
@@ -797,8 +828,8 @@ fn spawn_installer_and_relaunch(installer_path: & std::path::Path) -> Result<(),
     };
 
     let ps_script = format!(
-        "Start-Sleep -Milliseconds 700; \
-         Start-Process -FilePath '{}' -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS' -Wait; \
+        "Start-Sleep -Milliseconds 650; \
+         Start-Process -FilePath '{}' -ArgumentList '/SILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS' -Wait; \
          if (Test-Path '{}') {{ Start-Process -FilePath '{}' }}",
         installer_path.display().to_string().replace('\'', "''"),
         relaunch_exe.display().to_string().replace('\'', "''"),
@@ -818,6 +849,10 @@ fn spawn_installer_and_relaunch(installer_path: & std::path::Path) -> Result<(),
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.spawn()
         .map_err(|e| format!("Impossible de lancer l'installateur de mise à jour : {e}"))?;
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(400));
+        std::process::exit(0);
+    });
     Ok(())
 }
 
@@ -838,5 +873,9 @@ fn swap_running_exe_and_relaunch(new_exe_path: &std::path::Path) -> Result<(), S
     }
 
     let _ = Command::new(&current_exe).spawn();
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(300));
+        std::process::exit(0);
+    });
     Ok(())
 }

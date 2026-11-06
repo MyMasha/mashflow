@@ -933,9 +933,6 @@ pub fn commit_and_push(
 pub fn pull(settings: &GitHubSettings, repo: &RepoConfig) -> Result<String, String> {
     let dir = validate_repo_path(&repo.local_path)?;
     let tokens = candidate_tokens(settings);
-    if tokens.is_empty() {
-        return Err("Aucun jeton GitHub configuré.".into());
-    }
     let branch = if repo.branch.trim().is_empty() {
         repo.default_branch.clone()
     } else {
@@ -956,19 +953,32 @@ pub fn pull(settings: &GitHubSettings, repo: &RepoConfig) -> Result<String, Stri
         }
         last_err = redact_settings(&outcome.error_text(), settings);
     }
+    // Fallback for public repositories when no token is configured
+    let public_url = format!("https://github.com/{}.git", repo.full_name);
+    let outcome = git(&["pull", "--ff-only", &public_url, &branch], Some(&dir), None);
+    if outcome.success {
+        return Ok("Dépôt public mis à jour depuis GitHub.".to_string());
+    }
+    if last_err.is_empty() {
+        last_err = outcome.error_text();
+    }
     Err(format!("Récupération impossible : {last_err}"))
 }
 
 /// Opens an already-cloned GitHub repository on disk or clones it into
 /// `<USERPROFILE>/Documents/MashFlow-Projects/<repo>` (or `<data_dir>/repos/<repo>`).
+/// Supports both private/organization repositories (using configured tokens) and public
+/// repositories (via unauthenticated `https://github.com/<owner>/<repo>.git` fallback).
 pub fn clone_or_open_repo(
     settings: &GitHubSettings,
     full_name: &str,
     default_branch: &str,
 ) -> Result<(String, RepoConfig), String> {
-    if !is_valid_full_name(full_name) {
-        return Err(format!("Nom de dépôt invalide : « {full_name} »."));
+    let parsed_name = parse_repo_url(full_name).unwrap_or_else(|_| full_name.trim().to_string());
+    if !is_valid_full_name(&parsed_name) {
+        return Err(format!("Nom ou URL de dépôt invalide : « {full_name} »."));
     }
+    let full_name = parsed_name.as_str();
     if let Some(existing) = settings
         .repos
         .iter()
@@ -980,6 +990,7 @@ pub fn clone_or_open_repo(
     }
     let repo_short = full_name.split('/').nth(1).unwrap_or(full_name);
     let base_dir = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from)
         .map(|p| p.join("Documents").join("MashFlow-Projects"))
         .unwrap_or_else(|| store::data_dir().join("repos"));
@@ -993,13 +1004,12 @@ pub fn clone_or_open_repo(
 
     if !target_dir.join(".git").exists() {
         let tokens = candidate_tokens(settings);
-        if tokens.is_empty() {
-            return Err("Aucun jeton GitHub configuré.".into());
-        }
         let target_str = target_dir.to_string_lossy().into_owned();
         let mut cloned = false;
         let mut last_err = String::new();
         let clean_url = format!("https://github.com/{full_name}.git");
+
+        // 1. Try authenticated clone first if any token is configured (for private/org repos)
         for tok in &tokens {
             if validate_token(tok).is_err() {
                 continue;
@@ -1011,18 +1021,40 @@ pub fn clone_or_open_repo(
             }
             last_err = redact_settings(&outcome.error_text(), settings);
         }
+
+        // 2. Fallback to unauthenticated public HTTPS clone (works for any public GitHub repo without a token)
+        if !cloned {
+            let outcome = git(&["clone", "--", &clean_url, &target_str], None, None);
+            if outcome.success || target_dir.join(".git").exists() {
+                cloned = true;
+            } else {
+                last_err = redact_settings(&outcome.error_text(), settings);
+            }
+        }
+
         if !cloned {
             return Err(format!("Échec du clonage de {full_name} : {last_err}"));
         }
     }
+
+    // Detect the checked-out branch if possible
+    let detected_branch = {
+        let out = git(&["rev-parse", "--abbrev-ref", "HEAD"], Some(&target_dir), None);
+        let b = out.stdout.trim();
+        if out.success && !b.is_empty() && b != "HEAD" {
+            b.to_string()
+        } else {
+            branch
+        }
+    };
 
     let local_path = target_dir.to_string_lossy().into_owned();
     let cfg = RepoConfig {
         id: full_name.to_string(),
         full_name: full_name.to_string(),
         local_path: local_path.clone(),
-        default_branch: branch.clone(),
-        branch,
+        default_branch: detected_branch.clone(),
+        branch: detected_branch,
         auto_push: false,
         author_name: String::new(),
         author_email: String::new(),

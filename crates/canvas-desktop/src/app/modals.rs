@@ -1572,6 +1572,16 @@ impl DesktopApp {
     }
 
     pub(super) fn draw_project_selector_menu(&mut self, ctx: &egui::Context) {
+        let menu_open_t = ctx.animate_bool_with_time(
+            egui::Id::new("mashflow-proj-menu-open-anim"),
+            self.project_menu_open.is_some(),
+            0.16,
+        );
+        let sub_open_t = ctx.animate_bool_with_time(
+            egui::Id::new("mashflow-proj-submenu-open-anim"),
+            self.project_submenu.is_some(),
+            0.16,
+        );
         let Some(anchor_pos) = self.project_menu_open else {
             return;
         };
@@ -1579,7 +1589,7 @@ impl DesktopApp {
 
         let screen = ctx.content_rect();
         let total_w = if self.project_submenu.is_some() {
-            250.0 + 8.0 + 230.0
+            250.0 + 8.0 + 276.0
         } else {
             250.0
         };
@@ -1588,7 +1598,8 @@ impl DesktopApp {
             .clamp(screen.left() + 12.0, (screen.right() - total_w - 12.0).max(12.0));
         let base_y = anchor_pos
             .y
-            .clamp(screen.top() + 36.0, (screen.bottom() - 280.0).max(36.0));
+            .clamp(screen.top() + 36.0, (screen.bottom() - 340.0).max(36.0));
+        let menu_slide_y = (1.0 - theme::ease_out_cubic(menu_open_t)) * -6.0;
 
         let mut all_local: Vec<(String, String)> = self
             .ordered_local_projects()
@@ -1627,6 +1638,7 @@ impl DesktopApp {
         let mut trigger_new_project = false;
         let mut open_github_connect = false;
         let mut clone_github_repo: Option<crate::github::RemoteRepo> = None;
+        let mut clone_url_request: Option<String> = None;
 
         let panel_bg = SURFACE; // #1C1C1A
         let panel_border = egui::Color32::from_rgb(0x2E, 0x2E, 0x2B);
@@ -1634,7 +1646,7 @@ impl DesktopApp {
         let hover_row_bg = egui::Color32::from_rgb(0x24, 0x24, 0x22);
 
         // ── Panel 1: Primary Folder Selector (250px) — always shown first (image 3) ──
-        let p1_pos = egui::pos2(base_x, base_y);
+        let p1_pos = egui::pos2(base_x, base_y + menu_slide_y);
         let p1_area = egui::Area::new(egui::Id::new("mashflow-project-panel-1"))
             .fixed_pos(p1_pos)
             .order(egui::Order::Foreground)
@@ -1688,13 +1700,22 @@ impl DesktopApp {
                             let resp = resp
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .on_hover_text(proj_path);
+                            let row_t = theme::animate_hover(
+                                ui.ctx(),
+                                egui::Id::new(("p1-recent", idx)),
+                                resp.hovered() || is_active,
+                            );
                             if is_active {
                                 ui.painter().rect_filled(r, 6.0, active_row_bg);
-                            } else if resp.hovered() {
-                                ui.painter().rect_filled(r, 6.0, hover_row_bg);
+                            } else if row_t > 0.01 {
+                                ui.painter().rect_filled(
+                                    r,
+                                    6.0,
+                                    hover_row_bg.gamma_multiply(row_t),
+                                );
                             }
                             let icon_r = egui::Rect::from_center_size(
-                                egui::pos2(r.left() + 14.0, r.center().y),
+                                egui::pos2(r.left() + 14.0 + row_t * 1.5, r.center().y),
                                 egui::vec2(12.0, 12.0),
                             );
                             theme::folder(
@@ -1704,7 +1725,7 @@ impl DesktopApp {
                                 false,
                             );
                             ui.painter().text(
-                                egui::pos2(r.left() + 26.0, r.center().y),
+                                egui::pos2(r.left() + 26.0 + row_t * 1.5, r.center().y),
                                 egui::Align2::LEFT_CENTER,
                                 ellipsize(proj_name, 22),
                                 if is_active {
@@ -1747,15 +1768,22 @@ impl DesktopApp {
                                 egui::Sense::click(),
                             );
                             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let row_t = theme::animate_hover(
+                                ui.ctx(),
+                                egui::Id::new("p1-sub-pc"),
+                                resp.hovered() || is_sub_pc,
+                            );
                             ui.painter().rect_filled(
                                 r,
                                 6.0,
                                 if is_sub_pc {
                                     active_row_bg
-                                } else if resp.hovered() {
-                                    hover_row_bg
                                 } else {
-                                    egui::Color32::from_rgb(0x20, 0x20, 0x1E)
+                                    theme::lerp_color(
+                                        egui::Color32::from_rgb(0x20, 0x20, 0x1E),
+                                        hover_row_bg,
+                                        row_t,
+                                    )
                                 },
                             );
                             if is_sub_pc {
@@ -1770,14 +1798,14 @@ impl DesktopApp {
                                 );
                             }
                             ui.painter().text(
-                                egui::pos2(r.left() + 10.0, r.center().y),
+                                egui::pos2(r.left() + 10.0 + row_t * 1.5, r.center().y),
                                 egui::Align2::LEFT_CENTER,
                                 self.tr("This PC", "This PC (Ce PC)"),
                                 theme::semibold(12.0),
                                 TEXT,
                             );
                             ui.painter().text(
-                                egui::pos2(r.right() - 10.0, r.center().y),
+                                egui::pos2(r.right() - 10.0 + row_t * 1.5, r.center().y),
                                 egui::Align2::RIGHT_CENTER,
                                 "›",
                                 theme::semibold(12.0),
@@ -1801,15 +1829,22 @@ impl DesktopApp {
                                 egui::Sense::click(),
                             );
                             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let row_t = theme::animate_hover(
+                                ui.ctx(),
+                                egui::Id::new("p1-sub-gh"),
+                                resp.hovered() || is_sub_gh,
+                            );
                             ui.painter().rect_filled(
                                 r,
                                 6.0,
                                 if is_sub_gh {
                                     active_row_bg
-                                } else if resp.hovered() {
-                                    hover_row_bg
                                 } else {
-                                    egui::Color32::from_rgb(0x20, 0x20, 0x1E)
+                                    theme::lerp_color(
+                                        egui::Color32::from_rgb(0x20, 0x20, 0x1E),
+                                        hover_row_bg,
+                                        row_t,
+                                    )
                                 },
                             );
                             if is_sub_gh {
@@ -1824,14 +1859,14 @@ impl DesktopApp {
                                 );
                             }
                             ui.painter().text(
-                                egui::pos2(r.left() + 10.0, r.center().y),
+                                egui::pos2(r.left() + 10.0 + row_t * 1.5, r.center().y),
                                 egui::Align2::LEFT_CENTER,
                                 "GitHub",
                                 theme::semibold(12.0),
                                 TEXT,
                             );
                             ui.painter().text(
-                                egui::pos2(r.right() - 10.0, r.center().y),
+                                egui::pos2(r.right() - 10.0 + row_t * 1.5, r.center().y),
                                 egui::Align2::RIGHT_CENTER,
                                 "›",
                                 theme::semibold(12.0),
@@ -1917,7 +1952,8 @@ impl DesktopApp {
             });
 
         // ── Secondary Submenu Panel (ONLY shown when user selected This PC or GitHub) ──
-        let sub_pos = egui::pos2(base_x + 258.0, base_y);
+        let sub_slide_x = (1.0 - theme::ease_out_cubic(sub_open_t)) * -10.0;
+        let sub_pos = egui::pos2(base_x + 258.0 + sub_slide_x, base_y + menu_slide_y);
         let sub_rect: Option<egui::Rect> = match self.project_submenu {
             Some(ProjectSubmenu::ThisComputer) => {
                 let p2_area = egui::Area::new(egui::Id::new("mashflow-project-panel-2"))
@@ -1930,7 +1966,7 @@ impl DesktopApp {
                             .corner_radius(10.0)
                             .inner_margin(10.0)
                             .show(ui, |ui| {
-                                ui.set_width(204.0);
+                                ui.set_width(220.0);
                                 ui.spacing_mut().item_spacing.y = 4.0;
                                 ui.label(
                                     egui::RichText::new(self.tr(
@@ -1944,7 +1980,7 @@ impl DesktopApp {
 
                                 // + Parcourir l'explorateur…
                                 let (br_rect, br_resp) = ui.allocate_exact_size(
-                                    egui::vec2(204.0, 28.0),
+                                    egui::vec2(220.0, 28.0),
                                     egui::Sense::click(),
                                 );
                                 let br_resp =
@@ -1975,55 +2011,61 @@ impl DesktopApp {
                                 }
 
                                 ui.add_space(2.0);
-                                for (idx, (proj_name, proj_path)) in
-                                    all_local.iter().take(6).enumerate()
-                                {
-                                    let is_active = active_ws_norm
-                                        .as_deref()
-                                        .is_some_and(|a| a.eq_ignore_ascii_case(proj_path))
-                                        || (active_ws_norm.is_none() && idx == 0);
-                                    let (r, resp) = ui.allocate_exact_size(
-                                        egui::vec2(204.0, 36.0),
-                                        egui::Sense::click(),
-                                    );
-                                    let resp = resp
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(proj_path);
-                                    if is_active || resp.hovered() {
-                                        ui.painter().rect_filled(r, 6.0, hover_row_bg);
-                                    }
-                                    ui.painter().text(
-                                        egui::pos2(r.left() + 10.0, r.top() + 11.0),
-                                        egui::Align2::LEFT_CENTER,
-                                        ellipsize(proj_name, 20),
-                                        if is_active {
-                                            theme::semibold(11.5)
-                                        } else {
-                                            egui::FontId::proportional(11.5)
-                                        },
-                                        if is_active { TEXT } else { TEXT_SOFT },
-                                    );
-                                    ui.painter().text(
-                                        egui::pos2(r.left() + 10.0, r.bottom() - 9.0),
-                                        egui::Align2::LEFT_CENTER,
-                                        ellipsize(proj_path, 26),
-                                        egui::FontId::monospace(10.0),
-                                        if is_active { MUTED } else { DIM },
-                                    );
-                                    if is_active {
-                                        ui.painter().text(
-                                            egui::pos2(r.right() - 10.0, r.center().y),
-                                            egui::Align2::RIGHT_CENTER,
-                                            "✓",
-                                            theme::semibold(11.5),
-                                            GOLD,
-                                        );
-                                    }
-                                    if resp.clicked() {
-                                        selected_path_action = Some(Some(proj_path.clone()));
-                                        close_menu = true;
-                                    }
-                                }
+                                egui::ScrollArea::vertical()
+                                    .id_salt("this-pc-sub-scroll")
+                                    .max_height(210.0)
+                                    .show(ui, |ui| {
+                                        for (idx, (proj_name, proj_path)) in
+                                            all_local.iter().enumerate()
+                                        {
+                                            let is_active = active_ws_norm
+                                                .as_deref()
+                                                .is_some_and(|a| a.eq_ignore_ascii_case(proj_path))
+                                                || (active_ws_norm.is_none() && idx == 0);
+                                            let (r, resp) = ui.allocate_exact_size(
+                                                egui::vec2(220.0, 36.0),
+                                                egui::Sense::click(),
+                                            );
+                                            let resp = resp
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .on_hover_text(proj_path);
+                                            if is_active || resp.hovered() {
+                                                ui.painter().rect_filled(r, 6.0, hover_row_bg);
+                                            }
+                                            ui.painter().text(
+                                                egui::pos2(r.left() + 10.0, r.top() + 11.0),
+                                                egui::Align2::LEFT_CENTER,
+                                                ellipsize(proj_name, 22),
+                                                if is_active {
+                                                    theme::semibold(11.5)
+                                                } else {
+                                                    egui::FontId::proportional(11.5)
+                                                },
+                                                if is_active { TEXT } else { TEXT_SOFT },
+                                            );
+                                            ui.painter().text(
+                                                egui::pos2(r.left() + 10.0, r.bottom() - 9.0),
+                                                egui::Align2::LEFT_CENTER,
+                                                ellipsize(proj_path, 28),
+                                                egui::FontId::monospace(10.0),
+                                                if is_active { MUTED } else { DIM },
+                                            );
+                                            if is_active {
+                                                ui.painter().text(
+                                                    egui::pos2(r.right() - 10.0, r.center().y),
+                                                    egui::Align2::RIGHT_CENTER,
+                                                    "✓",
+                                                    theme::semibold(11.5),
+                                                    GOLD,
+                                                );
+                                            }
+                                            if resp.clicked() {
+                                                selected_path_action =
+                                                    Some(Some(proj_path.clone()));
+                                                close_menu = true;
+                                            }
+                                        }
+                                    });
                             });
                     });
                 Some(p2_area.response.rect)
@@ -2039,21 +2081,26 @@ impl DesktopApp {
                             .corner_radius(10.0)
                             .inner_margin(10.0)
                             .show(ui, |ui| {
-                                ui.set_width(210.0);
+                                ui.set_width(256.0);
                                 ui.spacing_mut().item_spacing.y = 4.0;
-                                ui.label(
-                                    egui::RichText::new(self.tr(
-                                        "GitHub repositories",
-                                        "Dépôts GitHub",
-                                    ))
-                                    .font(theme::semibold(11.0))
-                                    .color(DIM),
-                                );
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(self.tr(
+                                            "GitHub repositories",
+                                            "Dépôts GitHub (Compte & Org)",
+                                        ))
+                                        .font(theme::semibold(11.0))
+                                        .color(DIM),
+                                    );
+                                    if self.github_busy {
+                                        ui.add(egui::Spinner::new().size(10.0).color(GOLD));
+                                    }
+                                });
                                 ui.add_space(2.0);
 
-                                // Filter bar: Tous | Privés | Publics
+                                // Filter bar: Tous | Compte | Org | Privés | Publics
                                 let (flt_rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(210.0, 24.0),
+                                    egui::vec2(256.0, 24.0),
                                     egui::Sense::hover(),
                                 );
                                 ui.painter().rect_filled(flt_rect, 6.0, BASE);
@@ -2063,10 +2110,12 @@ impl DesktopApp {
                                     egui::Stroke::new(1.0, BORDER),
                                     egui::StrokeKind::Inside,
                                 );
-                                let filter_tabs: [(u8, &str, f32, f32); 3] = [
-                                    (0, "Tous", 2.0, 56.0),
-                                    (1, "Privés", 62.0, 68.0),
-                                    (3, "Publics", 134.0, 74.0),
+                                let filter_tabs: [(u8, &str, f32, f32); 5] = [
+                                    (0, "Tous", 2.0, 44.0),
+                                    (4, "Compte", 48.0, 54.0),
+                                    (2, "Org", 104.0, 42.0),
+                                    (1, "Privés", 148.0, 50.0),
+                                    (3, "Publics", 200.0, 54.0),
                                 ];
                                 for (fid, flabel, ox, fw) in filter_tabs {
                                     let tab_r = egui::Rect::from_min_size(
@@ -2089,11 +2138,15 @@ impl DesktopApp {
                                         egui::Align2::CENTER_CENTER,
                                         flabel,
                                         if sel {
-                                            theme::semibold(10.5)
+                                            theme::semibold(10.0)
                                         } else {
-                                            egui::FontId::proportional(10.5)
+                                            egui::FontId::proportional(10.0)
                                         },
-                                        if sel { TEXT } else { MUTED },
+                                        if sel {
+                                            if fid == 2 { GOLD } else { TEXT }
+                                        } else {
+                                            MUTED
+                                        },
                                     );
                                     if tab_resp.clicked() {
                                         self.github_repo_filter = fid;
@@ -2107,136 +2160,217 @@ impl DesktopApp {
                                     .iter()
                                     .filter(|r| match active_filter {
                                         1 => r.private,
+                                        2 => r.is_org,
                                         3 => !r.private,
+                                        4 => !r.is_org,
                                         _ => true,
                                     })
-                                    .take(6)
                                     .cloned()
                                     .collect();
 
-                                if !filtered_repos.is_empty() {
-                                    for repo in &filtered_repos {
-                                        let is_cloned = self.github.repos.iter().any(|cfg| {
-                                            cfg.full_name.eq_ignore_ascii_case(&repo.full_name)
-                                        });
-                                        let (r, resp) = ui.allocate_exact_size(
-                                            egui::vec2(210.0, 32.0),
-                                            egui::Sense::click(),
-                                        );
-                                        let resp =
-                                            resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                                        if is_cloned || resp.hovered() {
-                                            ui.painter().rect_filled(r, 6.0, hover_row_bg);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("gh-submenu-repos-scroll")
+                                    .max_height(176.0)
+                                    .show(ui, |ui| {
+                                        if !filtered_repos.is_empty() {
+                                            for repo in &filtered_repos {
+                                                let is_cloned =
+                                                    self.github.repos.iter().any(|cfg| {
+                                                        cfg.full_name
+                                                            .eq_ignore_ascii_case(&repo.full_name)
+                                                    });
+                                                let (r, resp) = ui.allocate_exact_size(
+                                                    egui::vec2(248.0, 34.0),
+                                                    egui::Sense::click(),
+                                                );
+                                                let resp = resp.on_hover_cursor(
+                                                    egui::CursorIcon::PointingHand,
+                                                );
+                                                if is_cloned || resp.hovered() {
+                                                    ui.painter().rect_filled(r, 6.0, hover_row_bg);
+                                                }
+                                                ui.painter().text(
+                                                    egui::pos2(r.left() + 8.0, r.top() + 10.0),
+                                                    egui::Align2::LEFT_CENTER,
+                                                    ellipsize(&repo.full_name, 26),
+                                                    if is_cloned {
+                                                        theme::semibold(11.5)
+                                                    } else {
+                                                        egui::FontId::proportional(11.5)
+                                                    },
+                                                    if is_cloned { TEXT } else { TEXT_SOFT },
+                                                );
+                                                let owner_kind = if repo.is_org {
+                                                    "🏢 Org"
+                                                } else {
+                                                    "👤 Compte"
+                                                };
+                                                let vis_kind =
+                                                    if repo.private { "Privé" } else { "Public" };
+                                                let meta_label = format!(
+                                                    "{owner_kind} · {vis_kind} · {}",
+                                                    repo.default_branch
+                                                );
+                                                ui.painter().text(
+                                                    egui::pos2(r.left() + 8.0, r.bottom() - 8.0),
+                                                    egui::Align2::LEFT_CENTER,
+                                                    meta_label,
+                                                    egui::FontId::proportional(10.0),
+                                                    if repo.is_org { GOLD } else { DIM },
+                                                );
+                                                ui.painter().text(
+                                                    egui::pos2(r.right() - 8.0, r.center().y),
+                                                    egui::Align2::RIGHT_CENTER,
+                                                    if is_cloned { "Cloné ✓" } else { "Cloner" },
+                                                    if is_cloned {
+                                                        theme::semibold(10.0)
+                                                    } else {
+                                                        egui::FontId::proportional(10.0)
+                                                    },
+                                                    if is_cloned { GREEN } else { MUTED },
+                                                );
+                                                if resp.clicked() {
+                                                    clone_github_repo = Some(repo.clone());
+                                                    close_menu = true;
+                                                }
+                                            }
+                                        } else {
+                                            let sample_repos: [(&str, &str, bool, bool); 3] = [
+                                                (
+                                                    "MyMasha/mashflow",
+                                                    "🏢 Org · Public · main",
+                                                    true,
+                                                    true,
+                                                ),
+                                                (
+                                                    "MyMasha/core-agent",
+                                                    "🏢 Org · Privé · main",
+                                                    false,
+                                                    true,
+                                                ),
+                                                (
+                                                    "user/mon-projet",
+                                                    "👤 Compte · Public · main",
+                                                    false,
+                                                    false,
+                                                ),
+                                            ];
+                                            for (rname, rmeta, is_cloned, is_org) in sample_repos {
+                                                let (r, resp) = ui.allocate_exact_size(
+                                                    egui::vec2(248.0, 34.0),
+                                                    egui::Sense::click(),
+                                                );
+                                                let resp = resp.on_hover_cursor(
+                                                    egui::CursorIcon::PointingHand,
+                                                );
+                                                if is_cloned || resp.hovered() {
+                                                    ui.painter().rect_filled(r, 6.0, hover_row_bg);
+                                                }
+                                                ui.painter().text(
+                                                    egui::pos2(r.left() + 8.0, r.top() + 10.0),
+                                                    egui::Align2::LEFT_CENTER,
+                                                    rname,
+                                                    if is_cloned {
+                                                        theme::semibold(11.5)
+                                                    } else {
+                                                        egui::FontId::proportional(11.5)
+                                                    },
+                                                    if is_cloned { TEXT } else { TEXT_SOFT },
+                                                );
+                                                ui.painter().text(
+                                                    egui::pos2(r.left() + 8.0, r.bottom() - 8.0),
+                                                    egui::Align2::LEFT_CENTER,
+                                                    rmeta,
+                                                    egui::FontId::proportional(10.0),
+                                                    if is_org { GOLD } else { DIM },
+                                                );
+                                                ui.painter().text(
+                                                    egui::pos2(r.right() - 8.0, r.center().y),
+                                                    egui::Align2::RIGHT_CENTER,
+                                                    if is_cloned { "Cloné ✓" } else { "Cloner" },
+                                                    if is_cloned {
+                                                        theme::semibold(10.0)
+                                                    } else {
+                                                        egui::FontId::proportional(10.0)
+                                                    },
+                                                    if is_cloned { GREEN } else { MUTED },
+                                                );
+                                                if resp.clicked() {
+                                                    clone_url_request = Some(rname.to_string());
+                                                    close_menu = true;
+                                                }
+                                            }
                                         }
-                                        ui.painter().text(
-                                            egui::pos2(r.left() + 8.0, r.top() + 10.0),
-                                            egui::Align2::LEFT_CENTER,
-                                            ellipsize(&repo.full_name, 22),
-                                            if is_cloned {
-                                                theme::semibold(11.5)
-                                            } else {
-                                                egui::FontId::proportional(11.5)
-                                            },
-                                            if is_cloned { TEXT } else { TEXT_SOFT },
-                                        );
-                                        ui.painter().text(
-                                            egui::pos2(r.left() + 8.0, r.bottom() - 8.0),
-                                            egui::Align2::LEFT_CENTER,
-                                            if repo.private { "Privé" } else { "Public" },
-                                            egui::FontId::proportional(10.0),
-                                            DIM,
-                                        );
-                                        ui.painter().text(
-                                            egui::pos2(r.right() - 8.0, r.center().y),
-                                            egui::Align2::RIGHT_CENTER,
-                                            if is_cloned { "Cloné" } else { "Cloner" },
-                                            if is_cloned {
-                                                theme::semibold(10.0)
-                                            } else {
-                                                egui::FontId::proportional(10.0)
-                                            },
-                                            if is_cloned { GREEN } else { MUTED },
-                                        );
-                                        if resp.clicked() {
-                                            clone_github_repo = Some(repo.clone());
-                                            close_menu = true;
-                                        }
-                                    }
-                                } else {
-                                    let sample_repos: [(&str, &str, bool); 3] = [
-                                        ("MyMasha/mashflow", "Public · main", true),
-                                        ("MyMasha/core-agent", "Privé · main", false),
-                                        ("MyMasha/ui-tokens", "Public · dev", false),
-                                    ];
-                                    for (rname, rmeta, is_cloned) in sample_repos {
-                                        let (r, resp) = ui.allocate_exact_size(
-                                            egui::vec2(210.0, 32.0),
-                                            egui::Sense::click(),
-                                        );
-                                        let resp =
-                                            resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                                        if is_cloned || resp.hovered() {
-                                            ui.painter().rect_filled(r, 6.0, hover_row_bg);
-                                        }
-                                        ui.painter().text(
-                                            egui::pos2(r.left() + 8.0, r.top() + 10.0),
-                                            egui::Align2::LEFT_CENTER,
-                                            rname,
-                                            if is_cloned {
-                                                theme::semibold(11.5)
-                                            } else {
-                                                egui::FontId::proportional(11.5)
-                                            },
-                                            if is_cloned { TEXT } else { TEXT_SOFT },
-                                        );
-                                        ui.painter().text(
-                                            egui::pos2(r.left() + 8.0, r.bottom() - 8.0),
-                                            egui::Align2::LEFT_CENTER,
-                                            rmeta,
-                                            egui::FontId::proportional(10.0),
-                                            DIM,
-                                        );
-                                        ui.painter().text(
-                                            egui::pos2(r.right() - 8.0, r.center().y),
-                                            egui::Align2::RIGHT_CENTER,
-                                            if is_cloned { "Cloné" } else { "Cloner" },
-                                            if is_cloned {
-                                                theme::semibold(10.0)
-                                            } else {
-                                                egui::FontId::proportional(10.0)
-                                            },
-                                            if is_cloned { GREEN } else { MUTED },
-                                        );
-                                        if resp.clicked() {
-                                            open_github_connect = true;
-                                            close_menu = true;
-                                        }
-                                    }
-                                }
+                                    });
 
-                                ui.add_space(2.0);
+                                ui.add_space(4.0);
                                 let sep_gh = ui.cursor().top();
                                 ui.painter().hline(
                                     ui.max_rect().x_range(),
                                     sep_gh,
-                                    egui::Stroke::new(1.0, egui::Color32::from_rgb(0x24, 0x24, 0x22)),
+                                    egui::Stroke::new(
+                                        1.0,
+                                        egui::Color32::from_rgb(0x24, 0x24, 0x22),
+                                    ),
                                 );
-                                ui.add_space(2.0);
+                                ui.add_space(4.0);
 
+                                // Direct public/private GitHub URL input + Clone button
+                                ui.label(
+                                    egui::RichText::new(self.tr(
+                                        "Clone via GitHub URL (public or private):",
+                                        "Cloner via une URL GitHub (public ou privé) :",
+                                    ))
+                                    .font(theme::semibold(10.5))
+                                    .color(TEXT_SOFT),
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let url_resp = ui.add(
+                                        egui::TextEdit::singleline(&mut self.github_new_repo)
+                                            .desired_width(184.0)
+                                            .font(egui::FontId::monospace(11.0))
+                                            .hint_text("https://github.com/owner/repo"),
+                                    );
+                                    let enter_pressed = url_resp.lost_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                    let clone_btn = egui::Button::new(
+                                        egui::RichText::new(self.tr("Clone", "Cloner"))
+                                            .font(theme::semibold(11.0))
+                                            .color(BASE),
+                                    )
+                                    .fill(GOLD)
+                                    .corner_radius(6.0);
+                                    if ui.add(clone_btn).clicked() || enter_pressed {
+                                        let raw = self.github_new_repo.trim().to_string();
+                                        if !raw.is_empty() {
+                                            clone_url_request = Some(raw);
+                                            close_menu = true;
+                                        } else {
+                                            open_github_connect = true;
+                                            close_menu = true;
+                                        }
+                                    }
+                                });
+
+                                ui.add_space(2.0);
                                 let (cl_r, cl_resp) = ui.allocate_exact_size(
-                                    egui::vec2(210.0, 22.0),
+                                    egui::vec2(256.0, 22.0),
                                     egui::Sense::click(),
                                 );
                                 let cl_resp =
                                     cl_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if cl_resp.hovered() {
+                                    ui.painter().rect_filled(cl_r, 5.0, hover_row_bg);
+                                }
                                 ui.painter().text(
                                     egui::pos2(cl_r.left() + 6.0, cl_r.center().y),
                                     egui::Align2::LEFT_CENTER,
                                     self.tr(
-                                        "+  Clone via a GitHub URL…",
-                                        "+  Cloner via une URL GitHub…",
+                                        "⚙  Configure GitHub API keys (Account & Org)…",
+                                        "⚙  Configurer mes clés API GitHub (Compte & Org)…",
                                     ),
-                                    egui::FontId::proportional(11.0),
+                                    egui::FontId::proportional(10.5),
                                     GOLD,
                                 );
                                 if cl_resp.clicked() {
@@ -2266,6 +2400,11 @@ impl DesktopApp {
         if let Some(repo) = clone_github_repo {
             self.select_or_clone_github_repo(repo);
         }
+        if let Some(raw_url) = clone_url_request {
+            if self.clone_github_url(&raw_url) {
+                self.github_new_repo.clear();
+            }
+        }
 
         let clicked_outside = !self.project_menu_just_opened
             && ctx.input(|i| i.pointer.any_pressed())
@@ -2287,6 +2426,7 @@ impl DesktopApp {
             return;
         }
         let mut close = false;
+        let mut clone_url_now: Option<String> = None;
         egui::Window::new(self.tr("Connect to GitHub", "Connexion à GitHub"))
             .title_bar(false)
             .collapsible(false)
@@ -2300,17 +2440,64 @@ impl DesktopApp {
                     .inner_margin(24.0),
             )
             .show(ctx, |ui| {
-                ui.set_width(440.0);
+                ui.set_width(460.0);
                 if Self::dialog_header(ui, &self.tr("Connect to GitHub", "Connexion à GitHub")) {
                     close = true;
                 }
-                ui.add_space(6.0);
+                ui.add_space(8.0);
+
+                // ── Section A: Clone any public or private GitHub URL locally without requiring a token ──
+                egui::Frame::NONE
+                    .fill(BASE)
+                    .stroke(egui::Stroke::new(1.0, BORDER))
+                    .corner_radius(10.0)
+                    .inner_margin(12.0)
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(self.tr(
+                                "Clone a GitHub repository via URL (Public or Private)",
+                                "Cloner un dépôt via une URL GitHub (Public sans clé, ou Privé)",
+                            ))
+                            .font(theme::semibold(12.0))
+                            .color(TEXT),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(self.tr(
+                                "Paste any public GitHub URL (e.g. https://github.com/owner/repo) to git clone it locally right away.",
+                                "Collez n'importe quelle URL GitHub publique (ex : https://github.com/owner/repo) pour faire un git clone en local immédiatement.",
+                            ))
+                            .size(11.0)
+                            .color(MUTED),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            let url_edit = ui.add(
+                                egui::TextEdit::singleline(&mut self.github_new_repo)
+                                    .desired_width(310.0)
+                                    .font(egui::FontId::monospace(12.0))
+                                    .hint_text("https://github.com/owner/repo"),
+                            );
+                            let enter = url_edit.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if Self::gold_button(ui, &self.tr("Clone locally", "Cloner en local"))
+                                || enter
+                            {
+                                clone_url_now = Some(self.github_new_repo.trim().to_string());
+                            }
+                        });
+                    });
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(8.0);
+
                 ui.label(
                     egui::RichText::new(self.tr(
-                        "To see both PUBLIC and PRIVATE repositories, use a Classic Token with the 'repo' scope (pre-selected via the link below), or a Fine-Grained Token with 'All repositories' + 'Contents: Read & write'.",
-                        "Pour afficher vos dépôts PUBLICS et PRIVÉS, utilisez un jeton classique avec la permission 'repo' (pré-cochée via le lien ci-dessous), ou un jeton fine-grained configuré sur « All repositories » + « Contents : Read & write ».",
+                        "To list your account & organization repositories (public & private), configure your API key below:",
+                        "Pour lister automatiquement les dépôts de votre Compte et de vos Organisations (publics et privés), configurez votre clé API :",
                     ))
-                    .size(12.5)
+                    .size(12.0)
                     .color(MUTED),
                 );
                 if self.github.token.trim().starts_with("github_pat_")
@@ -2336,11 +2523,11 @@ impl DesktopApp {
                             );
                         });
                 }
-                ui.add_space(12.0);
+                ui.add_space(10.0);
                 ui.label(
                     egui::RichText::new(self.tr(
-                        "1. Personal API Key",
-                        "1. Clé API (Compte personnel)",
+                        "1. Personal API Key (👤 Account)",
+                        "1. Clé API (👤 Compte personnel)",
                     ))
                     .font(theme::semibold(12.0))
                     .color(TEXT),
@@ -2369,13 +2556,13 @@ impl DesktopApp {
                     ));
                 }
 
-                ui.add_space(12.0);
+                ui.add_space(10.0);
                 ui.separator();
-                ui.add_space(8.0);
+                ui.add_space(6.0);
 
                 let org_cb_label = self.tr(
-                    "Include a GitHub Organization (2nd API key)",
-                    "Inclure une Organisation GitHub (2e clé API)",
+                    "Include a GitHub Organization (🏢 2nd API key)",
+                    "Inclure une Organisation GitHub (🏢 2e clé API)",
                 );
                 if ui
                     .checkbox(
@@ -2442,16 +2629,23 @@ impl DesktopApp {
 
                 ui.add_space(16.0);
                 ui.horizontal(|ui| {
-                    if Self::gold_button(ui, &self.tr("Connect", "Connexion")) {
+                    if Self::gold_button(ui, &self.tr("Save API Keys", "Enregistrer les clés API")) {
                         let token = self.github_token_input.trim().to_string();
                         let org_token = self.github_org_token_input.trim().to_string();
                         let has_primary = !token.is_empty();
                         let has_org = self.github.org_enabled && !org_token.is_empty();
                         if !has_primary && !has_org {
-                            self.toast(
-                                self.tr("Please paste a GitHub token.", "Veuillez coller au moins une clé API GitHub."),
-                                true,
-                            );
+                            if !self.github_new_repo.trim().is_empty() {
+                                clone_url_now = Some(self.github_new_repo.trim().to_string());
+                            } else {
+                                self.toast(
+                                    self.tr(
+                                        "Paste a GitHub URL above to clone a public repo, or enter an API key.",
+                                        "Collez une URL GitHub ci-dessus pour cloner un dépôt public, ou entrez une clé API.",
+                                    ),
+                                    true,
+                                );
+                            }
                         } else {
                             if has_primary {
                                 self.github.token = token.clone();
@@ -2478,6 +2672,12 @@ impl DesktopApp {
                     }
                 });
             });
+        if let Some(raw_url) = clone_url_now {
+            if self.clone_github_url(&raw_url) {
+                self.github_new_repo.clear();
+                close = true;
+            }
+        }
         if close {
             self.github_connect_modal_open = false;
         }

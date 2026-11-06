@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag de la release (ex: v1.0.9)"
+        description: "Tag de la release (ex: v1.0.10)"
         required: false
-        default: "v1.0.9"
+        default: "v1.0.10"
   release:
     types: [published, created]
   push:
@@ -42,7 +42,6 @@ jobs:
             choco install innosetup -y --no-progress
           }
           & $iscc "installer\MashFlow.iss"
-          Copy-Item -Force "release\desktop\MashFlow-Setup-1.0.0.exe" "release\desktop\MashFlow-Setup-1.26.3.exe"
           Get-Item "release\desktop\MashFlow-Setup-*.exe" | Select-Object Name, Length
 
       - name: Upload Windows Installer Artifact
@@ -50,8 +49,7 @@ jobs:
         with:
           name: windows-installer
           path: |
-            release/desktop/MashFlow-Setup-1.0.0.exe
-            release/desktop/MashFlow-Setup-1.26.3.exe
+            release/desktop/MashFlow-Setup-*.exe
           if-no-files-found: error
 
   upload-assets:
@@ -91,7 +89,7 @@ jobs:
             TAG="$REF_NAME"
           fi
           if [ -z "$TAG" ]; then
-            LATEST_VER=$(ls -1 version-* 2>/dev/null | sed 's/^version-//' | sort -V | tail -n 1 || echo "1.0.9")
+            LATEST_VER=$(ls -1 version-* 2>/dev/null | sed 's/^version-//' | sort -V | tail -n 1 || echo "1.0.10")
             TAG="v${LATEST_VER}"
           fi
           VER="${TAG#v}"
@@ -125,9 +123,9 @@ jobs:
           "$AAPT2" link \
             -o "$BUILD_DIR/base.apk" \
             -I "$ANDROID_JAR" \
-            --manifest "$BUILD_DIR/AndroidManifest.xml" \
             -R "$BUILD_DIR/res.zip" \
             -A "$BUILD_DIR/assets" \
+            --manifest "$BUILD_DIR/AndroidManifest.xml" \
             --java "$BUILD_DIR/gen" \
             --min-sdk-version 24 --target-sdk-version 34 \
             --version-code "$VER_CODE" --version-name "$VER" \
@@ -156,14 +154,17 @@ jobs:
             "$BUILD_DIR/aligned.apk"
           "$APKSIGNER" verify --print-certs "$APK_FILE"
 
-          EXE_FILE="release/desktop/MashFlow-Setup-1.0.0.exe"
+          EXE_FILE="release/desktop/MashFlow-Setup-${VER}.exe"
+          if [ ! -f "$EXE_FILE" ]; then
+            EXE_FILE=$(ls -1 release/desktop/MashFlow-Setup-*.exe | sort -V | tail -n 1)
+          fi
 
           # Commit built EXE and APK back to main and mobile so in-repo auto-updater finds them too
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add "$APK_FILE" release/desktop/MashFlow-Setup-1.0.0.exe release/desktop/MashFlow-Setup-1.26.3.exe
+          git add "$APK_FILE" "$EXE_FILE"
           if ! git diff --cached --quiet; then
-            git commit -m "chore(release): build MashFlow-Setup-1.0.0.exe & MashFlow-Mobile-${VER}.apk"
+            git commit -m "chore(release): build $(basename "$EXE_FILE") & $(basename "$APK_FILE")"
             git push origin HEAD:main || true
             git push origin HEAD:mobile || true
           fi
@@ -178,7 +179,7 @@ jobs:
               "$ZIP_FILE" \
               --title "MashFlow ${TAG} — Desktop & Mobile" \
               --latest \
-              --notes "Release MashFlow ${TAG} incluant l'installateur Desktop Windows (\`$(basename "$EXE_FILE")\` avec nouveau logo Flowy et menu Mettre à jour / Réinstaller / Désinstaller), l'APK Android (\`$(basename "$APK_FILE")\`) et l'archive ZIP (\`$(basename "$ZIP_FILE")\`)."
+              --notes "Release MashFlow ${TAG} incluant l'installateur Desktop Windows (\`$(basename "$EXE_FILE")\`), l'APK Android (\`$(basename "$APK_FILE")\`) et l'archive ZIP (\`$(basename "$ZIP_FILE")\`)."
           else
             gh release upload "$TAG" "$EXE_FILE" "$APK_FILE" "$ZIP_FILE" --clobber
           fi

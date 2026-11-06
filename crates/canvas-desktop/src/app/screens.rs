@@ -1591,6 +1591,8 @@ impl DesktopApp {
                         );
 
                         let mut tab_x = tabs_rect.left();
+                        let mut active_u_x = tabs_rect.left();
+                        let mut active_u_w = 64.0;
                         for (idx, label) in tabs {
                             let active = self.settings_section == idx;
                             let font = if active {
@@ -1624,17 +1626,29 @@ impl DesktopApp {
                                 col,
                             );
                             if active {
-                                ui.painter().hline(
-                                    tab_x..=(tab_x + galley.size().x),
-                                    tabs_rect.bottom() - 1.0,
-                                    egui::Stroke::new(2.0, GOLD),
-                                );
+                                active_u_x = tab_x;
+                                active_u_w = galley.size().x;
                             }
                             if resp.clicked() {
                                 self.settings_section = idx;
                             }
                             tab_x += tab_w + 28.0;
                         }
+                        let anim_u_x = ui.ctx().animate_value_with_time(
+                            egui::Id::new("settings-tab-u-x"),
+                            active_u_x,
+                            0.18,
+                        );
+                        let anim_u_w = ui.ctx().animate_value_with_time(
+                            egui::Id::new("settings-tab-u-w"),
+                            active_u_w,
+                            0.18,
+                        );
+                        ui.painter().hline(
+                            anim_u_x..=(anim_u_x + anim_u_w),
+                            tabs_rect.bottom() - 1.0,
+                            egui::Stroke::new(2.0, GOLD),
+                        );
 
                         ui.add_space(16.0);
 
@@ -2317,24 +2331,52 @@ impl DesktopApp {
                                     ),
                                     egui::StrokeKind::Inside,
                                 );
-                                let ver_label = if self.updater_checking {
+                                let has_avail = self
+                                    .updater_last_check
+                                    .as_ref()
+                                    .is_some_and(|i| i.update_available);
+                                let ver_label = if self.updater_installing {
+                                    self.tr("Installing update…", "Installation en cours…")
+                                } else if self.updater_checking {
                                     self.tr("Checking updates…", "Vérification en cours…")
+                                } else if let Some(info) = self
+                                    .updater_last_check
+                                    .as_ref()
+                                    .filter(|i| i.update_available)
+                                {
+                                    format!(
+                                        "⬆ v{} {}  ·  {}",
+                                        info.remote_version,
+                                        self.tr("available", "disponible"),
+                                        self.tr("Install now", "Installer")
+                                    )
                                 } else {
                                     format!(
                                         "MashFlow v{}  ·  {}",
                                         env!("CARGO_PKG_VERSION"),
-                                        self.tr("Check ↻", "Vérifier ↻")
+                                        self.tr("Up to date · Check ↻", "À jour · Vérifier ↻")
                                     )
                                 };
                                 ui.painter().text(
                                     egui::pos2(b3.left() + 14.0, b3.center().y),
                                     egui::Align2::LEFT_CENTER,
                                     ver_label,
-                                    egui::FontId::proportional(13.0),
-                                    TEXT,
+                                    if has_avail {
+                                        theme::semibold(13.0)
+                                    } else {
+                                        egui::FontId::proportional(13.0)
+                                    },
+                                    if has_avail { GOLD } else { TEXT },
                                 );
-                                if b3_resp.clicked() && !self.updater_checking {
-                                    self.trigger_update_check(true);
+                                if b3_resp.clicked()
+                                    && !self.updater_checking
+                                    && !self.updater_installing
+                                {
+                                    if has_avail {
+                                        self.trigger_apply_update();
+                                    } else {
+                                        self.trigger_update_check(true);
+                                    }
                                 }
                             }
                         }
