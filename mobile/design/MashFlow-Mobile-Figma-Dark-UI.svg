@@ -1,0 +1,734 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="2520" height="1750" viewBox="0 0 2520 1750" fill="none">
+  <rect id="Figma_Canvas_Background" width="2520" height="1750" fill="#09090B"/>
+  <text x="60" y="44" fill="#FFFFFF" font-family="Inter, system-ui, sans-serif" font-size="20" font-weight="700">MashFlow Mobile — UI Kit Dark Minimal (11 Fenêtres)</text>
+
+
+  <!-- ==================== 01 · Chat — Vide (Nouveau) ==================== -->
+  <g id="01_Chat_Vide" transform="translate(60, 80)">
+    <text x="4" y="-12" fill="#C9B974" font-family="Inter, sans-serif" font-size="12" font-weight="600">01 · Chat — Vide (Nouveau)</text>
+    <text x="356" y="-12" fill="#6E6E78" font-family="monospace" font-size="11" text-anchor="end">#/chat</text>
+    <rect width="360" height="740" rx="28" fill="#111114" stroke="#272730" stroke-width="1.5"/>
+    
+
+      <rect x="0" y="0" width="360" height="58" fill="#111114"/>
+      <line x1="0" y1="58" x2="360" y2="58" stroke="#222228" stroke-width="1"/>
+      <rect x="14" y="14" width="30" height="30" rx="8" fill="#19191E" stroke="#27272F"/>
+      <text x="29" y="34" fill="#D4D4DC" font-family="Inter, sans-serif" font-size="13" text-anchor="middle">☰</text>
+      <circle cx="58" cy="22" r="3.5" fill="#1FBD53"/>
+      <text x="67" y="25" fill="#8E8E99" font-family="Inter, sans-serif" font-size="11">IA Mobile · En direct</text>
+      <text x="54" y="43" fill="#F4F4F6" font-family="Inter, sans-serif" font-size="14" font-weight="600">Nouveau chat</text>
+      <rect x="316" y="14" width="30" height="30" rx="8" fill="#19191E" stroke="#27272F"/>
+      <text x="331" y="34" fill="#D4D4DC" font-family="Inter, sans-serif" font-size="12" text-anchor="middle">⌕</text>
+    
+
+          <rect x="152" y="150" width="56" height="56" rx="16" fill="#000000" stroke="#2B2B35"/>
+          <text x="180" y="186" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="24" text-anchor="middle">☆</text>
+          <text x="180" y="232" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="16" font-weight="700" text-anchor="middle">Que construisons-nous ?</text>
+          <text x="180" y="252" fill="#8A8A96" font-family="Inter, sans-serif" font-size="12" text-anchor="middle">Discute en direct avec l'IA ou ouvre un projet.</text>
+
+          <rect x="20" y="284" width="320" height="52" rx="12" fill="#17171C" stroke="#25252E"/>
+          <text x="34" y="306" fill="#F4F4F6" font-family="Inter, sans-serif" font-size="12" font-weight="600">Auditer la sécurité du dépôt</text>
+          <text x="34" y="324" fill="#7E7E8A" font-family="Inter, sans-serif" font-size="11">Analyse les failles critiques et prépare un patch</text>
+
+          <rect x="20" y="346" width="320" height="52" rx="12" fill="#17171C" stroke="#25252E"/>
+          <text x="34" y="368" fill="#F4F4F6" font-family="Inter, sans-serif" font-size="12" font-weight="600">Corriger un bug et publier une Release</text>
+          <text x="34" y="386" fill="#7E7E8A" font-family="Inter, sans-serif" font-size="11">Compilation APK automatique sur GitHub Actions</text>
+
+          <rect x="20" y="408" width="320" height="52" rx="12" fill="#17171C" stroke="#25252E"/>
+          <text x="34" y="430" fill="#F4F4F6" font-family="Inter, sans-serif" font-size="12" font-weight="600">Expliquer l'architecture mobile</text>
+          <text x="34" y="448" fill="#7E7E8A" font-family="Inter, sans-serif" font-size="11">Résumé des modules Chat, Project et Settings</text>
+        
+
+      <g id="Prompt_Dock" transform="translate(12, 578)">
+        <rect x="0" y="0" width="84" height="24" rx="12" fill="#19191F" stroke="#292932"/>
+        <text x="42" y="16" fill="#D4D4DC" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">+ Nouveau</text>
+        <rect x="90" y="0" width="126" height="24" rx="12" fill="#19191F" stroke="#292932"/>
+        <text x="153" y="16" fill="#D4D4DC" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">📁 MyMasha/mashflow</text>
+        <rect x="242" y="0" width="94" height="24" rx="12" fill="#13261A" stroke="#1FBD53" stroke-opacity="0.4"/>
+        <text x="289" y="16" fill="#6EE798" font-family="Inter, sans-serif" font-size="10" text-anchor="middle">gemini-2.5-flash</text>
+
+        <rect x="0" y="32" width="336" height="58" rx="16" fill="#17171C" stroke="#2B2B35"/>
+        <text x="14" y="65" fill="#757580" font-family="Inter, sans-serif" font-size="12">Envoyer un message à l'IA…</text>
+        <rect x="264" y="45" width="30" height="30" rx="9" fill="#22222A"/>
+        <text x="279" y="65" fill="#C9B974" font-family="Inter, sans-serif" font-size="13" text-anchor="middle">✨</text>
+        <rect x="298" y="45" width="30" height="30" rx="9" fill="#C9B974"/>
+        <text x="313" y="65" fill="#101013" font-family="Inter, sans-serif" font-size="14" font-weight="700" text-anchor="middle">↑</text>
+      </g>
+    
+
+      <g id="Bottom_Tabbar" transform="translate(0, 680)">
+        <rect width="360" height="60" fill="#0E0E11"/>
+        <line x1="0" y1="0" x2="360" y2="0" stroke="#222228" stroke-width="1"/>
+        <text x="60" y="26" fill="#C9B974" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">💬</text>
+        <text x="60" y="45" fill="#C9B974" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Chat</text>
+        <text x="180" y="26" fill="#787882" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">📁</text>
+        <text x="180" y="45" fill="#787882" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Project</text>
+        <text x="300" y="26" fill="#787882" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">⚙</text>
+        <text x="300" y="45" fill="#787882" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Settings</text>
+      </g>
+    
+  </g>
+
+  <!-- ==================== 02 · Chat — Avec Fausse Conversation ==================== -->
+  <g id="02_Chat_Conversation" transform="translate(468, 80)">
+    <text x="4" y="-12" fill="#C9B974" font-family="Inter, sans-serif" font-size="12" font-weight="600">02 · Chat — Avec Fausse Conversation</text>
+    <text x="356" y="-12" fill="#6E6E78" font-family="monospace" font-size="11" text-anchor="end">#/chat?id=demo</text>
+    <rect width="360" height="740" rx="28" fill="#111114" stroke="#272730" stroke-width="1.5"/>
+    
+
+      <rect x="0" y="0" width="360" height="58" fill="#111114"/>
+      <line x1="0" y1="58" x2="360" y2="58" stroke="#222228" stroke-width="1"/>
+      <rect x="14" y="14" width="30" height="30" rx="8" fill="#19191E" stroke="#27272F"/>
+      <text x="29" y="34" fill="#D4D4DC" font-family="Inter, sans-serif" font-size="13" text-anchor="middle">☰</text>
+      <circle cx="58" cy="22" r="3.5" fill="#1FBD53"/>
+      <text x="67" y="25" fill="#8E8E99" font-family="Inter, sans-serif" font-size="11">MyMasha/mashflow</text>
+      <text x="54" y="43" fill="#F4F4F6" font-family="Inter, sans-serif" font-size="14" font-weight="600">Refonte UI Dark Mode</text>
+      <rect x="316" y="14" width="30" height="30" rx="8" fill="#19191E" stroke="#27272F"/>
+      <text x="331" y="34" fill="#D4D4DC" font-family="Inter, sans-serif" font-size="12" text-anchor="middle">⌕</text>
+    
+
+          <!-- User Bubble -->
+          <rect x="64" y="76" width="280" height="64" rx="16" fill="#23232C" stroke="#32323E"/>
+          <text x="78" y="98" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="12">Refais les Settings pour qu'ils soient courts</text>
+          <text x="78" y="116" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="12">et intuitifs en Dark Theme.</text>
+          <text x="330" y="132" fill="#8A8A96" font-family="Inter, sans-serif" font-size="10" text-anchor="end">08:19</text>
+
+          <!-- Tool Pill -->
+          <rect x="16" y="152" width="328" height="32" rx="10" fill="#16161B" stroke="#25252E"/>
+          <circle cx="30" cy="168" r="4" fill="#1FBD53"/>
+          <text x="42" y="172" fill="#B8B8C4" font-family="monospace" font-size="11">edit_file · ui/screens/settings.js</text>
+          <text x="332" y="172" fill="#72727E" font-family="monospace" font-size="10" text-anchor="end">120ms</text>
+
+          <!-- AI Bubble -->
+          <rect x="16" y="196" width="328" height="236" rx="16" fill="#17171C" stroke="#282833"/>
+          <text x="30" y="220" fill="#C9B974" font-family="Inter, sans-serif" font-size="12" font-weight="700">MashFlow IA</text>
+          <text x="330" y="220" fill="#757582" font-family="monospace" font-size="10" text-anchor="end">gemini-2.5-flash</text>
+          <text x="30" y="244" fill="#E6E6EE" font-family="Inter, sans-serif" font-size="12">C'est fait ! Les réglages tiennent sur un seul</text>
+          <text x="30" y="262" fill="#E6E6EE" font-family="Inter, sans-serif" font-size="12">écran grâce aux 4 onglets segmentés :</text>
+
+          <rect x="28" y="276" width="304" height="86" rx="10" fill="#0F0F13" stroke="#23232C"/>
+          <text x="40" y="298" fill="#7C7C88" font-family="monospace" font-size="11">// 1 seule carte visible à la fois</text>
+          <text x="40" y="318" fill="#D8D8E4" font-family="monospace" font-size="11">const tabs = ['IA', 'GitHub', 'PC', 'App'];</text>
+          <text x="40" y="338" fill="#6EE798" font-family="monospace" font-size="11">✓ Zéro scroll · MAJ en 1 clic</text>
+
+          <text x="30" y="388" fill="#8E8E9A" font-family="Inter, sans-serif" font-size="11">📋 Copier la réponse</text>
+          <text x="330" y="388" fill="#6EE798" font-family="Inter, sans-serif" font-size="11" text-anchor="end">✓ Terminé</text>
+        
+
+      <g id="Prompt_Dock" transform="translate(12, 578)">
+        <rect x="0" y="0" width="84" height="24" rx="12" fill="#19191F" stroke="#292932"/>
+        <text x="42" y="16" fill="#D4D4DC" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">+ Nouveau</text>
+        <rect x="90" y="0" width="126" height="24" rx="12" fill="#19191F" stroke="#292932"/>
+        <text x="153" y="16" fill="#D4D4DC" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">📁 MyMasha/mashflow</text>
+        <rect x="242" y="0" width="94" height="24" rx="12" fill="#13261A" stroke="#1FBD53" stroke-opacity="0.4"/>
+        <text x="289" y="16" fill="#6EE798" font-family="Inter, sans-serif" font-size="10" text-anchor="middle">gemini-2.5-flash</text>
+
+        <rect x="0" y="32" width="336" height="58" rx="16" fill="#17171C" stroke="#2B2B35"/>
+        <text x="14" y="65" fill="#F4F4F6" font-family="Inter, sans-serif" font-size="12">Parfait, crée aussi la planche Figma !</text>
+        <rect x="264" y="45" width="30" height="30" rx="9" fill="#22222A"/>
+        <text x="279" y="65" fill="#C9B974" font-family="Inter, sans-serif" font-size="13" text-anchor="middle">✨</text>
+        <rect x="298" y="45" width="30" height="30" rx="9" fill="#C9B974"/>
+        <text x="313" y="65" fill="#101013" font-family="Inter, sans-serif" font-size="14" font-weight="700" text-anchor="middle">↑</text>
+      </g>
+    
+
+      <g id="Bottom_Tabbar" transform="translate(0, 680)">
+        <rect width="360" height="60" fill="#0E0E11"/>
+        <line x1="0" y1="0" x2="360" y2="0" stroke="#222228" stroke-width="1"/>
+        <text x="60" y="26" fill="#C9B974" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">💬</text>
+        <text x="60" y="45" fill="#C9B974" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Chat</text>
+        <text x="180" y="26" fill="#787882" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">📁</text>
+        <text x="180" y="45" fill="#787882" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Project</text>
+        <text x="300" y="26" fill="#787882" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">⚙</text>
+        <text x="300" y="45" fill="#787882" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Settings</text>
+      </g>
+    
+  </g>
+
+  <!-- ==================== 03 · Project — Histoire (Swipe →) ==================== -->
+  <g id="03_Project_Histoire" transform="translate(876, 80)">
+    <text x="4" y="-12" fill="#C9B974" font-family="Inter, sans-serif" font-size="12" font-weight="600">03 · Project — Histoire (Swipe →)</text>
+    <text x="356" y="-12" fill="#6E6E78" font-family="monospace" font-size="11" text-anchor="end">#/history</text>
+    <rect width="360" height="740" rx="28" fill="#111114" stroke="#272730" stroke-width="1.5"/>
+    
+
+      <rect x="0" y="0" width="360" height="58" fill="#111114"/>
+      <line x1="0" y1="58" x2="360" y2="58" stroke="#222228" stroke-width="1"/>
+      <rect x="14" y="14" width="30" height="30" rx="8" fill="#19191E" stroke="#27272F"/>
+      <text x="29" y="34" fill="#D4D4DC" font-family="Inter, sans-serif" font-size="13" text-anchor="middle">☰</text>
+      <circle cx="58" cy="22" r="3.5" fill="#1FBD53"/>
+      <text x="67" y="25" fill="#8E8E99" font-family="Inter, sans-serif" font-size="11">Historique & Dossiers</text>
+      <text x="54" y="43" fill="#F4F4F6" font-family="Inter, sans-serif" font-size="14" font-weight="600">Project</text>
+      <rect x="316" y="14" width="30" height="30" rx="8" fill="#19191E" stroke="#27272F"/>
+      <text x="331" y="34" fill="#D4D4DC" font-family="Inter, sans-serif" font-size="12" text-anchor="middle">⌕</text>
+    
+
+          <rect x="14" y="70" width="86" height="28" rx="8" fill="#262318" stroke="#C9B974"/>
+          <text x="57" y="88" fill="#DFD08F" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">🕘 Histoire</text>
+          <rect x="106" y="70" width="96" height="28" rx="8" fill="#18181D" stroke="#272730"/>
+          <text x="154" y="88" fill="#9B9BA6" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">☷ Side Barre</text>
+          <text x="346" y="88" fill="#72727E" font-family="Inter, sans-serif" font-size="11" text-anchor="end">← Swipe →</text>
+
+          <rect x="14" y="108" width="332" height="36" rx="10" fill="#141418" stroke="#282830"/>
+          <text x="28" y="130" fill="#777782" font-family="Inter, sans-serif" font-size="12">🔍 Rechercher un projet ou message…</text>
+
+          <rect x="14" y="152" width="332" height="32" rx="10" fill="#17171C" stroke="#24242C"/>
+          <rect x="18" y="156" width="78" height="24" rx="7" fill="#26262F"/>
+          <text x="57" y="172" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Toutes</text>
+          <text x="140" y="172" fill="#8A8A96" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">Actives</text>
+          <text x="222" y="172" fill="#8A8A96" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">Épinglées</text>
+          <text x="304" y="172" fill="#8A8A96" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">Archivées</text>
+
+          <!-- Cards -->
+          <rect x="14" y="196" width="332" height="74" rx="14" fill="#17171C" stroke="#32323E"/>
+          <circle cx="28" cy="216" r="4" fill="#1FBD53"/>
+          <text x="40" y="220" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="13" font-weight="600">Refonte UI Dark Mode</text>
+          <text x="40" y="238" fill="#9494A0" font-family="Inter, sans-serif" font-size="11">C'est fait ! Les réglages tiennent sur un écran…</text>
+          <text x="40" y="256" fill="#72727E" font-family="Inter, sans-serif" font-size="11">📁 MyMasha/mashflow · il y a 2 min · Ouvrir dans Chat →</text>
+
+          <rect x="14" y="280" width="332" height="74" rx="14" fill="#17171C" stroke="#25252E"/>
+          <circle cx="28" cy="300" r="4" fill="#73737D"/>
+          <text x="40" y="304" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="13" font-weight="600">Icône Adaptive Android &amp; Recherche</text>
+          <text x="40" y="322" fill="#9494A0" font-family="Inter, sans-serif" font-size="11">Suppression du contour blanc sur Pixel Launcher</text>
+          <text x="40" y="340" fill="#72727E" font-family="Inter, sans-serif" font-size="11">📁 mobile/android · il y a 20 min</text>
+
+          <rect x="14" y="364" width="332" height="74" rx="14" fill="#17171C" stroke="#25252E"/>
+          <circle cx="28" cy="384" r="4" fill="#73737D"/>
+          <text x="40" y="388" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="13" font-weight="600">Audit Cybersécurité &amp; Remédiation</text>
+          <text x="40" y="406" fill="#9494A0" font-family="Inter, sans-serif" font-size="11">Corrections niveaux 4 et 5 + auto-updater GitHub</text>
+          <text x="40" y="424" fill="#72727E" font-family="Inter, sans-serif" font-size="11">📁 MyMasha/mashflow · hier</text>
+        
+
+      <g id="Bottom_Tabbar" transform="translate(0, 680)">
+        <rect width="360" height="60" fill="#0E0E11"/>
+        <line x1="0" y1="0" x2="360" y2="0" stroke="#222228" stroke-width="1"/>
+        <text x="60" y="26" fill="#787882" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">💬</text>
+        <text x="60" y="45" fill="#787882" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Chat</text>
+        <text x="180" y="26" fill="#C9B974" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">📁</text>
+        <text x="180" y="45" fill="#C9B974" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Project</text>
+        <text x="300" y="26" fill="#787882" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">⚙</text>
+        <text x="300" y="45" fill="#787882" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Settings</text>
+      </g>
+    
+  </g>
+
+  <!-- ==================== 04 · Project — Side Barre (Swipe ←) ==================== -->
+  <g id="04_Project_SideBarre" transform="translate(1284, 80)">
+    <text x="4" y="-12" fill="#C9B974" font-family="Inter, sans-serif" font-size="12" font-weight="600">04 · Project — Side Barre (Swipe ←)</text>
+    <text x="356" y="-12" fill="#6E6E78" font-family="monospace" font-size="11" text-anchor="end">#/history [sidebar]</text>
+    <rect width="360" height="740" rx="28" fill="#111114" stroke="#272730" stroke-width="1.5"/>
+    
+
+      <rect x="0" y="0" width="360" height="58" fill="#111114"/>
+      <line x1="0" y1="58" x2="360" y2="58" stroke="#222228" stroke-width="1"/>
+      <rect x="14" y="14" width="30" height="30" rx="8" fill="#19191E" stroke="#27272F"/>
+      <text x="29" y="34" fill="#D4D4DC" font-family="Inter, sans-serif" font-size="13" text-anchor="middle">☰</text>
+      <circle cx="58" cy="22" r="3.5" fill="#1FBD53"/>
+      <text x="67" y="25" fill="#8E8E99" font-family="Inter, sans-serif" font-size="11">Side Barre ouverte</text>
+      <text x="54" y="43" fill="#F4F4F6" font-family="Inter, sans-serif" font-size="14" font-weight="600">Project</text>
+      <rect x="316" y="14" width="30" height="30" rx="8" fill="#19191E" stroke="#27272F"/>
+      <text x="331" y="34" fill="#D4D4DC" font-family="Inter, sans-serif" font-size="12" text-anchor="middle">⌕</text>
+    
+
+          <rect x="0" y="58" width="68" height="622" fill="#060608" fill-opacity="0.75"/>
+          <rect x="68" y="58" width="292" height="622" fill="#141418" stroke="#292932"/>
+          <text x="86" y="88" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="13" font-weight="700">SIDE BARRE PROJET</text>
+          <rect x="86" y="104" width="256" height="36" rx="10" fill="#C9B974"/>
+          <text x="214" y="126" fill="#101012" font-family="Inter, sans-serif" font-size="12" font-weight="700" text-anchor="middle">+ Nouveau chat</text>
+
+          <text x="86" y="166" fill="#7D7D88" font-family="Inter, sans-serif" font-size="11" font-weight="600">DOSSIERS &amp; DÉPÔTS</text>
+          <rect x="86" y="176" width="256" height="34" rx="9" fill="#22222A" stroke="#343440"/>
+          <text x="98" y="198" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="12">📁 Tous les projets (3)</text>
+          <rect x="86" y="216" width="256" height="34" rx="9" fill="#18181E"/>
+          <text x="98" y="238" fill="#B8B8C4" font-family="Inter, sans-serif" font-size="12">📁 MyMasha/mashflow (2)</text>
+          <rect x="86" y="256" width="256" height="34" rx="9" fill="#18181E"/>
+          <text x="98" y="278" fill="#B8B8C4" font-family="Inter, sans-serif" font-size="12">📁 mobile/android (1)</text>
+
+          <text x="86" y="318" fill="#7D7D88" font-family="Inter, sans-serif" font-size="11" font-weight="600">OUTILS &amp; PANNEAUX</text>
+          <rect x="86" y="328" width="124" height="40" rx="10" fill="#18181E" stroke="#262630"/>
+          <text x="148" y="352" fill="#E4E4EC" font-family="Inter, sans-serif" font-size="12" text-anchor="middle">🐙 GitHub</text>
+          <rect x="218" y="328" width="124" height="40" rx="10" fill="#18181E" stroke="#262630"/>
+          <text x="280" y="352" fill="#E4E4EC" font-family="Inter, sans-serif" font-size="12" text-anchor="middle">🖥 Live PC</text>
+          <rect x="86" y="376" width="124" height="40" rx="10" fill="#18181E" stroke="#262630"/>
+          <text x="148" y="400" fill="#E4E4EC" font-family="Inter, sans-serif" font-size="12" text-anchor="middle">📂 Fichiers</text>
+          <rect x="218" y="376" width="124" height="40" rx="10" fill="#18181E" stroke="#262630"/>
+          <text x="280" y="400" fill="#E4E4EC" font-family="Inter, sans-serif" font-size="12" text-anchor="middle">⌨ Terminal</text>
+        
+
+      <g id="Bottom_Tabbar" transform="translate(0, 680)">
+        <rect width="360" height="60" fill="#0E0E11"/>
+        <line x1="0" y1="0" x2="360" y2="0" stroke="#222228" stroke-width="1"/>
+        <text x="60" y="26" fill="#787882" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">💬</text>
+        <text x="60" y="45" fill="#787882" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Chat</text>
+        <text x="180" y="26" fill="#C9B974" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">📁</text>
+        <text x="180" y="45" fill="#C9B974" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Project</text>
+        <text x="300" y="26" fill="#787882" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">⚙</text>
+        <text x="300" y="45" fill="#787882" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Settings</text>
+      </g>
+    
+  </g>
+
+  <!-- ==================== 05 · Settings — Onglet IA ==================== -->
+  <g id="05_Settings_IA" transform="translate(1692, 80)">
+    <text x="4" y="-12" fill="#C9B974" font-family="Inter, sans-serif" font-size="12" font-weight="600">05 · Settings — Onglet IA</text>
+    <text x="356" y="-12" fill="#6E6E78" font-family="monospace" font-size="11" text-anchor="end">#/settings [IA]</text>
+    <rect width="360" height="740" rx="28" fill="#111114" stroke="#272730" stroke-width="1.5"/>
+    
+
+      <rect x="0" y="0" width="360" height="58" fill="#111114"/>
+      <line x1="0" y1="58" x2="360" y2="58" stroke="#222228" stroke-width="1"/>
+      <rect x="14" y="14" width="30" height="30" rx="8" fill="#19191E" stroke="#27272F"/>
+      <text x="29" y="34" fill="#D4D4DC" font-family="Inter, sans-serif" font-size="13" text-anchor="middle">☰</text>
+      <circle cx="58" cy="22" r="3.5" fill="#1FBD53"/>
+      <text x="67" y="25" fill="#8E8E99" font-family="Inter, sans-serif" font-size="11">Sauvegarde instantanée</text>
+      <text x="54" y="43" fill="#F4F4F6" font-family="Inter, sans-serif" font-size="14" font-weight="600">Réglages</text>
+      <rect x="316" y="14" width="30" height="30" rx="8" fill="#19191E" stroke="#27272F"/>
+      <text x="331" y="34" fill="#D4D4DC" font-family="Inter, sans-serif" font-size="12" text-anchor="middle">⌕</text>
+    
+
+      <rect x="12" y="70" width="336" height="46" rx="12" fill="#17171C" stroke="#282832"/>
+      <rect x="22" y="81" width="98" height="24" rx="12" fill="#13261A" stroke="#1FBD53" stroke-opacity="0.4"/>
+      <text x="71" y="97" fill="#6EE798" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">✨ Clé IA prête</text>
+      <rect x="126" y="81" width="86" height="24" rx="12" fill="#22222A"/>
+      <text x="169" y="97" fill="#C4C4CE" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">Version 1.0.6</text>
+      <rect x="274" y="79" width="64" height="28" rx="8" fill="#23232C" stroke="#343442"/>
+      <text x="306" y="97" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">🔄 MAJ</text>
+      
+          <rect x="12" y="128" width="80" height="32" rx="9" fill="#C9B974"/>
+          <text x="52" y="148" fill="#101012" font-family="Inter, sans-serif" font-size="12" font-weight="600" text-anchor="middle">IA</text>
+        
+          <rect x="96" y="128" width="80" height="32" rx="9" fill="#17171C"/>
+          <text x="136" y="148" fill="#8E8E99" font-family="Inter, sans-serif" font-size="12" font-weight="600" text-anchor="middle">GitHub</text>
+        
+          <rect x="180" y="128" width="80" height="32" rx="9" fill="#17171C"/>
+          <text x="220" y="148" fill="#8E8E99" font-family="Inter, sans-serif" font-size="12" font-weight="600" text-anchor="middle">PC</text>
+        
+          <rect x="264" y="128" width="80" height="32" rx="9" fill="#17171C"/>
+          <text x="304" y="148" fill="#8E8E99" font-family="Inter, sans-serif" font-size="12" font-weight="600" text-anchor="middle">App</text>
+        
+    
+
+          <rect x="12" y="172" width="336" height="290" rx="14" fill="#17171C" stroke="#262630"/>
+          <text x="26" y="198" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="13" font-weight="700">✨ Clé API de l'IA</text>
+
+          <text x="26" y="222" fill="#8A8A96" font-family="Inter, sans-serif" font-size="11">Fournisseur</text>
+          <rect x="26" y="230" width="72" height="36" rx="9" fill="#262318" stroke="#C9B974"/>
+          <text x="62" y="252" fill="#DFD08F" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Gemini</text>
+          <rect x="104" y="230" width="72" height="36" rx="9" fill="#131317" stroke="#272730"/>
+          <text x="140" y="252" fill="#9B9BA6" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">OpenAI</text>
+          <rect x="182" y="230" width="72" height="36" rx="9" fill="#131317" stroke="#272730"/>
+          <text x="218" y="252" fill="#9B9BA6" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">Claude</text>
+          <rect x="260" y="230" width="74" height="36" rx="9" fill="#131317" stroke="#272730"/>
+          <text x="297" y="252" fill="#9B9BA6" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">Custom</text>
+
+          <text x="26" y="290" fill="#8A8A96" font-family="Inter, sans-serif" font-size="11">Clé API</text>
+          <rect x="26" y="298" width="204" height="36" rx="9" fill="#131317" stroke="#282832"/>
+          <text x="38" y="320" fill="#FFFFFF" font-family="monospace" font-size="12">AIzaSy••••••••••••92K</text>
+          <rect x="236" y="298" width="56" height="36" rx="9" fill="#22222A" stroke="#30303B"/>
+          <text x="264" y="320" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">Coller</text>
+          <rect x="298" y="298" width="36" height="36" rx="9" fill="#22222A" stroke="#30303B"/>
+          <text x="316" y="320" fill="#B8B8C4" font-family="Inter, sans-serif" font-size="12" text-anchor="middle">👁</text>
+
+          <text x="26" y="358" fill="#8A8A96" font-family="Inter, sans-serif" font-size="11">Modèle rapide</text>
+          <rect x="26" y="366" width="110" height="30" rx="8" fill="#262318" stroke="#C9B974"/>
+          <text x="81" y="385" fill="#DFD08F" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">gemini-2.5-flash</text>
+          <rect x="142" y="366" width="96" height="30" rx="8" fill="#131317" stroke="#272730"/>
+          <text x="190" y="385" fill="#9B9BA6" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">gemini-2.5-pro</text>
+          <rect x="246" y="366" width="88" height="30" rx="8" fill="#C9B974"/>
+          <text x="290" y="385" fill="#101012" font-family="Inter, sans-serif" font-size="11" font-weight="700" text-anchor="middle">Tester la clé</text>
+
+          <line x1="26" y1="416" x2="334" y2="416" stroke="#23232B"/>
+          <text x="26" y="440" fill="#7D7D88" font-family="Inter, sans-serif" font-size="11">Options avancées (Modèle, URL, ✨) ▾</text>
+        
+
+      <g id="Bottom_Tabbar" transform="translate(0, 680)">
+        <rect width="360" height="60" fill="#0E0E11"/>
+        <line x1="0" y1="0" x2="360" y2="0" stroke="#222228" stroke-width="1"/>
+        <text x="60" y="26" fill="#787882" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">💬</text>
+        <text x="60" y="45" fill="#787882" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Chat</text>
+        <text x="180" y="26" fill="#787882" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">📁</text>
+        <text x="180" y="45" fill="#787882" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Project</text>
+        <text x="300" y="26" fill="#C9B974" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">⚙</text>
+        <text x="300" y="45" fill="#C9B974" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Settings</text>
+      </g>
+    
+  </g>
+
+  <!-- ==================== 06 · Settings — Onglet GitHub ==================== -->
+  <g id="06_Settings_GitHub" transform="translate(2100, 80)">
+    <text x="4" y="-12" fill="#C9B974" font-family="Inter, sans-serif" font-size="12" font-weight="600">06 · Settings — Onglet GitHub</text>
+    <text x="356" y="-12" fill="#6E6E78" font-family="monospace" font-size="11" text-anchor="end">#/settings [GitHub]</text>
+    <rect width="360" height="740" rx="28" fill="#111114" stroke="#272730" stroke-width="1.5"/>
+    
+
+      <rect x="0" y="0" width="360" height="58" fill="#111114"/>
+      <line x1="0" y1="58" x2="360" y2="58" stroke="#222228" stroke-width="1"/>
+      <rect x="14" y="14" width="30" height="30" rx="8" fill="#19191E" stroke="#27272F"/>
+      <text x="29" y="34" fill="#D4D4DC" font-family="Inter, sans-serif" font-size="13" text-anchor="middle">☰</text>
+      <circle cx="58" cy="22" r="3.5" fill="#1FBD53"/>
+      <text x="67" y="25" fill="#8E8E99" font-family="Inter, sans-serif" font-size="11">GitHub connecté</text>
+      <text x="54" y="43" fill="#F4F4F6" font-family="Inter, sans-serif" font-size="14" font-weight="600">Réglages</text>
+      <rect x="316" y="14" width="30" height="30" rx="8" fill="#19191E" stroke="#27272F"/>
+      <text x="331" y="34" fill="#D4D4DC" font-family="Inter, sans-serif" font-size="12" text-anchor="middle">⌕</text>
+    
+
+      <rect x="12" y="70" width="336" height="46" rx="12" fill="#17171C" stroke="#282832"/>
+      <rect x="22" y="81" width="98" height="24" rx="12" fill="#13261A" stroke="#1FBD53" stroke-opacity="0.4"/>
+      <text x="71" y="97" fill="#6EE798" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">✨ Clé IA prête</text>
+      <rect x="126" y="81" width="86" height="24" rx="12" fill="#22222A"/>
+      <text x="169" y="97" fill="#C4C4CE" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">Version 1.0.6</text>
+      <rect x="274" y="79" width="64" height="28" rx="8" fill="#23232C" stroke="#343442"/>
+      <text x="306" y="97" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">🔄 MAJ</text>
+      
+          <rect x="12" y="128" width="80" height="32" rx="9" fill="#17171C"/>
+          <text x="52" y="148" fill="#8E8E99" font-family="Inter, sans-serif" font-size="12" font-weight="600" text-anchor="middle">IA</text>
+        
+          <rect x="96" y="128" width="80" height="32" rx="9" fill="#C9B974"/>
+          <text x="136" y="148" fill="#101012" font-family="Inter, sans-serif" font-size="12" font-weight="600" text-anchor="middle">GitHub</text>
+        
+          <rect x="180" y="128" width="80" height="32" rx="9" fill="#17171C"/>
+          <text x="220" y="148" fill="#8E8E99" font-family="Inter, sans-serif" font-size="12" font-weight="600" text-anchor="middle">PC</text>
+        
+          <rect x="264" y="128" width="80" height="32" rx="9" fill="#17171C"/>
+          <text x="304" y="148" fill="#8E8E99" font-family="Inter, sans-serif" font-size="12" font-weight="600" text-anchor="middle">App</text>
+        
+    
+
+          <rect x="12" y="172" width="336" height="230" rx="14" fill="#17171C" stroke="#262630"/>
+          <text x="26" y="198" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="13" font-weight="700">🐙 GitHub &amp; Dépôt</text>
+          <text x="26" y="224" fill="#8A8A96" font-family="Inter, sans-serif" font-size="11">Jeton personnel (PAT)</text>
+          <rect x="26" y="232" width="242" height="36" rx="9" fill="#131317" stroke="#282832"/>
+          <text x="38" y="254" fill="#FFFFFF" font-family="monospace" font-size="12">ghp_••••••••••••••••x9A</text>
+          <rect x="274" y="232" width="60" height="36" rx="9" fill="#22222A" stroke="#30303B"/>
+          <text x="304" y="254" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">Coller</text>
+
+          <text x="26" y="292" fill="#8A8A96" font-family="Inter, sans-serif" font-size="11">Dépôt (owner/repo)</text>
+          <rect x="26" y="300" width="168" height="36" rx="9" fill="#131317" stroke="#282832"/>
+          <text x="38" y="322" fill="#FFFFFF" font-family="monospace" font-size="11">MyMasha/mashflow</text>
+
+          <text x="204" y="292" fill="#8A8A96" font-family="Inter, sans-serif" font-size="11">Branche</text>
+          <rect x="204" y="300" width="130" height="36" rx="9" fill="#131317" stroke="#282832"/>
+          <text x="216" y="322" fill="#FFFFFF" font-family="monospace" font-size="11">mobile</text>
+
+          <rect x="26" y="350" width="308" height="36" rx="10" fill="#23232C" stroke="#343442"/>
+          <text x="180" y="372" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="12" font-weight="600" text-anchor="middle">🐙 Tester le jeton GitHub</text>
+        
+
+      <g id="Bottom_Tabbar" transform="translate(0, 680)">
+        <rect width="360" height="60" fill="#0E0E11"/>
+        <line x1="0" y1="0" x2="360" y2="0" stroke="#222228" stroke-width="1"/>
+        <text x="60" y="26" fill="#787882" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">💬</text>
+        <text x="60" y="45" fill="#787882" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Chat</text>
+        <text x="180" y="26" fill="#787882" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">📁</text>
+        <text x="180" y="45" fill="#787882" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Project</text>
+        <text x="300" y="26" fill="#C9B974" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">⚙</text>
+        <text x="300" y="45" fill="#C9B974" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Settings</text>
+      </g>
+    
+  </g>
+
+  <!-- ==================== 07 · Settings — Onglet PC ==================== -->
+  <g id="07_Settings_PC" transform="translate(60, 890)">
+    <text x="4" y="-12" fill="#C9B974" font-family="Inter, sans-serif" font-size="12" font-weight="600">07 · Settings — Onglet PC</text>
+    <text x="356" y="-12" fill="#6E6E78" font-family="monospace" font-size="11" text-anchor="end">#/settings [PC]</text>
+    <rect width="360" height="740" rx="28" fill="#111114" stroke="#272730" stroke-width="1.5"/>
+    
+
+      <rect x="0" y="0" width="360" height="58" fill="#111114"/>
+      <line x1="0" y1="58" x2="360" y2="58" stroke="#222228" stroke-width="1"/>
+      <rect x="14" y="14" width="30" height="30" rx="8" fill="#19191E" stroke="#27272F"/>
+      <text x="29" y="34" fill="#D4D4DC" font-family="Inter, sans-serif" font-size="13" text-anchor="middle">☰</text>
+      <circle cx="58" cy="22" r="3.5" fill="#1FBD53"/>
+      <text x="67" y="25" fill="#8E8E99" font-family="Inter, sans-serif" font-size="11">Bridge LAN</text>
+      <text x="54" y="43" fill="#F4F4F6" font-family="Inter, sans-serif" font-size="14" font-weight="600">Réglages</text>
+      <rect x="316" y="14" width="30" height="30" rx="8" fill="#19191E" stroke="#27272F"/>
+      <text x="331" y="34" fill="#D4D4DC" font-family="Inter, sans-serif" font-size="12" text-anchor="middle">⌕</text>
+    
+
+      <rect x="12" y="70" width="336" height="46" rx="12" fill="#17171C" stroke="#282832"/>
+      <rect x="22" y="81" width="98" height="24" rx="12" fill="#13261A" stroke="#1FBD53" stroke-opacity="0.4"/>
+      <text x="71" y="97" fill="#6EE798" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">✨ Clé IA prête</text>
+      <rect x="126" y="81" width="86" height="24" rx="12" fill="#22222A"/>
+      <text x="169" y="97" fill="#C4C4CE" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">Version 1.0.6</text>
+      <rect x="274" y="79" width="64" height="28" rx="8" fill="#23232C" stroke="#343442"/>
+      <text x="306" y="97" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">🔄 MAJ</text>
+      
+          <rect x="12" y="128" width="80" height="32" rx="9" fill="#17171C"/>
+          <text x="52" y="148" fill="#8E8E99" font-family="Inter, sans-serif" font-size="12" font-weight="600" text-anchor="middle">IA</text>
+        
+          <rect x="96" y="128" width="80" height="32" rx="9" fill="#17171C"/>
+          <text x="136" y="148" fill="#8E8E99" font-family="Inter, sans-serif" font-size="12" font-weight="600" text-anchor="middle">GitHub</text>
+        
+          <rect x="180" y="128" width="80" height="32" rx="9" fill="#C9B974"/>
+          <text x="220" y="148" fill="#101012" font-family="Inter, sans-serif" font-size="12" font-weight="600" text-anchor="middle">PC</text>
+        
+          <rect x="264" y="128" width="80" height="32" rx="9" fill="#17171C"/>
+          <text x="304" y="148" fill="#8E8E99" font-family="Inter, sans-serif" font-size="12" font-weight="600" text-anchor="middle">App</text>
+        
+    
+
+          <rect x="12" y="172" width="336" height="270" rx="14" fill="#17171C" stroke="#262630"/>
+          <text x="26" y="198" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="13" font-weight="700">🖥 Connexion PC</text>
+          <text x="26" y="224" fill="#8A8A96" font-family="Inter, sans-serif" font-size="11">Mode</text>
+          <rect x="26" y="232" width="308" height="36" rx="9" fill="#131317" stroke="#282832"/>
+          <text x="38" y="254" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="12">Auto (PC si joignable, sinon IA/GitHub)</text>
+
+          <text x="26" y="292" fill="#8A8A96" font-family="Inter, sans-serif" font-size="11">Adresse du bridge PC</text>
+          <rect x="26" y="300" width="184" height="36" rx="9" fill="#131317" stroke="#282832"/>
+          <text x="38" y="322" fill="#FFFFFF" font-family="monospace" font-size="11">http://192.168.1.20:8788</text>
+
+          <text x="220" y="292" fill="#8A8A96" font-family="Inter, sans-serif" font-size="11">Code</text>
+          <rect x="220" y="300" width="114" height="36" rx="9" fill="#131317" stroke="#282832"/>
+          <text x="232" y="322" fill="#FFFFFF" font-family="monospace" font-size="12">••••••</text>
+
+          <rect x="26" y="350" width="190" height="36" rx="10" fill="#23232C" stroke="#343442"/>
+          <text x="121" y="372" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="12" font-weight="600" text-anchor="middle">🖥 Tester le PC</text>
+          <rect x="226" y="354" width="108" height="28" rx="14" fill="#13261A" stroke="#1FBD53" stroke-opacity="0.4"/>
+          <text x="280" y="372" fill="#6EE798" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">PC en ligne</text>
+
+          <line x1="26" y1="402" x2="334" y2="402" stroke="#23232B"/>
+          <text x="26" y="424" fill="#7D7D88" font-family="Inter, sans-serif" font-size="11">Agent &amp; Streaming (IPS, Qualité, Effort) ▾</text>
+        
+
+      <g id="Bottom_Tabbar" transform="translate(0, 680)">
+        <rect width="360" height="60" fill="#0E0E11"/>
+        <line x1="0" y1="0" x2="360" y2="0" stroke="#222228" stroke-width="1"/>
+        <text x="60" y="26" fill="#787882" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">💬</text>
+        <text x="60" y="45" fill="#787882" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Chat</text>
+        <text x="180" y="26" fill="#787882" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">📁</text>
+        <text x="180" y="45" fill="#787882" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Project</text>
+        <text x="300" y="26" fill="#C9B974" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">⚙</text>
+        <text x="300" y="45" fill="#C9B974" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Settings</text>
+      </g>
+    
+  </g>
+
+  <!-- ==================== 08 · Settings — Onglet App ==================== -->
+  <g id="08_Settings_App" transform="translate(468, 890)">
+    <text x="4" y="-12" fill="#C9B974" font-family="Inter, sans-serif" font-size="12" font-weight="600">08 · Settings — Onglet App</text>
+    <text x="356" y="-12" fill="#6E6E78" font-family="monospace" font-size="11" text-anchor="end">#/settings [App]</text>
+    <rect width="360" height="740" rx="28" fill="#111114" stroke="#272730" stroke-width="1.5"/>
+    
+
+      <rect x="0" y="0" width="360" height="58" fill="#111114"/>
+      <line x1="0" y1="58" x2="360" y2="58" stroke="#222228" stroke-width="1"/>
+      <rect x="14" y="14" width="30" height="30" rx="8" fill="#19191E" stroke="#27272F"/>
+      <text x="29" y="34" fill="#D4D4DC" font-family="Inter, sans-serif" font-size="13" text-anchor="middle">☰</text>
+      <circle cx="58" cy="22" r="3.5" fill="#1FBD53"/>
+      <text x="67" y="25" fill="#8E8E99" font-family="Inter, sans-serif" font-size="11">App & Sauvegarde</text>
+      <text x="54" y="43" fill="#F4F4F6" font-family="Inter, sans-serif" font-size="14" font-weight="600">Réglages</text>
+      <rect x="316" y="14" width="30" height="30" rx="8" fill="#19191E" stroke="#27272F"/>
+      <text x="331" y="34" fill="#D4D4DC" font-family="Inter, sans-serif" font-size="12" text-anchor="middle">⌕</text>
+    
+
+      <rect x="12" y="70" width="336" height="46" rx="12" fill="#17171C" stroke="#282832"/>
+      <rect x="22" y="81" width="98" height="24" rx="12" fill="#13261A" stroke="#1FBD53" stroke-opacity="0.4"/>
+      <text x="71" y="97" fill="#6EE798" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">✨ Clé IA prête</text>
+      <rect x="126" y="81" width="86" height="24" rx="12" fill="#22222A"/>
+      <text x="169" y="97" fill="#C4C4CE" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">Version 1.0.6</text>
+      <rect x="274" y="79" width="64" height="28" rx="8" fill="#23232C" stroke="#343442"/>
+      <text x="306" y="97" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">🔄 MAJ</text>
+      
+          <rect x="12" y="128" width="80" height="32" rx="9" fill="#17171C"/>
+          <text x="52" y="148" fill="#8E8E99" font-family="Inter, sans-serif" font-size="12" font-weight="600" text-anchor="middle">IA</text>
+        
+          <rect x="96" y="128" width="80" height="32" rx="9" fill="#17171C"/>
+          <text x="136" y="148" fill="#8E8E99" font-family="Inter, sans-serif" font-size="12" font-weight="600" text-anchor="middle">GitHub</text>
+        
+          <rect x="180" y="128" width="80" height="32" rx="9" fill="#17171C"/>
+          <text x="220" y="148" fill="#8E8E99" font-family="Inter, sans-serif" font-size="12" font-weight="600" text-anchor="middle">PC</text>
+        
+          <rect x="264" y="128" width="80" height="32" rx="9" fill="#C9B974"/>
+          <text x="304" y="148" fill="#101012" font-family="Inter, sans-serif" font-size="12" font-weight="600" text-anchor="middle">App</text>
+        
+    
+
+          <rect x="12" y="172" width="336" height="260" rx="14" fill="#17171C" stroke="#262630"/>
+          <text x="26" y="198" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="13" font-weight="700">⚙ Application &amp; Sauvegarde</text>
+
+          <text x="26" y="224" fill="#8A8A96" font-family="Inter, sans-serif" font-size="11">Apparence</text>
+          <rect x="26" y="232" width="148" height="36" rx="9" fill="#131317" stroke="#282832"/>
+          <text x="38" y="254" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="12">Sombre ▾</text>
+
+          <text x="186" y="224" fill="#8A8A96" font-family="Inter, sans-serif" font-size="11">Langue</text>
+          <rect x="186" y="232" width="148" height="36" rx="9" fill="#131317" stroke="#282832"/>
+          <text x="198" y="254" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="12">Français ▾</text>
+
+          <text x="26" y="298" fill="#E4E4EC" font-family="Inter, sans-serif" font-size="12">Vérifier automatiquement les MAJ</text>
+          <rect x="294" y="282" width="40" height="22" rx="11" fill="#C9B974"/>
+          <circle cx="323" cy="293" r="8" fill="#101012"/>
+
+          <text x="26" y="334" fill="#8A8A96" font-family="Inter, sans-serif" font-size="11">Sauvegarde des clés</text>
+          <rect x="26" y="342" width="106" height="32" rx="8" fill="#22222A" stroke="#30303B"/>
+          <text x="79" y="362" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">Copier mes clés</text>
+          <rect x="138" y="342" width="98" height="32" rx="8" fill="#22222A" stroke="#30303B"/>
+          <text x="187" y="362" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">Restaurer</text>
+          <rect x="242" y="342" width="92" height="32" rx="8" fill="#2A1616" stroke="#522929"/>
+          <text x="288" y="362" fill="#FFC9C0" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">Effacer</text>
+
+          <line x1="26" y1="392" x2="334" y2="392" stroke="#23232B"/>
+          <text x="26" y="414" fill="#7D7D88" font-family="Inter, sans-serif" font-size="11">Mise à jour (MyMasha/mashflow · mobile) ▾</text>
+        
+
+      <g id="Bottom_Tabbar" transform="translate(0, 680)">
+        <rect width="360" height="60" fill="#0E0E11"/>
+        <line x1="0" y1="0" x2="360" y2="0" stroke="#222228" stroke-width="1"/>
+        <text x="60" y="26" fill="#787882" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">💬</text>
+        <text x="60" y="45" fill="#787882" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Chat</text>
+        <text x="180" y="26" fill="#787882" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">📁</text>
+        <text x="180" y="45" fill="#787882" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Project</text>
+        <text x="300" y="26" fill="#C9B974" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">⚙</text>
+        <text x="300" y="45" fill="#C9B974" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Settings</text>
+      </g>
+    
+  </g>
+
+  <!-- ==================== 09 · Fenêtre GitHub & Actions ==================== -->
+  <g id="09_GitHub_Actions" transform="translate(876, 890)">
+    <text x="4" y="-12" fill="#C9B974" font-family="Inter, sans-serif" font-size="12" font-weight="600">09 · Fenêtre GitHub & Actions</text>
+    <text x="356" y="-12" fill="#6E6E78" font-family="monospace" font-size="11" text-anchor="end">#/github</text>
+    <rect width="360" height="740" rx="28" fill="#111114" stroke="#272730" stroke-width="1.5"/>
+    
+
+      <rect x="0" y="0" width="360" height="58" fill="#111114"/>
+      <line x1="0" y1="58" x2="360" y2="58" stroke="#222228" stroke-width="1"/>
+      <rect x="14" y="14" width="30" height="30" rx="8" fill="#19191E" stroke="#27272F"/>
+      <text x="29" y="34" fill="#D4D4DC" font-family="Inter, sans-serif" font-size="13" text-anchor="middle">☰</text>
+      <circle cx="58" cy="22" r="3.5" fill="#1FBD53"/>
+      <text x="67" y="25" fill="#8E8E99" font-family="Inter, sans-serif" font-size="11">MyMasha/mashflow</text>
+      <text x="54" y="43" fill="#F4F4F6" font-family="Inter, sans-serif" font-size="14" font-weight="600">GitHub · Actions</text>
+      <rect x="316" y="14" width="30" height="30" rx="8" fill="#19191E" stroke="#27272F"/>
+      <text x="331" y="34" fill="#D4D4DC" font-family="Inter, sans-serif" font-size="12" text-anchor="middle">⌕</text>
+    
+
+          <rect x="14" y="72" width="332" height="110" rx="14" fill="#17171C" stroke="#262630"/>
+          <text x="28" y="96" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="13" font-weight="700">Lancer une tâche Agent sur GitHub</text>
+          <rect x="28" y="106" width="304" height="34" rx="8" fill="#131317" stroke="#282832"/>
+          <text x="38" y="128" fill="#7D7D88" font-family="Inter, sans-serif" font-size="11">Décris la tâche à exécuter dans le workflow…</text>
+          <rect x="212" y="146" width="120" height="28" rx="8" fill="#C9B974"/>
+          <text x="272" y="164" fill="#101012" font-family="Inter, sans-serif" font-size="11" font-weight="700" text-anchor="middle">Lancer le run</text>
+
+          <text x="18" y="208" fill="#8A8A96" font-family="Inter, sans-serif" font-size="11" font-weight="600">DERNIERS WORKFLOWS CI</text>
+          <rect x="14" y="218" width="332" height="60" rx="12" fill="#17171C" stroke="#262630"/>
+          <text x="28" y="242" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="12" font-weight="600">Release Assets v1.0.6 (EXE + APK + ZIP)</text>
+          <text x="28" y="262" fill="#858592" font-family="Inter, sans-serif" font-size="11">Branche main · il y a 1 min</text>
+          <rect x="272" y="234" width="62" height="24" rx="12" fill="#13261A"/>
+          <text x="303" y="250" fill="#6EE798" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">✓ Succès</text>
+        
+
+      <g id="Bottom_Tabbar" transform="translate(0, 680)">
+        <rect width="360" height="60" fill="#0E0E11"/>
+        <line x1="0" y1="0" x2="360" y2="0" stroke="#222228" stroke-width="1"/>
+        <text x="60" y="26" fill="#787882" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">💬</text>
+        <text x="60" y="45" fill="#787882" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Chat</text>
+        <text x="180" y="26" fill="#C9B974" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">📁</text>
+        <text x="180" y="45" fill="#C9B974" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Project</text>
+        <text x="300" y="26" fill="#787882" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">⚙</text>
+        <text x="300" y="45" fill="#787882" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Settings</text>
+      </g>
+    
+  </g>
+
+  <!-- ==================== 10 · Fenêtre Live PC (Stream) ==================== -->
+  <g id="10_Live_PC" transform="translate(1284, 890)">
+    <text x="4" y="-12" fill="#C9B974" font-family="Inter, sans-serif" font-size="12" font-weight="600">10 · Fenêtre Live PC (Stream)</text>
+    <text x="356" y="-12" fill="#6E6E78" font-family="monospace" font-size="11" text-anchor="end">#/live</text>
+    <rect width="360" height="740" rx="28" fill="#111114" stroke="#272730" stroke-width="1.5"/>
+    
+
+      <rect x="0" y="0" width="360" height="58" fill="#111114"/>
+      <line x1="0" y1="58" x2="360" y2="58" stroke="#222228" stroke-width="1"/>
+      <rect x="14" y="14" width="30" height="30" rx="8" fill="#19191E" stroke="#27272F"/>
+      <text x="29" y="34" fill="#D4D4DC" font-family="Inter, sans-serif" font-size="13" text-anchor="middle">☰</text>
+      <circle cx="58" cy="22" r="3.5" fill="#1FBD53"/>
+      <text x="67" y="25" fill="#8E8E99" font-family="Inter, sans-serif" font-size="11">192.168.1.20:8788 · 12 FPS</text>
+      <text x="54" y="43" fill="#F4F4F6" font-family="Inter, sans-serif" font-size="14" font-weight="600">Live PC</text>
+      <rect x="316" y="14" width="30" height="30" rx="8" fill="#19191E" stroke="#27272F"/>
+      <text x="331" y="34" fill="#D4D4DC" font-family="Inter, sans-serif" font-size="12" text-anchor="middle">⌕</text>
+    
+
+          <rect x="14" y="72" width="332" height="190" rx="14" fill="#09090C" stroke="#2C2C36"/>
+          <circle cx="28" cy="88" r="4" fill="#E76A5E"/>
+          <circle cx="40" cy="88" r="4" fill="#C9B974"/>
+          <circle cx="52" cy="88" r="4" fill="#1FBD53"/>
+          <text x="66" y="92" fill="#7C7C88" font-family="monospace" font-size="11">MashFlow Desktop — src/main.rs</text>
+          <text x="28" y="130" fill="#C9B974" font-family="monospace" font-size="12">fn main() {</text>
+          <text x="44" y="152" fill="#6EE798" font-family="monospace" font-size="12">bridge::start("0.0.0.0:8788");</text>
+          <text x="28" y="174" fill="#C9B974" font-family="monospace" font-size="12">}</text>
+
+          <rect x="14" y="276" width="60" height="32" rx="8" fill="#191920" stroke="#2B2B35"/>
+          <text x="44" y="296" fill="#FFFFFF" font-family="monospace" font-size="11" text-anchor="middle">Esc</text>
+          <rect x="82" y="276" width="60" height="32" rx="8" fill="#191920" stroke="#2B2B35"/>
+          <text x="112" y="296" fill="#FFFFFF" font-family="monospace" font-size="11" text-anchor="middle">Tab</text>
+          <rect x="150" y="276" width="70" height="32" rx="8" fill="#191920" stroke="#2B2B35"/>
+          <text x="185" y="296" fill="#FFFFFF" font-family="monospace" font-size="11" text-anchor="middle">Ctrl+C</text>
+          <rect x="228" y="276" width="76" height="32" rx="8" fill="#191920" stroke="#2B2B35"/>
+          <text x="266" y="296" fill="#FFFFFF" font-family="monospace" font-size="11" text-anchor="middle">Enter ↵</text>
+        
+
+      <g id="Bottom_Tabbar" transform="translate(0, 680)">
+        <rect width="360" height="60" fill="#0E0E11"/>
+        <line x1="0" y1="0" x2="360" y2="0" stroke="#222228" stroke-width="1"/>
+        <text x="60" y="26" fill="#787882" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">💬</text>
+        <text x="60" y="45" fill="#787882" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Chat</text>
+        <text x="180" y="26" fill="#C9B974" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">📁</text>
+        <text x="180" y="45" fill="#C9B974" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Project</text>
+        <text x="300" y="26" fill="#787882" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">⚙</text>
+        <text x="300" y="45" fill="#787882" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Settings</text>
+      </g>
+    
+  </g>
+
+  <!-- ==================== 11 · Panneau Fichiers & Terminal ==================== -->
+  <g id="11_Bottom_Sheet" transform="translate(1692, 890)">
+    <text x="4" y="-12" fill="#C9B974" font-family="Inter, sans-serif" font-size="12" font-weight="600">11 · Panneau Fichiers & Terminal</text>
+    <text x="356" y="-12" fill="#6E6E78" font-family="monospace" font-size="11" text-anchor="end">#sheet</text>
+    <rect width="360" height="740" rx="28" fill="#111114" stroke="#272730" stroke-width="1.5"/>
+    
+
+      <rect x="0" y="0" width="360" height="58" fill="#111114"/>
+      <line x1="0" y1="58" x2="360" y2="58" stroke="#222228" stroke-width="1"/>
+      <rect x="14" y="14" width="30" height="30" rx="8" fill="#19191E" stroke="#27272F"/>
+      <text x="29" y="34" fill="#D4D4DC" font-family="Inter, sans-serif" font-size="13" text-anchor="middle">☰</text>
+      <circle cx="58" cy="22" r="3.5" fill="#1FBD53"/>
+      <text x="67" y="25" fill="#8E8E99" font-family="Inter, sans-serif" font-size="11">Inspecteur ouvert</text>
+      <text x="54" y="43" fill="#F4F4F6" font-family="Inter, sans-serif" font-size="14" font-weight="600">Refonte UI Dark Mode</text>
+      <rect x="316" y="14" width="30" height="30" rx="8" fill="#19191E" stroke="#27272F"/>
+      <text x="331" y="34" fill="#D4D4DC" font-family="Inter, sans-serif" font-size="12" text-anchor="middle">⌕</text>
+    
+
+          <rect x="0" y="58" width="360" height="140" fill="#050507" fill-opacity="0.7"/>
+          <rect x="0" y="180" width="360" height="500" rx="24" fill="#15151A" stroke="#2C2C36"/>
+          <rect x="156" y="192" width="48" height="4" rx="2" fill="#3A3A46"/>
+          <text x="20" y="222" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="14" font-weight="700">Inspecteur du Projet</text>
+
+          <rect x="16" y="236" width="328" height="32" rx="10" fill="#101014" stroke="#24242D"/>
+          <text x="70" y="256" fill="#858592" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">Contexte</text>
+          <rect x="126" y="240" width="108" height="24" rx="7" fill="#26262F"/>
+          <text x="180" y="256" fill="#FFFFFF" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Fichiers</text>
+          <text x="290" y="256" fill="#858592" font-family="Inter, sans-serif" font-size="11" text-anchor="middle">Terminal</text>
+
+          <rect x="16" y="280" width="328" height="38" rx="10" fill="#18181E" stroke="#262630"/>
+          <text x="28" y="304" fill="#FFFFFF" font-family="monospace" font-size="11">📁 mobile/app/js/ui/screens</text>
+          <rect x="16" y="324" width="328" height="38" rx="10" fill="#18181E" stroke="#C9B974" stroke-opacity="0.5"/>
+          <text x="28" y="348" fill="#C9B974" font-family="monospace" font-size="11">📄 settings.js (14.2 KB)</text>
+          <rect x="16" y="368" width="328" height="38" rx="10" fill="#18181E" stroke="#262630"/>
+          <text x="28" y="392" fill="#FFFFFF" font-family="monospace" font-size="11">📄 chat.js (16.8 KB)</text>
+          <rect x="16" y="412" width="328" height="38" rx="10" fill="#18181E" stroke="#262630"/>
+          <text x="28" y="436" fill="#FFFFFF" font-family="monospace" font-size="11">📄 history.js (18.4 KB)</text>
+        
+
+      <g id="Bottom_Tabbar" transform="translate(0, 680)">
+        <rect width="360" height="60" fill="#0E0E11"/>
+        <line x1="0" y1="0" x2="360" y2="0" stroke="#222228" stroke-width="1"/>
+        <text x="60" y="26" fill="#787882" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">💬</text>
+        <text x="60" y="45" fill="#787882" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Chat</text>
+        <text x="180" y="26" fill="#C9B974" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">📁</text>
+        <text x="180" y="45" fill="#C9B974" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Project</text>
+        <text x="300" y="26" fill="#787882" font-family="Inter, sans-serif" font-size="14" text-anchor="middle">⚙</text>
+        <text x="300" y="45" fill="#787882" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Settings</text>
+      </g>
+    
+  </g>
+</svg>
