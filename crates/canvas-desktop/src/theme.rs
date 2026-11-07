@@ -1100,6 +1100,43 @@ pub fn terminal(painter: &egui::Painter, center: egui::Pos2, size: f32, color: e
     terminal_icon(painter, center, size, color);
 }
 
+/// Crisp Notification Bell vector icon.
+pub fn bell_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, color: egui::Color32) {
+    let s = size * 0.42;
+    let stroke = egui::Stroke::new(1.4, color);
+    // Top stem
+    painter.line_segment(
+        [
+            center + egui::vec2(0.0, -s * 0.96),
+            center + egui::vec2(0.0, -s * 0.72),
+        ],
+        stroke,
+    );
+    // Bell dome + flared skirt
+    let mut pts = Vec::with_capacity(19);
+    pts.push(center + egui::vec2(-s * 0.82, s * 0.46));
+    pts.push(center + egui::vec2(-s * 0.62, s * 0.16));
+    for i in 0..=12 {
+        let a = PI + (i as f32 / 12.0) * PI;
+        pts.push(egui::pos2(
+            center.x + a.cos() * s * 0.62,
+            center.y - s * 0.12 + a.sin() * s * 0.60,
+        ));
+    }
+    pts.push(center + egui::vec2(s * 0.62, s * 0.16));
+    pts.push(center + egui::vec2(s * 0.82, s * 0.46));
+    pts.push(center + egui::vec2(-s * 0.82, s * 0.46));
+    painter.add(egui::Shape::line(pts, stroke));
+    // Clapper at the bottom
+    painter.line_segment(
+        [
+            center + egui::vec2(-s * 0.22, s * 0.76),
+            center + egui::vec2(s * 0.22, s * 0.76),
+        ],
+        egui::Stroke::new(1.6, color),
+    );
+}
+
 /// Brand accent color for a provider icon badge.
 pub fn provider_brand_color(provider_id: &str) -> egui::Color32 {
     match provider_id {

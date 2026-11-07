@@ -3317,36 +3317,587 @@ impl DesktopApp {
     }
 
     pub(super) fn draw_toast(&mut self, ctx: &egui::Context) {
-        let Some(toast) = &self.toast else { return };
-        let elapsed = toast.created.elapsed().as_secs_f32();
-        if elapsed > 4.0 {
-            self.toast = None;
+        if self.notifications_open {
+            self.draw_notifications_popover(ctx);
+        }
+
+        self.toasts
+            .retain(|t| t.created.elapsed().as_secs_f32() <= t.duration);
+        if self.toasts.is_empty() {
             return;
         }
-        let enter_t = theme::ease_out_cubic((elapsed / 0.22).clamp(0.0, 1.0));
-        let exit_t = if elapsed > 3.74 {
-            theme::ease_out_cubic(((4.0 - elapsed) / 0.26).clamp(0.0, 1.0))
+
+        let top_base = if matches!(self.screen, Screen::Conversation(_)) {
+            TITLEBAR_H + 54.0
         } else {
-            1.0
+            TITLEBAR_H + 10.0
         };
-        let t = enter_t.min(exit_t);
-        let y_off = -24.0 + 40.0 * t;
-        let color = if toast.error { RED } else { GREEN };
-        egui::Area::new(egui::Id::new("toast"))
-            .anchor(egui::Align2::RIGHT_TOP, [-16.0, y_off])
+
+        let snapshot = self.toasts.clone();
+        let mut dismiss_ids: Vec<u64> = Vec::new();
+        let mut jump_to_conv: Option<(u64, String)> = None;
+        let mut needs_fast_repaint = false;
+        let open_hint = self.tr("Click to open conversation →", "Cliquer pour ouvrir la conversation →");
+
+        egui::Area::new(egui::Id::new("toast-stack-top-right"))
+            .anchor(egui::Align2::RIGHT_TOP, [-16.0, top_base])
             .order(egui::Order::Tooltip)
             .show(ctx, |ui| {
-                egui::Frame::popup(ui.style())
-                    .fill(SURFACE_RAISED)
-                    .stroke(egui::Stroke::new(1.0, color))
-                    .show(ui, |ui| {
-                        ui.label(egui::RichText::new(&toast.text).size(13.0).color(TEXT));
-                    });
+                ui.spacing_mut().item_spacing.y = 8.0;
+                for toast in &snapshot {
+                    let elapsed = toast.created.elapsed().as_secs_f32();
+                    let enter_t = theme::ease_out_cubic((elapsed / 0.22).clamp(0.0, 1.0));
+                    let exit_start = (toast.duration - 0.28).max(0.3);
+                    let exit_t = if elapsed > exit_start {
+                        theme::ease_out_cubic(((toast.duration - elapsed) / 0.28).clamp(0.0, 1.0))
+                    } else {
+                        1.0
+                    };
+                    let t = enter_t.min(exit_t);
+                    if elapsed < 0.26 || elapsed > exit_start - 0.04 {
+                        needs_fast_repaint = true;
+                    }
+
+                    let accent = if toast.error {
+                        RED
+                    } else if toast.conversation_id.is_some() {
+                        GOLD
+                    } else {
+                        GREEN
+                    };
+
+                    let card_w = 348.0;
+                    let text_col_w = card_w - 86.0;
+                    let body_font = egui::FontId::proportional(if toast.title.is_some() { 11.8 } else { 12.5 });
+                    let body_galley = ui.painter().layout(
+                        toast.text.clone(),
+                        body_font,
+                        if toast.title.is_some() {
+                            TEXT_SOFT.gamma_multiply(t)
+                        } else {
+                            TEXT.gamma_multiply(t)
+                        },
+                        text_col_w,
+                    );
+                    let body_h = body_galley.size().y.clamp(16.0, 68.0);
+                    let title_h = if toast.title.is_some() { 19.0 } else { 0.0 };
+                    let hint_h = if toast.conversation_id.is_some() { 17.0 } else { 0.0 };
+                    let card_h = (22.0 + title_h + body_h + hint_h).clamp(48.0, 118.0);
+
+                    let (alloc_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(card_w, card_h), egui::Sense::hover());
+                    let slide_x = (1.0 - t) * 26.0;
+                    let card_rect = alloc_rect.translate(egui::vec2(slide_x, 0.0));
+
+                    let close_rect = egui::Rect::from_center_size(
+                        egui::pos2(card_rect.right() - 18.0, card_rect.top() + 18.0),
+                        egui::vec2(22.0, 22.0),
+                    );
+                    let close_resp = ui
+                        .interact(
+                            close_rect,
+                            egui::Id::new(("toast-close", toast.id)),
+                            egui::Sense::click(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+                    let body_hit_rect = egui::Rect::from_min_max(
+                        card_rect.left_top(),
+                        egui::pos2(close_rect.left() - 4.0, card_rect.bottom()),
+                    );
+                    let card_resp = ui.interact(
+                        body_hit_rect,
+                        egui::Id::new(("toast-card", toast.id)),
+                        if toast.conversation_id.is_some() {
+                            egui::Sense::click()
+                        } else {
+                            egui::Sense::hover()
+                        },
+                    );
+                    let card_resp = if toast.conversation_id.is_some() {
+                        card_resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                    } else {
+                        card_resp
+                    };
+
+                    let is_hovered = card_resp.hovered() || close_resp.hovered();
+
+                    // Soft drop shadow
+                    ui.painter().rect_filled(
+                        card_rect.translate(egui::vec2(0.0, 4.0)).expand(1.0),
+                        11.0,
+                        egui::Color32::from_black_alpha((110.0 * t) as u8),
+                    );
+                    // Card surface + border
+                    ui.painter().rect_filled(
+                        card_rect,
+                        10.0,
+                        (if is_hovered { SURFACE_RAISED } else { SURFACE }).gamma_multiply(t),
+                    );
+                    ui.painter().rect_stroke(
+                        card_rect,
+                        10.0,
+                        egui::Stroke::new(
+                            1.0,
+                            (if is_hovered {
+                                accent.gamma_multiply(0.75)
+                            } else {
+                                BORDER_STRONG
+                            })
+                            .gamma_multiply(t),
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+
+                    // Left vertical accent pill
+                    let bar_rect = egui::Rect::from_min_max(
+                        egui::pos2(card_rect.left() + 4.0, card_rect.top() + 8.0),
+                        egui::pos2(card_rect.left() + 7.5, card_rect.bottom() - 8.0),
+                    );
+                    ui.painter()
+                        .rect_filled(bar_rect, 2.0, accent.gamma_multiply(t));
+
+                    // Status icon badge
+                    let icon_center = egui::pos2(
+                        card_rect.left() + 26.0,
+                        if toast.title.is_some() {
+                            card_rect.top() + 24.0
+                        } else {
+                            card_rect.center().y
+                        },
+                    );
+                    ui.painter().circle_filled(
+                        icon_center,
+                        11.5,
+                        accent.gamma_multiply(0.16 * t),
+                    );
+                    ui.painter().circle_stroke(
+                        icon_center,
+                        11.5,
+                        egui::Stroke::new(1.0, accent.gamma_multiply(0.45 * t)),
+                    );
+                    let icon_col = accent.gamma_multiply(t);
+                    if toast.error {
+                        ui.painter().line_segment(
+                            [
+                                icon_center + egui::vec2(0.0, -4.5),
+                                icon_center + egui::vec2(0.0, 1.2),
+                            ],
+                            egui::Stroke::new(1.8, icon_col),
+                        );
+                        ui.painter()
+                            .circle_filled(icon_center + egui::vec2(0.0, 4.5), 1.1, icon_col);
+                    } else {
+                        ui.painter().add(egui::Shape::line(
+                            vec![
+                                icon_center + egui::vec2(-4.2, 0.2),
+                                icon_center + egui::vec2(-1.2, 3.4),
+                                icon_center + egui::vec2(4.6, -3.2),
+                            ],
+                            egui::Stroke::new(1.75, icon_col),
+                        ));
+                    }
+
+                    // Text column
+                    let text_x = card_rect.left() + 46.0;
+                    let mut cur_y = if toast.title.is_some() {
+                        card_rect.top() + 11.0
+                    } else {
+                        (card_rect.center().y - body_h * 0.5).max(card_rect.top() + 10.0)
+                    };
+                    if let Some(ref title) = toast.title {
+                        let clean_t = crate::model::truncate(title, 36);
+                        ui.painter().text(
+                            egui::pos2(text_x, cur_y),
+                            egui::Align2::LEFT_TOP,
+                            clean_t,
+                            egui::FontId::proportional(12.6),
+                            TEXT.gamma_multiply(t),
+                        );
+                        cur_y += 18.0;
+                    }
+                    ui.painter()
+                        .galley(egui::pos2(text_x, cur_y), body_galley, TEXT);
+                    cur_y += body_h + 3.0;
+
+                    if toast.conversation_id.is_some() {
+                        ui.painter().text(
+                            egui::pos2(text_x, cur_y),
+                            egui::Align2::LEFT_TOP,
+                            &open_hint,
+                            egui::FontId::proportional(10.8),
+                            GOLD.gamma_multiply(t),
+                        );
+                    }
+
+                    // Close `×` button
+                    if close_resp.hovered() {
+                        ui.painter().rect_filled(
+                            close_rect,
+                            5.0,
+                            SURFACE.gamma_multiply(t),
+                        );
+                    }
+                    let c_col = if close_resp.hovered() { TEXT } else { MUTED }.gamma_multiply(t);
+                    let cc = close_rect.center();
+                    let cs = 3.6;
+                    ui.painter().line_segment(
+                        [cc + egui::vec2(-cs, -cs), cc + egui::vec2(cs, cs)],
+                        egui::Stroke::new(1.4, c_col),
+                    );
+                    ui.painter().line_segment(
+                        [cc + egui::vec2(cs, -cs), cc + egui::vec2(-cs, cs)],
+                        egui::Stroke::new(1.4, c_col),
+                    );
+
+                    // Bottom countdown progress bar
+                    let progress = (1.0 - (elapsed / toast.duration)).clamp(0.0, 1.0);
+                    let prog_w = (card_rect.width() - 16.0) * progress;
+                    if prog_w > 1.0 {
+                        let prog_rect = egui::Rect::from_min_size(
+                            egui::pos2(card_rect.left() + 8.0, card_rect.bottom() - 3.0),
+                            egui::vec2(prog_w, 2.0),
+                        );
+                        ui.painter().rect_filled(
+                            prog_rect,
+                            1.0,
+                            accent.gamma_multiply(0.65 * t),
+                        );
+                    }
+
+                    if close_resp.clicked() {
+                        dismiss_ids.push(toast.id);
+                    } else if card_resp.clicked() {
+                        if let Some(ref cid) = toast.conversation_id {
+                            jump_to_conv = Some((toast.id, cid.clone()));
+                        }
+                    }
+                }
             });
-        if elapsed < 0.24 || elapsed > 3.70 {
+
+        if !dismiss_ids.is_empty() {
+            self.toasts.retain(|t| !dismiss_ids.contains(&t.id));
+        }
+        if let Some((tid, cid)) = jump_to_conv {
+            self.toasts.retain(|t| t.id != tid);
+            self.show_conversation(cid);
+        }
+
+        if needs_fast_repaint {
             ctx.request_repaint();
         } else {
-            ctx.request_repaint_after(Duration::from_millis(80));
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
+    fn draw_notifications_popover(&mut self, ctx: &egui::Context) {
+        let panel_w = 356.0;
+        let snapshot = self.notifications.clone();
+        let mut clear_all = false;
+        let mut close_panel = false;
+        let mut delete_id: Option<u64> = None;
+        let mut open_conv: Option<String> = None;
+        let mut panel_rect = egui::Rect::NOTHING;
+
+        let hdr_title = self.tr("Notifications", "Notifications");
+        let clear_lbl = self.tr("Clear all", "Tout effacer");
+        let empty_lbl = self.tr("No recent notifications", "Aucune notification récente");
+        let open_lbl = self.tr("Open conversation →", "Ouvrir la conversation →");
+
+        egui::Area::new(egui::Id::new("notifications-center-popover"))
+            .anchor(egui::Align2::RIGHT_TOP, [-14.0, TITLEBAR_H + 6.0])
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let frame = egui::Frame::NONE
+                    .fill(SURFACE)
+                    .stroke(egui::Stroke::new(1.0, BORDER_STRONG))
+                    .corner_radius(egui::CornerRadius::same(12))
+                    .inner_margin(egui::Margin::same(12))
+                    .shadow(egui::Shadow {
+                        offset: [0, 8],
+                        blur: 24,
+                        spread: 0,
+                        color: egui::Color32::from_black_alpha(150),
+                    });
+                let inner = frame.show(ui, |ui| {
+                    ui.set_width(panel_w);
+
+                    // Header row
+                    let (hdr_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(panel_w, 28.0),
+                        egui::Sense::hover(),
+                    );
+                    theme::bell_icon(
+                        ui.painter(),
+                        egui::pos2(hdr_rect.left() + 10.0, hdr_rect.center().y),
+                        15.0,
+                        GOLD,
+                    );
+                    ui.painter().text(
+                        egui::pos2(hdr_rect.left() + 24.0, hdr_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        &hdr_title,
+                        egui::FontId::proportional(13.5),
+                        TEXT,
+                    );
+
+                    // Count badge
+                    if !snapshot.is_empty() {
+                        let count_str = snapshot.len().to_string();
+                        let badge_rect = egui::Rect::from_center_size(
+                            egui::pos2(hdr_rect.left() + 118.0, hdr_rect.center().y),
+                            egui::vec2(24.0, 18.0),
+                        );
+                        ui.painter().rect_filled(badge_rect, 9.0, SURFACE_RAISED);
+                        ui.painter().text(
+                            badge_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            count_str,
+                            egui::FontId::proportional(10.8),
+                            TEXT_SOFT,
+                        );
+                    }
+
+                    // Close `×` button
+                    let close_rect = egui::Rect::from_center_size(
+                        egui::pos2(hdr_rect.right() - 12.0, hdr_rect.center().y),
+                        egui::vec2(24.0, 24.0),
+                    );
+                    let close_resp = ui
+                        .interact(
+                            close_rect,
+                            egui::Id::new("notif-popover-close"),
+                            egui::Sense::click(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if close_resp.hovered() {
+                        ui.painter().rect_filled(close_rect, 6.0, SURFACE_RAISED);
+                    }
+                    let cc = close_rect.center();
+                    let cs = 4.0;
+                    let c_col = if close_resp.hovered() { TEXT } else { MUTED };
+                    ui.painter().line_segment(
+                        [cc + egui::vec2(-cs, -cs), cc + egui::vec2(cs, cs)],
+                        egui::Stroke::new(1.5, c_col),
+                    );
+                    ui.painter().line_segment(
+                        [cc + egui::vec2(cs, -cs), cc + egui::vec2(-cs, cs)],
+                        egui::Stroke::new(1.5, c_col),
+                    );
+                    if close_resp.clicked() {
+                        close_panel = true;
+                    }
+
+                    // "Clear all" button
+                    if !snapshot.is_empty() {
+                        let clear_rect = egui::Rect::from_center_size(
+                            egui::pos2(close_rect.left() - 46.0, hdr_rect.center().y),
+                            egui::vec2(78.0, 22.0),
+                        );
+                        let clear_resp = ui
+                            .interact(
+                                clear_rect,
+                                egui::Id::new("notif-popover-clear-all"),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if clear_resp.hovered() {
+                            ui.painter().rect_filled(clear_rect, 5.0, SURFACE_RAISED);
+                        }
+                        ui.painter().text(
+                            clear_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            &clear_lbl,
+                            egui::FontId::proportional(11.2),
+                            if clear_resp.hovered() { TEXT } else { MUTED },
+                        );
+                        if clear_resp.clicked() {
+                            clear_all = true;
+                        }
+                    }
+
+                    ui.add_space(6.0);
+                    ui.painter().hline(
+                        ui.max_rect().x_range(),
+                        ui.cursor().min.y,
+                        egui::Stroke::new(1.0, BORDER),
+                    );
+                    ui.add_space(8.0);
+
+                    if snapshot.is_empty() {
+                        let (empty_rect, _) = ui.allocate_exact_size(
+                            egui::vec2(panel_w, 96.0),
+                            egui::Sense::hover(),
+                        );
+                        theme::bell_icon(
+                            ui.painter(),
+                            egui::pos2(empty_rect.center().x, empty_rect.center().y - 12.0),
+                            22.0,
+                            MUTED,
+                        );
+                        ui.painter().text(
+                            egui::pos2(empty_rect.center().x, empty_rect.center().y + 14.0),
+                            egui::Align2::CENTER_CENTER,
+                            &empty_lbl,
+                            egui::FontId::proportional(12.2),
+                            MUTED,
+                        );
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .id_salt("notifications-center-scroll")
+                            .max_height(340.0)
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 6.0;
+                                for item in &snapshot {
+                                    let accent = if item.error {
+                                        RED
+                                    } else if item.conversation_id.is_some() {
+                                        GOLD
+                                    } else {
+                                        GREEN
+                                    };
+                                    let row_h = if item.conversation_id.is_some() {
+                                        68.0
+                                    } else {
+                                        54.0
+                                    };
+                                    let (row_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(panel_w - 4.0, row_h),
+                                        egui::Sense::hover(),
+                                    );
+                                    let del_rect = egui::Rect::from_center_size(
+                                        egui::pos2(row_rect.right() - 14.0, row_rect.top() + 16.0),
+                                        egui::vec2(18.0, 18.0),
+                                    );
+                                    let del_resp = ui
+                                        .interact(
+                                            del_rect,
+                                            egui::Id::new(("notif-item-del", item.id)),
+                                            egui::Sense::click(),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    let click_rect = egui::Rect::from_min_max(
+                                        row_rect.left_top(),
+                                        egui::pos2(del_rect.left() - 2.0, row_rect.bottom()),
+                                    );
+                                    let row_resp = ui.interact(
+                                        click_rect,
+                                        egui::Id::new(("notif-item-row", item.id)),
+                                        if item.conversation_id.is_some() {
+                                            egui::Sense::click()
+                                        } else {
+                                            egui::Sense::hover()
+                                        },
+                                    );
+                                    let row_resp = if item.conversation_id.is_some() {
+                                        row_resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    } else {
+                                        row_resp
+                                    };
+                                    let hovered = row_resp.hovered() || del_resp.hovered();
+                                    ui.painter().rect_filled(
+                                        row_rect,
+                                        8.0,
+                                        if hovered { SURFACE_RAISED } else { BASE },
+                                    );
+                                    ui.painter().rect_stroke(
+                                        row_rect,
+                                        8.0,
+                                        egui::Stroke::new(
+                                            1.0,
+                                            if hovered { BORDER_STRONG } else { BORDER },
+                                        ),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    let bar = egui::Rect::from_min_max(
+                                        egui::pos2(row_rect.left() + 3.0, row_rect.top() + 7.0),
+                                        egui::pos2(row_rect.left() + 6.0, row_rect.bottom() - 7.0),
+                                    );
+                                    ui.painter().rect_filled(bar, 1.5, accent);
+
+                                    ui.painter().text(
+                                        egui::pos2(row_rect.left() + 14.0, row_rect.top() + 9.0),
+                                        egui::Align2::LEFT_TOP,
+                                        crate::model::truncate(&item.title, 34),
+                                        egui::FontId::proportional(12.2),
+                                        TEXT,
+                                    );
+                                    ui.painter().text(
+                                        egui::pos2(del_rect.left() - 6.0, row_rect.top() + 10.0),
+                                        egui::Align2::RIGHT_TOP,
+                                        &item.timestamp,
+                                        egui::FontId::proportional(10.5),
+                                        MUTED,
+                                    );
+                                    ui.painter().text(
+                                        egui::pos2(row_rect.left() + 14.0, row_rect.top() + 27.0),
+                                        egui::Align2::LEFT_TOP,
+                                        crate::model::truncate(&item.text, 48),
+                                        egui::FontId::proportional(11.5),
+                                        TEXT_SOFT,
+                                    );
+                                    if item.conversation_id.is_some() {
+                                        ui.painter().text(
+                                            egui::pos2(row_rect.left() + 14.0, row_rect.top() + 46.0),
+                                            egui::Align2::LEFT_TOP,
+                                            &open_lbl,
+                                            egui::FontId::proportional(10.6),
+                                            GOLD,
+                                        );
+                                    }
+
+                                    if hovered {
+                                        let dc = del_rect.center();
+                                        let ds = 3.0;
+                                        let dcol = if del_resp.hovered() { TEXT } else { MUTED };
+                                        ui.painter().line_segment(
+                                            [dc + egui::vec2(-ds, -ds), dc + egui::vec2(ds, ds)],
+                                            egui::Stroke::new(1.3, dcol),
+                                        );
+                                        ui.painter().line_segment(
+                                            [dc + egui::vec2(ds, -ds), dc + egui::vec2(-ds, ds)],
+                                            egui::Stroke::new(1.3, dcol),
+                                        );
+                                    }
+
+                                    if del_resp.clicked() {
+                                        delete_id = Some(item.id);
+                                    } else if row_resp.clicked() {
+                                        if let Some(ref cid) = item.conversation_id {
+                                            open_conv = Some(cid.clone());
+                                        }
+                                    }
+                                }
+                            });
+                    }
+                });
+                panel_rect = inner.response.rect;
+            });
+
+        if clear_all {
+            self.notifications.clear();
+        }
+        if let Some(id) = delete_id {
+            self.notifications.retain(|n| n.id != id);
+        }
+        if let Some(cid) = open_conv {
+            self.notifications_open = false;
+            self.show_conversation(cid);
+            return;
+        }
+        if close_panel {
+            self.notifications_open = false;
+            return;
+        }
+        if !self.notifications_just_opened
+            && ctx.input(|i| i.pointer.any_pressed())
+            && !ctx
+                .input(|i| i.pointer.interact_pos())
+                .map(|p| panel_rect.contains(p))
+                .unwrap_or(false)
+        {
+            self.notifications_open = false;
         }
     }
 }
+

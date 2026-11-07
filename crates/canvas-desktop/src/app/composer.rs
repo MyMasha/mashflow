@@ -2080,6 +2080,65 @@ impl DesktopApp {
                     return;
                 }
 
+                // Top-right Notification Bell button + unread badge
+                let bell_rect = egui::Rect::from_center_size(
+                    egui::pos2(close.left() - 22.0, y),
+                    egui::vec2(26.0, 24.0),
+                );
+                let bell_resp = ui
+                    .interact(
+                        bell_rect,
+                        egui::Id::new("titlebar-notifications-bell"),
+                        egui::Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(self.tr("Notifications", "Notifications"));
+                if bell_resp.hovered() || self.notifications_open {
+                    ui.painter().rect_filled(bell_rect, 6.0, SURFACE_RAISED);
+                    ui.painter().rect_stroke(
+                        bell_rect,
+                        6.0,
+                        egui::Stroke::new(
+                            1.0,
+                            if self.notifications_open { GOLD } else { BORDER_STRONG },
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                let unread_count = self.notifications.iter().filter(|n| n.unread).count();
+                let has_unread_err = self
+                    .notifications
+                    .iter()
+                    .any(|n| n.unread && n.error);
+                theme::bell_icon(
+                    ui.painter(),
+                    bell_rect.center(),
+                    14.5,
+                    if self.notifications_open {
+                        GOLD
+                    } else if bell_resp.hovered() || unread_count > 0 {
+                        TEXT
+                    } else {
+                        MUTED
+                    },
+                );
+                if unread_count > 0 {
+                    let badge_color = if has_unread_err { RED } else { GOLD };
+                    let badge_pos = egui::pos2(bell_rect.right() - 5.0, bell_rect.top() + 5.0);
+                    ui.painter().circle_filled(badge_pos, 5.5, BASE);
+                    ui.painter().circle_filled(badge_pos, 4.2, badge_color);
+                }
+                if bell_resp.clicked() {
+                    self.notifications_open = !self.notifications_open;
+                    if self.notifications_open {
+                        self.notifications_just_opened = true;
+                        for item in &mut self.notifications {
+                            item.unread = false;
+                        }
+                    }
+                    return;
+                }
+
                 // Never allow title-bar dragging while a border/corner resize gesture is active.
                 if self.active_resize.is_some() {
                     self.pending_title_drag = false;
@@ -2090,7 +2149,7 @@ impl DesktopApp {
                 let edge_inset = if fullscreen || maxed { 0.0 } else { 7.0 };
                 let drag_rect = egui::Rect::from_min_max(
                     egui::pos2(rect.left() + edge_inset, rect.top() + edge_inset),
-                    egui::pos2(close.left() - 12.0, rect.bottom()),
+                    egui::pos2(bell_rect.left() - 10.0, rect.bottom()),
                 );
                 let resp = ui.interact(
                     drag_rect,

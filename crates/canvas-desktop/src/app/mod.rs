@@ -280,10 +280,26 @@ enum ProjectSubmenu {
     GitHub,
 }
 
-struct Toast {
-    text: String,
-    created: Instant,
-    error: bool,
+#[derive(Clone)]
+pub(super) struct Toast {
+    pub id: u64,
+    pub title: Option<String>,
+    pub text: String,
+    pub created: Instant,
+    pub duration: f32,
+    pub error: bool,
+    pub conversation_id: Option<String>,
+}
+
+#[derive(Clone)]
+pub(super) struct NotificationItem {
+    pub id: u64,
+    pub title: String,
+    pub text: String,
+    pub timestamp: String,
+    pub error: bool,
+    pub conversation_id: Option<String>,
+    pub unread: bool,
 }
 
 
@@ -387,7 +403,11 @@ pub struct DesktopApp {
     popup: Option<Popup>,
     popup_rect: Option<egui::Rect>,
     popup_just_opened: bool,
-    toast: Option<Toast>,
+    toasts: Vec<Toast>,
+    notifications: Vec<NotificationItem>,
+    notifications_open: bool,
+    notifications_just_opened: bool,
+    next_toast_id: u64,
     command_menu_open: bool,
     command_query: String,
     command_focus: bool,
@@ -796,7 +816,11 @@ impl DesktopApp {
             popup: None,
             popup_rect: None,
             popup_just_opened: false,
-            toast: None,
+            toasts: Vec::new(),
+            notifications: Vec::new(),
+            notifications_open: false,
+            notifications_just_opened: false,
+            next_toast_id: 1,
             command_menu_open: false,
             command_query: String::new(),
             command_focus: false,
@@ -1173,11 +1197,73 @@ impl DesktopApp {
     }
 
     fn toast(&mut self, text: impl Into<String>, error: bool) {
-        self.toast = Some(Toast {
-            text: text.into(),
+        self.push_toast(None, text.into(), error, None);
+    }
+
+    pub(super) fn push_toast(
+        &mut self,
+        title: Option<String>,
+        text: String,
+        error: bool,
+        conversation_id: Option<String>,
+    ) {
+        let trimmed = text.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.toasts
+            .retain(|t| t.created.elapsed().as_secs_f32() <= t.duration);
+        if let Some(last) = self.toasts.last_mut() {
+            if last.text == trimmed
+                && last.title == title
+                && last.error == error
+                && last.created.elapsed().as_secs_f32() < 1.8
+            {
+                last.created = Instant::now();
+                return;
+            }
+        }
+        let id = self.next_toast_id;
+        self.next_toast_id = self.next_toast_id.wrapping_add(1);
+        let duration = if error || conversation_id.is_some() {
+            5.8
+        } else {
+            4.2
+        };
+        if self.toasts.len() >= 4 {
+            self.toasts.remove(0);
+        }
+        self.toasts.push(Toast {
+            id,
+            title: title.clone(),
+            text: trimmed.clone(),
             created: Instant::now(),
+            duration,
             error,
+            conversation_id: conversation_id.clone(),
         });
+        let notif_title = title.unwrap_or_else(|| {
+            if error {
+                self.tr("Error", "Erreur")
+            } else {
+                self.tr("Notification", "Notification")
+            }
+        });
+        self.notifications.insert(
+            0,
+            NotificationItem {
+                id,
+                title: notif_title,
+                text: trimmed,
+                timestamp: chrono::Local::now().format("%H:%M").to_string(),
+                error,
+                conversation_id,
+                unread: !self.notifications_open,
+            },
+        );
+        if self.notifications.len() > 40 {
+            self.notifications.truncate(40);
+        }
     }
 
     /// Updates the live generation speed with a sliding window (≈1.5 s) over the characters
@@ -3394,22 +3480,45 @@ impl DesktopApp {
         );
     }
 
-    /// Plays a subtle Windows completion sound and triggers a non-blocking Windows notification (#5).
-    fn trigger_completion_notification(&self, conv_title: &str, is_error: bool) {
-        if !self.prefs.sound_notifications || self.screenshot_path.is_some() {
+    /// Shows an interactive top-right completion notification (clickable to jump to the conversation)
+    /// and plays a subtle completion sound on Windows when `sound_notifications` is enabled.
+    fn trigger_completion_notification(&mut self, conv_id: &str, conv_title: &str, is_error: bool) {
+        if self.screenshot_path.is_some() {
             return;
         }
-        let title = if is_error {
-            "MashFlow — Erreur d'exécution".to_string()
+        let has_question = store::read_pending_question(conv_id).is_some();
+        let clean_title = crate::model::clean_display_title(conv_title);
+        let title = if has_question {
+            self.tr("Agent question pending", "Question de l'agent en attente")
+        } else if is_error {
+            self.tr("Task failed", "Erreur d'exécution")
         } else {
-            "MashFlow — Tâche terminée ✓".to_string()
+            self.tr("Task completed ✓", "Tâche terminée ✓")
         };
-        let body = if conv_title.trim().is_empty() {
-            "L'agent a terminé son exécution.".to_string()
+        let body = if clean_title.trim().is_empty() {
+            if has_question {
+                self.tr("Click to answer the agent.", "Cliquez pour répondre à l'agent.")
+            } else if is_error {
+                self.tr("The agent encountered an error.", "L'agent a rencontré une erreur.")
+            } else {
+                self.tr("The agent finished executing.", "L'agent a terminé son exécution.")
+            }
         } else {
-            conv_title.trim().replace('\'', " ").chars().take(90).collect()
+            clean_title.trim().chars().take(90).collect()
         };
+        self.push_toast(
+            Some(title.clone()),
+            body.clone(),
+            is_error,
+            Some(conv_id.to_string()),
+        );
+        if !self.prefs.sound_notifications {
+            return;
+        }
+        let os_title = format!("MashFlow — {title}");
+        let os_body = body.replace('\'', " ");
         std::thread::spawn(move || {
+            let _ = (&os_title, &os_body);
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
@@ -3424,8 +3533,8 @@ try {{ \
   [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
   $t = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); \
   $n = $t.GetElementsByTagName('text'); \
-  $n.Item(0).AppendChild($t.CreateTextNode('{title}')) > $null; \
-  $n.Item(1).AppendChild($t.CreateTextNode('{body}')) > $null; \
+  $n.Item(0).AppendChild($t.CreateTextNode('{os_title}')) > $null; \
+  $n.Item(1).AppendChild($t.CreateTextNode('{os_body}')) > $null; \
   $toast = [Windows.UI.Notifications.ToastNotification]::new($t); \
   [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Windows PowerShell').Show($toast); \
 }} catch {{}}"
@@ -4258,7 +4367,7 @@ try {{ \
                     } else if let Some(text) = self.pending_messages.remove(&id) {
                         self.send_message(id.clone(), text);
                     } else {
-                        let (conv_title, is_err) = self
+                        let conv_info = self
                             .conversations
                             .iter()
                             .find(|c| c.id == id)
@@ -4266,10 +4375,15 @@ try {{ \
                                 (
                                     c.title.clone(),
                                     c.execution_status.as_deref() == Some("error"),
+                                    c.execution_status.as_deref() == Some("paused"),
+                                    c.parent_id.is_some(),
                                 )
-                            })
-                            .unwrap_or_default();
-                        self.trigger_completion_notification(&conv_title, is_err);
+                            });
+                        if let Some((conv_title, is_err, is_paused, is_subagent)) = conv_info {
+                            if !is_subagent && (!is_paused || store::read_pending_question(&id).is_some()) {
+                                self.trigger_completion_notification(&id, &conv_title, is_err);
+                            }
+                        }
                     }
                 }
             }
@@ -4828,6 +4942,7 @@ impl eframe::App for DesktopApp {
         self.poll();
         self.refresh_tasks_if_running();
         self.popup_just_opened = false;
+        self.notifications_just_opened = false;
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if let Screen::Conversation(id) = self.screen.clone() {
                 if self.engines.contains_key(&id) {
@@ -4839,7 +4954,9 @@ impl eframe::App for DesktopApp {
                     return;
                 }
             }
-            if self.project_menu_open.is_some() {
+            if self.notifications_open {
+                self.notifications_open = false;
+            } else if self.project_menu_open.is_some() {
                 self.project_menu_open = None;
                 self.project_submenu = None;
             } else if self.github_connect_modal_open {

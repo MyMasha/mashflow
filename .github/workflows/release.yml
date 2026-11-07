@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag de la release GitHub (ex: v1.0.18)"
+        description: "Tag de la release GitHub (ex: v1.0.19)"
         required: false
-        default: "v1.0.18"
+        default: "v1.0.19"
       mobile_version:
         description: "Version de l'APK Mobile (laisser vide pour lire mobile/app/js/lib/updater.js)"
         required: false
@@ -104,7 +104,7 @@ jobs:
             PC_VER=$(sed -n 's/^version = "\([^"]*\)"/\1/p' crates/canvas-desktop/Cargo.toml | head -n 1)
           fi
           if [ -z "$PC_VER" ]; then
-            PC_VER="1.0.18"
+            PC_VER="1.0.19"
           fi
 
           # 2. Version Mobile Android (indépendante de la version PC, lue depuis mobile/app/js/lib/updater.js)
