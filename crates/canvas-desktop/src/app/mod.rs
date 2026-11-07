@@ -1701,15 +1701,118 @@ impl DesktopApp {
         }
     }
 
+    /// Finds a non-empty local project directory to seed an empty GitHub repository (such as `MyMasha/mashcraft`)
+    /// when `/github pull`, `/github clone`, or `/github push` is invoked inside a conversation.
+    fn find_source_workspace_for_github_sync(&self, target_repo_short: &str) -> Option<String> {
+        let short_lower = target_repo_short.trim().to_ascii_lowercase();
+        let is_valid_source = |p_str: &str| -> bool {
+            let trimmed = p_str.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            let p = std::path::Path::new(trimmed);
+            if !p.is_dir() {
+                return false;
+            }
+            let norm = crate::model::normalize_workspace_path(trimmed).to_ascii_lowercase();
+            let base = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            if (!short_lower.is_empty() && base == short_lower)
+                || norm.contains("mashflow-projects")
+                || base == "mashflow"
+            {
+                return false;
+            }
+            crate::github::dir_has_project_files(p)
+        };
+
+        // 1. Current conversation or selected workspace if it has project files
+        if let Some(cur) = self.current_project_dir() {
+            if is_valid_source(&cur) {
+                return Some(cur);
+            }
+        }
+
+        // 2. Scan current conversation events (or recent conversations) for a local directory path
+        //    such as `C:\Users\rawsq\Downloads\horizon-main`
+        let extract_dir_from_text = |text: &str| -> Option<String> {
+            for token in text.split(|c: char| {
+                matches!(
+                    c,
+                    ' ' | '\t' | '\r' | '\n' | '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ';' | ','
+                )
+            }) {
+                let clean = token.trim_end_matches(['.', ':', '\\', '/']);
+                let looks_like_abs_path = (clean.len() > 3
+                    && clean.as_bytes().get(1) == Some(&b':')
+                    && matches!(clean.as_bytes().get(2), Some(b'\\' | b'/')))
+                    || clean.starts_with("/home/")
+                    || clean.starts_with("/Users/");
+                if looks_like_abs_path && is_valid_source(clean) {
+                    return Some(clean.to_string());
+                }
+            }
+            None
+        };
+
+        for ev in self.events.iter().rev() {
+            if let Some(found) = extract_dir_from_text(&ev.text) {
+                return Some(found);
+            }
+        }
+        if let Screen::Conversation(ref conv_id) = self.screen {
+            let disk_events = crate::store::load_events(conv_id);
+            for ev in disk_events.iter().rev() {
+                let raw = ev.to_string();
+                if let Some(found) = extract_dir_from_text(&raw) {
+                    return Some(found);
+                }
+            }
+        }
+        for conv in &self.conversations {
+            if let Some(ws) = conv.normalized_workspace() {
+                if is_valid_source(&ws) {
+                    return Some(ws);
+                }
+            }
+            for ev in crate::store::load_events(&conv.id).iter().rev().take(30) {
+                let raw = ev.to_string();
+                if let Some(found) = extract_dir_from_text(&raw) {
+                    return Some(found);
+                }
+            }
+        }
+
+        // 3. Local projects list (`ordered_local_projects` / `self.workspaces`)
+        for w in self.ordered_local_projects() {
+            if is_valid_source(&w.path) {
+                return Some(w.path);
+            }
+        }
+        for w in &self.workspaces {
+            if is_valid_source(&w.path) {
+                return Some(w.path.clone());
+            }
+        }
+
+        None
+    }
+
     pub(super) fn select_or_clone_github_repo(&mut self, repo: crate::github::RemoteRepo) {
-        // 1. If already present on disk (in `self.github.repos`, `ordered_local_projects`, or `MashFlow-Projects`),
-        // switch the workspace immediately AND still run `clone_or_open_repo` in the background
-        // so `git pull` updates the local copy automatically.
         let short_name = repo
             .full_name
             .split('/')
             .nth(1)
-            .unwrap_or(&repo.full_name);
+            .unwrap_or(&repo.full_name)
+            .to_string();
+
+        // Capture the conversation's source project directory BEFORE switching workspaces
+        // so if the target GitHub repo is empty (e.g. `MyMasha/mashcraft`), we copy and push
+        // the local project files into the GitHub repo!
+        let source_ws = self.find_source_workspace_for_github_sync(&short_name);
+
         let existing_local: Option<String> = self
             .github
             .repos
@@ -1721,7 +1824,7 @@ impl DesktopApp {
                 self.ordered_local_projects()
                     .into_iter()
                     .find(|w| {
-                        w.name.eq_ignore_ascii_case(short_name)
+                        w.name.eq_ignore_ascii_case(&short_name)
                             && std::path::Path::new(&w.path).is_dir()
                     })
                     .map(|w| w.path)
@@ -1730,10 +1833,14 @@ impl DesktopApp {
                 std::env::var_os("USERPROFILE")
                     .or_else(|| std::env::var_os("HOME"))
                     .map(std::path::PathBuf::from)
-                    .map(|p| p.join("Documents").join("MashFlow-Projects").join(short_name))
+                    .map(|p| p.join("Documents").join("MashFlow-Projects").join(&short_name))
                     .filter(|p| p.is_dir())
                     .map(|p| p.to_string_lossy().into_owned())
             });
+
+        let existing_has_files = existing_local
+            .as_deref()
+            .is_some_and(|p| crate::github::dir_has_project_files(std::path::Path::new(p)));
 
         if let Some(ref path) = existing_local {
             if !self
@@ -1759,22 +1866,34 @@ impl DesktopApp {
                 });
                 let _ = crate::github::save_settings(&self.github);
             }
-            self.select_project_workspace(Some(path.clone()));
+            if existing_has_files {
+                self.select_project_workspace(Some(path.clone()));
+            }
         }
 
         // Never abort on `self.github_busy` here: background repo list polling sets `github_busy = true`
         // while `/github` is open, and must never block an explicit `/github pull` or `/github clone`.
         self.github_busy = true;
         self.push_toast(
-            Some(if existing_local.is_some() {
+            Some(if existing_has_files {
                 format!("GitHub Pull · {}", repo.full_name)
+            } else if source_ws.is_some() {
+                format!("GitHub Sync & Push · {}", repo.full_name)
             } else {
                 format!("GitHub Clone · {}", repo.full_name)
             }),
-            if existing_local.is_some() {
+            if existing_has_files {
                 self.tr(
                     &format!("Pulling latest changes for {}…", repo.full_name),
                     &format!("Mise à jour locale (git pull) de {} en cours…", repo.full_name),
+                )
+            } else if let Some(ref src) = source_ws {
+                self.tr(
+                    &format!("Syncing local project from {src} and pushing to {}…", repo.full_name),
+                    &format!(
+                        "Synchronisation et envoi (git push) du code local ({src}) vers {}…",
+                        repo.full_name
+                    ),
                 )
             } else {
                 self.tr(
@@ -1794,7 +1913,12 @@ impl DesktopApp {
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let res = crate::github::clone_or_open_repo(&settings, &full_name, &default_branch);
+            let res = crate::github::clone_or_open_repo_with_source(
+                &settings,
+                &full_name,
+                &default_branch,
+                source_ws.as_deref(),
+            );
             deliver(&tx, &ctx, Msg::GitHubRepoCloned(res));
         });
     }
@@ -1809,8 +1933,10 @@ impl DesktopApp {
                 "/gh ",
                 "/pull ",
                 "/clone ",
+                "/push ",
                 "pull ",
                 "clone ",
+                "push ",
                 "url ",
                 "mes-repos ",
                 "nos-repos ",
@@ -2070,6 +2196,36 @@ impl DesktopApp {
         }
         if crate::github::is_configured(&self.github) {
             self.ensure_github_repos_loaded(false);
+            let empty_repos: Vec<(String, String)> = self
+                .github
+                .repos
+                .iter()
+                .filter(|r| {
+                    let p = std::path::Path::new(&r.local_path);
+                    p.is_dir() && !crate::github::dir_has_project_files(p)
+                })
+                .map(|r| (r.full_name.clone(), r.default_branch.clone()))
+                .collect();
+            for (full_name, branch) in empty_repos {
+                let owner = full_name
+                    .split('/')
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                let is_org = owner.eq_ignore_ascii_case("MyMasha")
+                    || (!self.github.login.trim().is_empty()
+                        && !owner.eq_ignore_ascii_case(self.github.login.trim()));
+                self.select_or_clone_github_repo(crate::github::RemoteRepo {
+                    full_name,
+                    owner,
+                    default_branch: branch,
+                    private: false,
+                    is_org,
+                    can_push: true,
+                    description: String::new(),
+                    updated_at: String::new(),
+                });
+            }
         }
         if self.updater.auto_check {
             self.trigger_update_check(false);
@@ -5162,7 +5318,6 @@ impl eframe::App for DesktopApp {
         self.poll();
         self.refresh_tasks_if_running();
         self.popup_just_opened = false;
-        self.notifications_just_opened = false;
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if let Screen::Conversation(id) = self.screen.clone() {
                 if self.engines.contains_key(&id) {

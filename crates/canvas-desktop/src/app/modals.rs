@@ -1257,10 +1257,10 @@ impl DesktopApp {
                     true,
                 ),
                 ConfirmKind::Rewind { .. } => (
-                    self.tr("Rewind Conversation (Time-Travel)", "Revenir à ce message (Time-Travel)"),
+                    self.tr("Return to this message", "Revenir à ce message"),
                     self.tr(
-                        "Rewind the conversation to this point. You can either restore modified files from automatic checkpoints or rewind only the chat history.",
-                        "Rembobinez la conversation à ce point. Le message sera replacé dans la zone de saisie et vous pouvez choisir de restaurer ou non les fichiers modifiés.",
+                        "Choose how you want to return to this point in the conversation. Your original message will be placed back into the composer.",
+                        "Choisissez comment revenir à ce moment de la conversation. Votre message sera replacé dans la zone de saisie.",
                     ),
                     self.tr("Rewind chat only", "Rembobiner uniquement le chat"),
                     false,
@@ -1272,9 +1272,13 @@ impl DesktopApp {
                 .fixed_pos(screen_rect.min)
                 .order(egui::Order::Middle)
                 .show(ctx, |ui| {
-                    let (rect, _) = ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
+                    let (rect, backdrop_resp) =
+                        ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
                     ui.painter()
-                        .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(165));
+                        .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(175));
+                    if backdrop_resp.clicked() {
+                        self.confirm = None;
+                    }
                 });
 
             let mut close = false;
@@ -1288,53 +1292,78 @@ impl DesktopApp {
                     egui::Frame::NONE
                         .fill(SURFACE)
                         .stroke(egui::Stroke::new(1.0, BORDER_STRONG))
-                        .corner_radius(14.0)
-                        .inner_margin(22.0),
+                        .corner_radius(16.0)
+                        .shadow(egui::Shadow {
+                            offset: [0, 12],
+                            blur: 32,
+                            spread: 0,
+                            color: egui::Color32::from_black_alpha(150),
+                        })
+                        .inner_margin(24.0),
                 )
                 .show(ctx, |ui| {
-                    ui.set_width(460.0);
+                    ui.set_width(470.0);
                     if Self::dialog_header(ui, &title) {
                         close = true;
                     }
-                    ui.add_space(10.0);
+                    ui.add_space(8.0);
                     ui.label(
                         egui::RichText::new(message)
                             .font(egui::FontId::proportional(12.5))
                             .color(TEXT_SOFT),
                     );
-                    ui.add_space(18.0);
+                    ui.add_space(16.0);
 
                     if let ConfirmKind::Rewind { id, event_id } = confirm.clone() {
-                        // Primary option: Restore files + Rewind
+                        // Option 1 card: Restore modified files + Rewind chat
                         let (btn1_r, btn1_resp) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width(), 38.0),
+                            egui::vec2(ui.available_width(), 58.0),
                             egui::Sense::click(),
                         );
                         let btn1_resp = btn1_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                        ui.painter().rect_filled(
+                        let btn1_fill = if btn1_resp.hovered() {
+                            egui::Color32::from_rgba_unmultiplied(0xD9, 0x77, 0x57, 36)
+                        } else {
+                            egui::Color32::from_rgba_unmultiplied(0xD9, 0x77, 0x57, 20)
+                        };
+                        let btn1_stroke = if btn1_resp.hovered() {
+                            GOLD
+                        } else {
+                            egui::Color32::from_rgba_unmultiplied(0xD9, 0x77, 0x57, 130)
+                        };
+                        ui.painter().rect_filled(btn1_r, 11.0, btn1_fill);
+                        ui.painter().rect_stroke(
                             btn1_r,
-                            8.0,
-                            if btn1_resp.hovered() {
-                                egui::Color32::from_rgb(0xE5, 0xB8, 0x69)
-                            } else {
-                                GOLD
-                            },
+                            11.0,
+                            egui::Stroke::new(1.2, btn1_stroke),
+                            egui::StrokeKind::Inside,
                         );
-                        theme::rewind(
-                            ui.painter(),
-                            egui::pos2(btn1_r.left() + 18.0, btn1_r.center().y),
-                            14.0,
-                            BASE,
+                        let icon1_center = egui::pos2(btn1_r.left() + 24.0, btn1_r.center().y);
+                        ui.painter().circle_filled(
+                            icon1_center,
+                            15.0,
+                            egui::Color32::from_rgba_unmultiplied(0xD9, 0x77, 0x57, 45),
                         );
+                        theme::rewind(ui.painter(), icon1_center, 14.0, GOLD);
                         ui.painter().text(
-                            egui::pos2(btn1_r.left() + 36.0, btn1_r.center().y),
+                            egui::pos2(btn1_r.left() + 50.0, btn1_r.top() + 20.0),
                             egui::Align2::LEFT_CENTER,
                             self.tr(
                                 "Restore modified files + Rewind chat",
                                 "Restaurer les fichiers modifiés + Rembobiner",
                             ),
-                            theme::semibold(12.5),
-                            BASE,
+                            theme::semibold(13.0),
+                            TEXT,
+                        );
+                        ui.painter().text(
+                            egui::pos2(btn1_r.left() + 50.0, btn1_r.top() + 39.0),
+                            egui::Align2::LEFT_CENTER,
+                            self.tr(
+                                "Reverts workspace files to their checkpoint state before this message",
+                                "Rétablit les fichiers du projet tels qu'ils étaient avant ce message",
+                            ),
+                            egui::FontId::proportional(11.5),
+                            TEXT_SOFT,
                         );
                         if btn1_resp.clicked() {
                             self.pause(id.clone());
@@ -1363,17 +1392,17 @@ impl DesktopApp {
                             close = true;
                         }
 
-                        ui.add_space(8.0);
+                        ui.add_space(10.0);
 
-                        // Secondary option: Rewind chat only
+                        // Option 2 card: Rewind chat only
                         let (btn2_r, btn2_resp) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width(), 36.0),
+                            egui::vec2(ui.available_width(), 58.0),
                             egui::Sense::click(),
                         );
                         let btn2_resp = btn2_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                         ui.painter().rect_filled(
                             btn2_r,
-                            8.0,
+                            11.0,
                             if btn2_resp.hovered() {
                                 SURFACE_RAISED
                             } else {
@@ -1382,25 +1411,42 @@ impl DesktopApp {
                         );
                         ui.painter().rect_stroke(
                             btn2_r,
-                            8.0,
+                            11.0,
                             egui::Stroke::new(
                                 1.0,
-                                if btn2_resp.hovered() { GOLD } else { BORDER_STRONG },
+                                if btn2_resp.hovered() {
+                                    GOLD
+                                } else {
+                                    BORDER_STRONG
+                                },
                             ),
                             egui::StrokeKind::Inside,
                         );
+                        let icon2_center = egui::pos2(btn2_r.left() + 24.0, btn2_r.center().y);
+                        ui.painter()
+                            .circle_filled(icon2_center, 15.0, SURFACE_RAISED);
                         theme::rewind(
                             ui.painter(),
-                            egui::pos2(btn2_r.left() + 18.0, btn2_r.center().y),
+                            icon2_center,
                             13.5,
-                            TEXT_SOFT,
+                            if btn2_resp.hovered() { GOLD } else { TEXT_SOFT },
                         );
                         ui.painter().text(
-                            egui::pos2(btn2_r.left() + 36.0, btn2_r.center().y),
+                            egui::pos2(btn2_r.left() + 50.0, btn2_r.top() + 20.0),
                             egui::Align2::LEFT_CENTER,
                             &confirm_label,
-                            theme::semibold(12.0),
+                            theme::semibold(13.0),
                             TEXT,
+                        );
+                        ui.painter().text(
+                            egui::pos2(btn2_r.left() + 50.0, btn2_r.top() + 39.0),
+                            egui::Align2::LEFT_CENTER,
+                            self.tr(
+                                "Keeps your current files untouched and only rewinds the chat",
+                                "Conserve vos fichiers actuels intacts et rembobine uniquement les messages",
+                            ),
+                            egui::FontId::proportional(11.5),
+                            TEXT_SOFT,
                         );
                         if btn2_resp.clicked() {
                             self.pause(id.clone());
@@ -1428,9 +1474,49 @@ impl DesktopApp {
                             close = true;
                         }
 
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            if ui.button(self.i18n.t("BUTTON$CANCEL")).clicked() {
+                        ui.add_space(16.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let cancel_lbl = self.i18n.t("BUTTON$CANCEL");
+                            let (cancel_r, cancel_resp) = ui.allocate_exact_size(
+                                egui::vec2(104.0, 34.0),
+                                egui::Sense::click(),
+                            );
+                            let cancel_resp =
+                                cancel_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            ui.painter().rect_filled(
+                                cancel_r,
+                                8.0,
+                                if cancel_resp.hovered() {
+                                    SURFACE_RAISED
+                                } else {
+                                    BASE
+                                },
+                            );
+                            ui.painter().rect_stroke(
+                                cancel_r,
+                                8.0,
+                                egui::Stroke::new(
+                                    1.0,
+                                    if cancel_resp.hovered() {
+                                        BORDER_STRONG
+                                    } else {
+                                        BORDER
+                                    },
+                                ),
+                                egui::StrokeKind::Inside,
+                            );
+                            ui.painter().text(
+                                cancel_r.center(),
+                                egui::Align2::CENTER_CENTER,
+                                &cancel_lbl,
+                                theme::semibold(12.0),
+                                if cancel_resp.hovered() {
+                                    TEXT
+                                } else {
+                                    TEXT_SOFT
+                                },
+                            );
+                            if cancel_resp.clicked() {
                                 close = true;
                             }
                         });

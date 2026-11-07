@@ -2591,13 +2591,15 @@ impl DesktopApp {
             self.settings_section = 0;
         }
 
-        // Keep settings_api_key synced with active provider if not currently focused
-        if self.settings_provider != self.llm.active {
+        // Initialize settings_provider from active provider only once if empty
+        if self.settings_provider.trim().is_empty() {
             self.settings_provider = self.llm.active.clone();
-            let entry = self.llm.entry_mut(&self.llm.active.clone()).clone();
+            let entry = self.llm.entry_mut(&self.settings_provider.clone()).clone();
             self.settings_api_key = entry.api_key;
             self.settings_model = if entry.model.is_empty() {
-                self.llm.info().default_model.to_string()
+                providers::provider(&self.settings_provider)
+                    .default_model
+                    .to_string()
             } else {
                 entry.model
             };
@@ -2727,8 +2729,8 @@ impl DesktopApp {
                                 ui.add_space(4.0);
                                 ui.label(
                                     egui::RichText::new(self.tr(
-                                        "Connect via provider icon (Google, Anthropic / Claude Code, OpenAI, DeepSeek, Kimi, MiMo…)",
-                                        "Connexion rapide par fournisseur (Google, Anthropic / Claude Code, OpenAI, DeepSeek, Kimi, MiMo…)",
+                                        "Configure a provider (does not interrupt active chats)",
+                                        "Configurer ou tester un fournisseur (ne change pas le chat actif en direct)",
                                     ))
                                     .font(theme::semibold(12.0))
                                     .color(MUTED),
@@ -2739,7 +2741,8 @@ impl DesktopApp {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
                                     for info in providers::PROVIDERS {
-                                        let is_active = self.llm.active == info.id;
+                                        let is_selected = self.settings_provider == info.id;
+                                        let is_default_prov = self.llm.active == info.id;
                                         let has_key = self
                                             .llm
                                             .providers
@@ -2783,8 +2786,8 @@ impl DesktopApp {
                                                     self.tr("Connected", "Connecté")
                                                 } else {
                                                     self.tr(
-                                                        "Click to select or connect",
-                                                        "Cliquer pour sélectionner ou connecter",
+                                                        "Click to configure or connect",
+                                                        "Cliquer pour configurer ou connecter",
                                                     )
                                                 }
                                             ));
@@ -2792,7 +2795,7 @@ impl DesktopApp {
                                         ui.painter().rect_filled(
                                             card_r,
                                             9.0,
-                                            if is_active {
+                                            if is_selected {
                                                 egui::Color32::from_rgb(0x23, 0x20, 0x1D)
                                             } else if card_resp.hovered() {
                                                 egui::Color32::from_rgb(0x20, 0x20, 0x1E)
@@ -2804,8 +2807,8 @@ impl DesktopApp {
                                             card_r,
                                             9.0,
                                             egui::Stroke::new(
-                                                if is_active { 1.5 } else { 1.0 },
-                                                if is_active {
+                                                if is_selected { 1.5 } else { 1.0 },
+                                                if is_selected {
                                                     GOLD
                                                 } else if card_resp.hovered() {
                                                     brand_col
@@ -2853,14 +2856,19 @@ impl DesktopApp {
                                             egui::Align2::LEFT_CENTER,
                                             short_title,
                                             theme::semibold(12.0),
-                                            if is_active { TEXT } else { TEXT_SOFT },
+                                            if is_selected { TEXT } else { TEXT_SOFT },
                                         );
+                                        let sub_label = if is_default_prov {
+                                            format!("{account_sub} · Défaut")
+                                        } else {
+                                            account_sub.to_string()
+                                        };
                                         ui.painter().text(
                                             egui::pos2(card_r.left() + 40.0, card_r.center().y + 7.5),
                                             egui::Align2::LEFT_CENTER,
-                                            account_sub,
+                                            sub_label,
                                             egui::FontId::proportional(10.0),
-                                            if is_active { GOLD } else { DIM },
+                                            if is_selected || is_default_prov { GOLD } else { DIM },
                                         );
                                         if card_resp.clicked() {
                                             switch_to_provider = Some((info.id, has_key));
@@ -2868,7 +2876,6 @@ impl DesktopApp {
                                     }
                                 });
                                 if let Some((p_id, had_key)) = switch_to_provider {
-                                    self.llm.active = p_id.to_string();
                                     let default_m = providers::provider(p_id).default_model.to_string();
                                     let m = {
                                         let e = self.llm.entry_mut(p_id);
@@ -2894,8 +2901,9 @@ impl DesktopApp {
                                     self.settings_model = m;
                                     self.settings_api_key =
                                         self.llm.entry_mut(p_id).api_key.clone();
+                                    self.settings_base_url =
+                                        self.llm.entry_mut(p_id).base_url.clone();
                                     self.settings_draft = self.llm.clone();
-                                    self.sync_active_model_to_conversation();
                                     self.refresh_provider_models(p_id, true);
                                 }
                                 ui.add_space(12.0);
@@ -2906,17 +2914,76 @@ impl DesktopApp {
                                 );
 
                                 // ── Row 1: Fournisseur & Modèle ─────────────────────────────
+                                let selected_prov_id = if self.settings_provider.trim().is_empty() {
+                                    self.llm.active.clone()
+                                } else {
+                                    self.settings_provider.clone()
+                                };
+                                let selected_prov_info = providers::provider(&selected_prov_id);
+                                let selected_model_name = {
+                                    let e = self.llm.entry_mut(&selected_prov_id);
+                                    if e.model.trim().is_empty() {
+                                        selected_prov_info.default_model.to_string()
+                                    } else {
+                                        e.model.clone()
+                                    }
+                                };
                                 let (r1, _) = ui.allocate_exact_size(
                                     egui::vec2(content_w, 64.0),
                                     egui::Sense::hover(),
                                 );
                                 ui.painter().text(
-                                    egui::pos2(r1.left(), r1.center().y),
+                                    egui::pos2(r1.left(), r1.center().y - 8.0),
                                     egui::Align2::LEFT_CENTER,
-                                    self.tr("Provider & Model", "Fournisseur & Modèle"),
+                                    self.tr("Configured Provider & Model", "Fournisseur & Modèle configuré"),
                                     theme::semibold(13.5),
                                     TEXT,
                                 );
+                                if self.llm.active != selected_prov_id {
+                                    let def_rect = egui::Rect::from_min_size(
+                                        egui::pos2(r1.left(), r1.center().y + 4.0),
+                                        egui::vec2(230.0, 20.0),
+                                    );
+                                    let def_resp = ui
+                                        .interact(
+                                            def_rect,
+                                            egui::Id::new("settings-make-default-prov"),
+                                            egui::Sense::click(),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    ui.painter().text(
+                                        egui::pos2(def_rect.left(), def_rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        self.tr(
+                                            "★ Set as default for new chats",
+                                            "★ Définir par défaut (nouveaux chats)",
+                                        ),
+                                        theme::semibold(11.0),
+                                        if def_resp.hovered() { TEXT } else { GOLD },
+                                    );
+                                    if def_resp.clicked() {
+                                        self.llm.active = selected_prov_id.clone();
+                                        self.llm.save();
+                                        self.toast(
+                                            format!(
+                                                "{} défini par défaut pour les nouveaux chats ✓",
+                                                selected_prov_info.label
+                                            ),
+                                            false,
+                                        );
+                                    }
+                                } else {
+                                    ui.painter().text(
+                                        egui::pos2(r1.left(), r1.center().y + 12.0),
+                                        egui::Align2::LEFT_CENTER,
+                                        self.tr(
+                                            "✓ Default provider for new chats",
+                                            "✓ Fournisseur par défaut (nouveaux chats)",
+                                        ),
+                                        egui::FontId::proportional(11.0),
+                                        MUTED,
+                                    );
+                                }
                                 let b1 = egui::Rect::from_min_size(
                                     egui::pos2(r1.right() - box_w, r1.center().y - box_h / 2.0),
                                     egui::vec2(box_w, box_h),
@@ -2943,17 +3010,15 @@ impl DesktopApp {
                                     ),
                                     egui::StrokeKind::Inside,
                                 );
-                                let active_prov_id = self.llm.active.clone();
                                 theme::provider_icon(
                                     ui.painter(),
-                                    &active_prov_id,
+                                    &selected_prov_id,
                                     egui::pos2(b1.left() + 18.0, b1.center().y),
                                     14.0,
-                                    theme::provider_brand_color(&active_prov_id),
+                                    theme::provider_brand_color(&selected_prov_id),
                                 );
-                                let prov_label = self.llm.info().label;
-                                let model_name = self.llm.model();
-                                let display_str = format!("{prov_label}  ({model_name})");
+                                let prov_label = selected_prov_info.label;
+                                let display_str = format!("{prov_label}  ({selected_model_name})");
                                 ui.painter().text(
                                     egui::pos2(b1.left() + 34.0, b1.center().y),
                                     egui::Align2::LEFT_CENTER,
@@ -2966,14 +3031,7 @@ impl DesktopApp {
                                         self.model_menu_open = None;
                                     } else {
                                         self.model_menu_open = Some(b1.left_bottom());
-                                        if self
-                                            .llm
-                                            .providers
-                                            .get(&active_prov_id)
-                                            .is_none_or(|e| e.cached_models.is_empty())
-                                        {
-                                            self.refresh_provider_models(&active_prov_id, true);
-                                        }
+                                        self.refresh_provider_models(&selected_prov_id, true);
                                     }
                                 }
                                 ui.painter().hline(
@@ -2988,7 +3046,7 @@ impl DesktopApp {
                                     let mut close_popup = false;
                                     let mut trigger_api_refresh = false;
                                     let mut chosen: Option<(String, String)> = None;
-                                    let cur_p = self.llm.active.clone();
+                                    let cur_p = selected_prov_id.clone();
                                     let is_fetching = self.fetching_models_for.contains(&cur_p);
                                     let area = egui::Area::new(egui::Id::new("settings-model-popover"))
                                         .order(egui::Order::Foreground)
@@ -3017,7 +3075,7 @@ impl DesktopApp {
                                                         pui.spacing_mut().item_spacing =
                                                             egui::vec2(6.0, 6.0);
                                                         for info in providers::PROVIDERS {
-                                                            let is_p = self.llm.active == info.id;
+                                                            let is_p = cur_p == info.id;
                                                             let btn = egui::Button::new(
                                                                 egui::RichText::new(info.label)
                                                                     .size(11.5)
@@ -3086,7 +3144,7 @@ impl DesktopApp {
                                                         );
                                                     });
                                                     pui.add_space(4.0);
-                                                    let cur_m = self.llm.model();
+                                                    let cur_m = selected_model_name.clone();
                                                     let avail_models = self.llm.available_models(&cur_p);
                                                     egui::ScrollArea::vertical()
                                                         .id_salt("settings-model-pop-scroll")
@@ -3161,11 +3219,9 @@ impl DesktopApp {
                                                     if resp.changed()
                                                         && !self.settings_model.trim().is_empty()
                                                     {
-                                                        let p = self.llm.active.clone();
                                                         let m = self.settings_model.trim().to_string();
-                                                        self.llm.entry_mut(&p).model = m.clone();
+                                                        self.llm.entry_mut(&cur_p).model = m;
                                                         self.llm.save();
-                                                        self.sync_active_model_to_conversation();
                                                     }
                                                 });
                                         });
@@ -3186,15 +3242,15 @@ impl DesktopApp {
                                         self.refresh_provider_models(&cur_p, false);
                                     }
                                     if let Some((p_id, m_name)) = chosen {
-                                        let switched_prov = self.llm.active != p_id;
-                                        self.llm.active = p_id.clone();
+                                        let switched_prov = self.settings_provider != p_id;
                                         self.llm.entry_mut(&p_id).model = m_name.clone();
                                         self.llm.save();
                                         self.settings_provider = p_id.clone();
                                         self.settings_model = m_name;
                                         self.settings_api_key =
                                             self.llm.entry_mut(&p_id).api_key.clone();
-                                        self.sync_active_model_to_conversation();
+                                        self.settings_base_url =
+                                            self.llm.entry_mut(&p_id).base_url.clone();
                                         if switched_prov {
                                             self.refresh_provider_models(&p_id, true);
                                         }
@@ -3327,7 +3383,7 @@ impl DesktopApp {
                                         ),
                                 );
                                 if key_resp.changed() {
-                                    let active_p = self.llm.active.clone();
+                                    let active_p = selected_prov_id.clone();
                                     let trimmed = self.settings_api_key.trim().to_string();
                                     if active_p == "claude"
                                         && providers::looks_like_claude_oauth_code(&trimmed)
@@ -3340,7 +3396,7 @@ impl DesktopApp {
                                     }
                                 }
                                 if key_resp.lost_focus() && !self.settings_api_key.trim().is_empty() {
-                                    let active_p = self.llm.active.clone();
+                                    let active_p = selected_prov_id.clone();
                                     let trimmed = self.settings_api_key.trim().to_string();
                                     if active_p == "claude"
                                         && providers::looks_like_claude_oauth_code(&trimmed)
@@ -3352,7 +3408,7 @@ impl DesktopApp {
                                 }
 
                                 // 1-click Account OAuth Sign-in, Direct API Key Console, CLI Auto-Import & API Model Fetch buttons
-                                let active_p = self.llm.active.clone();
+                                let active_p = selected_prov_id.clone();
                                 let (auth_url, auth_label_fr) =
                                     providers::provider_auth_url(&active_p);
                                 let (api_key_url, api_key_label_fr) =

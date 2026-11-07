@@ -229,12 +229,42 @@ fn candidate_tokens(settings: &GitHubSettings) -> Vec<String> {
             out.push(t2.to_string());
         }
     }
+    let default_org = crate::updater::default_mymasha_org_token();
+    let default_org = default_org.trim();
+    if !default_org.is_empty() && !out.iter().any(|existing| existing == default_org) {
+        out.push(default_org.to_string());
+    }
+    out
+}
+
+fn candidate_tokens_for_repo(settings: &GitHubSettings, full_name: &str) -> Vec<String> {
+    let is_mymasha = full_name.trim().to_ascii_lowercase().starts_with("mymasha/");
+    let mut out = Vec::new();
+    if is_mymasha {
+        if settings.org_enabled {
+            let t2 = settings.org_token.trim();
+            if !t2.is_empty() {
+                out.push(t2.to_string());
+            }
+        }
+        let default_org = crate::updater::default_mymasha_org_token();
+        let default_org = default_org.trim();
+        if !default_org.is_empty() && !out.iter().any(|existing| existing == default_org) {
+            out.push(default_org.to_string());
+        }
+    }
+    for tok in candidate_tokens(settings) {
+        if !out.iter().any(|existing| existing == &tok) {
+            out.push(tok);
+        }
+    }
     out
 }
 
 pub fn redact_settings(text: &str, settings: &GitHubSettings) -> String {
     let r1 = redact(text, &settings.token);
-    redact(&r1, &settings.org_token)
+    let r2 = redact(&r1, &settings.org_token);
+    redact(&r2, &crate::updater::default_mymasha_org_token())
 }
 
 // ──────────────────────────────── token handling ────────────────────────────────
@@ -622,9 +652,11 @@ fn git(args: &[&str], cwd: Option<&std::path::Path>, token: Option<&str>) -> Com
         let basic = base64::engine::general_purpose::STANDARD
             .encode(format!("x-access-token:{token}"));
         cmd.env(TOKEN_ENV, token)
-            .env("GIT_CONFIG_COUNT", "1")
-            .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraheader")
-            .env("GIT_CONFIG_VALUE_0", format!("AUTHORIZATION: basic {basic}"));
+            .env("GIT_CONFIG_COUNT", "2")
+            .env("GIT_CONFIG_KEY_0", "credential.helper")
+            .env("GIT_CONFIG_VALUE_0", "")
+            .env("GIT_CONFIG_KEY_1", "http.https://github.com/.extraheader")
+            .env("GIT_CONFIG_VALUE_1", format!("AUTHORIZATION: basic {basic}"));
     }
     #[cfg(windows)]
     {
@@ -1062,7 +1094,7 @@ pub fn commit_and_push(
     repo: &RepoConfig,
     message: &str,
 ) -> Result<String, String> {
-    let tokens = candidate_tokens(settings);
+    let tokens = candidate_tokens_for_repo(settings, &repo.full_name);
     let Some(first_token) = tokens.first() else {
         return Err("Aucun jeton GitHub configuré.".into());
     };
@@ -1072,7 +1104,7 @@ pub fn commit_and_push(
     }
     let dir = validate_repo_path(&repo.local_path)?;
     let current = status(repo)?;
-    if current.clean {
+    if current.clean && current.ahead == 0 {
         return Err("Rien à publier : aucune modification locale.".into());
     }
     let message = if message.trim().is_empty() {
@@ -1082,27 +1114,28 @@ pub fn commit_and_push(
         message.trim().to_string()
     };
 
-    let add = git(&["add", "-A"], Some(&dir), None);
-    if !add.success {
-        return Err(format!("Échec de l'indexation : {}", add.error_text()));
-    }
+    if !current.clean {
+        let add = git(&["add", "-A"], Some(&dir), None);
+        if !add.success {
+            return Err(format!("Échec de l'indexation : {}", add.error_text()));
+        }
 
-    let (name, email) = resolve_author(repo, settings);
-    let commit = commit_with_identity(&dir, &message, &name, &email, first_token);
-    if !commit.success {
-        let text = commit.error_text();
-        if text.contains("Please tell me who you are")
-            || text.contains("unable to auto-detect email")
-        {
-            return Err(
-                "Git n'a pas d'identité configurée. Renseignez « Auteur » dans les réglages du dépôt."
-                    .into(),
-            );
+        let (name, email) = resolve_author(repo, settings);
+        let commit = commit_with_identity(&dir, &message, &name, &email, first_token);
+        if !commit.success {
+            let text = commit.error_text();
+            if text.contains("Please tell me who you are")
+                || text.contains("unable to auto-detect email")
+            {
+                return Err(
+                    "Git n'a pas d'identité configurée. Renseignez « Auteur » dans les réglages du dépôt."
+                        .into(),
+                );
+            }
+            if !text.contains("nothing to commit") {
+                return Err(format!("Échec du commit : {text}"));
+            }
         }
-        if text.contains("nothing to commit") {
-            return Err("Aucune modification à committer.".into());
-        }
-        return Err(format!("Échec du commit : {text}"));
     }
 
     let branch = if repo.branch.trim().is_empty() {
@@ -1116,7 +1149,7 @@ pub fn commit_and_push(
             continue;
         };
         let push = git(
-            &["push", &url, &format!("HEAD:refs/heads/{branch}")],
+            &["push", "-u", &url, &format!("HEAD:refs/heads/{branch}")],
             Some(&dir),
             Some(tok),
         );
@@ -1136,7 +1169,7 @@ pub fn commit_and_push(
 /// `git pull` to bring the local repository up to date with GitHub.
 pub fn pull(settings: &GitHubSettings, repo: &RepoConfig) -> Result<String, String> {
     let dir = validate_repo_path(&repo.local_path)?;
-    let tokens = candidate_tokens(settings);
+    let tokens = candidate_tokens_for_repo(settings, &repo.full_name);
     let branch = if repo.branch.trim().is_empty() {
         repo.default_branch.clone()
     } else {
@@ -1201,15 +1234,79 @@ pub fn pull(settings: &GitHubSettings, repo: &RepoConfig) -> Result<String, Stri
     Err(format!("Récupération impossible : {last_err}"))
 }
 
-/// Opens an already-cloned GitHub repository on disk (and runs `git pull --ff-only` to keep it
-/// up-to-date locally) or clones it into `<USERPROFILE>/Documents/MashFlow-Projects/<repo>`
-/// (or `<data_dir>/repos/<repo>`).
-/// Supports both private/organization repositories (using configured tokens) and public
-/// repositories (via unauthenticated `https://github.com/<owner>/<repo>.git` fallback).
+/// Returns `true` if `dir` exists and contains at least one project file or folder outside `.git`.
+pub fn dir_has_project_files(dir: &std::path::Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if matches!(
+            s.as_ref(),
+            ".git" | ".DS_Store" | "Thumbs.db" | "desktop.ini"
+        ) {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+/// Recursively copies project files from `src` to `dst`, skipping `.git` and heavy build/cache directories
+/// (`target`, `node_modules`, `.next`, `.venv`, `__pycache__`) as well as single files > 50 MB.
+fn copy_project_files(src: &std::path::Path, dst: &std::path::Path) -> Result<usize, String> {
+    fs::create_dir_all(dst).map_err(|e| format!("Création de {} impossible : {e}", dst.display()))?;
+    let mut copied = 0usize;
+    let entries = fs::read_dir(src)
+        .map_err(|e| format!("Lecture de {} impossible : {e}", src.display()))?;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let name_str = file_name.to_string_lossy();
+        if matches!(
+            name_str.as_ref(),
+            ".git" | "target" | "node_modules" | ".next" | ".venv" | "__pycache__"
+        ) {
+            continue;
+        }
+        let src_path = entry.path();
+        let dst_path = dst.join(&file_name);
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            copied += copy_project_files(&src_path, &dst_path)?;
+        } else if ft.is_file() {
+            if let Ok(meta) = entry.metadata() {
+                if meta.len() > 50 * 1024 * 1024 {
+                    continue;
+                }
+            }
+            if fs::copy(&src_path, &dst_path).is_ok() {
+                copied += 1;
+            }
+        }
+    }
+    Ok(copied)
+}
+
+/// Opens an already-cloned GitHub repository on disk or clones it into `<USERPROFILE>/Documents/MashFlow-Projects/<repo>`.
 pub fn clone_or_open_repo(
     settings: &GitHubSettings,
     full_name: &str,
     default_branch: &str,
+) -> Result<(String, RepoConfig), String> {
+    clone_or_open_repo_with_source(settings, full_name, default_branch, None)
+}
+
+/// Opens or clones a GitHub repository, and when the remote repository on GitHub is empty (0 commits)
+/// or has local project files from `source_workspace`, automatically copies, commits, and pushes
+/// the local project code to GitHub so the repository on GitHub receives the code immediately.
+pub fn clone_or_open_repo_with_source(
+    settings: &GitHubSettings,
+    full_name: &str,
+    default_branch: &str,
+    source_workspace: Option<&str>,
 ) -> Result<(String, RepoConfig), String> {
     let parsed_name = parse_repo_url(full_name).unwrap_or_else(|_| full_name.trim().to_string());
     if !is_valid_full_name(&parsed_name) {
@@ -1244,67 +1341,115 @@ pub fn clone_or_open_repo(
         default_branch.trim().to_string()
     };
 
+    let tokens = candidate_tokens_for_repo(settings, full_name);
+    let clean_url = format!("https://github.com/{full_name}.git");
+
+    // 1. Check whether the remote GitHub repository already has commits/branches or is empty (newly created)
+    let mut remote_checked = false;
+    let mut remote_has_commits = false;
+    for tok in &tokens {
+        if validate_token(tok).is_err() {
+            continue;
+        }
+        let ls = git(&["ls-remote", "--heads", &clean_url], None, Some(tok));
+        if ls.success {
+            remote_checked = true;
+            remote_has_commits = !ls.stdout.trim().is_empty();
+            break;
+        }
+    }
+    if !remote_checked {
+        let ls = git(&["ls-remote", "--heads", &clean_url], None, None);
+        if ls.success {
+            remote_checked = true;
+            remote_has_commits = !ls.stdout.trim().is_empty();
+        }
+    }
+
+    // 2. If `source_workspace` has project files and either `target_dir` is empty or the GitHub repo is empty,
+    // copy the project files into `target_dir` so they can be committed and pushed to GitHub.
+    if let Some(src_raw) = source_workspace.map(str::trim).filter(|s| !s.is_empty()) {
+        let src_path = PathBuf::from(src_raw);
+        let same_folder = fs::canonicalize(&src_path)
+            .ok()
+            .zip(fs::canonicalize(&target_dir).ok())
+            .is_some_and(|(a, b)| a == b)
+            || src_path
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&target_dir.to_string_lossy());
+        if !same_folder
+            && src_path.is_dir()
+            && dir_has_project_files(&src_path)
+            && (!dir_has_project_files(&target_dir) || (remote_checked && !remote_has_commits))
+        {
+            let _ = copy_project_files(&src_path, &target_dir);
+        }
+    }
+
     let already_had_git = target_dir.join(".git").exists();
     if !already_had_git {
-        let tokens = candidate_tokens(settings);
         let target_str = target_dir.to_string_lossy().into_owned();
         let mut cloned = false;
         let mut last_err = String::new();
-        let clean_url = format!("https://github.com/{full_name}.git");
 
-        // 1. Try authenticated clone first if any token is configured (for private/org repos)
-        for tok in &tokens {
-            if validate_token(tok).is_err() {
-                continue;
-            }
-            let outcome = git(&["clone", "--", &clean_url, &target_str], None, Some(tok));
-            if outcome.success || target_dir.join(".git").exists() {
-                cloned = true;
-                break;
-            }
-            last_err = redact_settings(&outcome.error_text(), settings);
-        }
-
-        // 2. Fallback to unauthenticated public HTTPS clone (works for any public GitHub repo without a token)
-        if !cloned {
-            let outcome = git(&["clone", "--", &clean_url, &target_str], None, None);
-            if outcome.success || target_dir.join(".git").exists() {
-                cloned = true;
-            } else {
-                last_err = redact_settings(&outcome.error_text(), settings);
-            }
-        }
-
-        // 3. If target_dir already existed as a non-empty folder without `.git`, initialize git in-place and fetch
-        if !cloned && target_dir.is_dir() {
-            let _ = git(&["init"], Some(&target_dir), None);
-            let _ = git(&["remote", "remove", "origin"], Some(&target_dir), None);
-            let _ = git(&["remote", "add", "origin", &clean_url], Some(&target_dir), None);
+        // Only run `git clone` into `target_dir` if `target_dir` doesn't already have local files to push
+        if !dir_has_project_files(&target_dir) {
             for tok in &tokens {
                 if validate_token(tok).is_err() {
                     continue;
                 }
-                let fetch = git(&["fetch", "origin", &branch], Some(&target_dir), Some(tok));
-                if fetch.success {
-                    let _ = git(
-                        &["checkout", "-f", "-B", &branch, "FETCH_HEAD"],
-                        Some(&target_dir),
-                        None,
-                    );
+                let outcome = git(&["clone", "--", &clean_url, &target_str], None, Some(tok));
+                if outcome.success || target_dir.join(".git").exists() {
                     cloned = true;
                     break;
                 }
+                last_err = redact_settings(&outcome.error_text(), settings);
             }
             if !cloned {
-                let fetch = git(&["fetch", "origin", &branch], Some(&target_dir), None);
-                if fetch.success {
-                    let _ = git(
-                        &["checkout", "-f", "-B", &branch, "FETCH_HEAD"],
-                        Some(&target_dir),
-                        None,
-                    );
+                let outcome = git(&["clone", "--", &clean_url, &target_str], None, None);
+                if outcome.success || target_dir.join(".git").exists() {
                     cloned = true;
+                } else {
+                    last_err = redact_settings(&outcome.error_text(), settings);
                 }
+            }
+        }
+
+        // If `target_dir` already existed with files (or was populated from `source_workspace`), initialize git in-place
+        if !cloned && target_dir.is_dir() {
+            let _ = git(&["init"], Some(&target_dir), None);
+            let _ = git(&["remote", "remove", "origin"], Some(&target_dir), None);
+            let _ = git(&["remote", "add", "origin", &clean_url], Some(&target_dir), None);
+            if remote_has_commits {
+                for tok in &tokens {
+                    if validate_token(tok).is_err() {
+                        continue;
+                    }
+                    let fetch = git(&["fetch", "origin", &branch], Some(&target_dir), Some(tok));
+                    if fetch.success {
+                        let _ = git(
+                            &["checkout", "-f", "-B", &branch, "FETCH_HEAD"],
+                            Some(&target_dir),
+                            None,
+                        );
+                        cloned = true;
+                        break;
+                    }
+                }
+                if !cloned {
+                    let fetch = git(&["fetch", "origin", &branch], Some(&target_dir), None);
+                    if fetch.success {
+                        let _ = git(
+                            &["checkout", "-f", "-B", &branch, "FETCH_HEAD"],
+                            Some(&target_dir),
+                            None,
+                        );
+                        cloned = true;
+                    }
+                }
+            } else {
+                let _ = git(&["checkout", "-B", &branch], Some(&target_dir), None);
+                cloned = target_dir.join(".git").exists();
             }
         }
 
@@ -1331,13 +1476,13 @@ pub fn clone_or_open_repo(
     };
 
     let local_path = target_dir.to_string_lossy().into_owned();
-    let cfg = RepoConfig {
+    let mut cfg = RepoConfig {
         id: full_name.to_string(),
         full_name: full_name.to_string(),
         local_path: local_path.clone(),
         default_branch: detected_branch.clone(),
-        branch: detected_branch,
-        auto_push: existing_cfg.as_ref().is_some_and(|c| c.auto_push),
+        branch: detected_branch.clone(),
+        auto_push: existing_cfg.as_ref().map(|c| c.auto_push).unwrap_or(true),
         author_name: existing_cfg
             .as_ref()
             .map(|c| c.author_name.clone())
@@ -1348,10 +1493,65 @@ pub fn clone_or_open_repo(
             .unwrap_or_default(),
     };
 
-    // If the repository was already cloned on disk, run `git pull --ff-only` automatically
-    // so the local copy is always brought up to date with GitHub.
+    // 3. If the remote GitHub repository is EMPTY (0 commits on GitHub):
+    //    - If we have local project files in `target_dir`, stage, commit, and PUSH them to GitHub!
+    //    - If there are no local project files either, return an explicit error instead of claiming success on an empty repo!
+    if remote_checked && !remote_has_commits {
+        if !dir_has_project_files(&target_dir) {
+            return Err(format!(
+                "Le dépôt GitHub {full_name} est vide sur GitHub (aucun code) et aucun fichier local n'a été trouvé à pousser."
+            ));
+        }
+        let _ = git(&["checkout", "-B", &detected_branch], Some(&target_dir), None);
+        let _ = git(&["add", "-A"], Some(&target_dir), None);
+        let first_tok = tokens.first().map(String::as_str).unwrap_or("");
+        let (name, email) = resolve_author(&cfg, settings);
+        let _ = commit_with_identity(
+            &target_dir,
+            "Initial commit — synchronisé depuis MashFlow",
+            &name,
+            &email,
+            first_tok,
+        );
+        let mut pushed = false;
+        let mut last_push_err = String::new();
+        for tok in &tokens {
+            if validate_token(tok).is_err() {
+                continue;
+            }
+            let push = git(
+                &[
+                    "push",
+                    "-u",
+                    &clean_url,
+                    &format!("HEAD:refs/heads/{detected_branch}"),
+                ],
+                Some(&target_dir),
+                Some(tok),
+            );
+            if push.success {
+                pushed = true;
+                break;
+            }
+            last_push_err = redact_settings(&push.error_text(), settings);
+        }
+        if !pushed {
+            return Err(format!(
+                "Échec de l'envoi (git push) du code vers {full_name} : {last_push_err}"
+            ));
+        }
+        cfg.auto_push = true;
+        return Ok((local_path, cfg));
+    }
+
+    // 4. Otherwise (remote has commits): pull latest changes, and if there are local uncommitted/unpushed changes, push them too
     if already_had_git {
         let _ = pull(settings, &cfg);
+    }
+    if let Ok(st) = status(&cfg) {
+        if !st.clean || st.ahead > 0 {
+            let _ = commit_and_push(settings, &cfg, "");
+        }
     }
 
     Ok((local_path, cfg))

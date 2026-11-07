@@ -879,28 +879,34 @@ fn fetch_google_user_email(client: &reqwest::blocking::Client, access_token: &st
         .filter(|s| !s.is_empty())
 }
 
+fn is_invalid_gemini_project_id(proj: &str) -> bool {
+    let t = proj.trim();
+    t.is_empty() || t.eq_ignore_ascii_case("rising-fact-p41fc")
+}
+
 fn extract_cloud_project_id(val: &Value) -> Option<String> {
-    if let Some(s) = val.get("cloudaicompanionProject").and_then(Value::as_str) {
-        let t = s.trim().trim_start_matches("projects/");
-        if !t.is_empty() {
-            return Some(t.to_string());
-        }
-    }
     if let Some(s) = val
-        .pointer("/cloudaicompanionProject/id")
-        .or_else(|| val.pointer("/response/cloudaicompanionProject/id"))
-        .or_else(|| val.pointer("/response/cloudaicompanionProject"))
+        .get("cloudaicompanionProject")
         .and_then(Value::as_str)
+        .or_else(|| val.pointer("/cloudaicompanionProject/id").and_then(Value::as_str))
+        .or_else(|| {
+            val.pointer("/response/cloudaicompanionProject/id")
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            val.pointer("/response/cloudaicompanionProject")
+                .and_then(Value::as_str)
+        })
     {
         let t = s.trim().trim_start_matches("projects/");
-        if !t.is_empty() {
+        if !is_invalid_gemini_project_id(t) {
             return Some(t.to_string());
         }
     }
     None
 }
 
-/// Discovers or provisions the user's Cloud Code Assist project (`cloudaicompanionProject`)
+/// Discovers or provisions the user's Cloud Code Assist / Antigravity project (`cloudaicompanionProject`)
 /// for personal Google OAuth accounts using `v1internal:loadCodeAssist` and `v1internal:onboardUser`.
 pub fn discover_or_onboard_gemini_project(
     client: &reqwest::blocking::Client,
@@ -908,79 +914,115 @@ pub fn discover_or_onboard_gemini_project(
 ) -> String {
     if let Ok(env_proj) = std::env::var("GOOGLE_CLOUD_PROJECT") {
         let t = env_proj.trim();
-        if !t.is_empty() {
+        if !is_invalid_gemini_project_id(t) {
             return t.to_string();
         }
     }
-    let metadata = serde_json::json!({
-        "ideType": "IDE_UNSPECIFIED",
-        "platform": "PLATFORM_UNSPECIFIED",
-        "pluginType": "GEMINI",
-    });
-    let load_body = serde_json::json!({
-        "metadata": metadata,
-    });
-    let mut tier_id = "free-tier".to_string();
-    if let Ok(resp) = client
-        .post("https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist")
-        .bearer_auth(access_token.trim())
-        .header("Content-Type", "application/json")
-        .header("User-Agent", "google-api-nodejs-client/9.15.1")
-        .header(
-            "X-Goog-Api-Client",
-            "google-cloud-sdk vscode_cloudshelleditor/0.1",
-        )
-        .json(&load_body)
-        .send()
-    {
-        if let Ok(val) = resp.json::<Value>() {
-            if let Some(proj) = extract_cloud_project_id(&val) {
-                return proj;
+
+    let endpoints = [
+        "https://daily-cloudcode-pa.googleapis.com/v1internal",
+        "https://cloudcode-pa.googleapis.com/v1internal",
+    ];
+    let user_agents = [
+        ("antigravity/cli/2.17.0 (aidev_client; os_type=windows; arch=amd64)", "ANTIGRAVITY"),
+        ("google-api-nodejs-client/9.15.1", "IDE_UNSPECIFIED"),
+    ];
+
+    for base in endpoints {
+        for (ua, ide_type) in user_agents {
+            let metadata = serde_json::json!({
+                "ideType": ide_type,
+                "platform": "PLATFORM_UNSPECIFIED",
+                "pluginType": "GEMINI",
+            });
+            let load_body = serde_json::json!({
+                "metadata": metadata,
+            });
+            let mut tier_id = "free-tier".to_string();
+            if let Ok(resp) = client
+                .post(format!("{base}:loadCodeAssist"))
+                .bearer_auth(access_token.trim())
+                .header("Content-Type", "application/json")
+                .header("User-Agent", ua)
+                .json(&load_body)
+                .send()
+            {
+                if let Ok(val) = resp.json::<Value>() {
+                    if let Some(proj) = extract_cloud_project_id(&val) {
+                        return proj;
+                    }
+                    if let Some(cur_tier) = val
+                        .pointer("/currentTier/id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        tier_id = cur_tier.trim().to_string();
+                    } else if let Some(tiers) = val.get("allowedTiers").and_then(Value::as_array) {
+                        if let Some(default_tier) = tiers
+                            .iter()
+                            .find(|t| t.get("isDefault").and_then(Value::as_bool) == Some(true))
+                            .or_else(|| tiers.first())
+                            .and_then(|t| t.get("id"))
+                            .and_then(Value::as_str)
+                        {
+                            if !default_tier.trim().is_empty() {
+                                tier_id = default_tier.trim().to_string();
+                            }
+                        }
+                    }
+                }
             }
-            if let Some(tiers) = val.get("allowedTiers").and_then(Value::as_array) {
-                if let Some(default_tier) = tiers
-                    .iter()
-                    .find(|t| t.get("isDefault").and_then(Value::as_bool) == Some(true))
-                    .or_else(|| tiers.first())
-                    .and_then(|t| t.get("id"))
-                    .and_then(Value::as_str)
-                {
-                    if !default_tier.trim().is_empty() {
-                        tier_id = default_tier.trim().to_string();
+
+            let onboard_body = serde_json::json!({
+                "tierId": tier_id,
+                "metadata": {
+                    "ideType": ide_type,
+                    "platform": "PLATFORM_UNSPECIFIED",
+                    "pluginType": "GEMINI",
+                }
+            });
+            if let Ok(resp) = client
+                .post(format!("{base}:onboardUser"))
+                .bearer_auth(access_token.trim())
+                .header("Content-Type", "application/json")
+                .header("User-Agent", ua)
+                .json(&onboard_body)
+                .send()
+            {
+                if let Ok(val) = resp.json::<Value>() {
+                    if let Some(proj) = extract_cloud_project_id(&val) {
+                        return proj;
+                    }
+                    if let Some(op_name) = val.get("name").and_then(Value::as_str) {
+                        let op_clean = op_name.trim().trim_start_matches('/');
+                        if !op_clean.is_empty() {
+                            for _ in 0..4 {
+                                std::thread::sleep(std::time::Duration::from_millis(350));
+                                if let Ok(op_resp) = client
+                                    .get(format!("{base}/{op_clean}"))
+                                    .bearer_auth(access_token.trim())
+                                    .header("User-Agent", ua)
+                                    .send()
+                                {
+                                    if let Ok(op_val) = op_resp.json::<Value>() {
+                                        if let Some(proj) = extract_cloud_project_id(&op_val) {
+                                            return proj;
+                                        }
+                                        if op_val.get("done").and_then(Value::as_bool) == Some(true)
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
-    let onboard_body = serde_json::json!({
-        "tierId": tier_id,
-        "metadata": {
-            "ideType": "IDE_UNSPECIFIED",
-            "platform": "PLATFORM_UNSPECIFIED",
-            "pluginType": "GEMINI",
-        }
-    });
-    if let Ok(resp) = client
-        .post("https://cloudcode-pa.googleapis.com/v1internal:onboardUser")
-        .bearer_auth(access_token.trim())
-        .header("Content-Type", "application/json")
-        .header("User-Agent", "google-api-nodejs-client/9.15.1")
-        .header(
-            "X-Goog-Api-Client",
-            "google-cloud-sdk vscode_cloudshelleditor/0.1",
-        )
-        .json(&onboard_body)
-        .send()
-    {
-        if let Ok(val) = resp.json::<Value>() {
-            if let Some(proj) = extract_cloud_project_id(&val) {
-                return proj;
-            }
-        }
-    }
-
-    "rising-fact-p41fc".to_string()
+    "bamboo-precept-lgxtn".to_string()
 }
 
 /// Ensures the Google OAuth access token (`ya29....`) is fresh (auto-refreshing via `~/.gemini/oauth_creds.json`
@@ -1001,7 +1043,10 @@ pub fn ensure_fresh_gemini_oauth_session(current_token: &str) -> (String, String
                     .or_else(|| v.get("cloudaicompanionProject"))
                     .and_then(Value::as_str)
                 {
-                    project_id = p.trim().to_string();
+                    let trimmed_p = p.trim();
+                    if !is_invalid_gemini_project_id(trimmed_p) {
+                        project_id = trimmed_p.to_string();
+                    }
                 }
                 let now_ms = chrono::Utc::now().timestamp_millis();
                 let exp_ms = v.get("expiry_date").and_then(Value::as_i64).unwrap_or(0);
@@ -1024,7 +1069,7 @@ pub fn ensure_fresh_gemini_oauth_session(current_token: &str) -> (String, String
                         active_tok = st.to_string();
                     }
                 }
-                if project_id.is_empty() && !active_tok.is_empty() {
+                if is_invalid_gemini_project_id(&project_id) && !active_tok.is_empty() {
                     if let Ok(client) = reqwest::blocking::Client::builder()
                         .timeout(std::time::Duration::from_secs(12))
                         .build()
@@ -1050,7 +1095,7 @@ pub fn ensure_fresh_gemini_oauth_session(current_token: &str) -> (String, String
         }
     }
 
-    if project_id.is_empty() && !active_tok.is_empty() {
+    if is_invalid_gemini_project_id(&project_id) && !active_tok.is_empty() {
         if let Ok(client) = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(12))
             .build()
@@ -1058,8 +1103,8 @@ pub fn ensure_fresh_gemini_oauth_session(current_token: &str) -> (String, String
             project_id = discover_or_onboard_gemini_project(&client, &active_tok);
         }
     }
-    if project_id.is_empty() {
-        project_id = "rising-fact-p41fc".to_string();
+    if is_invalid_gemini_project_id(&project_id) {
+        project_id = "bamboo-precept-lgxtn".to_string();
     }
     (active_tok, project_id)
 }
@@ -1081,7 +1126,7 @@ pub fn force_refresh_gemini_oauth_token() -> Option<(String, String)> {
         .unwrap_or("")
         .trim()
         .to_string();
-    if project_id.is_empty() {
+    if is_invalid_gemini_project_id(&project_id) {
         if let Ok(client) = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(12))
             .build()
@@ -1096,8 +1141,8 @@ pub fn force_refresh_gemini_oauth_token() -> Option<(String, String)> {
             }
         }
     }
-    if project_id.is_empty() {
-        project_id = "rising-fact-p41fc".to_string();
+    if is_invalid_gemini_project_id(&project_id) {
+        project_id = "bamboo-precept-lgxtn".to_string();
     }
     let mut cfg = LlmConfig::load();
     cfg.entry_mut("gemini").api_key = refreshed.clone();
@@ -1289,8 +1334,10 @@ pub fn popular_models(id: &str) -> &'static [&'static str] {
             "deepseek/deepseek-v4.1",
             "deepseek/deepseek-chat",
             "deepseek/deepseek-r1",
-            "anthropic/claude-opus-5-5",
-            "anthropic/claude-sonnet-5-5",
+            "anthropic/claude-opus-4-6",
+            "anthropic/claude-sonnet-4-6",
+            "google/gemini-3.1-pro-preview",
+            "google/gemini-3-flash-preview",
             "google/gemini-2.5-pro",
             "google/gemini-2.5-flash",
             "openai/gpt-5",
@@ -1298,6 +1345,8 @@ pub fn popular_models(id: &str) -> &'static [&'static str] {
             "qwen/qwen3-coder",
         ],
         "claude" => &[
+            "claude-sonnet-4-6",
+            "claude-opus-4-6",
             "claude-sonnet-4-5",
             "claude-opus-4-5",
             "claude-3-7-sonnet-latest",
@@ -1321,8 +1370,13 @@ pub fn popular_models(id: &str) -> &'static [&'static str] {
             "mimo-vl-7b-rl",
         ],
         "gemini" => &[
+            "gemini-3.1-pro-preview",
+            "gemini-3-pro-preview",
+            "gemini-3-flash-preview",
+            "gemini-3.1-flash-lite-preview",
             "gemini-2.5-pro",
             "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
             "gemini-2.0-flash",
         ],
         "chatgpt" => &[
@@ -1449,6 +1503,17 @@ impl LlmConfig {
             entry
                 .cached_models
                 .retain(|m| !m.to_ascii_lowercase().contains("argon"));
+            if !entry.cached_models.is_empty() && info.id != "ollama" {
+                for &flagship in popular_models(info.id).iter().rev() {
+                    if !entry
+                        .cached_models
+                        .iter()
+                        .any(|m| m.eq_ignore_ascii_case(flagship))
+                    {
+                        entry.cached_models.insert(0, flagship.to_string());
+                    }
+                }
+            }
             if entry.cached_models.len() != prev_len {
                 changed = true;
             }

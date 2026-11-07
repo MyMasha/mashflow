@@ -1533,22 +1533,75 @@ impl DesktopApp {
             self.scroll_at_bottom = false;
         }
         let at_bottom = self.scroll_at_bottom;
-        if !at_bottom && active {
+        if !at_bottom && (!self.events.is_empty() || active) {
+            let pill_label = if active {
+                self.tr("Return to live stream", "Retour au direct")
+            } else {
+                self.tr("Return to bottom", "Retour en bas")
+            };
+            let pill_w = 148.0;
+            let pill_h = 32.0;
             let jump = egui::Rect::from_center_size(
-                egui::pos2(chat_rect.right() - 36.0, chat_rect.bottom() - 26.0),
-                egui::vec2(32.0, 32.0),
+                egui::pos2(chat_rect.center().x, chat_rect.bottom() - 24.0),
+                egui::vec2(pill_w, pill_h),
             );
-            let jump_resp = ui.interact(jump, egui::Id::new("chat-jump-bottom"), egui::Sense::click());
-            ui.painter().circle_filled(
-                jump.center(),
+            let jump_resp = ui
+                .interact(jump, egui::Id::new("chat-jump-bottom"), egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            let shadow_rect = jump.translate(egui::vec2(0.0, 3.0)).expand(1.5);
+            ui.painter().rect_filled(
+                shadow_rect,
                 16.0,
-                if jump_resp.hovered() { BORDER } else { SURFACE_RAISED },
+                egui::Color32::from_black_alpha(110),
+            );
+            ui.painter().rect_filled(
+                jump,
+                16.0,
+                if jump_resp.hovered() {
+                    SURFACE_RAISED
+                } else {
+                    SURFACE
+                },
+            );
+            ui.painter().rect_stroke(
+                jump,
+                16.0,
+                egui::Stroke::new(
+                    1.0,
+                    if jump_resp.hovered() || active {
+                        GOLD
+                    } else {
+                        BORDER_STRONG
+                    },
+                ),
+                egui::StrokeKind::Inside,
+            );
+            if active {
+                ui.painter().circle_filled(
+                    egui::pos2(jump.left() + 16.0, jump.center().y),
+                    3.5,
+                    GOLD,
+                );
+            }
+            ui.painter().text(
+                egui::pos2(
+                    jump.center().x - 6.0 + if active { 4.0 } else { 0.0 },
+                    jump.center().y,
+                ),
+                egui::Align2::CENTER_CENTER,
+                pill_label,
+                theme::semibold(11.5),
+                if jump_resp.hovered() { TEXT } else { TEXT_SOFT },
             );
             theme::chevron(
                 ui.painter(),
-                jump.center(),
-                9.0,
-                if jump_resp.hovered() { TEXT } else { MUTED },
+                egui::pos2(jump.right() - 16.0, jump.center().y + 0.5),
+                8.5,
+                if jump_resp.hovered() || active {
+                    GOLD
+                } else {
+                    TEXT_SOFT
+                },
                 theme::Chevron::Down,
             );
             if jump_resp.clicked() {

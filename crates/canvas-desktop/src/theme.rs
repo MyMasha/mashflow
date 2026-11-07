@@ -78,7 +78,7 @@ fn apply_style(ctx: &egui::Context) {
     let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
     let mut visuals = egui::Visuals::dark();
     style.interaction.selectable_labels = true;
-    style.interaction.multi_widget_text_select = true;
+    style.interaction.multi_widget_text_select = false;
     visuals.panel_fill = BASE;
     visuals.window_fill = SURFACE;
     visuals.extreme_bg_color = SURFACE;

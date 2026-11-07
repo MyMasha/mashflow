@@ -1105,12 +1105,18 @@ impl DesktopApp {
                 }
                 true
             }
-            "/github" | "/gh" | "/pull" | "/clone" => {
+            "/github" | "/gh" | "/pull" | "/push" | "/clone" => {
                 let effective_arg = if cmd == "/pull" {
                     if rest_part.is_empty() {
                         "pull".to_string()
                     } else {
                         format!("pull {rest_part}")
+                    }
+                } else if cmd == "/push" {
+                    if rest_part.is_empty() {
+                        "push".to_string()
+                    } else {
+                        format!("push {rest_part}")
                     }
                 } else if cmd == "/clone" {
                     if rest_part.is_empty() {
@@ -1157,6 +1163,17 @@ impl DesktopApp {
                     self.ensure_github_repos_loaded_ex(true, true);
                     return true;
                 }
+                if arg_lower == "push" {
+                    let target = if is_home {
+                        &mut self.composer
+                    } else {
+                        &mut self.chat_input
+                    };
+                    *target = "/github push ".to_string();
+                    self.slash_selected_idx = 0;
+                    self.ensure_github_repos_loaded_ex(true, true);
+                    return true;
+                }
                 if arg_lower == "clone" {
                     let target = if is_home {
                         &mut self.composer
@@ -1190,12 +1207,12 @@ impl DesktopApp {
                     return true;
                 }
 
-                // Strip subcommand prefixes (`pull`, `clone`, `url`, `mes-repos`, `nos-repos`)
+                // Strip subcommand prefixes (`pull`, `push`, `clone`, `url`, `mes-repos`, `nos-repos`)
                 let mut target_repo = arg_trim.to_string();
                 loop {
                     let low = target_repo.to_ascii_lowercase();
                     let mut stripped = false;
-                    for p in ["pull ", "clone ", "url ", "mes-repos ", "nos-repos "] {
+                    for p in ["pull ", "push ", "clone ", "url ", "mes-repos ", "nos-repos "] {
                         if low.starts_with(p) {
                             target_repo = target_repo[p.len()..].trim().to_string();
                             stripped = true;

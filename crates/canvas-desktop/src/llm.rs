@@ -1944,39 +1944,59 @@ pub fn fetch_provider_models(
             let (fresh_tok, project_id) =
                 crate::providers::ensure_fresh_gemini_oauth_session(&raw_tok);
             let mut models: Vec<String> = Vec::new();
-            if let Ok(resp) = client
-                .post("https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels")
-                .bearer_auth(fresh_tok.trim())
-                .header("Content-Type", "application/json")
-                .header("User-Agent", "google-api-nodejs-client/9.15.1")
-                .header(
-                    "X-Goog-Api-Client",
-                    "google-cloud-sdk vscode_cloudshelleditor/0.1",
-                )
-                .json(&json!({ "project": project_id }))
-                .send()
-            {
-                if resp.status().is_success() {
-                    if let Ok(val) = resp.json::<Value>() {
-                        if let Some(obj) = val.get("models").and_then(Value::as_object) {
-                            for k in obj.keys() {
-                                let clean = k.trim().strip_prefix("models/").unwrap_or(k.trim());
-                                if clean.starts_with("gemini-") && !clean.contains("argon") {
-                                    models.push(clean.to_string());
+            for url in [
+                "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
+                "https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
+            ] {
+                for body in [json!({ "project": project_id }), json!({})] {
+                    if let Ok(resp) = client
+                        .post(url)
+                        .bearer_auth(fresh_tok.trim())
+                        .header("Content-Type", "application/json")
+                        .header(
+                            "User-Agent",
+                            "antigravity/cli/2.17.0 (aidev_client; os_type=windows; arch=amd64)",
+                        )
+                        .json(&body)
+                        .send()
+                    {
+                        if resp.status().is_success() {
+                            if let Ok(val) = resp.json::<Value>() {
+                                if let Some(obj) = val.get("models").and_then(Value::as_object) {
+                                    for k in obj.keys() {
+                                        let clean =
+                                            k.trim().strip_prefix("models/").unwrap_or(k.trim());
+                                        if clean.starts_with("gemini-") && !clean.contains("argon")
+                                        {
+                                            models.push(clean.to_string());
+                                        }
+                                    }
+                                } else {
+                                    models.extend(parse_models_response("gemini", &val));
                                 }
                             }
-                        } else {
-                            models.extend(parse_models_response("gemini", &val));
+                        }
+                    }
+                    if !models.is_empty() {
+                        break;
+                    }
+                }
+                if !models.is_empty() {
+                    break;
+                }
+            }
+            // Also merge with the live public catalog (`openrouter.ai` / `models.dev` / `litellm`)
+            // so the latest Gemini 3.x / 2.5 models are always present!
+            if let Ok(mut catalog) = fetch_public_catalog_all_providers_with_client(&client) {
+                if let Some(cat_models) = catalog.remove("gemini") {
+                    for cm in cat_models {
+                        if !models.iter().any(|m| m.eq_ignore_ascii_case(&cm)) {
+                            models.push(cm);
                         }
                     }
                 }
             }
-            for default_m in [
-                "gemini-2.5-pro",
-                "gemini-2.5-flash",
-                "gemini-2.5-flash-lite",
-                "gemini-2.0-flash",
-            ] {
+            for &default_m in crate::providers::popular_models("gemini") {
                 if !models.iter().any(|m| m.eq_ignore_ascii_case(default_m)) {
                     models.push(default_m.to_string());
                 }
@@ -2118,8 +2138,16 @@ pub fn fetch_provider_models(
                         last_err = "Réponse JSON invalide depuis /models".to_string();
                         continue;
                     };
-                    let models = parse_models_response(provider_id, &value);
+                    let mut models = parse_models_response(provider_id, &value);
                     if !models.is_empty() {
+                        if provider_id != "ollama" {
+                            for &flagship in crate::providers::popular_models(provider_id) {
+                                if !models.iter().any(|m| m.eq_ignore_ascii_case(flagship)) {
+                                    models.push(flagship.to_string());
+                                }
+                            }
+                            models = filter_and_sort_model_ids(provider_id, models);
+                        }
                         return Ok((models, base_override));
                     }
                     last_err = "Aucun modèle compatible trouvé dans la réponse API".to_string();
@@ -2134,7 +2162,13 @@ pub fn fetch_provider_models(
     // 2. Keyless public catalog fallback (`openrouter.ai/api/v1/models` -> `models.dev/api.json` -> `litellm`)
     if provider_id != "ollama" {
         if let Ok(mut catalog) = fetch_public_catalog_all_providers_with_client(&client) {
-            if let Some(models) = catalog.remove(provider_id) {
+            if let Some(mut models) = catalog.remove(provider_id) {
+                for &flagship in crate::providers::popular_models(provider_id) {
+                    if !models.iter().any(|m| m.eq_ignore_ascii_case(flagship)) {
+                        models.push(flagship.to_string());
+                    }
+                }
+                models = filter_and_sort_model_ids(provider_id, models);
                 if !models.is_empty() {
                     return Ok((models, None));
                 }
