@@ -3351,13 +3351,15 @@ impl DesktopApp {
                                     }
                                 }
 
-                                // 1-click Account OAuth Sign-in, CLI Auto-Import & API Model Fetch buttons
+                                // 1-click Account OAuth Sign-in, Direct API Key Console, CLI Auto-Import & API Model Fetch buttons
                                 let active_p = self.llm.active.clone();
                                 let (auth_url, auth_label_fr) =
                                     providers::provider_auth_url(&active_p);
+                                let (api_key_url, api_key_label_fr) =
+                                    providers::provider_api_key_url(&active_p);
                                 let is_oauth_waiting =
                                     self.oauth_in_progress_for.as_deref() == Some(active_p.as_str());
-                                let action_w = ((content_w - 16.0) / 3.0).max(110.0);
+                                let action_w = ((content_w - 24.0) / 4.0).max(105.0);
                                 ui.add_space(6.0);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
@@ -3395,33 +3397,83 @@ impl DesktopApp {
                                     theme::provider_icon(
                                         ui.painter(),
                                         &active_p,
-                                        egui::pos2(btn_r.left() + 16.0, btn_r.center().y),
-                                        13.0,
+                                        egui::pos2(btn_r.left() + 14.0, btn_r.center().y),
+                                        12.0,
                                         brand_col,
                                     );
                                     let btn_text = if is_oauth_waiting {
                                         self.tr(
-                                            "OAuth Sign-in… (Click to restart)",
-                                            "Connexion OAuth en cours…",
+                                            "OAuth Sign-in…",
+                                            "OAuth en cours…",
                                         )
                                     } else {
                                         auth_label_fr.to_string()
                                     };
                                     ui.painter().text(
-                                        egui::pos2(btn_r.left() + 30.0, btn_r.center().y),
+                                        egui::pos2(btn_r.left() + 26.0, btn_r.center().y),
                                         egui::Align2::LEFT_CENTER,
-                                        crate::model::truncate(&btn_text, 27),
-                                        theme::semibold(11.5),
+                                        crate::model::truncate(&btn_text, 20),
+                                        theme::semibold(11.0),
                                         if is_oauth_waiting { GOLD } else { TEXT },
                                     );
                                     theme::external_link_icon(
                                         ui.painter(),
-                                        egui::pos2(btn_r.right() - 14.0, btn_r.center().y),
-                                        11.0,
+                                        egui::pos2(btn_r.right() - 12.0, btn_r.center().y),
+                                        10.5,
                                         GOLD,
                                     );
                                     if btn_resp.clicked() {
                                         self.trigger_provider_oauth(&active_p);
+                                    }
+
+                                    // Direct API Key Console link button
+                                    let (key_r, key_btn_resp) = ui.allocate_exact_size(
+                                        egui::vec2(action_w, 34.0),
+                                        egui::Sense::click(),
+                                    );
+                                    let key_btn_resp = key_btn_resp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(api_key_url);
+                                    ui.painter().rect_filled(
+                                        key_r,
+                                        7.0,
+                                        if key_btn_resp.hovered() {
+                                            egui::Color32::from_rgb(0x25, 0x23, 0x20)
+                                        } else {
+                                            box_bg
+                                        },
+                                    );
+                                    ui.painter().rect_stroke(
+                                        key_r,
+                                        7.0,
+                                        egui::Stroke::new(
+                                            1.0,
+                                            if key_btn_resp.hovered() { GOLD } else { box_border },
+                                        ),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    theme::provider_icon(
+                                        ui.painter(),
+                                        &active_p,
+                                        egui::pos2(key_r.left() + 14.0, key_r.center().y),
+                                        12.0,
+                                        brand_col,
+                                    );
+                                    ui.painter().text(
+                                        egui::pos2(key_r.left() + 26.0, key_r.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        crate::model::truncate(api_key_label_fr, 20),
+                                        theme::semibold(11.0),
+                                        TEXT,
+                                    );
+                                    theme::external_link_icon(
+                                        ui.painter(),
+                                        egui::pos2(key_r.right() - 12.0, key_r.center().y),
+                                        10.5,
+                                        GOLD,
+                                    );
+                                    if key_btn_resp.clicked() {
+                                        providers::open_browser_url(api_key_url);
                                     }
 
                                     // Auto-detect from local CLI (~/.claude, ~/.gemini, ~/.codex) or Env
@@ -3455,15 +3507,15 @@ impl DesktopApp {
                                     );
                                     theme::terminal(
                                         ui.painter(),
-                                        egui::pos2(cli_r.left() + 16.0, cli_r.center().y),
-                                        12.0,
+                                        egui::pos2(cli_r.left() + 14.0, cli_r.center().y),
+                                        11.5,
                                         TEXT_SOFT,
                                     );
                                     ui.painter().text(
-                                        egui::pos2(cli_r.left() + 30.0, cli_r.center().y),
+                                        egui::pos2(cli_r.left() + 26.0, cli_r.center().y),
                                         egui::Align2::LEFT_CENTER,
-                                        self.tr("Detect CLI / Env Key", "Détecter clé CLI / Env"),
-                                        egui::FontId::proportional(11.5),
+                                        self.tr("Detect CLI / Env", "Détecter CLI / Env"),
+                                        egui::FontId::proportional(11.0),
                                         TEXT_SOFT,
                                     );
                                     if cli_resp.clicked() {
@@ -3480,7 +3532,7 @@ impl DesktopApp {
                                             );
                                             self.refresh_provider_models(&active_p, false);
                                         } else {
-                                            self.trigger_provider_oauth(&active_p);
+                                            providers::open_browser_url(api_key_url);
                                         }
                                     }
 
@@ -3521,23 +3573,23 @@ impl DesktopApp {
                                     theme::refresh_icon(
                                         ui.painter(),
                                         egui::Rect::from_center_size(
-                                            egui::pos2(api_r.left() + 16.0, api_r.center().y),
-                                            egui::vec2(12.0, 12.0),
+                                            egui::pos2(api_r.left() + 14.0, api_r.center().y),
+                                            egui::vec2(11.5, 11.5),
                                         ),
                                         GOLD,
                                     );
                                     ui.painter().text(
-                                        egui::pos2(api_r.left() + 30.0, api_r.center().y),
+                                        egui::pos2(api_r.left() + 26.0, api_r.center().y),
                                         egui::Align2::LEFT_CENTER,
                                         if is_fetching_api {
-                                            self.tr("Fetching /v1/models…", "Récupération API…")
+                                            self.tr("Fetching…", "Récupération…")
                                         } else {
                                             self.tr(
-                                                "Fetch Models (/v1/models)",
-                                                "Récupérer modèles (API)",
+                                                "Fetch Models (API)",
+                                                "Modèles (API)",
                                             )
                                         },
-                                        theme::semibold(11.5),
+                                        theme::semibold(11.0),
                                         GOLD,
                                     );
                                     if api_resp.clicked() && !is_fetching_api {

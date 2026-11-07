@@ -116,20 +116,58 @@ pub fn provider_auth_url(id: &str) -> (&'static str, &'static str) {
             "Se connecter avec OpenRouter (OAuth)",
         ),
         "deepseek" => (
-            "https://chat.deepseek.com/sign_in",
-            "Se connecter au compte DeepSeek",
+            "https://platform.deepseek.com/api_keys",
+            "Obtenir une clé API DeepSeek",
         ),
         "kimi" => (
-            "https://kimi.moonshot.cn",
-            "Se connecter au compte Kimi (Moonshot)",
+            "https://platform.moonshot.ai/console/api-keys",
+            "Obtenir une clé API Kimi (Moonshot)",
         ),
         "mimo" => (
-            "https://account.xiaomi.com",
-            "Se connecter au compte Xiaomi MiMo",
+            "https://platform.xiaomimimo.com/#/console/api-keys",
+            "Obtenir une clé API Xiaomi MiMo",
         ),
         "opencode" => ("https://opencode.ai/auth", "Se connecter à OpenCode"),
         "ollama" => ("https://ollama.com/download", "Installer Ollama Local"),
         _ => ("https://openrouter.ai/auth", "Connexion Compte Web"),
+    }
+}
+
+/// Official direct API Key console URL for each provider.
+/// Returns `(console_url, label_fr)`.
+pub fn provider_api_key_url(id: &str) -> (&'static str, &'static str) {
+    match id {
+        "gemini" => (
+            "https://aistudio.google.com/app/apikey",
+            "Clé API Google AI Studio",
+        ),
+        "claude" => (
+            "https://console.anthropic.com/settings/keys",
+            "Console Clés API Anthropic",
+        ),
+        "chatgpt" => (
+            "https://platform.openai.com/api-keys",
+            "Console Clés API OpenAI",
+        ),
+        "openrouter" => (
+            "https://openrouter.ai/settings/keys",
+            "Console Clés API OpenRouter",
+        ),
+        "deepseek" => (
+            "https://platform.deepseek.com/api_keys",
+            "Console Clés API DeepSeek",
+        ),
+        "kimi" => (
+            "https://platform.moonshot.ai/console/api-keys",
+            "Console Clés API Kimi",
+        ),
+        "mimo" => (
+            "https://platform.xiaomimimo.com/#/console/api-keys",
+            "Console Clés API MiMo",
+        ),
+        "opencode" => ("https://opencode.ai/auth", "Clé API OpenCode"),
+        "ollama" => ("https://ollama.com/download", "Installer Ollama Local"),
+        _ => ("https://openrouter.ai/settings/keys", "Obtenir une clé API"),
     }
 }
 
@@ -138,23 +176,68 @@ pub fn supports_browser_oauth(id: &str) -> bool {
     matches!(id, "gemini" | "claude" | "chatgpt" | "openrouter")
 }
 
-/// Opens a URL in the user's default system browser without `cmd.exe` mangling `&` in query strings.
+/// Opens a URL in the user's default system browser without `cmd.exe` mangling `&` in query strings
+/// and without `rundll32.exe url.dll,FileProtocolHandler`'s 260-char (`MAX_PATH`) truncation bug on Windows.
 pub fn open_browser_url(url: &str) {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return;
+    }
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("rundll32.exe")
-            .args(["url.dll,FileProtocolHandler", url])
-            .creation_flags(0x0800_0000)
-            .spawn();
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: isize,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+        let op: Vec<u16> = std::ffi::OsStr::new("open")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let file: Vec<u16> = std::ffi::OsStr::new(trimmed)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let ret = unsafe {
+            ShellExecuteW(
+                0,
+                op.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1, // SW_SHOWNORMAL
+            )
+        };
+        if ret <= 32 {
+            use std::os::windows::process::CommandExt;
+            let escaped = trimmed.replace('\'', "''");
+            let _ = std::process::Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    &format!("Start-Process '{escaped}'"),
+                ])
+                .creation_flags(0x0800_0000)
+                .spawn();
+        }
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open").arg(url).spawn();
+        let _ = std::process::Command::new("open").arg(trimmed).spawn();
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+        let _ = std::process::Command::new("xdg-open").arg(trimmed).spawn();
     }
 }
 
@@ -228,15 +311,38 @@ fn extract_query_param(query: &str, key: &str) -> Option<String> {
     None
 }
 
-/// Waits on a local loopback `TcpListener` for the browser OAuth redirect (`GET /...?code=...`).
+/// Binds both IPv4 (`127.0.0.1`) and IPv6 (`[::1]`) loopback listeners on the same port
+/// so `http://localhost:<port>` redirects succeed whether the OS resolves `localhost` to IPv6 or IPv4.
+fn bind_oauth_loopback(preferred_port: u16) -> Result<(Vec<std::net::TcpListener>, u16), String> {
+    let v4 = if preferred_port > 0 {
+        std::net::TcpListener::bind(("127.0.0.1", preferred_port))
+            .or_else(|_| std::net::TcpListener::bind("127.0.0.1:0"))
+    } else {
+        std::net::TcpListener::bind("127.0.0.1:0")
+    }
+    .map_err(|e| format!("Impossible d'ouvrir le port OAuth local : {e}"))?;
+
+    let port = v4.local_addr().map_err(|e| e.to_string())?.port();
+    let _ = v4.set_nonblocking(true);
+    let mut listeners = vec![v4];
+    if let Ok(v6) = std::net::TcpListener::bind(("::1", port)) {
+        let _ = v6.set_nonblocking(true);
+        listeners.push(v6);
+    }
+    Ok((listeners, port))
+}
+
+/// Waits on local loopback `TcpListener`(s) for the browser OAuth redirect (`GET /...?code=...`).
 fn wait_for_oauth_callback(
-    listener: &std::net::TcpListener,
+    listeners: &[std::net::TcpListener],
     timeout: std::time::Duration,
     provider_label: &str,
     expected_state: Option<&str>,
 ) -> Result<String, String> {
     use std::io::{Read, Write};
-    let _ = listener.set_nonblocking(true);
+    for l in listeners {
+        let _ = l.set_nonblocking(true);
+    }
     let started = std::time::Instant::now();
     loop {
         if OAUTH_CANCEL_FLAG.load(std::sync::atomic::Ordering::Relaxed) {
@@ -247,8 +353,15 @@ fn wait_for_oauth_callback(
                 "Délai d'attente dépassé pour la connexion {provider_label}."
             ));
         }
-        match listener.accept() {
-            Ok((mut stream, _addr)) => {
+        let mut accepted = None;
+        for listener in listeners {
+            if let Ok((stream, addr)) = listener.accept() {
+                accepted = Some((stream, addr));
+                break;
+            }
+        }
+        match accepted {
+            Some((mut stream, _addr)) => {
                 let _ = stream.set_nonblocking(false);
                 let _ =
                     stream.set_read_timeout(Some(std::time::Duration::from_millis(2500)));
@@ -315,10 +428,9 @@ fn wait_for_oauth_callback(
                     return Ok(code);
                 }
             }
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            None => {
                 std::thread::sleep(std::time::Duration::from_millis(60));
             }
-            Err(e) => return Err(format!("Erreur serveur OAuth local : {e}")),
         }
     }
 }
@@ -495,12 +607,7 @@ pub fn start_browser_oauth_flow(provider_id: &str) -> Result<(String, String), S
 
     match provider_id {
         "gemini" => {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0")
-                .map_err(|e| format!("Impossible d'ouvrir le port OAuth local : {e}"))?;
-            let port = listener
-                .local_addr()
-                .map_err(|e| e.to_string())?
-                .port();
+            let (listeners, port) = bind_oauth_loopback(0)?;
             let redirect_uri = format!("http://127.0.0.1:{port}/oauth2callback");
             let (verifier, challenge) = generate_pkce_pair();
             let state = uuid::Uuid::new_v4().simple().to_string();
@@ -517,7 +624,7 @@ pub fn start_browser_oauth_flow(provider_id: &str) -> Result<(String, String), S
             );
             open_browser_url(&auth_url);
             let code = wait_for_oauth_callback(
-                &listener,
+                &listeners,
                 std::time::Duration::from_secs(180),
                 "Google Gemini",
                 Some(&state),
@@ -575,13 +682,7 @@ pub fn start_browser_oauth_flow(provider_id: &str) -> Result<(String, String), S
             Ok((access_token, "Compte Google (OAuth 2.0)".to_string()))
         }
         "chatgpt" => {
-            let listener = std::net::TcpListener::bind("127.0.0.1:1455")
-                .or_else(|_| std::net::TcpListener::bind("127.0.0.1:0"))
-                .map_err(|e| format!("Impossible d'ouvrir le port OAuth local : {e}"))?;
-            let port = listener
-                .local_addr()
-                .map_err(|e| e.to_string())?
-                .port();
+            let (listeners, port) = bind_oauth_loopback(1455)?;
             let redirect_uri = format!("http://localhost:{port}/auth/callback");
             let (verifier, challenge) = generate_pkce_pair();
             let state = uuid::Uuid::new_v4().simple().to_string();
@@ -596,7 +697,7 @@ pub fn start_browser_oauth_flow(provider_id: &str) -> Result<(String, String), S
             );
             open_browser_url(&auth_url);
             let code = wait_for_oauth_callback(
-                &listener,
+                &listeners,
                 std::time::Duration::from_secs(180),
                 "OpenAI ChatGPT",
                 Some(&state),
@@ -651,12 +752,7 @@ pub fn start_browser_oauth_flow(provider_id: &str) -> Result<(String, String), S
             Ok((access_token, "Compte ChatGPT / OpenAI (OAuth 2.0)".to_string()))
         }
         "openrouter" => {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0")
-                .map_err(|e| format!("Impossible d'ouvrir le port OAuth local : {e}"))?;
-            let port = listener
-                .local_addr()
-                .map_err(|e| e.to_string())?
-                .port();
+            let (listeners, port) = bind_oauth_loopback(0)?;
             let callback_url = format!("http://127.0.0.1:{port}/callback");
             let (verifier, challenge) = generate_pkce_pair();
             let auth_url = format!(
@@ -666,7 +762,7 @@ pub fn start_browser_oauth_flow(provider_id: &str) -> Result<(String, String), S
             );
             open_browser_url(&auth_url);
             let code = wait_for_oauth_callback(
-                &listener,
+                &listeners,
                 std::time::Duration::from_secs(180),
                 "OpenRouter",
                 None,
@@ -699,6 +795,11 @@ pub fn start_browser_oauth_flow(provider_id: &str) -> Result<(String, String), S
             Ok((key, "Compte OpenRouter (OAuth 2.0)".to_string()))
         }
         "claude" => {
+            let initial_clip = arboard::Clipboard::new()
+                .ok()
+                .and_then(|mut cb| cb.get_text().ok())
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
             let (verifier, challenge) = generate_pkce_pair();
             let state = uuid::Uuid::new_v4().simple().to_string();
             if let Ok(mut guard) = LAST_CLAUDE_PKCE.lock() {
@@ -717,7 +818,6 @@ pub fn start_browser_oauth_flow(provider_id: &str) -> Result<(String, String), S
 
             // Watch clipboard for `<code_part>#<state>` when the user clicks "Copy Code" on the Claude OAuth callback page
             let started = std::time::Instant::now();
-            let state_suffix = format!("#{state}");
             while started.elapsed() < std::time::Duration::from_secs(150) {
                 if OAUTH_CANCEL_FLAG.load(std::sync::atomic::Ordering::Relaxed) {
                     return Err("Connexion OAuth Claude annulée.".to_string());
@@ -725,9 +825,9 @@ pub fn start_browser_oauth_flow(provider_id: &str) -> Result<(String, String), S
                 if let Ok(mut cb) = arboard::Clipboard::new() {
                     if let Ok(clip_text) = cb.get_text() {
                         let t = clip_text.trim();
-                        if t.len() >= 20
+                        if t != initial_clip
+                            && t.len() >= 20
                             && t.len() <= 512
-                            && t.ends_with(&state_suffix)
                             && looks_like_claude_oauth_code(t)
                         {
                             let _ = cb.set_text(String::new());

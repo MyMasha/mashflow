@@ -18,7 +18,7 @@ import {
 } from '../../lib/state.js';
 import * as ai from '../../lib/ai.js';
 import * as updater from '../../lib/updater.js';
-import { canInstallApk, openInstallPermission, copyText, readClipboardText, appVersion } from '../../lib/native.js';
+import { canInstallApk, openInstallPermission, copyText, readClipboardText, appVersion, openExternalUrl } from '../../lib/native.js';
 
 const { t, LANGUAGES } = i18n;
 
@@ -167,7 +167,7 @@ export function render(app) {
       installBtn.disabled = true;
       toast(t('settings.updateStarted'), 'info', 2400);
     } else if (out.via === 'link' && out.page) {
-      window.open(out.page, '_blank', 'noopener');
+      openExternalUrl(out.page);
       toast(t('settings.updatePermission'), 'info', 4000);
     } else {
       toast(t('settings.updateError', { error: out.reason || '?' }), 'error', 3600);
@@ -537,9 +537,7 @@ function aiRows(app, silent, s, heroBadge) {
       onclick: async () => {
         const info = ai.providerAuthInfo(provider);
         const oauthUrl = await ai.buildProviderOAuthUrl(provider);
-        if (typeof window !== 'undefined' && typeof window.open === 'function') {
-          window.open(oauthUrl, '_blank', 'noopener');
-        }
+        openExternalUrl(oauthUrl);
         toast(`Ouverture de ${info.labelFr}…`, 'info', 2800);
       },
     },

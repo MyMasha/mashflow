@@ -1913,6 +1913,98 @@ pub fn restore_checkpoints_and_truncate_after(id: &str, event_id: &str) -> Resul
     Ok((removed_events, restored_files))
 }
 
+/// Rewinds a conversation to `event_id`.
+/// When `event_id` is a user message, removes that message and all subsequent events
+/// (restoring file checkpoints from `position` onwards when `restore_files` is true)
+/// and returns the user message text so it can be restored into the composer input box.
+pub fn rewind_conversation(
+    id: &str,
+    event_id: &str,
+    restore_files: bool,
+) -> Result<(usize, usize, Option<String>), String> {
+    let files = event_files(id);
+    let position = position_of(id, event_id).ok_or("event not found")?;
+
+    let mut rewound_user_text: Option<String> = None;
+    let mut is_user_event = false;
+    if let Ok(raw) = fs::read_to_string(&files[position]) {
+        if let Ok(ev) = serde_json::from_str::<Value>(&raw) {
+            let src_user = ev.get("source").and_then(Value::as_str) == Some("user");
+            let role_user =
+                ev.pointer("/llm_message/role").and_then(Value::as_str) == Some("user");
+            if src_user || role_user {
+                is_user_event = true;
+                let text = match ev.pointer("/llm_message/content") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(Value::Array(arr)) => arr
+                        .iter()
+                        .filter_map(|item| item.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    _ => String::new(),
+                };
+                if !text.trim().is_empty() {
+                    rewound_user_text = Some(text);
+                }
+            }
+        }
+    }
+
+    let remove_from = if is_user_event {
+        position
+    } else {
+        position + 1
+    };
+
+    let mut restored_files = 0usize;
+    if restore_files {
+        for path in files.iter().skip(remove_from).rev() {
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                if let Some(ev_id) = stem.splitn(3, '-').nth(2) {
+                    let ckpt_dir = conversation_dir(id).join("checkpoints").join(ev_id);
+                    if ckpt_dir.is_dir() {
+                        restored_files += restore_checkpoint_dir(&ckpt_dir);
+                    }
+                }
+            }
+        }
+    } else {
+        for path in files.iter().skip(remove_from) {
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                if let Some(ev_id) = stem.splitn(3, '-').nth(2) {
+                    let ckpt_dir = conversation_dir(id).join("checkpoints").join(ev_id);
+                    if ckpt_dir.is_dir() {
+                        let _ = fs::remove_dir_all(&ckpt_dir);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut removed_events = 0usize;
+    for path in files.iter().skip(remove_from) {
+        if fs::remove_file(path).is_ok() {
+            removed_events += 1;
+        }
+    }
+
+    if remove_from == 0 {
+        let _ = set_tasks(id, &[]);
+    }
+    let _ = clear_pending_question(id);
+
+    if let Some(mut meta) = read_meta(id) {
+        if let Some(usage) = meta.get_mut("usage") {
+            usage["lastPromptTokens"] = json!(0);
+        }
+        meta["execution_status"] = json!("paused");
+        meta["updated_at"] = json!(now_utc());
+        let _ = write_meta(id, &meta);
+    }
+
+    Ok((removed_events, restored_files, rewound_user_text))
+}
+
 /// Reverts a single file either from the most recent checkpoint in `id` (or specific `action_id`) or via `git checkout --`.
 pub fn revert_single_file(
     id: &str,

@@ -371,7 +371,7 @@ pub fn build_workspace_repo_map(workspace: &Path, max_chars: usize) -> String {
     let mut files = Vec::new();
     let mut stack = vec![(workspace.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
-        if depth > 4 || files.len() >= 60 {
+        if depth > 4 || files.len() >= 24 {
             continue;
         }
         let Ok(rd) = std::fs::read_dir(&dir) else {
@@ -395,7 +395,7 @@ pub fn build_workspace_repo_map(workspace: &Path, max_chars: usize) -> String {
                     .to_ascii_lowercase();
                 if CODE_EXTS.contains(&ext.as_str()) {
                     files.push(path);
-                    if files.len() >= 60 {
+                    if files.len() >= 24 {
                         break;
                     }
                 }
@@ -1320,7 +1320,7 @@ pub fn adaptive_system_prompt(
     let project_mem = load_project_memory(workspace);
     out.push_str(&project_mem);
     if !project_mem.contains("Index Automatique des Fichiers & Symboles") {
-        let repo_map = build_workspace_repo_map(workspace, 1_100);
+        let repo_map = build_workspace_repo_map(workspace, 450);
         if !repo_map.is_empty() {
             out.push_str(&format!(
                 "\n\n<repo_symbol_map>\n{repo_map}\n</repo_symbol_map>"
@@ -3903,6 +3903,11 @@ fn agent_loop(
     let initial_tasks_snapshot = store::read_tasks(id);
     let initial_folders_snapshot = store::read_extra_folders(id);
     let mut cached_system_prompt: Option<String> = None;
+    let mut cached_extensions: Option<(
+        Vec<crate::skills::Skill>,
+        Vec<crate::mcp::McpTool>,
+        Vec<String>,
+    )> = None;
 
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -3957,21 +3962,25 @@ fn agent_loop(
             }
         }
 
-        let skills = crate::skills::load_dynamic(
-            Some(workspace),
-            &extra_folder_strings,
-            &active_prefs.disabled_skills,
-            &active_prefs.disabled_plugins,
-        );
-        let (mcp_tools, mcp_errors) = if is_mock_loopback {
-            (Vec::new(), Vec::new())
-        } else {
-            mcp_pool.sync_with_workspace(
-                &active_prefs.custom_secrets,
-                &active_prefs.disabled_plugins,
+        if cached_extensions.is_none() {
+            let loaded_skills = crate::skills::load_dynamic(
                 Some(workspace),
-            )
-        };
+                &extra_folder_strings,
+                &active_prefs.disabled_skills,
+                &active_prefs.disabled_plugins,
+            );
+            let (loaded_mcp_tools, loaded_mcp_errors) = if is_mock_loopback {
+                (Vec::new(), Vec::new())
+            } else {
+                mcp_pool.sync_with_workspace(
+                    &active_prefs.custom_secrets,
+                    &active_prefs.disabled_plugins,
+                    Some(workspace),
+                )
+            };
+            cached_extensions = Some((loaded_skills, loaded_mcp_tools, loaded_mcp_errors));
+        }
+        let (skills, mcp_tools, mcp_errors) = cached_extensions.as_ref().unwrap();
 
         let mut events = store::load_events(id);
         let mut director = sync_director_state(id, &events, &active_cfg, &active_prefs);
@@ -4031,7 +4040,7 @@ fn agent_loop(
                 name == "finish" || !disabled_tools.iter().any(|disabled| disabled == name)
             })
             .collect();
-        tool_defs.push(crate::skills::tool_definition(&skills));
+        tool_defs.push(crate::skills::tool_definition(skills));
         tool_defs.push(task_tool_definition());
         {
             let github = crate::github::load_settings();
@@ -4051,7 +4060,7 @@ fn agent_loop(
         if !disabled_tools.iter().any(|d| d == "spawn_subagent") {
             tool_defs.push(spawn_subagent_tool_definition());
         }
-        for tool in &mcp_tools {
+        for tool in mcp_tools {
             tool_defs.push(json!({
                 "type": "function",
                 "function": {
@@ -4063,15 +4072,15 @@ fn agent_loop(
         }
 
         let route =
-            resolve_adaptive_route(&active_cfg, &active_prefs, &events, &skills, &mcp_tools);
+            resolve_adaptive_route(&active_cfg, &active_prefs, &events, skills, mcp_tools);
         let system = if let Some(ref s) = cached_system_prompt {
             s.clone()
         } else {
             let mut s = adaptive_system_prompt(
                 workspace,
                 &active_prefs,
-                &skills,
-                &mcp_tools,
+                skills,
+                mcp_tools,
                 &route.activated_skills,
                 route.enable_critic,
             );
@@ -4084,6 +4093,13 @@ fn agent_loop(
             }
             cached_system_prompt = Some(s.clone());
             s
+        };
+        let effective_effort = if route.tier == "fast"
+            && !matches!(active_prefs.reasoning_effort.as_str(), "none" | "low")
+        {
+            "low"
+        } else {
+            active_prefs.reasoning_effort.as_str()
         };
         let (base_url, api_key, model) = (route.base_url, route.api_key, route.model);
         let _ = (&route.tier, &route.reason);
@@ -4115,7 +4131,7 @@ fn agent_loop(
                 &model,
                 &messages,
                 &tool_defs,
-                &active_prefs.reasoning_effort,
+                effective_effort,
                 cancel,
                 &mut on_text,
                 &mut on_reasoning,
@@ -4221,6 +4237,7 @@ fn agent_loop(
             prepared.push((call, event_id));
         }
 
+        let mut reload_extensions = false;
         for (call, action_id) in prepared {
             if cancel.load(Ordering::Relaxed) {
                 return Err("cancelled".into());
@@ -4447,7 +4464,8 @@ fn agent_loop(
                             is_error: true,
                         }
                     } else {
-                        tools::execute_with_policy(&call.name, args, workspace, cancel, &policy)
+                        let out = tools::execute_with_policy(&call.name, args, workspace, cancel, &policy);
+                        out
                     }
                 }
                 Err(error) => tools::ToolResult {
@@ -4455,6 +4473,9 @@ fn agent_loop(
                     is_error: true,
                 },
             };
+            if call.name == "create_extension" {
+                reload_extensions = true;
+            }
             store::clear_active_checkpoint();
             if result.text.contains("WATCHDOG TIMEOUT") {
                 store::record_director_intervention(
@@ -4488,6 +4509,9 @@ fn agent_loop(
                 }
                 return Ok(());
             }
+        }
+        if reload_extensions {
+            cached_extensions = None;
         }
     }
 }

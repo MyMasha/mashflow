@@ -199,3 +199,17 @@ export function onUpdateEvent(handler) {
 export function restartApp(delayMs = 250) {
   return call('restartApp', Math.max(0, Math.round(Number(delayMs) || 0))) !== null;
 }
+
+/** Ouvre une URL externe via l'Intent Android (`MashFlowNative.openExternalUrl`) ou `window.open` sur le web. */
+export function openExternalUrl(url) {
+  const clean = String(url || '').trim();
+  if (!clean) return false;
+  const nativeRes = call('openExternalUrl', clean);
+  if (nativeRes === true || nativeRes === 'true') return true;
+  if (typeof window !== 'undefined' && typeof window.open === 'function') {
+    window.open(clean, '_blank', 'noopener');
+    return true;
+  }
+  return false;
+}
+

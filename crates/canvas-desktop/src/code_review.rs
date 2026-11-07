@@ -2210,7 +2210,7 @@ pub fn scan_content_for_review(raw_path: &str, content: &str) -> Vec<ReviewFindi
     findings
 }
 
-/// Scans a file on disk for syntax/delimiter errors AND the 5,000+ SAST/Secret vulnerability rules.
+/// Scans a file on disk for syntax/delimiter errors AND critical hardcoded secrets before `finish`.
 pub fn scan_file_for_review(raw_path: &str, full_path: &Path) -> Vec<String> {
     let mut issues = Vec::new();
     let Ok(content) = fs::read_to_string(full_path) else {
@@ -2223,9 +2223,16 @@ pub fn scan_file_for_review(raw_path: &str, full_path: &Path) -> Vec<String> {
         issues.push(format!("{raw_path}: {}", syntax_tag.trim()));
     }
 
-    // 2. 5,000+ Vulnerability & Secret SAST Engine
-    for finding in scan_content_for_review(raw_path, &content) {
-        issues.push(finding.format_for_file(raw_path));
+    // 2. Only block `finish` on Critical hardcoded secrets/private keys (CWE-798 / CWE-321),
+    // avoiding false-positive heuristic SAST rejections that forced redundant extra LLM turns.
+    if content.len() <= 65_536 {
+        for finding in scan_content_for_review(raw_path, &content) {
+            if finding.severity == ReviewSeverity::Critical
+                && matches!(finding.cwe, "CWE-798" | "CWE-321")
+            {
+                issues.push(finding.format_for_file(raw_path));
+            }
+        }
     }
 
     issues

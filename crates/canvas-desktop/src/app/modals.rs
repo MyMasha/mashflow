@@ -1165,34 +1165,59 @@ impl DesktopApp {
             }
         }
         if let Some((id, _)) = self.rename.clone() {
-            let mut open = true;
-            egui::Window::new(self.i18n.t("BUTTON$RENAME"))
+            let screen_rect = ctx.content_rect();
+            egui::Area::new(egui::Id::new("rename-modal-backdrop"))
+                .fixed_pos(screen_rect.min)
+                .order(egui::Order::Middle)
+                .show(ctx, |ui| {
+                    let (rect, _) = ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
+                    ui.painter()
+                        .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(150));
+                });
+            let mut close = false;
+            egui::Window::new(" mashflow-rename-dialog ")
+                .title_bar(false)
                 .collapsible(false)
                 .resizable(false)
+                .order(egui::Order::Foreground)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .open(&mut open)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(SURFACE)
+                        .stroke(egui::Stroke::new(1.0, BORDER_STRONG))
+                        .corner_radius(14.0)
+                        .inner_margin(22.0),
+                )
                 .show(ctx, |ui| {
+                    ui.set_width(400.0);
+                    if Self::dialog_header(ui, &self.i18n.t("BUTTON$RENAME")) {
+                        close = true;
+                    }
+                    ui.add_space(12.0);
                     let response = ui.add(
                         egui::TextEdit::singleline(&mut self.rename_text)
-                            .desired_width(f32::INFINITY),
+                            .desired_width(f32::INFINITY)
+                            .margin(egui::vec2(10.0, 9.0)),
                     );
                     if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         let title = self.rename_text.trim().to_string();
                         self.rename(id.clone(), title);
-                        self.rename = None;
+                        close = true;
                     }
+                    ui.add_space(14.0);
                     ui.horizontal(|ui| {
-                        if ui.button(self.i18n.t("BUTTON$CANCEL")).clicked() {
-                            self.rename = None;
-                        }
-                        if ui.button(self.i18n.t("BUTTON$SAVE")).clicked() {
+                        if Self::gold_button(ui, &self.i18n.t("BUTTON$SAVE")) {
                             let title = self.rename_text.trim().to_string();
                             self.rename(id.clone(), title);
-                            self.rename = None;
+                            close = true;
+                        }
+                        ui.add_space(6.0);
+                        if ui.button(self.i18n.t("BUTTON$CANCEL")).clicked() {
+                            close = true;
                         }
                     });
                 });
-            if !open {
+            if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.rename = None;
             }
         }
@@ -1232,88 +1257,213 @@ impl DesktopApp {
                     true,
                 ),
                 ConfirmKind::Rewind { .. } => (
-                    self.tr("Rewind & File Checkpoints", "Revenir à ce message (Time-Travel)"),
+                    self.tr("Rewind Conversation (Time-Travel)", "Revenir à ce message (Time-Travel)"),
                     self.tr(
-                        "Choose whether to restore modified files to their checkpoint state at this message, or only rewind the chat history.",
-                        "Choisissez si vous souhaitez aussi restaurer les fichiers modifiés (Checkpoints automatiques) à leur état exact à ce message, ou rembobiner uniquement le chat.",
+                        "Rewind the conversation to this point. You can either restore modified files from automatic checkpoints or rewind only the chat history.",
+                        "Rembobinez la conversation à ce point. Le message sera replacé dans la zone de saisie et vous pouvez choisir de restaurer ou non les fichiers modifiés.",
                     ),
-                    self.tr("💬 Chat only", "💬 Rembobiner uniquement le chat"),
-                    true,
+                    self.tr("Rewind chat only", "Rembobiner uniquement le chat"),
+                    false,
                 ),
             };
-            let mut open = true;
-            egui::Window::new(title)
+
+            let screen_rect = ctx.content_rect();
+            egui::Area::new(egui::Id::new("confirm-modal-backdrop"))
+                .fixed_pos(screen_rect.min)
+                .order(egui::Order::Middle)
+                .show(ctx, |ui| {
+                    let (rect, _) = ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
+                    ui.painter()
+                        .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(165));
+                });
+
+            let mut close = false;
+            egui::Window::new(" mashflow-confirm-dialog ")
+                .title_bar(false)
                 .collapsible(false)
                 .resizable(false)
+                .order(egui::Order::Foreground)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .open(&mut open)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(SURFACE)
+                        .stroke(egui::Stroke::new(1.0, BORDER_STRONG))
+                        .corner_radius(14.0)
+                        .inner_margin(22.0),
+                )
                 .show(ctx, |ui| {
-                    ui.set_width(480.0);
-                    ui.label(egui::RichText::new(message).size(13.0).color(MUTED));
-                    ui.add_space(14.0);
-                    ui.horizontal(|ui| {
-                        if ui.button(self.i18n.t("BUTTON$CANCEL")).clicked() {
-                            self.confirm = None;
-                        }
-                        if let ConfirmKind::Rewind { id, event_id } = confirm.clone() {
-                            let restore_btn = ui.add(
-                                egui::Button::new(
-                                    egui::RichText::new(self.tr(
-                                        "⏪ Restore files + Rewind",
-                                        "⏪ Restaurer les fichiers + Rembobiner",
-                                    ))
-                                    .color(BASE),
-                                )
-                                .fill(GOLD),
-                            );
-                            if restore_btn.clicked() {
-                                match store::restore_checkpoints_and_truncate_after(&id, &event_id) {
-                                    Ok(restored_files) => {
-                                        self.show_conversation(id);
-                                        self.refresh_git();
-                                        self.toast(
-                                            format!(
-                                                "Rembobiné + {} fichier(s) restauré(s) depuis les checkpoints.",
-                                                restored_files.1
-                                            ),
-                                            false,
-                                        );
-                                    }
-                                    Err(err) => self.toast(err, true),
-                                }
-                                self.confirm = None;
-                            }
-                        }
-                        let button = ui.add(
-                            egui::Button::new(egui::RichText::new(confirm_label).color(BASE))
-                                .fill(if danger { RED } else { ACCENT }),
+                    ui.set_width(460.0);
+                    if Self::dialog_header(ui, &title) {
+                        close = true;
+                    }
+                    ui.add_space(10.0);
+                    ui.label(
+                        egui::RichText::new(message)
+                            .font(egui::FontId::proportional(12.5))
+                            .color(TEXT_SOFT),
+                    );
+                    ui.add_space(18.0);
+
+                    if let ConfirmKind::Rewind { id, event_id } = confirm.clone() {
+                        // Primary option: Restore files + Rewind
+                        let (btn1_r, btn1_resp) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 38.0),
+                            egui::Sense::click(),
                         );
-                        if button.clicked() {
-                            match confirm.clone() {
-                                ConfirmKind::Delete { id, .. } => self.delete(id),
-                                ConfirmKind::Archive { id, .. } => self.archive(id),
-                                ConfirmKind::Stop { id } => self.pause(id),
-                                ConfirmKind::Rewind { id, event_id } => {
-                                    match store::truncate_after(&id, &event_id) {
-                                        Ok(_) => {
-                                            self.show_conversation(id);
-                                            self.toast(
-                                                self.tr(
-                                                    "Rewound to this message.",
-                                                    "Retour a ce message effectue.",
-                                                ),
-                                                false,
-                                            );
+                        let btn1_resp = btn1_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        ui.painter().rect_filled(
+                            btn1_r,
+                            8.0,
+                            if btn1_resp.hovered() {
+                                egui::Color32::from_rgb(0xE5, 0xB8, 0x69)
+                            } else {
+                                GOLD
+                            },
+                        );
+                        theme::rewind(
+                            ui.painter(),
+                            egui::pos2(btn1_r.left() + 18.0, btn1_r.center().y),
+                            14.0,
+                            BASE,
+                        );
+                        ui.painter().text(
+                            egui::pos2(btn1_r.left() + 36.0, btn1_r.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            self.tr(
+                                "Restore modified files + Rewind chat",
+                                "Restaurer les fichiers modifiés + Rembobiner",
+                            ),
+                            theme::semibold(12.5),
+                            BASE,
+                        );
+                        if btn1_resp.clicked() {
+                            self.pause(id.clone());
+                            self.stream_text.clear();
+                            self.stream_reasoning.clear();
+                            match store::rewind_conversation(&id, &event_id, true) {
+                                Ok((_, restored_files, user_text)) => {
+                                    if let Some(txt) = user_text {
+                                        if self.chat_input.trim().is_empty() {
+                                            self.chat_input = txt;
                                         }
-                                        Err(error) => self.toast(error, true),
                                     }
+                                    self.show_conversation(id.clone());
+                                    self.load_conversation_view(id.clone());
+                                    self.refresh_git();
+                                    self.toast(
+                                        format!(
+                                            "Conversation rembobinée ({} fichier(s) restauré(s)).",
+                                            restored_files
+                                        ),
+                                        false,
+                                    );
                                 }
+                                Err(err) => self.toast(err, true),
                             }
-                            self.confirm = None;
+                            close = true;
                         }
-                    });
+
+                        ui.add_space(8.0);
+
+                        // Secondary option: Rewind chat only
+                        let (btn2_r, btn2_resp) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 36.0),
+                            egui::Sense::click(),
+                        );
+                        let btn2_resp = btn2_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        ui.painter().rect_filled(
+                            btn2_r,
+                            8.0,
+                            if btn2_resp.hovered() {
+                                SURFACE_RAISED
+                            } else {
+                                BASE
+                            },
+                        );
+                        ui.painter().rect_stroke(
+                            btn2_r,
+                            8.0,
+                            egui::Stroke::new(
+                                1.0,
+                                if btn2_resp.hovered() { GOLD } else { BORDER_STRONG },
+                            ),
+                            egui::StrokeKind::Inside,
+                        );
+                        theme::rewind(
+                            ui.painter(),
+                            egui::pos2(btn2_r.left() + 18.0, btn2_r.center().y),
+                            13.5,
+                            TEXT_SOFT,
+                        );
+                        ui.painter().text(
+                            egui::pos2(btn2_r.left() + 36.0, btn2_r.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            &confirm_label,
+                            theme::semibold(12.0),
+                            TEXT,
+                        );
+                        if btn2_resp.clicked() {
+                            self.pause(id.clone());
+                            self.stream_text.clear();
+                            self.stream_reasoning.clear();
+                            match store::rewind_conversation(&id, &event_id, false) {
+                                Ok((_, _, user_text)) => {
+                                    if let Some(txt) = user_text {
+                                        if self.chat_input.trim().is_empty() {
+                                            self.chat_input = txt;
+                                        }
+                                    }
+                                    self.show_conversation(id.clone());
+                                    self.load_conversation_view(id.clone());
+                                    self.toast(
+                                        self.tr(
+                                            "Rewound to this message.",
+                                            "Retour à ce message effectué.",
+                                        ),
+                                        false,
+                                    );
+                                }
+                                Err(error) => self.toast(error, true),
+                            }
+                            close = true;
+                        }
+
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if ui.button(self.i18n.t("BUTTON$CANCEL")).clicked() {
+                                close = true;
+                            }
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            let fill_col = if danger { RED } else { GOLD };
+                            let button = ui.add(
+                                egui::Button::new(
+                                    egui::RichText::new(confirm_label)
+                                        .font(theme::semibold(12.0))
+                                        .color(BASE),
+                                )
+                                .fill(fill_col)
+                                .corner_radius(7.0)
+                                .min_size(egui::vec2(110.0, 32.0)),
+                            );
+                            if button.clicked() {
+                                match confirm.clone() {
+                                    ConfirmKind::Delete { id, .. } => self.delete(id),
+                                    ConfirmKind::Archive { id, .. } => self.archive(id),
+                                    ConfirmKind::Stop { id } => self.pause(id),
+                                    ConfirmKind::Rewind { .. } => {}
+                                }
+                                close = true;
+                            }
+                            ui.add_space(6.0);
+                            if ui.button(self.i18n.t("BUTTON$CANCEL")).clicked() {
+                                close = true;
+                            }
+                        });
+                    }
                 });
-            if !open {
+            if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.confirm = None;
             }
         }
@@ -1540,7 +1690,7 @@ impl DesktopApp {
 
                 let info = providers::provider(&self.settings_provider);
                 ui.add_space(12.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
                         egui::RichText::new(if info.id == "ollama" {
                             self.tr("2. API Key (optional for local Ollama)", "2. Clé API (optionnelle pour Ollama local)")
@@ -1557,18 +1707,40 @@ impl DesktopApp {
                     {
                         self.trigger_provider_oauth(info.id);
                     }
+                    let (api_key_url, api_key_label_fr) = providers::provider_api_key_url(info.id);
+                    if ui
+                        .link(
+                            egui::RichText::new(format!("{api_key_label_fr} ↗"))
+                                .size(11.5)
+                                .color(TEXT_SOFT),
+                        )
+                        .on_hover_text(api_key_url)
+                        .clicked()
+                    {
+                        providers::open_browser_url(api_key_url);
+                    }
                 });
                 ui.add_space(4.0);
-                ui.add(
+                let welcome_key_resp = ui.add(
                     egui::TextEdit::singleline(&mut self.settings_api_key)
                         .password(true)
                         .desired_width(f32::INFINITY)
                         .hint_text(if info.id == "ollama" {
                             "ollama"
+                        } else if info.id == "claude" {
+                            "sk-ant-... / code#state"
                         } else {
                             "AIzaSy... / sk-ant-... / sk-..."
                         }),
                 );
+                if (welcome_key_resp.changed() || welcome_key_resp.lost_focus())
+                    && info.id == "claude"
+                {
+                    let trimmed = self.settings_api_key.trim().to_string();
+                    if providers::looks_like_claude_oauth_code(&trimmed) {
+                        self.trigger_claude_code_exchange(&trimmed);
+                    }
+                }
 
                 ui.add_space(12.0);
                 ui.label(
@@ -3012,9 +3184,9 @@ impl DesktopApp {
                     )
                     .clicked()
                 {
-                    ctx.open_url(egui::OpenUrl::new_tab(
-                        "https://github.com/settings/tokens/new?scopes=repo&description=MashFlow-Private-Repos",
-                    ));
+                    let gh_url = "https://github.com/settings/tokens/new?scopes=repo&description=MashFlow-Private-Repos";
+                    providers::open_browser_url(gh_url);
+                    ctx.open_url(egui::OpenUrl::new_tab(gh_url));
                 }
 
                 ui.add_space(10.0);
@@ -3066,9 +3238,9 @@ impl DesktopApp {
                         )
                         .clicked()
                     {
-                        ctx.open_url(egui::OpenUrl::new_tab(
-                            "https://github.com/settings/personal-access-tokens/new",
-                        ));
+                        let gh_url = "https://github.com/settings/personal-access-tokens/new";
+                        providers::open_browser_url(gh_url);
+                        ctx.open_url(egui::OpenUrl::new_tab(gh_url));
                     }
                     ui.add_space(2.0);
                     if ui
@@ -3082,9 +3254,9 @@ impl DesktopApp {
                         )
                         .clicked()
                     {
-                        ctx.open_url(egui::OpenUrl::new_tab(
-                            "https://github.com/settings/tokens/new?scopes=repo,read:org&description=MashFlow-Organization",
-                        ));
+                        let gh_url = "https://github.com/settings/tokens/new?scopes=repo,read:org&description=MashFlow-Organization";
+                        providers::open_browser_url(gh_url);
+                        ctx.open_url(egui::OpenUrl::new_tab(gh_url));
                     }
                 }
 

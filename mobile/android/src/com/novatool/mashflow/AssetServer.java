@@ -145,31 +145,34 @@ public final class AssetServer {
                 client.close();
                 return;
             }
+            String[] parts = requestLine.split(" ");
+            String method = parts.length > 0 ? parts[0] : "GET";
+            String target = parts.length > 1 ? parts[1] : "/";
+            boolean isOAuthCallback = "GET".equalsIgnoreCase(method)
+                    && (target.startsWith("/oauth2callback") || target.startsWith("/oauth/callback"));
+
             // inspect headers for cross-site / DNS-rebinding protection
             boolean crossSite = false;
+            boolean badHost = false;
             String line;
             while ((line = reader.readLine()) != null && line.length() > 0) {
                 String lower = line.toLowerCase(Locale.ROOT);
                 if (lower.startsWith("sec-fetch-site:")) {
                     String val = lower.substring("sec-fetch-site:".length()).trim();
-                    if ("cross-site".equals(val)) {
+                    if ("cross-site".equals(val) && !isOAuthCallback) {
                         crossSite = true;
                     }
                 } else if (lower.startsWith("host:")) {
                     String hostVal = lower.substring("host:".length()).trim();
                     if (!hostVal.startsWith("127.0.0.1") && !hostVal.startsWith("localhost")) {
-                        crossSite = true;
+                        badHost = true;
                     }
                 }
             }
-            if (crossSite) {
+            if (crossSite || badHost) {
                 writeText(client, 403, "forbidden");
                 return;
             }
-
-            String[] parts = requestLine.split(" ");
-            String method = parts.length > 0 ? parts[0] : "GET";
-            String target = parts.length > 1 ? parts[1] : "/";
 
             // strip query / fragment
             int q = target.indexOf('?');

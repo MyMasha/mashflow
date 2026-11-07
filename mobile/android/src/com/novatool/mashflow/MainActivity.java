@@ -423,6 +423,23 @@ public class MainActivity extends Activity {
             }
         }
 
+        /** Ouvre une URL http/https externe dans le navigateur système (OAuth, GitHub, etc.). */
+        @JavascriptInterface
+        public boolean openExternalUrl(String url) {
+            if (url == null) return false;
+            String trimmed = url.trim();
+            if (!trimmed.startsWith("https://") && !trimmed.startsWith("http://")) return false;
+            try {
+                Intent view = new Intent(Intent.ACTION_VIEW, Uri.parse(trimmed));
+                view.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(view);
+                return true;
+            } catch (Exception error) {
+                Log.w("MashFlow", "openExternalUrl: " + error);
+                return false;
+            }
+        }
+
         /** « Installer des applications inconnues » accordé à MashFlow ? */
         @JavascriptInterface
         public boolean canInstallApk() {

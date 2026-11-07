@@ -520,13 +520,11 @@ pub fn complete_streaming_with_effort(
     let base_lower = base_url.to_ascii_lowercase();
     let is_deepseek = base_lower.contains("api.deepseek.com");
     let is_openrouter = base_lower.contains("openrouter.ai");
-    let is_anthropic = base_lower.contains("api.anthropic.com");
     let is_gemini = base_lower.contains("generativelanguage.googleapis.com");
     let is_openai = base_lower.contains("api.openai.com");
     let model_lower = model.trim().to_ascii_lowercase();
-    let use_ephemeral_cache = is_anthropic
-        || (is_openrouter
-            && (model_lower.starts_with("anthropic/") || model_lower.contains("claude")));
+    let use_ephemeral_cache =
+        is_openrouter && (model_lower.starts_with("anthropic/") || model_lower.contains("claude"));
 
     let wire_model_owned = normalize_wire_model_for_endpoint(base_url, model, effort);
     let mut wire_model = wire_model_owned.as_str();
@@ -560,34 +558,23 @@ pub fn complete_streaming_with_effort(
     if is_deepseek {
         if wire_model.eq_ignore_ascii_case("deepseek-reasoner") {
             let max_tok = match effort {
-                "low" => 8_192,
-                "medium" => 16_384,
-                "high" => 32_768,
-                _ => 48_000,
+                "low" | "none" => 8_192,
+                "medium" => 12_288,
+                "high" => 16_384,
+                _ => 32_768,
             };
             body["max_tokens"] = json!(max_tok);
         } else {
             body["max_tokens"] = json!(8192);
         }
     } else if is_openrouter {
-        if want_reasoning {
-            let or_effort = match effort {
-                "low" => "low",
-                "medium" => "medium",
-                _ => "high",
-            };
-            body["reasoning"] = json!({"effort": or_effort});
-        } else {
-            body["reasoning"] = json!({"exclude": true});
+        if matches!(effort, "high" | "max") {
+            body["reasoning"] = json!({"effort": "high"});
         }
     } else if is_gemini && (model_lower.contains("gemini-2.5") || model_lower.contains("gemini-3")) {
-        let gem_effort = match effort {
-            "none" => "none",
-            "low" => "low",
-            "medium" => "medium",
-            _ => "high",
-        };
-        body["reasoning_effort"] = json!(gem_effort);
+        if matches!(effort, "high" | "max") {
+            body["reasoning_effort"] = json!("high");
+        }
     } else if is_openai
         && (model_lower.starts_with("o1")
             || model_lower.starts_with("o3")
