@@ -532,21 +532,37 @@ pub fn complete_streaming_with_effort(
     let mut wire_messages = prepare_messages_for_wire(messages, use_ds_reasoner);
     let mut wire_tools = tools.to_vec();
 
-    if is_gemini && api_key.trim().starts_with("ya29.") {
-        let (fresh_tok, project_id) = crate::providers::ensure_fresh_gemini_oauth_session(api_key);
-        if let Ok(comp) = complete_gemini_code_assist_streaming(
-            &client,
-            &fresh_tok,
-            &project_id,
-            wire_model,
-            &wire_messages,
-            &wire_tools,
-            effort,
-            cancel,
-            on_text,
-            on_reasoning,
-        ) {
-            return Ok(comp);
+    if is_gemini {
+        let mut effective_key = api_key.trim().to_string();
+        if effective_key.is_empty() {
+            if let Some((detected_tok, _)) = crate::providers::try_detect_cli_or_env_token("gemini")
+            {
+                effective_key = detected_tok.trim().to_string();
+            }
+        }
+        if effective_key.is_empty() {
+            if let Ok((oauth_tok, _)) = crate::providers::start_browser_oauth_flow("gemini") {
+                effective_key = oauth_tok.trim().to_string();
+                let mut cfg = crate::providers::LlmConfig::load();
+                cfg.entry_mut("gemini").api_key = effective_key.clone();
+                cfg.save();
+            }
+        }
+        if effective_key.starts_with("ya29.") {
+            let (fresh_tok, project_id) =
+                crate::providers::ensure_fresh_gemini_oauth_session(&effective_key);
+            return complete_gemini_code_assist_streaming(
+                &client,
+                &fresh_tok,
+                &project_id,
+                wire_model,
+                &wire_messages,
+                &wire_tools,
+                effort,
+                cancel,
+                on_text,
+                on_reasoning,
+            );
         }
     }
     if use_ephemeral_cache {
@@ -933,8 +949,38 @@ fn sanitize_gemini_schema(schema: &Value) -> Value {
                         | "definitions"
                         | "examples"
                         | "default"
+                        | "minLength"
+                        | "maxLength"
+                        | "minimum"
+                        | "maximum"
+                        | "exclusiveMinimum"
+                        | "exclusiveMaximum"
+                        | "multipleOf"
+                        | "pattern"
+                        | "format"
+                        | "minItems"
+                        | "maxItems"
+                        | "uniqueItems"
+                        | "minProperties"
+                        | "maxProperties"
+                        | "anyOf"
+                        | "oneOf"
+                        | "allOf"
+                        | "not"
+                        | "title"
                 ) {
                     continue;
+                }
+                if k == "type" {
+                    if let Some(arr) = v.as_array() {
+                        let first_non_null = arr
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .find(|s| *s != "null")
+                            .unwrap_or("string");
+                        out.insert(k.clone(), json!(first_non_null));
+                        continue;
+                    }
                 }
                 out.insert(k.clone(), sanitize_gemini_schema(v));
             }
@@ -946,6 +992,25 @@ fn sanitize_gemini_schema(schema: &Value) -> Value {
         Value::Array(arr) => Value::Array(arr.iter().map(sanitize_gemini_schema).collect()),
         other => other.clone(),
     }
+}
+
+fn normalize_gemini_code_assist_model(model: &str) -> String {
+    let trimmed = model.trim();
+    let stripped = trimmed
+        .strip_prefix("models/")
+        .or_else(|| trimmed.strip_prefix("google/"))
+        .or_else(|| trimmed.strip_prefix("gemini/"))
+        .unwrap_or(trimmed)
+        .trim();
+    let lower = stripped.to_ascii_lowercase();
+    if lower.is_empty()
+        || lower.contains("argon")
+        || lower.contains("learnlm")
+        || !lower.starts_with("gemini-")
+    {
+        return "gemini-2.5-pro".to_string();
+    }
+    stripped.to_string()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -963,15 +1028,39 @@ fn complete_gemini_code_assist_streaming(
 ) -> Result<Completion, String> {
     use std::io::Read;
 
-    let clean_model = model
-        .trim()
-        .strip_prefix("models/")
-        .or_else(|| model.trim().strip_prefix("google/"))
-        .or_else(|| model.trim().strip_prefix("gemini/"))
-        .unwrap_or(model.trim());
+    let primary_model = normalize_gemini_code_assist_model(model);
+    let mut candidate_models = vec![primary_model.clone()];
+    for fb in ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"] {
+        if !candidate_models
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(fb))
+        {
+            candidate_models.push(fb.to_string());
+        }
+    }
 
     let mut system_parts: Vec<Value> = Vec::new();
     let mut contents: Vec<Value> = Vec::new();
+    let mut tc_id_to_name: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+
+    let push_or_merge_turn = |contents: &mut Vec<Value>, role: &str, mut parts: Vec<Value>| {
+        if parts.is_empty() {
+            parts.push(json!({"text": " "}));
+        }
+        if let Some(last) = contents.last_mut() {
+            if last.get("role").and_then(Value::as_str) == Some(role) {
+                if let Some(existing_parts) = last.get_mut("parts").and_then(Value::as_array_mut) {
+                    existing_parts.extend(parts);
+                    return;
+                }
+            }
+        }
+        contents.push(json!({
+            "role": role,
+            "parts": parts,
+        }));
+    };
 
     for msg in wire_messages {
         let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
@@ -984,21 +1073,34 @@ fn complete_gemini_code_assist_streaming(
             continue;
         }
         if role == "tool" {
+            let tc_id = msg
+                .get("tool_call_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let name = msg
                 .get("name")
-                .or_else(|| msg.get("tool_call_id"))
                 .and_then(Value::as_str)
-                .unwrap_or("tool");
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string())
+                .or_else(|| tc_id_to_name.get(tc_id).cloned())
+                .unwrap_or_else(|| {
+                    if !tc_id.is_empty() {
+                        tc_id.to_string()
+                    } else {
+                        "tool".to_string()
+                    }
+                });
             let content_str = msg.get("content").and_then(Value::as_str).unwrap_or("");
-            contents.push(json!({
-                "role": "user",
-                "parts": [{
+            push_or_merge_turn(
+                &mut contents,
+                "user",
+                vec![json!({
                     "functionResponse": {
                         "name": name,
                         "response": { "result": content_str }
                     }
-                }]
-            }));
+                })],
+            );
             continue;
         }
         let gemini_role = if role == "assistant" { "model" } else { "user" };
@@ -1018,6 +1120,7 @@ fn complete_gemini_code_assist_streaming(
         }
         if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
             for tc in tcs {
+                let tc_id = tc.get("id").and_then(Value::as_str).unwrap_or("");
                 if let Some(func) = tc.get("function") {
                     let fname = func.get("name").and_then(Value::as_str).unwrap_or("");
                     let fargs_str = func
@@ -1027,6 +1130,9 @@ fn complete_gemini_code_assist_streaming(
                     let fargs: Value =
                         serde_json::from_str(fargs_str).unwrap_or_else(|_| json!({}));
                     if !fname.is_empty() {
+                        if !tc_id.is_empty() {
+                            tc_id_to_name.insert(tc_id.to_string(), fname.to_string());
+                        }
                         parts.push(json!({
                             "functionCall": {
                                 "name": fname,
@@ -1037,13 +1143,7 @@ fn complete_gemini_code_assist_streaming(
                 }
             }
         }
-        if parts.is_empty() {
-            parts.push(json!({"text": " "}));
-        }
-        contents.push(json!({
-            "role": gemini_role,
-            "parts": parts,
-        }));
+        push_or_merge_turn(&mut contents, gemini_role, parts);
     }
 
     if contents.is_empty() {
@@ -1051,6 +1151,15 @@ fn complete_gemini_code_assist_streaming(
             "role": "user",
             "parts": [{"text": "Hello"}]
         }));
+    } else if contents.first().and_then(|c| c.get("role")).and_then(Value::as_str) == Some("model")
+    {
+        contents.insert(
+            0,
+            json!({
+                "role": "user",
+                "parts": [{"text": "Continue"}]
+            }),
+        );
     }
 
     let mut req_inner = json!({
@@ -1095,31 +1204,89 @@ fn complete_gemini_code_assist_streaming(
         }
     }
 
-    let envelope = json!({
-        "project": project_id,
-        "model": clean_model,
-        "request": req_inner,
-    });
+    let mut cur_token = access_token.trim().to_string();
+    let mut cur_project = if project_id.trim().is_empty() {
+        "rising-fact-p41fc".to_string()
+    } else {
+        project_id.trim().to_string()
+    };
+    let mut refreshed_auth = false;
+    let mut reauthed_browser = false;
+    let mut last_err = String::new();
+    let mut active_response = None;
+    let mut served_model_id = primary_model.clone();
 
-    let mut response = client
-        .post("https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse")
-        .bearer_auth(access_token.trim())
-        .header("Content-Type", "application/json")
-        .header("Accept", "text/event-stream")
-        .header("User-Agent", "google-api-nodejs-client/9.15.1")
-        .header(
-            "X-Goog-Api-Client",
-            "google-cloud-sdk vscode_cloudshelleditor/0.1",
-        )
-        .json(&envelope)
-        .send()
-        .map_err(|e| e.to_string())?;
+    let mut idx = 0;
+    while idx < candidate_models.len() {
+        let candidate_model = &candidate_models[idx];
+        let envelope = json!({
+            "project": cur_project,
+            "model": candidate_model,
+            "request": req_inner,
+        });
 
-    let status = response.status();
-    if !status.is_success() {
+        let resp_res = client
+            .post("https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse")
+            .bearer_auth(&cur_token)
+            .header("Content-Type", "application/json")
+            .header("Accept", "text/event-stream")
+            .header("User-Agent", "google-api-nodejs-client/9.15.1")
+            .header(
+                "X-Goog-Api-Client",
+                "google-cloud-sdk vscode_cloudshelleditor/0.1",
+            )
+            .json(&envelope)
+            .send();
+
+        let response = match resp_res {
+            Ok(r) => r,
+            Err(e) => return Err(e.to_string()),
+        };
+
+        let status = response.status();
+        if status.is_success() {
+            served_model_id = candidate_model.clone();
+            active_response = Some(response);
+            break;
+        }
+
         let err_body = response.text().unwrap_or_default();
-        return Err(error_text(status, &err_body));
+        last_err = error_text(status, &err_body);
+
+        if (status.as_u16() == 401 || status.as_u16() == 403) && !refreshed_auth {
+            refreshed_auth = true;
+            if let Some((new_tok, new_proj)) = crate::providers::force_refresh_gemini_oauth_token()
+            {
+                cur_token = new_tok;
+                if !new_proj.is_empty() {
+                    cur_project = new_proj;
+                }
+                continue;
+            }
+        }
+
+        if status.as_u16() == 401 && !reauthed_browser {
+            reauthed_browser = true;
+            if let Ok((new_tok, _)) = crate::providers::start_browser_oauth_flow("gemini") {
+                let mut cfg = crate::providers::LlmConfig::load();
+                cfg.entry_mut("gemini").api_key = new_tok.clone();
+                cfg.save();
+                let (fresh_tok, fresh_proj) =
+                    crate::providers::ensure_fresh_gemini_oauth_session(&new_tok);
+                cur_token = fresh_tok;
+                if !fresh_proj.is_empty() {
+                    cur_project = fresh_proj;
+                }
+                continue;
+            }
+        }
+
+        idx += 1;
     }
+
+    let Some(mut response) = active_response else {
+        return Err(last_err);
+    };
 
     let req_started = Instant::now();
     let mut first_token_at: Option<Instant> = None;
@@ -1253,7 +1420,7 @@ fn complete_gemini_code_assist_streaming(
         reasoning,
         tool_calls,
         usage,
-        model: Some(clean_model.to_string()),
+        model: Some(served_model_id),
     })
 }
 
@@ -1270,28 +1437,39 @@ pub fn test_connection(base_url: &str, api_key: &str, model: &str) -> Result<u12
         && api_key.trim().starts_with("ya29.")
     {
         let started = Instant::now();
-        let (fresh_tok, _proj) = crate::providers::ensure_fresh_gemini_oauth_session(api_key);
-        let resp = client
-            .post("https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist")
-            .bearer_auth(fresh_tok.trim())
-            .header("Content-Type", "application/json")
-            .header("User-Agent", "google-api-nodejs-client/9.15.1")
-            .header(
-                "X-Goog-Api-Client",
-                "google-cloud-sdk vscode_cloudshelleditor/0.1",
-            )
-            .json(&json!({
-                "metadata": {
-                    "ideType": "IDE_UNSPECIFIED",
-                    "platform": "PLATFORM_UNSPECIFIED",
-                    "pluginType": "GEMINI"
-                }
-            }))
-            .send()
-            .map_err(|e| e.to_string())?;
-        if resp.status().is_success() {
+        let (mut fresh_tok, _proj) = crate::providers::ensure_fresh_gemini_oauth_session(api_key);
+        let send_load = |tok: &str| {
+            client
+                .post("https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist")
+                .bearer_auth(tok.trim())
+                .header("Content-Type", "application/json")
+                .header("User-Agent", "google-api-nodejs-client/9.15.1")
+                .header(
+                    "X-Goog-Api-Client",
+                    "google-cloud-sdk vscode_cloudshelleditor/0.1",
+                )
+                .json(&json!({
+                    "metadata": {
+                        "ideType": "IDE_UNSPECIFIED",
+                        "platform": "PLATFORM_UNSPECIFIED",
+                        "pluginType": "GEMINI"
+                    }
+                }))
+                .send()
+        };
+        let mut resp = send_load(&fresh_tok).map_err(|e| e.to_string())?;
+        if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
+            if let Some((new_tok, _)) = crate::providers::force_refresh_gemini_oauth_token() {
+                fresh_tok = new_tok;
+                resp = send_load(&fresh_tok).map_err(|e| e.to_string())?;
+            }
+        }
+        let status = resp.status();
+        if status.is_success() {
             return Ok(started.elapsed().as_millis());
         }
+        let text = resp.text().unwrap_or_default();
+        return Err(error_text(status, &text));
     }
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let wire_model = if base_url.to_ascii_lowercase().contains("api.deepseek.com")
@@ -1352,33 +1530,41 @@ fn chat_completion_request(
     if base_url
         .to_ascii_lowercase()
         .contains("generativelanguage.googleapis.com")
-        && api_key.trim().starts_with("ya29.")
     {
-        let (fresh_tok, project_id) = crate::providers::ensure_fresh_gemini_oauth_session(api_key);
-        let model = body
-            .get("model")
-            .and_then(Value::as_str)
-            .unwrap_or("gemini-2.5-flash");
-        let messages = body
-            .get("messages")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let cancel = AtomicBool::new(false);
-        let mut noop_text = |_s: &str| {};
-        let mut noop_reas = |_s: &str| {};
-        if let Ok(comp) = complete_gemini_code_assist_streaming(
-            client,
-            &fresh_tok,
-            &project_id,
-            model,
-            &messages,
-            &[],
-            "none",
-            &cancel,
-            &mut noop_text,
-            &mut noop_reas,
-        ) {
+        let mut effective_key = api_key.trim().to_string();
+        if effective_key.is_empty() {
+            if let Some((detected_tok, _)) = crate::providers::try_detect_cli_or_env_token("gemini")
+            {
+                effective_key = detected_tok.trim().to_string();
+            }
+        }
+        if effective_key.starts_with("ya29.") {
+            let (fresh_tok, project_id) =
+                crate::providers::ensure_fresh_gemini_oauth_session(&effective_key);
+            let model = body
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("gemini-2.5-flash");
+            let messages = body
+                .get("messages")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let cancel = AtomicBool::new(false);
+            let mut noop_text = |_s: &str| {};
+            let mut noop_reas = |_s: &str| {};
+            let comp = complete_gemini_code_assist_streaming(
+                client,
+                &fresh_tok,
+                &project_id,
+                model,
+                &messages,
+                &[],
+                "none",
+                &cancel,
+                &mut noop_text,
+                &mut noop_reas,
+            )?;
             return Ok((comp.text, "stop".to_string()));
         }
     }
@@ -1740,6 +1926,64 @@ pub fn fetch_provider_models(
 
     let trimmed_base = base_url.trim().trim_end_matches('/');
     let trimmed_key = api_key.trim();
+
+    if provider_id == "gemini" {
+        let mut oauth_tok = if trimmed_key.starts_with("ya29.") {
+            Some(trimmed_key.to_string())
+        } else {
+            None
+        };
+        if oauth_tok.is_none() && trimmed_key.is_empty() {
+            if let Some((det, _)) = crate::providers::try_detect_cli_or_env_token("gemini") {
+                if det.trim().starts_with("ya29.") {
+                    oauth_tok = Some(det.trim().to_string());
+                }
+            }
+        }
+        if let Some(raw_tok) = oauth_tok {
+            let (fresh_tok, project_id) =
+                crate::providers::ensure_fresh_gemini_oauth_session(&raw_tok);
+            let mut models: Vec<String> = Vec::new();
+            if let Ok(resp) = client
+                .post("https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels")
+                .bearer_auth(fresh_tok.trim())
+                .header("Content-Type", "application/json")
+                .header("User-Agent", "google-api-nodejs-client/9.15.1")
+                .header(
+                    "X-Goog-Api-Client",
+                    "google-cloud-sdk vscode_cloudshelleditor/0.1",
+                )
+                .json(&json!({ "project": project_id }))
+                .send()
+            {
+                if resp.status().is_success() {
+                    if let Ok(val) = resp.json::<Value>() {
+                        if let Some(obj) = val.get("models").and_then(Value::as_object) {
+                            for k in obj.keys() {
+                                let clean = k.trim().strip_prefix("models/").unwrap_or(k.trim());
+                                if clean.starts_with("gemini-") && !clean.contains("argon") {
+                                    models.push(clean.to_string());
+                                }
+                            }
+                        } else {
+                            models.extend(parse_models_response("gemini", &val));
+                        }
+                    }
+                }
+            }
+            for default_m in [
+                "gemini-2.5-pro",
+                "gemini-2.5-flash",
+                "gemini-2.5-flash-lite",
+                "gemini-2.0-flash",
+            ] {
+                if !models.iter().any(|m| m.eq_ignore_ascii_case(default_m)) {
+                    models.push(default_m.to_string());
+                }
+            }
+            return Ok((filter_and_sort_model_ids("gemini", models), None));
+        }
+    }
 
     let mut endpoints: Vec<(String, Option<String>)> = match provider_id {
         "claude" => vec![("https://api.anthropic.com/v1/models".to_string(), None)],
@@ -2275,6 +2519,8 @@ fn filter_and_sort_model_ids(provider_id: &str, raw_ids: Vec<String>) -> Vec<Str
         "audio-preview",
         "search-preview",
         "computer-use",
+        "argon",
+        "learnlm",
     ];
 
     let openrouter_allowed_prefixes = [

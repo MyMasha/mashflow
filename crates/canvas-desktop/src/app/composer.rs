@@ -1700,6 +1700,11 @@ impl DesktopApp {
             if let Some((p_id, m_name)) = chosen_model {
                 self.llm.active = p_id.clone();
                 self.llm.entry_mut(&p_id).model = m_name.clone();
+                if self.llm.entry_mut(&p_id).api_key.trim().is_empty() {
+                    if let Some((token, _)) = providers::try_detect_cli_or_env_token(&p_id) {
+                        self.llm.entry_mut(&p_id).api_key = token;
+                    }
+                }
                 self.llm.save();
                 self.record_model_on_open_conversation(&m_name);
                 self.invalidate_context_tokens();
@@ -2345,7 +2350,7 @@ impl DesktopApp {
             self.slash_selected_idx = 0;
         }
 
-        // Handle Up/Down/Tab keys for slash menu navigation
+        // Handle Up/Down/Tab/Enter keys for slash menu navigation (works even if clicking a row unfocused TextEdit)
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
             self.slash_selected_idx = (self.slash_selected_idx + 1) % items.len();
         }
@@ -2357,10 +2362,17 @@ impl DesktopApp {
             };
         }
         let tab_pressed = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab));
+        let enter_pressed = if !ui.input(|i| i.modifiers.shift) && !ui.input(|i| i.modifiers.alt) {
+            ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+        } else {
+            false
+        };
 
         let mut chosen_idx: Option<(usize, bool)> = None;
         if tab_pressed {
             chosen_idx = Some((self.slash_selected_idx, true));
+        } else if enter_pressed {
+            chosen_idx = Some((self.slash_selected_idx, false));
         }
 
         egui::Frame::NONE
@@ -2468,6 +2480,7 @@ impl DesktopApp {
         ui.add_space(6.0);
 
         if let Some((idx, force_fill)) = chosen_idx {
+            let input_id = egui::Id::new(if is_home { "composer" } else { "chat-input" });
             if let Some((cmd, _, _, fill_only)) = items.get(idx) {
                 if force_fill || *fill_only {
                     let next = if cmd.ends_with('/') {
@@ -2481,8 +2494,18 @@ impl DesktopApp {
                         self.chat_input = next;
                     }
                     self.slash_selected_idx = 0;
+                    ui.ctx().memory_mut(|m| m.request_focus(input_id));
                 } else {
-                    self.try_execute_slash_command(cmd, is_home);
+                    if !self.try_execute_slash_command(cmd, is_home) {
+                        if is_home {
+                            self.composer = cmd.clone();
+                            self.submit();
+                        } else {
+                            self.chat_input = cmd.clone();
+                            self.send_chat();
+                        }
+                    }
+                    ui.ctx().memory_mut(|m| m.request_focus(input_id));
                 }
             }
         }

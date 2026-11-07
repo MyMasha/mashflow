@@ -984,7 +984,7 @@ pub fn discover_or_onboard_gemini_project(
 }
 
 /// Ensures the Google OAuth access token (`ya29....`) is fresh (auto-refreshing via `~/.gemini/oauth_creds.json`
-/// if expired or within 2 minutes of expiry) and returns `(fresh_access_token, project_id)`.
+/// if expired or within 5 minutes of expiry) and returns `(fresh_access_token, project_id)`.
 pub fn ensure_fresh_gemini_oauth_session(current_token: &str) -> (String, String) {
     let mut active_tok = current_token.trim().to_string();
     let mut project_id = String::new();
@@ -1005,15 +1005,22 @@ pub fn ensure_fresh_gemini_oauth_session(current_token: &str) -> (String, String
                 }
                 let now_ms = chrono::Utc::now().timestamp_millis();
                 let exp_ms = v.get("expiry_date").and_then(Value::as_i64).unwrap_or(0);
-                let needs_refresh = exp_ms > 0 && now_ms + 120_000 >= exp_ms;
+                let needs_refresh = exp_ms == 0 || now_ms + 300_000 >= exp_ms;
                 if needs_refresh {
                     if let Some(refreshed) = try_refresh_gemini_oauth_token(&creds_path, &v) {
                         active_tok = refreshed.clone();
                         v["access_token"] = serde_json::json!(refreshed);
+                    } else if exp_ms == 0 || now_ms < exp_ms {
+                        if let Some(stored_tok) = v.get("access_token").and_then(Value::as_str) {
+                            let st = stored_tok.trim();
+                            if !st.is_empty() {
+                                active_tok = st.to_string();
+                            }
+                        }
                     }
                 } else if let Some(stored_tok) = v.get("access_token").and_then(Value::as_str) {
                     let st = stored_tok.trim();
-                    if !st.is_empty() && active_tok.is_empty() {
+                    if !st.is_empty() {
                         active_tok = st.to_string();
                     }
                 }
@@ -1035,6 +1042,14 @@ pub fn ensure_fresh_gemini_oauth_session(current_token: &str) -> (String, String
         }
     }
 
+    if !active_tok.is_empty() && active_tok != current_token.trim() {
+        let mut cfg = LlmConfig::load();
+        if cfg.entry_mut("gemini").api_key.trim() != active_tok {
+            cfg.entry_mut("gemini").api_key = active_tok.clone();
+            cfg.save();
+        }
+    }
+
     if project_id.is_empty() && !active_tok.is_empty() {
         if let Ok(client) = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(12))
@@ -1047,6 +1062,47 @@ pub fn ensure_fresh_gemini_oauth_session(current_token: &str) -> (String, String
         project_id = "rising-fact-p41fc".to_string();
     }
     (active_tok, project_id)
+}
+
+/// Unconditionally refreshes the stored Google OAuth token in `~/.gemini/oauth_creds.json`
+/// using its `refresh_token` and syncs the new token back to `LlmConfig`.
+pub fn force_refresh_gemini_oauth_token() -> Option<(String, String)> {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(std::path::PathBuf::from)?;
+    let creds_path = home.join(".gemini").join("oauth_creds.json");
+    let text = fs::read_to_string(&creds_path).ok()?;
+    let mut v: Value = serde_json::from_str(&text).ok()?;
+    let refreshed = try_refresh_gemini_oauth_token(&creds_path, &v)?;
+    let mut project_id = v
+        .get("project_id")
+        .or_else(|| v.get("cloudaicompanionProject"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if project_id.is_empty() {
+        if let Ok(client) = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(12))
+            .build()
+        {
+            project_id = discover_or_onboard_gemini_project(&client, &refreshed);
+            if !project_id.is_empty() {
+                v["access_token"] = serde_json::json!(refreshed);
+                v["project_id"] = serde_json::json!(project_id);
+                if let Ok(pretty) = serde_json::to_string_pretty(&v) {
+                    let _ = fs::write(&creds_path, pretty);
+                }
+            }
+        }
+    }
+    if project_id.is_empty() {
+        project_id = "rising-fact-p41fc".to_string();
+    }
+    let mut cfg = LlmConfig::load();
+    cfg.entry_mut("gemini").api_key = refreshed.clone();
+    cfg.save();
+    Some((refreshed, project_id))
 }
 
 /// Refreshes a stored Google OAuth token in `~/.gemini/oauth_creds.json` using its `refresh_token`.
@@ -1175,12 +1231,15 @@ pub fn try_detect_cli_or_env_token(id: &str) -> Option<(String, String)> {
                         if rel.ends_with("oauth_creds.json") {
                             let now_ms = chrono::Utc::now().timestamp_millis();
                             let expiry = v.get("expiry_date").and_then(Value::as_i64).unwrap_or(0);
-                            if expiry > 0 && now_ms + 60_000 > expiry {
+                            if expiry == 0 || now_ms + 300_000 >= expiry {
                                 if let Some(refreshed) = try_refresh_gemini_oauth_token(&p, &v) {
                                     return Some((
                                         refreshed,
                                         "Compte Google OAuth (.gemini/oauth_creds.json)".to_string(),
                                     ));
+                                }
+                                if expiry > 0 && now_ms >= expiry {
+                                    continue;
                                 }
                             }
                         }
@@ -1386,7 +1445,16 @@ impl LlmConfig {
                     cached_models: Vec::new(),
                 }
             });
-            if entry.model.trim().is_empty() {
+            let prev_len = entry.cached_models.len();
+            entry
+                .cached_models
+                .retain(|m| !m.to_ascii_lowercase().contains("argon"));
+            if entry.cached_models.len() != prev_len {
+                changed = true;
+            }
+            if entry.model.trim().is_empty()
+                || entry.model.to_ascii_lowercase().contains("argon")
+            {
                 entry.model = info.default_model.to_string();
                 changed = true;
             }

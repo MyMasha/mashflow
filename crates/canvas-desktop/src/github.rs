@@ -1163,6 +1163,14 @@ pub fn pull(settings: &GitHubSettings, repo: &RepoConfig) -> Result<String, Stri
         if outcome_merge.success {
             return Ok("Dépôt mis à jour depuis GitHub.".to_string());
         }
+        let outcome_autostash = git(
+            &["pull", "--rebase", "--autostash", &url, &branch],
+            Some(&dir),
+            Some(tok),
+        );
+        if outcome_autostash.success {
+            return Ok("Dépôt mis à jour depuis GitHub (autostash).".to_string());
+        }
         last_err = redact_settings(&outcome.error_text(), settings);
     }
     // Fallback for public repositories when no token is configured
@@ -1178,6 +1186,14 @@ pub fn pull(settings: &GitHubSettings, repo: &RepoConfig) -> Result<String, Stri
     );
     if outcome_merge.success {
         return Ok("Dépôt public mis à jour depuis GitHub.".to_string());
+    }
+    let outcome_autostash = git(
+        &["pull", "--rebase", "--autostash", &public_url, &branch],
+        Some(&dir),
+        None,
+    );
+    if outcome_autostash.success {
+        return Ok("Dépôt public mis à jour depuis GitHub (autostash).".to_string());
     }
     if last_err.is_empty() {
         last_err = outcome.error_text();

@@ -2479,7 +2479,7 @@ impl DesktopApp {
                     egui::pos2(actions_rect.right() - 15.0, actions_rect.center().y),
                     egui::vec2(30.0, 30.0),
                 );
-                if running {
+                if running && !self.chat_input.trim_start().starts_with('/') {
                     let stop_resp = actions
                         .interact(send_rect, egui::Id::new("chat-stop"), egui::Sense::click())
                         .on_hover_cursor(egui::CursorIcon::PointingHand);

@@ -1060,6 +1060,12 @@ impl DesktopApp {
     pub(super) fn current_project_dir(&self) -> Option<String> {
         if let Screen::Conversation(ref id) = self.screen {
             if let Some(conv) = self.conversations.iter().find(|c| &c.id == id) {
+                if let Some(w) = conv.normalized_workspace() {
+                    let t = w.trim();
+                    if !t.is_empty() && !crate::model::is_internal_sandbox_workspace(t) {
+                        return Some(t.to_string());
+                    }
+                }
                 if let Some(ref w) = conv.selected_repository {
                     let t = w.trim();
                     if !t.is_empty() && !crate::model::is_internal_sandbox_workspace(t) {
@@ -1696,9 +1702,9 @@ impl DesktopApp {
     }
 
     pub(super) fn select_or_clone_github_repo(&mut self, repo: crate::github::RemoteRepo) {
-        // 1. If already present on disk (in `self.github.repos` or `ordered_local_projects`),
+        // 1. If already present on disk (in `self.github.repos`, `ordered_local_projects`, or `MashFlow-Projects`),
         // switch the workspace immediately AND still run `clone_or_open_repo` in the background
-        // so `git pull --ff-only` updates the local copy automatically.
+        // so `git pull` updates the local copy automatically.
         let short_name = repo
             .full_name
             .split('/')
@@ -1719,6 +1725,14 @@ impl DesktopApp {
                             && std::path::Path::new(&w.path).is_dir()
                     })
                     .map(|w| w.path)
+            })
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .or_else(|| std::env::var_os("HOME"))
+                    .map(std::path::PathBuf::from)
+                    .map(|p| p.join("Documents").join("MashFlow-Projects").join(short_name))
+                    .filter(|p| p.is_dir())
+                    .map(|p| p.to_string_lossy().into_owned())
             });
 
         if let Some(ref path) = existing_local {
@@ -1748,23 +1762,31 @@ impl DesktopApp {
             self.select_project_workspace(Some(path.clone()));
         }
 
-        if self.github_busy {
-            return;
-        }
+        // Never abort on `self.github_busy` here: background repo list polling sets `github_busy = true`
+        // while `/github` is open, and must never block an explicit `/github pull` or `/github clone`.
         self.github_busy = true;
-        self.toast(
+        self.push_toast(
+            Some(if existing_local.is_some() {
+                format!("GitHub Pull · {}", repo.full_name)
+            } else {
+                format!("GitHub Clone · {}", repo.full_name)
+            }),
             if existing_local.is_some() {
                 self.tr(
                     &format!("Pulling latest changes for {}…", repo.full_name),
-                    &format!("Mise à jour locale (git pull) de {}…", repo.full_name),
+                    &format!("Mise à jour locale (git pull) de {} en cours…", repo.full_name),
                 )
             } else {
                 self.tr(
-                    &format!("Cloning GitHub project {}…", repo.full_name),
-                    &format!("Clonage du dépôt GitHub {} en local…", repo.full_name),
+                    &format!("Cloning GitHub repository {}…", repo.full_name),
+                    &format!(
+                        "Clonage et synchronisation du dépôt {} dans Documents/MashFlow-Projects…",
+                        repo.full_name
+                    ),
                 )
             },
             false,
+            None,
         );
         let settings = self.github.clone();
         let full_name = repo.full_name.clone();
@@ -2377,6 +2399,7 @@ impl DesktopApp {
                     if conv.id == id || conv.parent_id.as_deref() == Some(id.as_str()) {
                         conv.selected_workspace = norm.clone();
                         conv.workspace_working_dir = norm.clone();
+                        conv.selected_repository = norm.clone();
                         if conv.id == id {
                             conv.updated_at = now_ts.clone();
                         }
@@ -3585,6 +3608,9 @@ impl DesktopApp {
         if raw_text.is_empty() && self.current_images().is_empty() {
             return;
         }
+        if self.current_images().is_empty() && self.try_execute_slash_command(&raw_text, false) {
+            return;
+        }
         let Screen::Conversation(id) = self.screen.clone() else {
             return;
         };
@@ -4143,16 +4169,24 @@ try {{ \
                             }
                             let _ = crate::github::save_settings(&self.github);
                             self.select_project_workspace(Some(local_path.clone()));
+                            self.refresh_project_branches();
                             self.refresh_git();
-                            self.toast(
+                            self.push_toast(
+                                Some(format!("Dépôt GitHub prêt ✓ · {full_name}")),
                                 self.tr(
-                                    &format!("GitHub repository {full_name} pulled & synced locally: {local_path}"),
-                                    &format!("Dépôt GitHub {full_name} à jour en local (git pull ✓) : {local_path}"),
+                                    &format!("Synced & active in workspace: {local_path}"),
+                                    &format!("Cloné / mis à jour (git pull) et activé dans la conversation : {local_path}"),
                                 ),
                                 false,
+                                None,
                             );
                         }
-                        Err(err) => self.toast(err, true),
+                        Err(err) => self.push_toast(
+                            Some("Erreur GitHub Pull / Clone".to_string()),
+                            err,
+                            true,
+                            None,
+                        ),
                     }
                 }
                 Msg::PromptEnhanced(target, result) => {
