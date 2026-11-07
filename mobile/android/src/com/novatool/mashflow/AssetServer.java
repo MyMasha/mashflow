@@ -163,9 +163,7 @@ public final class AssetServer {
                 }
             }
             if (crossSite) {
-                OutputStream out = client.getOutputStream();
-                writeResponse(out, "403 Forbidden", "text/plain; charset=utf-8", "Forbidden".getBytes("UTF-8"), false);
-                client.close();
+                writeText(client, 403, "forbidden");
                 return;
             }
 
