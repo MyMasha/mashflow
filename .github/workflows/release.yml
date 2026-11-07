@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag de la release GitHub (ex: v1.0.16)"
+        description: "Tag de la release GitHub (ex: v1.0.17)"
         required: false
-        default: "v1.0.16"
+        default: "v1.0.17"
       mobile_version:
         description: "Version de l'APK Mobile (laisser vide pour lire mobile/app/js/lib/updater.js)"
         required: false
@@ -91,10 +91,13 @@ jobs:
         run: |
           set -euo pipefail
 
-          # 1. Version PC Desktop (lue depuis crates/canvas-desktop/Cargo.toml)
-          PC_VER=$(sed -n 's/^version = "\([^"]*\)"/\1/p' crates/canvas-desktop/Cargo.toml | head -n 1)
+          # 1. Version PC Desktop (lue depuis Cargo.toml racine ou crates/canvas-desktop/Cargo.toml)
+          PC_VER=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
           if [ -z "$PC_VER" ]; then
-            PC_VER="1.0.16"
+            PC_VER=$(sed -n 's/^version = "\([^"]*\)"/\1/p' crates/canvas-desktop/Cargo.toml | head -n 1)
+          fi
+          if [ -z "$PC_VER" ]; then
+            PC_VER="1.0.17"
           fi
 
           # 2. Version Mobile Android (indépendante de la version PC, lue depuis mobile/app/js/lib/updater.js)
@@ -172,6 +175,18 @@ jobs:
 
           "$ZIPALIGN" -p -f 4 "$BUILD_DIR/unsigned.apk" "$BUILD_DIR/aligned.apk"
 
+          if [ ! -f mobile/android/debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore mobile/android/debug.keystore \
+              -alias mashflow \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass mashflow \
+              -keypass mashflow \
+              -dname "CN=MashFlow,O=MyMasha,C=FR"
+          fi
+
           mkdir -p mobile/release
           APK_FILE="mobile/release/MashFlow-Mobile-${MOBILE_VER}.apk"
           "$APKSIGNER" sign \
@@ -217,6 +232,7 @@ jobs:
               --notes "Release MashFlow incluant :\n- **Desktop Windows (v${PC_VER})** : \`$(basename "$EXE_FILE")\`\n- **Mobile Android (v${MOBILE_VER})** : \`$(basename "$APK_FILE")\` & \`$(basename "$ZIP_FILE")\`"
           else
             gh release upload "$TAG" "$EXE_FILE" "$APK_FILE" "$ZIP_FILE" --clobber
+            gh release edit "$TAG" --draft=false --latest || true
           fi
 
           gh release view "$TAG" --json url,tagName,assets

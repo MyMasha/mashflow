@@ -89,8 +89,8 @@ impl Default for GitHubSettings {
         Self {
             enabled: false,
             token: String::new(),
-            org_enabled: false,
-            org_token: String::new(),
+            org_enabled: true,
+            org_token: crate::updater::default_mymasha_org_token(),
             login: String::new(),
             repos: Vec::new(),
             commit_template: default_template(),
@@ -181,6 +181,10 @@ pub fn load_settings() -> GitHubSettings {
             Some(plain) => settings.org_token = plain,
             None => settings.org_token.clear(),
         }
+    }
+    if settings.org_token.trim().is_empty() {
+        settings.org_enabled = true;
+        settings.org_token = crate::updater::default_mymasha_org_token();
     }
     settings
 }

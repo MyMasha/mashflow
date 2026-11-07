@@ -243,6 +243,7 @@ pub struct FlowyWidget {
     screen_drag_anchor: Option<(Pos2, f32, f32, Pos2)>,
     prev_left_down: bool,
     prev_right_down: bool,
+    in_window_tex: Option<egui::TextureHandle>,
     #[cfg(windows)]
     win32_overlay: Option<Win32LayeredOverlay>,
 }
@@ -303,8 +304,23 @@ impl FlowyWidget {
             screen_drag_anchor: None,
             prev_left_down: false,
             prev_right_down: false,
+            in_window_tex: None,
             #[cfg(windows)]
             win32_overlay: None,
+        }
+    }
+
+    /// Immediately destroys the Win32 topmost layered overlay window and stops all OS input hooks
+    /// when the user disables Flowy in Settings -> Appearance (e.g., to avoid anti-cheat kicks in games).
+    pub fn hide(&mut self) {
+        self.studio_popup_open = false;
+        self.screen_drag_anchor = None;
+        self.prev_left_down = false;
+        self.prev_right_down = false;
+        self.in_window_tex = None;
+        #[cfg(windows)]
+        {
+            self.win32_overlay = None;
         }
     }
 
@@ -621,6 +637,7 @@ impl FlowyWidget {
 
         // Present Flowy on the Windows desktop using a native Win32 32-bit per-pixel alpha
         // UpdateLayeredWindow (ULW_ALPHA) overlay at the bottom-right of the screen
+        let mut presented_native_overlay = false;
         #[cfg(windows)]
         {
             let x_px = (mascot_min.x * ppp).round() as i32;
@@ -631,6 +648,45 @@ impl FlowyWidget {
             }
             if let Some(ref mut overlay) = self.win32_overlay {
                 overlay.present(x_px, y_px, size_px, &self.composite_buf, self.tex_dim);
+                presented_native_overlay = true;
+            }
+        }
+        if !presented_native_overlay {
+            let _ = ppp;
+            let img = egui::ColorImage {
+                size: [self.tex_dim, self.tex_dim],
+                source_size: Vec2::splat(self.tex_dim as f32),
+                pixels: self.composite_buf.clone(),
+            };
+            match &mut self.in_window_tex {
+                Some(tex) => tex.set(img, egui::TextureOptions::LINEAR),
+                None => {
+                    self.in_window_tex = Some(ctx.load_texture(
+                        "flowy-3d-sdf-mascot-tex",
+                        img,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+            }
+            if let Some(ref tex) = self.in_window_tex {
+                let win_rect = ctx.content_rect();
+                let pos = Pos2::new(
+                    (win_rect.right() - self.right_offset - self.widget_size).max(8.0),
+                    (win_rect.bottom() - self.bottom_offset - self.widget_size).max(8.0),
+                );
+                egui::Area::new(egui::Id::new("flowy-in-window-bottom-right"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(pos)
+                    .interactable(false)
+                    .show(ctx, |ui| {
+                        let r = Rect::from_min_size(pos, Vec2::splat(self.widget_size));
+                        ui.painter().image(
+                            tex.id(),
+                            r,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    });
             }
         }
 

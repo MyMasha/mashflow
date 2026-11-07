@@ -4980,6 +4980,7 @@ impl eframe::App for DesktopApp {
         self.draw_onboarding_dialog(&ctx);
         self.draw_command_menu(&ctx);
         self.draw_toast(&ctx);
+        self.show_3d_mascot = self.prefs.flowy_enabled;
         if self.show_3d_mascot {
             let active_conv_id = match &self.screen {
                 Screen::Conversation(id) => Some(id.clone()),
@@ -5014,6 +5015,8 @@ impl eframe::App for DesktopApp {
                 self.pending_question.is_some(),
             );
             self.flowy.show(&ctx);
+        } else {
+            self.flowy.hide();
         }
         let hovered_files_count = ctx.input(|i| i.raw.hovered_files.len());
         let dragging_into_chat = hovered_files_count > 0 || self.explorer_drag_source.is_some();

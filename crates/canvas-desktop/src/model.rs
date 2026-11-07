@@ -344,6 +344,10 @@ pub struct Prefs {
     /// Maximum number of unpinned projects shown inline in the left sidebar (`0` = all).
     #[serde(default = "default_sidebar_max_projects")]
     pub sidebar_max_projects: usize,
+    /// Whether the 3D SDF Flowy mascot overlay in the bottom-right corner is enabled (default `true`).
+    /// Can be disabled in Settings -> Appearance to avoid anti-cheat kicks in games.
+    #[serde(default = "default_true")]
+    pub flowy_enabled: bool,
 }
 
 impl Default for Prefs {
@@ -406,6 +410,7 @@ impl Default for Prefs {
             right_panel_open: false,
             sidebar_max_days: default_sidebar_max_days(),
             sidebar_max_projects: default_sidebar_max_projects(),
+            flowy_enabled: true,
         }
     }
 }

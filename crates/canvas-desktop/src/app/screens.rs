@@ -3894,6 +3894,85 @@ impl DesktopApp {
                                         self.trigger_update_check(true);
                                     }
                                 }
+                                ui.painter().hline(
+                                    r3.x_range(),
+                                    r3.bottom(),
+                                    egui::Stroke::new(1.0, sep_col),
+                                );
+
+                                // Row 4: Mascotte Flowy (en bas à droite) — anti-kick jeu
+                                let (r4, _) = ui.allocate_exact_size(
+                                    egui::vec2(content_w, 76.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().text(
+                                    egui::pos2(r4.left(), r4.center().y - 8.0),
+                                    egui::Align2::LEFT_CENTER,
+                                    self.tr(
+                                        "Flowy Mascot (bottom-right)",
+                                        "Mascotte Flowy (en bas à droite)",
+                                    ),
+                                    theme::semibold(13.5),
+                                    TEXT,
+                                );
+                                ui.painter().text(
+                                    egui::pos2(r4.left(), r4.center().y + 11.0),
+                                    egui::Align2::LEFT_CENTER,
+                                    self.tr(
+                                        "Disable while gaming if the overlay triggers anti-cheat kicks",
+                                        "Désactiver en jeu si l'overlay provoque un kick anti-cheat",
+                                    ),
+                                    egui::FontId::proportional(11.5),
+                                    MUTED,
+                                );
+                                let b4 = egui::Rect::from_min_size(
+                                    egui::pos2(r4.right() - box_w, r4.center().y - box_h / 2.0),
+                                    egui::vec2(box_w, box_h),
+                                );
+                                let b4_resp = ui
+                                    .interact(
+                                        b4,
+                                        egui::Id::new("settings-row-flowy-mascot"),
+                                        egui::Sense::click(),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                ui.painter().rect_filled(b4, 8.0, box_bg);
+                                ui.painter().rect_stroke(
+                                    b4,
+                                    8.0,
+                                    egui::Stroke::new(
+                                        1.0,
+                                        if b4_resp.hovered() { GOLD } else { box_border },
+                                    ),
+                                    egui::StrokeKind::Inside,
+                                );
+                                let flowy_on = self.prefs.flowy_enabled;
+                                let flowy_label = if flowy_on {
+                                    self.tr(
+                                        "Enabled  (Enabled · Disabled)",
+                                        "Activée  (Activée · Désactivée)",
+                                    )
+                                } else {
+                                    self.tr(
+                                        "Disabled — Game Mode  (Enabled · Disabled)",
+                                        "Désactivée — Mode Jeu  (Activée · Désactivée)",
+                                    )
+                                };
+                                ui.painter().text(
+                                    egui::pos2(b4.left() + 14.0, b4.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    flowy_label,
+                                    egui::FontId::proportional(13.0),
+                                    if flowy_on { TEXT } else { MUTED },
+                                );
+                                if b4_resp.clicked() {
+                                    self.prefs.flowy_enabled = !self.prefs.flowy_enabled;
+                                    self.show_3d_mascot = self.prefs.flowy_enabled;
+                                    if !self.show_3d_mascot {
+                                        self.flowy.hide();
+                                    }
+                                    self.save_prefs();
+                                }
                             }
                         }
 
