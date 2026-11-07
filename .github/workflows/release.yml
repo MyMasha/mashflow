@@ -11,6 +11,10 @@ on:
         description: "Version de l'APK Mobile (laisser vide pour lire mobile/app/js/lib/updater.js)"
         required: false
         default: ""
+      skip_windows_build:
+        description: "Utiliser l'installateur déjà présent dans release/desktop/ (true/false)"
+        required: false
+        default: "false"
   release:
     types: [published, created]
   push:
@@ -25,6 +29,7 @@ permissions:
 jobs:
   build-windows:
     name: Compiler MashFlow.exe & l'Installateur Windows (Inno Setup)
+    if: ${{ inputs.skip_windows_build != 'true' }}
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
@@ -61,6 +66,7 @@ jobs:
   upload-assets:
     name: Compiler l'APK Mobile & Publier la Release (Versions PC & Mobile séparées)
     needs: [build-windows]
+    if: ${{ always() && (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -70,6 +76,7 @@ jobs:
           fetch-depth: 0
 
       - name: Download Windows Installer Artifact
+        if: ${{ needs.build-windows.result == 'success' }}
         uses: actions/download-artifact@v4
         with:
           name: windows-installer
