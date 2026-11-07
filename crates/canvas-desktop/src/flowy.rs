@@ -2685,11 +2685,8 @@ mod tests {
                 img.put_pixel(x as u32, y as u32, image::Rgba([r, g, b, 255]));
             }
         }
-        let out_dir = std::path::Path::new(
-            r"C:\Users\rawsq\.gemini\antigravity\brain\30286100-94c4-4dca-b1f0-ff9e4bb97043\scratch",
-        );
-        let _ = std::fs::create_dir_all(out_dir);
-        img.save(out_dir.join("flowy_2580_verify.png"))
-            .expect("save preview png");
+        let out_path = std::env::temp_dir().join("flowy_2580_verify.png");
+        img.save(&out_path).expect("save preview png");
+        let _ = std::fs::remove_file(&out_path);
     }
 }
