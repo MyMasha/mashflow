@@ -206,11 +206,18 @@ export function render(app, params) {
   };
 
   const projectBtnLabel = el('span', { class: 'project-selector-btn__label', text: activeProjectLabel });
+  const branchBtnLabel = el('span', { text: activeBranchLabel });
   const projectMenu = el('div', {
     class: 'project-selector-menu hidden',
     hidden: true,
     dataset: { testid: 'project-selector-menu' },
   });
+  const branchMenu = el('div', {
+    class: 'project-selector-menu hidden',
+    hidden: true,
+    dataset: { testid: 'project-branch-menu' },
+  });
+  let projectCategory = 'all'; // 'all' | 'pc' | 'github'
 
   function selectWorkspace(wsLabel, sourceType) {
     activeProjectLabel = wsLabel;
@@ -223,18 +230,100 @@ export function render(app, params) {
     renderProjectMenu();
   }
 
+  function selectBranch(b) {
+    activeBranchLabel = b;
+    branchBtnLabel.textContent = b;
+    persistPatch({ githubBranch: b });
+    setMenuHidden(branchMenu, true);
+    toast(`Branche active : ${b}`, 'ok', 1600);
+    renderBranchMenu();
+  }
+
+  function renderBranchMenu() {
+    clear(branchMenu);
+    const branches = ['main', 'mobile', 'dev'];
+    if (activeBranchLabel && !branches.includes(activeBranchLabel)) {
+      branches.unshift(activeBranchLabel);
+    }
+    append(branchMenu, [
+      el('div', { class: 'project-menu__section-title', text: `Branches Git (${activeProjectLabel})` }),
+      ...branches.map((b) =>
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'project-menu__row',
+            dataset: {
+              branchName: b,
+              active: String(activeBranchLabel === b),
+            },
+            onclick: () => selectBranch(b),
+          },
+          iconEl('git-branch', 14),
+          el('span', { class: 'project-menu__label', text: b }),
+          activeBranchLabel === b ? el('span', { class: 'project-menu__check', text: '✓' }) : null,
+        ),
+      ),
+      el('div', { class: 'project-menu__divider' }),
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'project-menu__row project-menu__row--action',
+          dataset: { branchAction: 'new-branch' },
+          onclick: () => {
+            const custom =
+              typeof window !== 'undefined' && typeof window.prompt === 'function'
+                ? window.prompt('Nom de la branche Git :', activeBranchLabel || 'main')
+                : 'feat/update';
+            if (custom && custom.trim()) selectBranch(custom.trim());
+          },
+        },
+        iconEl('plus', 14),
+        el('span', { class: 'project-menu__label', text: 'Changer ou créer une branche…' }),
+      ),
+    ]);
+  }
+  renderBranchMenu();
+
   function renderProjectMenu() {
     clear(projectMenu);
     const thisPcItems = [
       settings.workingDir && !/^[\w.-]+\/[\w.-]+$/.test(settings.workingDir) ? settings.workingDir : '~/Desktop/mashflow',
       '~/Desktop/MashFlow-Mobile',
     ];
-    const githubItems = [
+    const githubOrgItems = [
       settings.githubRepo || 'MyMasha/mashflow',
       'MyMasha/mashflow-mobile',
     ];
 
-    append(projectMenu, [
+    const catBar = el(
+      'div',
+      { class: 'row', style: { gap: '4px', padding: '4px 6px', flexWrap: 'wrap' }, dataset: { testid: 'project-cat-tabs' } },
+      ...[
+        ['all', 'Récents & Tous'],
+        ['pc', 'This PC'],
+        ['github', 'GitHub'],
+      ].map(([id, label]) =>
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'chipbtn',
+            dataset: { projectCat: id, active: String(projectCategory === id) },
+            onclick: () => {
+              projectCategory = id;
+              renderProjectMenu();
+            },
+          },
+          el('span', { text: label }),
+        ),
+      ),
+    );
+
+    const pcSection = el(
+      'div',
+      { class: projectCategory === 'github' ? 'hidden' : '', hidden: projectCategory === 'github' },
       el('div', { class: 'project-menu__section-title', text: 'This PC (Dossiers du poste)' }),
       ...thisPcItems.map((p) =>
         el(
@@ -270,9 +359,14 @@ export function render(app, params) {
         iconEl('plus', 14),
         el('span', { class: 'project-menu__label', text: 'Parcourir un dossier sur ce PC…' }),
       ),
+    );
+
+    const ghSection = el(
+      'div',
+      { class: projectCategory === 'pc' ? 'hidden' : '', hidden: projectCategory === 'pc' },
       el('div', { class: 'project-menu__divider' }),
-      el('div', { class: 'project-menu__section-title', text: 'GitHub (@MyMasha)' }),
-      ...githubItems.map((repo) =>
+      el('div', { class: 'project-menu__section-title', text: 'GitHub · Organisation (@MyMasha) & Compte' }),
+      ...githubOrgItems.map((repo) =>
         el(
           'button',
           {
@@ -287,6 +381,7 @@ export function render(app, params) {
           },
           iconEl('github', 14),
           el('span', { class: 'project-menu__label', text: repo }),
+          el('span', { class: 'badge', style: { marginRight: '4px' }, text: repo.startsWith('MyMasha/') ? 'ORG' : 'PERSO' }),
           activeProjectLabel === repo ? el('span', { class: 'project-menu__check', text: '✓' }) : null,
         ),
       ),
@@ -298,14 +393,23 @@ export function render(app, params) {
           dataset: { projectAction: 'clone-github' },
           onclick: () => {
             const repoUrl = typeof window !== 'undefined' && typeof window.prompt === 'function'
-              ? window.prompt('Dépôt ou URL GitHub (owner/repo) :', 'MyMasha/mashflow')
+              ? window.prompt('Dépôt ou URL GitHub publique/privée (https://github.com/owner/repo ou owner/repo) :', 'https://github.com/MyMasha/mashflow')
               : 'MyMasha/mashflow';
-            if (repoUrl && repoUrl.trim()) selectWorkspace(repoUrl.trim(), 'github');
+            if (repoUrl && repoUrl.trim()) {
+              const cleaned = repoUrl.trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '');
+              selectWorkspace(cleaned, 'github');
+            }
           },
         },
         iconEl('plus', 14),
-        el('span', { class: 'project-menu__label', text: 'Cloner ou ouvrir un dépôt GitHub…' }),
+        el('span', { class: 'project-menu__label', text: 'Cloner via URL GitHub (public ou privé)…' }),
       ),
+    );
+
+    append(projectMenu, [
+      catBar,
+      pcSection,
+      ghSection,
       el('div', { class: 'project-menu__divider' }),
       el(
         'button',
@@ -328,6 +432,8 @@ export function render(app, params) {
   const projectSelectorBox = el(
     'div',
     { class: 'project-selector-box', dataset: { testid: 'project-selector-box' } },
+    projectMenu,
+    branchMenu,
     el(
       'div',
       { class: 'project-selector-bar' },
@@ -337,7 +443,11 @@ export function render(app, params) {
           type: 'button',
           class: 'chipbtn project-selector-btn',
           dataset: { testid: 'project-selector-btn' },
-          onclick: () => setMenuHidden(projectMenu, !projectMenu.hidden),
+          onclick: () => {
+            const willOpen = Boolean(projectMenu.hidden);
+            setMenuHidden(branchMenu, true);
+            setMenuHidden(projectMenu, !willOpen);
+          },
         },
         iconEl('folder', 14),
         projectBtnLabel,
@@ -348,14 +458,26 @@ export function render(app, params) {
         {
           type: 'button',
           class: 'chipbtn project-branch-btn',
-          onclick: () => app.navigate('#/settings'),
+          dataset: { testid: 'project-branch-btn' },
+          onclick: () => {
+            const willOpen = Boolean(branchMenu.hidden);
+            setMenuHidden(projectMenu, true);
+            setMenuHidden(branchMenu, !willOpen);
+          },
         },
         iconEl('git-branch', 13),
-        el('span', { text: activeBranchLabel }),
+        branchBtnLabel,
+        el('span', { class: 'project-selector-btn__chev', text: '▾' }),
       ),
     ),
-    projectMenu,
   );
+
+  const quickStarters = [
+    { icon: 'folder', title: 'Explorer le projet', prompt: 'Analyse la structure et l’architecture de ce projet.' },
+    { icon: 'terminal', title: 'Corriger un bug', prompt: 'Trouve et corrige le bug ou l’erreur de compilation.' },
+    { icon: 'sparkles', title: 'Refaire une UI', prompt: 'Améliore le design et l’ergonomie de l’interface.' },
+    { icon: 'git-branch', title: 'Revue Git & PR', prompt: 'Vérifie les derniers changements et prépare un résumé.' },
+  ];
 
   const emptyNode = el(
     'div',
@@ -363,7 +485,27 @@ export function render(app, params) {
     el('img', { class: 'home__logo', src: 'assets/favicon.svg', alt: '', width: '40', height: '40' }),
     el('div', { class: 'empty__title', text: t('home.title') }),
     el('div', { class: 'empty__sub', text: t('chat.empty') }),
-    projectSelectorBox,
+    el(
+      'div',
+      { class: 'pc-quick-grid', dataset: { testid: 'pc-quick-grid' } },
+      ...quickStarters.map((q) =>
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'pc-quick-card',
+            onclick: () => {
+              if (state.nodes && state.nodes.input) {
+                state.nodes.input.value = q.prompt;
+                state.nodes.input.focus();
+              }
+            },
+          },
+          iconEl(q.icon, 15),
+          el('span', { text: q.title }),
+        ),
+      ),
+    ),
     !hasKey && app.mode !== 'pc'
       ? el(
           'button',
@@ -816,7 +958,7 @@ export function render(app, params) {
     ),
   );
 
-  const dock = el('div', { class: 'composer-dock' }, composer);
+  const dock = el('div', { class: 'composer-dock' }, composer, projectSelectorBox);
 
   root.appendChild(statusLine);
   root.appendChild(scroller);

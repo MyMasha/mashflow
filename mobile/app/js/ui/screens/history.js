@@ -423,55 +423,75 @@ export function render(app) {
       return;
     }
 
-    const card = el('div', { class: 'card' });
+    const grouped = new Map();
     for (const conv of rows) {
-      card.appendChild(
+      const proj = conv.workingDir || (app.settings && app.settings.githubRepo) || 'MashFlow';
+      if (!grouped.has(proj)) grouped.set(proj, []);
+      grouped.get(proj).push(conv);
+    }
+
+    for (const [proj, groupRows] of grouped.entries()) {
+      const isGh = /^[\w.-]+\/[\w.-]+$/.test(proj) && !proj.includes(':') && !proj.startsWith('/');
+      const card = el(
+        'div',
+        { class: 'card history-project-card', style: { marginBottom: '10px' }, dataset: { projectCard: proj } },
         el(
           'div',
-          { class: 'listrow' },
-          el('span', { class: `dot dot--${conv.status === 'running' ? 'ok pulse' : conv.status === 'error' ? 'error' : 'idle'}`, style: { marginTop: '6px' } }),
-          el(
-            'button',
-            {
-              class: 'listrow__main',
-              style: { textAlign: 'left' },
-              onclick: () => {
-                app.currentId = conv.id;
-                app.navigate(`#/chat?id=${encodeURIComponent(conv.id)}`);
-              },
-            },
-            el('span', { class: 'listrow__title', text: conv.title || t('history.untitled') }),
-            el(
-              'span',
-              { class: 'listrow__meta' },
-              el('span', { text: relTime(conv.updatedAt) || '—' }),
-              conv.workingDir ? el('span', { class: 'pill' }, iconEl('folder', 11), el('span', { class: 'pill__txt', text: conv.workingDir })) : null,
-              conv.pinned ? el('span', { class: 'pill pill--gold', text: t('history.pin') }) : null,
-            ),
-          ),
-          el(
-            'div',
-            { class: 'listrow__actions' },
-            el(
-              'button',
-              { class: 'iconbtn iconbtn--sm', title: t('history.pin'), 'aria-label': t('history.pin'), dataset: { action: 'pin' }, onclick: () => act(app, conv, 'pin', paint) },
-              iconEl('pin', 15),
-            ),
-            el(
-              'button',
-              { class: 'iconbtn iconbtn--sm', title: t('history.archive'), 'aria-label': t('history.archive'), dataset: { action: 'archive' }, onclick: () => act(app, conv, 'archive', paint) },
-              iconEl('archive', 15),
-            ),
-            el(
-              'button',
-              { class: 'iconbtn iconbtn--sm', title: t('history.delete'), 'aria-label': t('history.delete'), dataset: { action: 'delete' }, onclick: () => act(app, conv, 'delete', paint) },
-              iconEl('trash', 15),
-            ),
-          ),
+          { class: 'card__head', style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+          iconEl(isGh ? 'github' : 'folder', 15),
+          el('h3', { style: { flex: '1', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, text: proj }),
+          el('span', { class: 'badge', text: String(groupRows.length) }),
         ),
       );
+      for (const conv of groupRows) {
+        card.appendChild(
+          el(
+            'div',
+            { class: 'listrow' },
+            el('span', { class: `dot dot--${conv.status === 'running' ? 'ok pulse' : conv.status === 'error' ? 'error' : 'idle'}`, style: { marginTop: '6px' } }),
+            el(
+              'button',
+              {
+                class: 'listrow__main',
+                style: { textAlign: 'left' },
+                onclick: () => {
+                  app.currentId = conv.id;
+                  app.navigate(`#/chat?id=${encodeURIComponent(conv.id)}`);
+                },
+              },
+              el('span', { class: 'listrow__title', text: conv.title || t('history.untitled') }),
+              el(
+                'span',
+                { class: 'listrow__meta' },
+                el('span', { text: relTime(conv.updatedAt) || '—' }),
+                conv.workingDir ? el('span', { class: 'pill' }, iconEl('folder', 11), el('span', { class: 'pill__txt', text: conv.workingDir })) : null,
+                conv.pinned ? el('span', { class: 'pill pill--gold', text: t('history.pin') }) : null,
+              ),
+            ),
+            el(
+              'div',
+              { class: 'listrow__actions' },
+              el(
+                'button',
+                { class: 'iconbtn iconbtn--sm', title: t('history.pin'), 'aria-label': t('history.pin'), dataset: { action: 'pin' }, onclick: () => act(app, conv, 'pin', paint) },
+                iconEl('pin', 15),
+              ),
+              el(
+                'button',
+                { class: 'iconbtn iconbtn--sm', title: t('history.archive'), 'aria-label': t('history.archive'), dataset: { action: 'archive' }, onclick: () => act(app, conv, 'archive', paint) },
+                iconEl('archive', 15),
+              ),
+              el(
+                'button',
+                { class: 'iconbtn iconbtn--sm', title: t('history.delete'), 'aria-label': t('history.delete'), dataset: { action: 'delete' }, onclick: () => act(app, conv, 'delete', paint) },
+                iconEl('trash', 15),
+              ),
+            ),
+          ),
+        );
+      }
+      listHost.appendChild(card);
     }
-    listHost.appendChild(card);
   }
 
   return root;

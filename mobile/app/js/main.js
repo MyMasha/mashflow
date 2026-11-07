@@ -343,37 +343,85 @@ function renderDrawer() {
   const list = (app.conversations || []).slice(0, 30);
   if (!list.length) {
     body.appendChild(el('div', { class: 'dim', style: { padding: '8px 12px', fontSize: '12.5px' }, text: t('nav.noConversations') }));
+  } else {
+    const byProject = new Map();
+    for (const conv of list) {
+      const proj = conv.workingDir || (app.settings && app.settings.githubRepo) || 'MashFlow';
+      if (!byProject.has(proj)) byProject.set(proj, []);
+      byProject.get(proj).push(conv);
+    }
+    for (const [proj, convs] of byProject.entries()) {
+      const shortProj = proj.split(/[\\/]/).filter(Boolean).pop() || proj;
+      const isGh = /^[\w.-]+\/[\w.-]+$/.test(proj) && !proj.includes(':') && !proj.startsWith('/');
+      const group = el(
+        'div',
+        { class: 'drawer-project-group', dataset: { projectGroup: proj } },
+        el(
+          'div',
+          { class: 'drawer-project-head' },
+          iconEl(isGh ? 'github' : 'folder', 13),
+          el('span', { class: 'drawer-project-head__name', text: isGh ? proj : shortProj }),
+          el('span', { class: 'badge', text: String(convs.length) }),
+        ),
+      );
+      for (const conv of convs) {
+        group.appendChild(
+          el(
+            'button',
+            {
+              class: 'convcard',
+              dataset: { active: String(app.currentId === conv.id) },
+              onclick: () => {
+                closeDrawer();
+                app.navigate(`#/chat?id=${encodeURIComponent(conv.id)}`);
+              },
+            },
+            el(
+              'div',
+              { class: 'convcard__top' },
+              el('span', { class: `dot dot--${conv.status === 'error' ? 'error' : conv.status === 'running' ? 'ok pulse' : 'idle'}`, style: { width: '6px', height: '6px' } }),
+              el('span', { class: 'convcard__title', text: conv.title }),
+            ),
+            el(
+              'div',
+              { class: 'convcard__meta' },
+              el('span', { text: relTime(conv.updatedAt) || '—' }),
+              conv.workingDir
+                ? el(
+                    'span',
+                    { class: 'convcard__folder' },
+                    iconEl('folder', 12),
+                    el('span', { text: shortProj }),
+                  )
+                : null,
+            ),
+          ),
+        );
+      }
+      body.appendChild(group);
+    }
   }
-  for (const conv of list) {
-    body.appendChild(
+
+  const pendingUpdate = typeof document !== 'undefined' ? document.documentElement.dataset.update || '' : '';
+  if (pendingUpdate) {
+    foot.appendChild(
       el(
         'button',
         {
-          class: 'convcard',
-          dataset: { active: String(app.currentId === conv.id) },
+          type: 'button',
+          class: 'drawer-update-banner',
+          dataset: { testid: 'drawer-update-banner' },
           onclick: () => {
             closeDrawer();
-            app.navigate(`#/chat?id=${encodeURIComponent(conv.id)}`);
+            app.navigate('#/settings');
           },
         },
+        iconEl('refresh', 15),
         el(
           'div',
-          { class: 'convcard__top' },
-          el('span', { class: `dot dot--${conv.status === 'error' ? 'error' : conv.status === 'running' ? 'ok pulse' : 'idle'}`, style: { width: '6px', height: '6px' } }),
-          el('span', { class: 'convcard__title', text: conv.title }),
-        ),
-        el(
-          'div',
-          { class: 'convcard__meta' },
-          el('span', { text: relTime(conv.updatedAt) || '—' }),
-          conv.workingDir
-            ? el(
-                'span',
-                { class: 'convcard__folder' },
-                iconEl('folder', 12),
-                el('span', { text: conv.workingDir.split(/[\\/]/).filter(Boolean).pop() || conv.workingDir }),
-              )
-            : null,
+          { style: { flex: '1', minWidth: 0, textAlign: 'left' } },
+          el('div', { style: { fontWeight: '600', fontSize: '12.5px' }, text: `Mise à jour Mobile v${pendingUpdate}` }),
+          el('div', { class: 'dim', style: { fontSize: '11px' }, text: 'Toucher pour installer l’APK' }),
         ),
       ),
     );
@@ -392,6 +440,7 @@ function renderDrawer() {
       },
       iconEl('settings', 18),
       el('span', { class: 'navrow__label', text: t('nav.settings') }),
+      el('span', { class: 'badge mono', text: `v${updater.localVersion()}` }),
       el('span', { class: `dot ${app.mode === 'pc' ? 'dot--ok' : 'dot--gold'}` }),
     ),
   );

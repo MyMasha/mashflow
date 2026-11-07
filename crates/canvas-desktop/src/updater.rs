@@ -432,7 +432,7 @@ pub fn check_for_update(
                 if path.is_empty() || sha.is_empty() {
                     continue;
                 }
-                if let Some(ver_part) = path.strip_prefix("version-") {
+                if let Some(ver_part) = path.strip_prefix("desktop-version-") {
                     if !ver_part.contains('/')
                         && parse_semver(ver_part) > parse_semver(&source_tag_ver)
                     {

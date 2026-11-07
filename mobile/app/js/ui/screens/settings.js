@@ -27,8 +27,12 @@ const AGENT_MODES = ['code', 'architect', 'debug', 'autonomous', 'fast'];
 
 const PROVIDER_SHORT = {
   gemini: 'Gemini',
-  openai: 'OpenAI',
+  openai: 'ChatGPT',
   anthropic: 'Claude',
+  deepseek: 'DeepSeek',
+  kimi: 'Kimi',
+  mimo: 'MiMo',
+  openrouter: 'OpenRouter',
   custom: 'Custom',
 };
 
@@ -36,6 +40,10 @@ const PROVIDER_LABELS = {
   gemini: 'settings.aiProviderGemini',
   openai: 'settings.aiProviderOpenai',
   anthropic: 'settings.aiProviderAnthropic',
+  deepseek: 'DeepSeek',
+  kimi: 'Kimi (Moonshot)',
+  mimo: 'MiMo (Xiaomi)',
+  openrouter: 'OpenRouter',
   custom: 'settings.aiProviderCustom',
 };
 
@@ -43,13 +51,21 @@ const KEY_HINTS = {
   gemini: 'settings.aiKeyHintGemini',
   openai: 'settings.aiKeyHintOpenai',
   anthropic: 'settings.aiKeyHintAnthropic',
+  deepseek: 'settings.aiKeyHintOpenai',
+  kimi: 'settings.aiKeyHintOpenai',
+  mimo: 'settings.aiKeyHintOpenai',
+  openrouter: 'settings.aiKeyHintOpenai',
   custom: 'settings.aiKeyHintCustom',
 };
 
 const QUICK_MODELS = {
-  gemini: ['gemini-2.0-flash', 'gemini-2.5-flash', 'gemini-2.5-pro'],
-  openai: ['gpt-4o-mini', 'gpt-4o', 'o3-mini'],
-  anthropic: ['claude-3-5-sonnet-latest', 'claude-3-5-haiku-latest'],
+  gemini: ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'],
+  openai: ['gpt-4o', 'gpt-4o-mini', 'gpt-4.1', 'o3-mini'],
+  anthropic: ['claude-sonnet-4-6', 'claude-opus-4-6', 'claude-3-5-sonnet-latest'],
+  deepseek: ['deepseek-chat', 'deepseek-reasoner'],
+  kimi: ['kimi-k2.5', 'kimi-k2-turbo-preview', 'moonshot-v1-128k'],
+  mimo: ['mimo-v2-flash', 'mimo-v2-pro', 'mimo-7b-rl'],
+  openrouter: ['anthropic/claude-sonnet-4', 'google/gemini-2.5-pro', 'deepseek/deepseek-chat'],
   custom: ['llama3.1', 'deepseek-coder', 'qwen2.5-coder'],
 };
 
@@ -60,7 +76,7 @@ export function render(app) {
   /** Persistance muette : aucun re-render, aucune notification. */
   const silent = (patch) => app.setSettings(patch, { silent: true });
 
-  /* --- 1. Barre compacte en haut : Statut Clé IA + Version + Bouton MAJ en 1 clic --- */
+  /* --- 1. Barre compacte en haut : Statut Clé IA + Versions Mobile & PC séparées + Bouton MAJ en 1 clic --- */
   const hasAiKey = Boolean(String(s.aiApiKey || '').trim());
   const aiBadge = el(
     'span',
@@ -73,11 +89,17 @@ export function render(app) {
   );
 
   const localVer = updater.localVersion();
+  const pcVer = (app.pcHealth && app.pcHealth.version) || updater.DESKTOP_VERSION || '1.0.16';
   const apkVer = typeof appVersion === 'function' ? appVersion() : '';
   const verBadge = el(
     'span',
-    { class: 'pill mono' },
-    el('span', { class: 'pill__txt', text: `Version ${localVer}` }),
+    { class: 'pill mono', dataset: { testid: 'settings-version-mobile' } },
+    el('span', { class: 'pill__txt', text: `Mobile v${localVer}` }),
+  );
+  const pcVerBadge = el(
+    'span',
+    { class: 'pill mono', dataset: { testid: 'settings-version-pc' } },
+    el('span', { class: 'pill__txt', text: `PC v${pcVer}` }),
   );
 
   const updateStatus = el('div', { class: 'field__hint', style: { marginTop: '6px' }, hidden: true });
@@ -158,7 +180,7 @@ export function render(app) {
     el(
       'div',
       { class: 'row', style: { justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
-      el('div', { class: 'row', style: { gap: '6px', alignItems: 'center', flexWrap: 'wrap' } }, aiBadge, verBadge),
+      el('div', { class: 'row', style: { gap: '6px', alignItems: 'center', flexWrap: 'wrap' } }, aiBadge, verBadge, pcVerBadge),
       el('div', { class: 'row', style: { gap: '6px', alignItems: 'center' } }, checkBtn, installBtn),
     ),
     updateStatus,
@@ -219,7 +241,7 @@ export function render(app) {
   /* --- Onglet 1 : IA (Court, visuel : Fournisseur -> Clé -> Modèle & Test) --- */
   addSection('ai', 'sparkles', t('settings.ai'), aiRows(app, silent, s, aiBadge));
 
-  /* --- Onglet 2 : GitHub (Token + Dépôt/Branche sur 1 ligne + Tester) --- */
+  /* --- Onglet 2 : GitHub (Token Compte personnel + Token Organisation @MyMasha + Dépôt/Branche) --- */
   const ghTokenInput = input(s.githubToken, 'ghp_…', (v) => silent({ githubToken: v.trim() }), { type: 'password' });
   const pasteGhBtn = el('button', {
     class: 'btn btn--ghost btn--sm',
@@ -237,11 +259,21 @@ export function render(app) {
       toast(t('settings.saved'), 'ok', 1600);
     },
   });
+  const ghOrgTokenInput = input(
+    s.githubOrgToken || '',
+    'github_pat_… (@MyMasha)',
+    (v) => silent({ githubOrgToken: v.trim() }),
+    { type: 'password' },
+  );
 
   addSection('github', 'github', t('settings.github'), [
     field(
-      t('settings.githubToken'),
+      `${t('settings.githubToken')} (Compte personnel)`,
       el('div', { class: 'row', style: { gap: '6px' } }, ghTokenInput, pasteGhBtn),
+    ),
+    field(
+      'Token Organisation (@MyMasha)',
+      ghOrgTokenInput,
     ),
     el(
       'div',
@@ -446,9 +478,12 @@ function aiRows(app, silent, s, heroBadge) {
   const keyNode = input(
     s.aiApiKey || '',
     'AIza… / sk-…',
-    async (v) => {
+    (v) => {
       const clean = normalizeKey(v);
-      if (await tryExchangeClaudeCodeIfNeeded(clean)) return;
+      if ((provider === 'anthropic' || provider === 'claude') && ai.looksLikeClaudeOAuthCode(clean)) {
+        tryExchangeClaudeCodeIfNeeded(clean);
+        return;
+      }
       silent({ aiApiKey: clean });
       paintStatus();
     },
