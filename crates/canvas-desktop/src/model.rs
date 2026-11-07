@@ -685,6 +685,40 @@ fn content_text(value: &Value) -> String {
 }
 
 fn action_detail(action: &Value) -> String {
+    if let Some(edits) = action.get("edits").and_then(Value::as_array) {
+        let default_path = action.get("path").and_then(Value::as_str).unwrap_or("");
+        let mut paths: Vec<String> = Vec::new();
+        let mut sections: Vec<String> = Vec::new();
+        for (idx, item) in edits.iter().enumerate() {
+            let p = item
+                .get("path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(default_path);
+            if !p.is_empty() && !paths.iter().any(|existing| existing == p) {
+                paths.push(p.to_string());
+            }
+            let old_s = item.get("old_string").and_then(Value::as_str).unwrap_or("");
+            let new_s = item.get("new_string").and_then(Value::as_str).unwrap_or("");
+            let label = if p.is_empty() {
+                format!("Edit #{}", idx + 1)
+            } else {
+                format!("Edit #{} ({p})", idx + 1)
+            };
+            sections.push(format!("{label}:\n--- old\n{old_s}\n+++ new\n{new_s}"));
+        }
+        let header = if !paths.is_empty() {
+            paths.join(", ")
+        } else if !default_path.is_empty() {
+            default_path.to_string()
+        } else {
+            format!("{} edit(s)", edits.len())
+        };
+        if sections.is_empty() {
+            return header;
+        }
+        return format!("{header}\n\n{}", sections.join("\n\n"));
+    }
     for key in [
         "command",
         "path",
@@ -694,10 +728,13 @@ fn action_detail(action: &Value) -> String {
         "url",
         "content",
         "code",
+        "patch",
     ] {
         if let Some(value) = action.get(key) {
             if let Some(text) = value.as_str() {
-                return text.to_string();
+                if !text.trim().is_empty() {
+                    return text.to_string();
+                }
             }
         }
     }
@@ -767,6 +804,30 @@ pub fn parse_chat_events(items: Vec<Value>) -> Vec<ChatEvent> {
     out
 }
 
+/// Strips internal system/director XML blocks (`<director_ai_mandate>`, `<rappel_directeur_prioritaire>`,
+/// `<crash_recovery_directive>`, `<compressed_session_state>`) so they never leak into the visible chat UI.
+pub fn strip_internal_system_tags(raw: &str) -> String {
+    let mut current = raw.to_string();
+    for (open_tag, close_tag) in [
+        ("<director_ai_mandate>", "</director_ai_mandate>"),
+        ("<rappel_directeur_prioritaire>", "</rappel_directeur_prioritaire>"),
+        ("<crash_recovery_directive>", "</crash_recovery_directive>"),
+        ("<compressed_session_state>", "</compressed_session_state>"),
+    ] {
+        while let Some(start) = current.find(open_tag) {
+            let after_open = &current[start + open_tag.len()..];
+            if let Some(end_rel) = after_open.find(close_tag) {
+                let end = start + open_tag.len() + end_rel + close_tag.len();
+                current.replace_range(start..end, "");
+            } else {
+                current.truncate(start);
+                break;
+            }
+        }
+    }
+    current.trim().to_string()
+}
+
 /// Extracts any `<think>...</think>` blocks from `raw`, returning `(extracted_reasoning, cleaned_text)`.
 pub fn extract_inline_think(raw: &str) -> (String, String) {
     let mut reasoning_parts: Vec<String> = Vec::new();
@@ -800,6 +861,9 @@ pub fn parse_chat_events_raw(items: Vec<Value>) -> Vec<ChatEvent> {
         let Some(id) = value.get("id").and_then(Value::as_str) else {
             continue;
         };
+        if id.starts_with("condensed-") {
+            continue;
+        }
         let timestamp = value
             .get("timestamp")
             .and_then(Value::as_str)
@@ -810,11 +874,17 @@ pub fn parse_chat_events_raw(items: Vec<Value>) -> Vec<ChatEvent> {
                 .get("is_auto_recovery")
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
+                || value
+                    .get("is_director_intervention")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
             {
                 continue;
             }
             let role = message.get("role").and_then(Value::as_str).unwrap_or("");
-            let raw_text = content_text(message.get("content").unwrap_or(&Value::Null));
+            let raw_text = strip_internal_system_tags(&content_text(
+                message.get("content").unwrap_or(&Value::Null),
+            ));
             let (inline_reasoning, text) = if role == "user" {
                 (String::new(), raw_text)
             } else {
@@ -1237,5 +1307,48 @@ mod tests {
         assert!(capped.chars().count() < MAX_RENDERED_TEXT + 200);
         assert!(capped.contains("affichage tronqu"));
     }
+
+    #[test]
+    fn strips_director_mandate_and_formats_multi_edit_path() {
+        let raw_events = vec![
+            serde_json::json!({
+                "id": "condensed-legacy123",
+                "kind": "MessageEvent",
+                "llm_message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "<compressed_session_state>old</compressed_session_state>\n<director_ai_mandate>secret</director_ai_mandate>"}]
+                }
+            }),
+            serde_json::json!({
+                "id": "msg-1",
+                "kind": "MessageEvent",
+                "llm_message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Voici le build.\n<director_ai_mandate>[DIRECTEUR]</director_ai_mandate>"}]
+                }
+            }),
+            serde_json::json!({
+                "id": "act-multi",
+                "kind": "ActionEvent",
+                "tool_name": "multi_edit",
+                "action": {
+                    "kind": "MultiEditAction",
+                    "edits": [
+                        {
+                            "path": "launcher\\src\\main.rs",
+                            "old_string": "let a = 1;",
+                            "new_string": "let a = 2;"
+                        }
+                    ]
+                }
+            }),
+        ];
+        let parsed = parse_chat_events(raw_events);
+        assert_eq!(parsed.len(), 2, "condensed-* legacy events must be skipped");
+        assert_eq!(parsed[0].text, "Voici le build.");
+        assert!(!parsed[0].text.contains("director_ai_mandate"));
+        assert_eq!(parsed[1].title, "multi_edit · launcher\\src\\main.rs");
+    }
 }
+
 

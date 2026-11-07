@@ -466,23 +466,7 @@ pub fn load_events_range(id: &str, start: usize, end: usize) -> Vec<Value> {
         .collect()
 }
 pub fn load_events_from(id: &str, skip: usize) -> Vec<Value> {
-    if !is_valid_id(id) {
-        return Vec::new();
-    }
-    let Ok(entries) = fs::read_dir(conversation_dir(id).join("events")) else {
-        return Vec::new();
-    };
-    let mut files: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("event-") && name.ends_with(".json"))
-        })
-        .collect();
-    files.sort();
-    files
+    event_files(id)
         .iter()
         .skip(skip)
         .filter_map(|path| fs::read_to_string(path).ok())
@@ -1494,7 +1478,9 @@ pub fn compact_conversation(
     Ok(compacted)
 }
 
-/// Replaces older events before `keep_tail` with a single `<compressed_session_state>` summary event.
+/// Stores a `<compressed_session_state>` summary in `meta.json` for older events before `keep_tail`
+/// WITHOUT deleting any `event-XXXXX.json` files from disk, so the user's conversation history
+/// and Time-Travel Rewind remain 100% intact.
 pub fn replace_old_events_with_summary(
     id: &str,
     keep_tail: usize,
@@ -1504,6 +1490,16 @@ pub fn replace_old_events_with_summary(
         return Err("invalid conversation id".into());
     }
     let files = event_files(id);
+    // Clean up any legacy `event-00000-condensed-*.json` injected by earlier versions
+    for path in &files {
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("event-00000-condensed-"))
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
     let min_keep = keep_tail.max(4);
     if files.len() <= min_keep + 1 {
         return Ok(0);
@@ -1525,61 +1521,9 @@ pub fn replace_old_events_with_summary(
     if cut <= 1 {
         return Ok(0);
     }
-    let mut earliest_ts: Option<String> = None;
-    let mut removed = 0usize;
-    for path in files.iter().take(cut) {
-        let parsed = fs::read_to_string(path)
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok());
-        if let Some(ref ev) = parsed {
-            if earliest_ts.is_none() {
-                earliest_ts = ev
-                    .get("timestamp")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-            }
-            let is_user_prompt = ev.get("kind").and_then(Value::as_str) == Some("MessageEvent")
-                && (ev.get("source").and_then(Value::as_str) == Some("user")
-                    || ev
-                        .get("llm_message")
-                        .and_then(|m| m.get("role"))
-                        .and_then(Value::as_str)
-                        == Some("user"))
-                && !ev
-                    .get("is_auto_recovery")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                && !ev
-                    .get("is_director_intervention")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-            // NEVER delete the user's own prompts so user messages & constraints are preserved forever!
-            if is_user_prompt {
-                continue;
-            }
-        }
-        if fs::remove_file(path).is_ok() {
-            removed += 1;
-        }
-    }
-    let dir = conversation_dir(id).join("events");
-    let event_id = format!("condensed-{}", uuid::Uuid::new_v4().simple());
-    let summary_event = json!({
-        "id": event_id,
-        "timestamp": earliest_ts.unwrap_or_else(event_timestamp),
-        "kind": "MessageEvent",
-        "source": "assistant",
-        "llm_message": {
-            "role": "assistant",
-            "content": [{"type": "text", "text": summary}],
-        }
-    });
-    let file_path = dir.join(format!("event-00000-{event_id}.json"));
-    if let Ok(text) = serde_json::to_string(&summary_event) {
-        let _ = fs::write(file_path, text);
-    }
     if let Some(mut meta) = read_meta(id) {
+        meta["condensed_summary"] = json!(summary);
+        meta["condensed_up_to"] = json!(cut);
         if let Some(usage) = meta.get_mut("usage") {
             usage["lastPromptTokens"] = json!(0);
             usage["lastCachedTokens"] = json!(0);
@@ -1587,7 +1531,19 @@ pub fn replace_old_events_with_summary(
         meta["updated_at"] = json!(now_utc());
         let _ = write_meta(id, &meta);
     }
-    Ok(removed)
+    Ok(cut)
+}
+
+/// Reads `(condensed_up_to, condensed_summary)` from `meta.json` if the conversation was condensed.
+pub fn read_condensed_state(id: &str) -> Option<(usize, String)> {
+    let meta = read_meta(id)?;
+    let up_to = meta.get("condensed_up_to")?.as_u64()? as usize;
+    let summary = meta.get("condensed_summary")?.as_str()?.trim().to_string();
+    if up_to > 0 && !summary.is_empty() {
+        Some((up_to, summary))
+    } else {
+        None
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1741,7 +1697,19 @@ fn event_files(id: &str) -> Vec<PathBuf> {
                 .is_some_and(|name| name.starts_with("event-") && name.ends_with(".json"))
         })
         .collect();
-    files.sort();
+    files.sort_by_key(|path| {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        let seq = name
+            .strip_prefix("event-")
+            .and_then(|rest| rest.split('-').next())
+            .and_then(|digits| digits.parse::<usize>().ok())
+            .unwrap_or(0);
+        (seq, name)
+    });
     files
 }
 

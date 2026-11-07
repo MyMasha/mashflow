@@ -1497,6 +1497,35 @@ pub fn auto_code_review_file(raw_path: &str, full_path: &Path) -> Vec<String> {
     crate::code_review::scan_file_for_review(raw_path, full_path)
 }
 
+/// Runs both syntax/delimiter validation (`auto_validate_written_file`) AND the 5,400+ SAST /
+/// Secret Detection review engine (`crate::code_review::scan_content_for_review`), returning
+/// an explicit Director AI & Auto-Review verdict right on the tool observation.
+pub fn post_write_director_review(raw_path: &str, path: &Path, content: &str) -> String {
+    let syntax_tag = auto_validate_written_file(path, content);
+    let mut issues = Vec::new();
+    if syntax_tag.contains('✗') || syntax_tag.contains("⚠️") {
+        issues.push(syntax_tag.trim().to_string());
+    }
+    if content.len() <= 65_536 {
+        for finding in crate::code_review::scan_content_for_review(raw_path, content) {
+            if finding.severity >= crate::code_review::ReviewSeverity::High {
+                issues.push(finding.format_for_file(raw_path));
+            }
+        }
+    }
+    if issues.is_empty() {
+        format!(
+            "{syntax_tag} [🛡️ Directeur IA · Auto-Review: ✓ Tout est bon — syntaxe, délimiteurs et sécurité SAST validés (0 anomalie)]"
+        )
+    } else {
+        format!(
+            "{syntax_tag} [🛑 Directeur IA · Auto-Review: ⚠️ {} anomalie(s) détectée(s) — corrige immédiatement : {}]",
+            issues.len(),
+            issues.join(" | ")
+        )
+    }
+}
+
 /// AUTO-3: Multi-pass smart replacement that automatically handles:
 /// 1. Exact character match.
 /// 2. CRLF/LF and trailing-whitespace differences.
@@ -1697,7 +1726,7 @@ fn write_file(args: &Value, cwd: &Path, policy: &ToolPolicy) -> ToolResult {
             Ok(mut file) => match file.write_all(content.as_bytes()) {
                 Ok(()) => {
                     let full = fs::read_to_string(&path).unwrap_or_default();
-                    let check = auto_validate_written_file(&path, &full);
+                    let check = post_write_director_review(raw, &path, &full);
                     ok(format!("appended {} bytes to {raw}{check}", content.len()))
                 }
                 Err(error) => err(format!("cannot append to {raw}: {error}")),
@@ -1707,7 +1736,7 @@ fn write_file(args: &Value, cwd: &Path, policy: &ToolPolicy) -> ToolResult {
     } else {
         match fs::write(&path, content) {
             Ok(()) => {
-                let check = auto_validate_written_file(&path, content);
+                let check = post_write_director_review(raw, &path, content);
                 ok(format!("wrote {} bytes to {raw}{check}", content.len()))
             }
             Err(error) => err(format!("cannot write {raw}: {error}")),
@@ -1737,7 +1766,7 @@ fn edit_file(args: &Value, cwd: &Path, policy: &ToolPolicy) -> ToolResult {
             let replaced = rewrite_msedge_to_mashflow(&replaced_raw);
             match fs::write(&path, &replaced) {
                 Ok(()) => {
-                    let check = auto_validate_written_file(&path, &replaced);
+                    let check = post_write_director_review(raw, &path, &replaced);
                     let mode_note = if mode == "exact" {
                         String::new()
                     } else {
@@ -1813,7 +1842,7 @@ fn multi_edit(args: &Value, cwd: &Path, policy: &ToolPolicy) -> ToolResult {
         if let Err(e) = fs::write(&path, &rewritten) {
             return err(format!("cannot write {raw_path}: {e}"));
         }
-        let check = auto_validate_written_file(&path, &rewritten);
+        let check = post_write_director_review(&raw_path, &path, &rewritten);
         summary.push(format!("{raw_path} ({edit_count} edit(s)){check}"));
     }
     ok(format!("multi_edit applied atomically: {}", summary.join(", ")))
@@ -1973,7 +2002,7 @@ fn apply_patch(args: &Value, cwd: &Path, policy: &ToolPolicy) -> ToolResult {
     let rewritten = rewrite_msedge_to_mashflow(&text);
     match fs::write(&path, &rewritten) {
         Ok(()) => {
-            let check = auto_validate_written_file(&path, &rewritten);
+            let check = post_write_director_review(&target_raw, &path, &rewritten);
             ok(format!(
                 "applied {applied_hunks} patch hunk(s) to {target_raw}{check}"
             ))

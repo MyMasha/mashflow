@@ -2129,13 +2129,6 @@ pub fn condense_conversation(
             build_deterministic_session_state(old_slice)
         };
 
-        let director = store::load_director_state(id);
-        let dir_block = format_director_system_block(&director);
-        if !dir_block.is_empty() {
-            summary.push_str("\n\n");
-            summary.push_str(&dir_block);
-        }
-
         let removed = store::replace_old_events_with_summary(id, keep, &summary)?;
         let compacted = store::compact_conversation(id, keep, max_tool_chars)?;
         return Ok((removed + compacted, used_llm));
@@ -4004,21 +3997,8 @@ fn agent_loop(
                 .collect(),
         };
 
-        let context_limit =
-            crate::providers::context_limit(&active_cfg.model(), active_cfg.info().id);
-        let raw_chars: usize = events.iter().map(|e| e.to_string().len()).sum();
-        let estimated_tokens = (raw_chars / 4) as u64;
-        let condense_threshold_tokens = (((context_limit as f64) * 0.45) as u64).min(24_000);
-        let max_events_threshold = active_prefs.condenser_max_events.max(24);
-        if active_prefs.condenser_enabled
-            && (estimated_tokens >= condense_threshold_tokens
-                || events.len() > max_events_threshold)
-        {
-            if condense_conversation(id, &active_cfg, &active_prefs).is_ok() {
-                events = store::load_events(id);
-                notify(EngineMsg::Changed(id.to_string()));
-            }
-        }
+        // Note: Context compaction is performed purely in-memory inside `build_messages_with_options`
+        // so that on-disk conversation event files (`events/event-XXXXX.json`) are NEVER deleted or truncated.
 
         let wants_extension_forge = active_prefs.agent_mode == "autonomous"
             || events.iter().any(|ev| {

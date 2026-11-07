@@ -2385,21 +2385,18 @@ impl DesktopApp {
     }
 
     fn load_older_events(&mut self, id: &str) {
-        const PAGE: usize = 150;
+        const PAGE: usize = 600;
         if self.events_offset == 0 {
             return;
         }
         let start = self.events_offset.saturating_sub(PAGE);
         let raw = store::load_events_range(id, start, self.events_offset);
         self.events_offset = start;
-        let mut older = parse_chat_events(raw);
+        let mut older = crate::model::parse_chat_events_raw(raw);
         older.extend(std::mem::take(&mut self.events));
+        crate::model::pair_action_observations(&mut older);
         self.events = older;
-        self.events_obs_count = self
-            .events
-            .iter()
-            .filter(|event| event.kind == ChatKind::Observation)
-            .count();
+        self.events_obs_count = 0;
         self.invalidate_context_tokens();
     }
     fn load_conversation_view(&mut self, id: String) {
@@ -2426,7 +2423,7 @@ impl DesktopApp {
             }
         }
         self.screen = Screen::Conversation(id.clone());
-        const PAGE: usize = 150;
+        const PAGE: usize = 600;
         let total = store::count_events(&id);
         let start = total.saturating_sub(PAGE);
         let raw = store::load_events_range(&id, start, total);
@@ -2441,11 +2438,7 @@ impl DesktopApp {
                 self.event_spawn_times.entry(ev.id.clone()).or_insert(now);
             }
         }
-        self.events_obs_count = self
-            .events
-            .iter()
-            .filter(|event| event.kind == ChatKind::Observation)
-            .count();
+        self.events_obs_count = 0;
         self.usage = store::read_usage(&id);
         self.tasks = store::read_tasks(&id);
         if !same_conversation {
@@ -2496,43 +2489,45 @@ impl DesktopApp {
             // prompt/reply stayed invisible until the app was restarted.
             let total = store::count_events(id);
             if total < self.raw_loaded {
-                self.raw_loaded = 0;
-                self.events.clear();
-                self.events_offset = 0;
-            }
-            let new = store::load_events_from(id, self.raw_loaded);
-            // Always resync the index on the real file count, even when nothing could be read
-            // (a partially written file must not freeze the tail of the conversation).
-            self.raw_loaded = total;
-            if !new.is_empty() {
-                let parsed = crate::model::parse_chat_events_raw(new);
-                let now = Instant::now();
-                for ev in &parsed {
-                    self.event_spawn_times.entry(ev.id.clone()).or_insert(now);
-                }
-                self.events.extend(parsed);
-                if self.events.len() > 250 {
-                    let drop_n = self.events.len() - 250;
-                    self.events.drain(0..drop_n);
-                    self.events_offset += drop_n;
-                }
-                if self.event_spawn_times.len() > 300 {
-                    self.event_spawn_times.clear();
-                }
-
-                // Re-pairing rebuilds and re-indexes the whole event list. Only the presence of
-                // new observations can change the result, so skip it while the agent is only
-                // streaming text: large conversations used to lag on every frame.
-                let obs_count = self
-                    .events
-                    .iter()
-                    .filter(|event| event.kind == ChatKind::Observation)
-                    .count();
-                if obs_count != self.events_obs_count {
-                    crate::model::pair_action_observations(&mut self.events);
-                    self.events_obs_count = obs_count;
-                }
+                let start = total.saturating_sub(600);
+                let raw = store::load_events_range(id, start, total);
+                self.raw_loaded = total;
+                self.events_offset = start;
+                self.events = parse_chat_events(raw);
+                self.events_obs_count = 0;
                 self.invalidate_context_tokens();
+            } else {
+                let new = store::load_events_from(id, self.raw_loaded);
+                // Always resync the index on the real file count, even when nothing could be read
+                // (a partially written file must not freeze the tail of the conversation).
+                self.raw_loaded = total;
+                if !new.is_empty() {
+                    let parsed = crate::model::parse_chat_events_raw(new);
+                    let now = Instant::now();
+                    for ev in &parsed {
+                        self.event_spawn_times.entry(ev.id.clone()).or_insert(now);
+                    }
+                    self.events.extend(parsed);
+                    if self.events.len() > 1_000 {
+                        let drop_n = self.events.len() - 1_000;
+                        self.events.drain(0..drop_n);
+                        self.events_offset += drop_n;
+                    }
+                    if self.event_spawn_times.len() > 1_200 {
+                        self.event_spawn_times.clear();
+                    }
+
+                    // Pair any newly arrived Observation events into their corresponding Action cards.
+                    if self
+                        .events
+                        .iter()
+                        .any(|event| event.kind == ChatKind::Observation)
+                    {
+                        crate::model::pair_action_observations(&mut self.events);
+                    }
+                    self.events_obs_count = 0;
+                    self.invalidate_context_tokens();
+                }
             }
             self.usage = store::read_usage(id);
             self.tasks = store::read_tasks(id);

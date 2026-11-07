@@ -900,7 +900,42 @@ impl DesktopApp {
                                             }
                                         }
                                     }
-                                    let raw_tool_label = event.title.replace(" • ", " · ");
+                                    let mut raw_tool_label = event.title.replace(" • ", " · ");
+                                    if raw_tool_label == "multi_edit · MultiEditAction" {
+                                        if let Some(obs_s) = obs_text.as_deref() {
+                                            if let Some(after) =
+                                                obs_s.strip_prefix("multi_edit applied atomically: ")
+                                            {
+                                                let path_part = after
+                                                    .split(" (")
+                                                    .next()
+                                                    .unwrap_or("")
+                                                    .trim();
+                                                if !path_part.is_empty() {
+                                                    raw_tool_label =
+                                                        format!("multi_edit · {path_part}");
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let is_code_edit_tool = raw_tool_label.starts_with("write_file ·")
+                                        || raw_tool_label.starts_with("edit_file ·")
+                                        || raw_tool_label.starts_with("multi_edit ·")
+                                        || raw_tool_label.starts_with("apply_patch ·")
+                                        || raw_tool_label.starts_with("write ·")
+                                        || raw_tool_label.starts_with("edit ·");
+                                    let obs_str_check = obs_text.as_deref().unwrap_or("");
+                                    let director_bad = obs_err
+                                        || obs_str_check.contains("🛑")
+                                        || obs_str_check.contains("[auto-check: ✗")
+                                        || obs_str_check.contains("[auto-check: ⚠️");
+                                    if is_code_edit_tool && obs_text.is_some() {
+                                        if director_bad {
+                                            raw_tool_label.push_str("  ·  🛑 Directeur IA : ⚠️");
+                                        } else {
+                                            raw_tool_label.push_str("  ·  🛡️ Directeur IA : ✓ OK");
+                                        }
+                                    }
                                     let expanded = self.expanded_events.contains(&event.id);
                                     let has_obs = obs_text.is_some();
                                     ui.add_space(10.0);
@@ -930,7 +965,7 @@ impl DesktopApp {
                                             }
                                             let dot_color = if !has_obs {
                                                 GOLD
-                                            } else if obs_err {
+                                            } else if obs_err || director_bad {
                                                 RED
                                             } else {
                                                 GREEN
@@ -1079,6 +1114,47 @@ impl DesktopApp {
                                                                     .wrap(),
                                                                 );
                                                             });
+                                                        if (is_code_edit_tool || out_str.contains("Directeur IA")) && has_obs {
+                                                            ui.add_space(6.0);
+                                                            let (verdict_bg, verdict_border, verdict_color, verdict_text) = if director_bad {
+                                                                (
+                                                                    egui::Color32::from_rgba_unmultiplied(0x3B, 0x14, 0x18, 220),
+                                                                    RED,
+                                                                    RED,
+                                                                    self.tr(
+                                                                        "🛑 Director AI & Auto-Review: Issue detected — agent notified to fix it",
+                                                                        "🛑 Directeur IA & Auto-Review : Anomalie détectée — correction demandée à l'agent",
+                                                                    ),
+                                                                )
+                                                            } else {
+                                                                (
+                                                                    egui::Color32::from_rgba_unmultiplied(0x11, 0x2B, 0x1E, 220),
+                                                                    GREEN,
+                                                                    GREEN,
+                                                                    self.tr(
+                                                                        "🛡️ Director AI & Auto-Review: ✓ Everything is good (syntax, delimiters & SAST security OK)",
+                                                                        "🛡️ Directeur IA & Auto-Review : ✓ Tout est bon (syntaxe, délimiteurs & sécurité SAST validés)",
+                                                                    ),
+                                                                )
+                                                            };
+                                                            egui::Frame::NONE
+                                                                .fill(verdict_bg)
+                                                                .stroke(egui::Stroke::new(1.0, verdict_border.gamma_multiply(0.65)))
+                                                                .corner_radius(6.0)
+                                                                .inner_margin(egui::Margin::symmetric(10, 6))
+                                                                .show(ui, |ui| {
+                                                                    ui.set_width(ui.available_width());
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            egui::RichText::new(verdict_text)
+                                                                                .size(11.5)
+                                                                                .strong()
+                                                                                .color(verdict_color),
+                                                                        )
+                                                                        .wrap(),
+                                                                    );
+                                                                });
+                                                        }
                                                         ui.add_space(6.0);
                                                         ui.horizontal(|ui| {
                                                             if ui
@@ -1096,21 +1172,28 @@ impl DesktopApp {
                                                                     .unwrap_or_else(|| event.text.clone());
                                                                 ui.ctx().copy_text(to_copy);
                                                             }
-                                                            let norm_t = event.title.replace(" • ", " · ");
+                                                            let norm_t = raw_tool_label
+                                                                .split("  ·  ")
+                                                                .next()
+                                                                .unwrap_or(&raw_tool_label)
+                                                                .trim();
                                                             let file_target = norm_t
-                                                                .strip_prefix("write · ")
-                                                                .or_else(|| norm_t.strip_prefix("edit · "))
+                                                                .strip_prefix("write_file · ")
+                                                                .or_else(|| norm_t.strip_prefix("edit_file · "))
                                                                 .or_else(|| norm_t.strip_prefix("multi_edit · "))
-                                                                .map(str::trim);
+                                                                .or_else(|| norm_t.strip_prefix("apply_patch · "))
+                                                                .or_else(|| norm_t.strip_prefix("write · "))
+                                                                .or_else(|| norm_t.strip_prefix("edit · "))
+                                                                .map(|s| s.split(',').next().unwrap_or(s).trim())
+                                                                .filter(|s| !s.is_empty() && *s != "MultiEditAction" && *s != "ApplyPatchAction");
                                                             if let Some(ft) = file_target {
-                                                                if !ft.is_empty()
-                                                                    && ui
-                                                                        .small_button(
-                                                                            egui::RichText::new("↩ Annuler ce fichier")
-                                                                                .color(RED),
-                                                                        )
-                                                                        .on_hover_text("Restaurer le fichier avant cette modification (Checkpoint)")
-                                                                        .clicked()
+                                                                if ui
+                                                                    .small_button(
+                                                                        egui::RichText::new("↩ Annuler ce fichier")
+                                                                            .color(RED),
+                                                                    )
+                                                                    .on_hover_text("Restaurer le fichier avant cette modification (Checkpoint)")
+                                                                    .clicked()
                                                                 {
                                                                     match store::revert_single_file(
                                                                         &conversation_id,
@@ -1166,10 +1249,18 @@ impl DesktopApp {
                             events[slot] = event;
                             index += 1;
                         }
-                        if self.events.is_empty()
-                            && self.events_for.as_deref() == Some(conversation_id.as_str())
-                        {
-                            self.events = events;
+                        if self.events_for.as_deref() == Some(conversation_id.as_str()) {
+                            if self.events.is_empty() {
+                                self.events = events;
+                            } else {
+                                for new_ev in std::mem::take(&mut self.events) {
+                                    if !events.iter().any(|e| e.id == new_ev.id) {
+                                        events.push(new_ev);
+                                    }
+                                }
+                                crate::model::pair_action_observations(&mut events);
+                                self.events = events;
+                            }
                         }
                         if !self.stream_reasoning.trim().is_empty() {
                             let actively_reasoning = self.stream_text.trim().is_empty();
