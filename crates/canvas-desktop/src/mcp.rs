@@ -391,18 +391,24 @@ pub struct McpSession {
     next_id: u64,
 }
 
-fn is_safe_command_name(cmd: &str) -> bool {
+pub(crate) fn is_safe_command_name(cmd: &str) -> bool {
     let trimmed = cmd.trim();
     !trimmed.is_empty()
-        && !trimmed
-            .chars()
-            .any(|c| matches!(c, '&' | '|' | ';' | '`' | '$' | '>' | '<' | '\n' | '\r'))
+        && !trimmed.chars().any(|c| {
+            matches!(
+                c,
+                '&' | '|' | ';' | '`' | '$' | '>' | '<' | '\n' | '\r' | '^' | '"' | '%' | '\0'
+            )
+        })
 }
 
-fn is_safe_shell_arg(arg: &str) -> bool {
-    !arg
-        .chars()
-        .any(|c| matches!(c, '&' | '|' | ';' | '`' | '$' | '>' | '<' | '\n' | '\r' | '^' | '"' | '%'))
+pub(crate) fn is_safe_shell_arg(arg: &str) -> bool {
+    !arg.chars().any(|c| {
+        matches!(
+            c,
+            '&' | '|' | ';' | '`' | '$' | '>' | '<' | '\n' | '\r' | '^' | '"' | '%' | '\0'
+        )
+    })
 }
 
 fn quote_shell_arg(arg: &str) -> String {
@@ -424,15 +430,16 @@ fn spawn_command(config: &ServerConfig) -> Result<Command, String> {
                 config.command.as_str(),
                 "npx" | "npm" | "pnpm" | "yarn" | "uvx" | "bunx"
             ));
-    if needs_shell
-        && (!is_safe_shell_arg(&config.command)
-            || !config.args.iter().all(|arg| is_safe_shell_arg(arg)))
+    if !config.args.iter().all(|arg| !arg.contains('\0'))
+        || (needs_shell
+            && (!is_safe_shell_arg(&config.command)
+                || !config.args.iter().all(|arg| is_safe_shell_arg(arg))))
     {
         return Err("unsafe command arguments in MCP server config".into());
     }
     let mut command = if needs_shell {
         let mut c = Command::new("cmd");
-        c.arg("/C").arg(quote_shell_arg(&config.command));
+        c.arg("/d").arg("/s").arg("/c").arg(quote_shell_arg(&config.command));
         for arg in &config.args {
             c.arg(quote_shell_arg(arg));
         }
@@ -468,17 +475,25 @@ impl McpSession {
                 Err(http_err) => {
                     // 2. Fallback to `npx -y mcp-remote <url>` stdio bridge for servers
                     //    requiring interactive OAuth or legacy bidirectional SSE streams (e.g. Figma).
-                    let mut bridge_args = vec!["-y".to_string(), "mcp-remote".to_string(), url.to_string()];
-                    for (hk, hv) in &config.headers {
+                    //    Pass secret header values via environment variables rather than raw CLI args.
+                    let mut bridge_args =
+                        vec!["-y".to_string(), "mcp-remote".to_string(), url.to_string()];
+                    let mut bridge_env = config.env.clone();
+                    for (idx, (hk, hv)) in config.headers.iter().enumerate() {
+                        if !hk.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+                            continue;
+                        }
+                        let env_key = format!("MASH_MCP_HEADER_VAL_{idx}");
+                        bridge_env.insert(env_key.clone(), hv.clone());
                         bridge_args.push("--header".to_string());
-                        bridge_args.push(format!("{hk}: {hv}"));
+                        bridge_args.push(format!("{hk}:${{{env_key}}}"));
                     }
                     let bridge_cfg = ServerConfig {
                         command: "npx".to_string(),
                         args: bridge_args,
                         url: None,
                         headers: BTreeMap::new(),
-                        env: config.env.clone(),
+                        env: bridge_env,
                         enabled: true,
                     };
                     return Self::start_stdio(name, &bridge_cfg, extra_env).map_err(|bridge_err| {

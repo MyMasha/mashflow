@@ -711,6 +711,154 @@ pub fn summarize_changes(files: &[ChangedFile]) -> String {
     }
 }
 
+/// AUTO-8: Extracts modified function/struct/class symbol names from `git diff` hunk headers (`@@ ... @@ fn foo`)
+/// and added signature lines (`+pub fn`, `+fn`, `+export function`, `+def `) at 0 token cost.
+pub fn extract_diff_hunk_symbols(diff_text: &str) -> Vec<String> {
+    let mut symbols: Vec<String> = Vec::new();
+    for line in diff_text.lines() {
+        if symbols.len() >= 6 {
+            break;
+        }
+        if line.starts_with("@@") {
+            if let Some((_, after)) = line.match_indices("@@").nth(1) {
+                let ctx = line[after.len() + line.find("@@").unwrap_or(0)..]
+                    .trim_start_matches('@')
+                    .trim();
+                let _ = after;
+                if let Some(pos) = line.rfind("@@") {
+                    let tail = line[pos + 2..].trim();
+                    if let Some(sym) = parse_symbol_token(tail) {
+                        if !symbols.iter().any(|s| s == &sym) {
+                            symbols.push(sym);
+                        }
+                    }
+                }
+                let _ = ctx;
+            }
+        } else if let Some(added) = line.strip_prefix('+') {
+            if !added.starts_with("++") {
+                if let Some(sym) = parse_symbol_token(added.trim()) {
+                    if !symbols.iter().any(|s| s == &sym) {
+                        symbols.push(sym);
+                    }
+                }
+            }
+        }
+    }
+    symbols
+}
+
+fn parse_symbol_token(text: &str) -> Option<String> {
+    let markers = [
+        "pub async fn ",
+        "pub fn ",
+        "async fn ",
+        "fn ",
+        "pub struct ",
+        "struct ",
+        "pub enum ",
+        "enum ",
+        "export async function ",
+        "export function ",
+        "function ",
+        "export class ",
+        "class ",
+        "async def ",
+        "def ",
+    ];
+    for m in markers {
+        if let Some(idx) = text.find(m) {
+            let prev_ok = idx == 0
+                || !text[..idx]
+                    .chars()
+                    .last()
+                    .map(|c| c.is_alphanumeric() || c == '_')
+                    .unwrap_or(false);
+            if prev_ok {
+                let rest = &text[idx + m.len()..];
+                let ident: String = rest
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if ident.len() >= 2 && ident != "new" && ident != "tests" {
+                    return Some(ident);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// AUTO-8: Builds a technical Conventional Commit summary (`feat`/`fix`/`docs`/`test`/`chore`)
+/// with scope, file basenames, and modified symbol names without calling an LLM.
+pub fn generate_conventional_commit_summary(
+    dir: &std::path::Path,
+    files: &[ChangedFile],
+) -> String {
+    if files.is_empty() {
+        return "Aucune modification locale.".to_string();
+    }
+    let all_docs = files
+        .iter()
+        .all(|f| f.path.ends_with(".md") || f.path.ends_with(".txt") || f.path.starts_with("docs/"));
+    let all_tests = files
+        .iter()
+        .all(|f| f.path.contains("test") || f.path.contains("spec"));
+    let has_added = files
+        .iter()
+        .any(|f| f.status.starts_with('A') || f.status == "??");
+
+    let commit_type = if all_docs {
+        "docs"
+    } else if all_tests {
+        "test"
+    } else if has_added {
+        "feat"
+    } else {
+        "fix"
+    };
+
+    // Infer scope from first changed file's parent or stem
+    let first_path = files[0].path.replace('\\', "/");
+    let scope = std::path::Path::new(&first_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("core");
+
+    let short_files: Vec<String> = files
+        .iter()
+        .take(3)
+        .map(|f| {
+            std::path::Path::new(&f.path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&f.path)
+                .to_string()
+        })
+        .collect();
+
+    let diff_out = git(&["diff", "--no-color", "--unified=0"], Some(dir), None);
+    let symbols = if diff_out.success {
+        extract_diff_hunk_symbols(&diff_out.stdout)
+    } else {
+        Vec::new()
+    };
+
+    let sym_part = if symbols.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " [{}]",
+            symbols.into_iter().take(4).collect::<Vec<_>>().join(", ")
+        )
+    };
+    let base_counts = summarize_changes(files);
+    format!(
+        "{commit_type}({scope}): update {}{sym_part} ({base_counts})",
+        short_files.join(", ")
+    )
+}
+
 /// Unified diff of the working tree (or of the index when `staged`).
 pub fn diff(repo: &RepoConfig, staged: bool) -> Result<String, String> {
     let dir = validate_repo_path(&repo.local_path)?;
@@ -873,7 +1021,8 @@ pub fn commit_and_push(
         return Err("Rien à publier : aucune modification locale.".into());
     }
     let message = if message.trim().is_empty() {
-        build_commit_message(&settings.commit_template, &current.summary)
+        let rich_summary = generate_conventional_commit_summary(&dir, &current.files);
+        build_commit_message(&settings.commit_template, &rich_summary)
     } else {
         message.trim().to_string()
     };
@@ -1173,7 +1322,19 @@ pub fn execute_tool(name: &str, args: &Value) -> Option<Result<String, String>> 
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             diff(&repo, staged)
-                .map(|text| text.chars().take(60_000).collect())
+                .map(|text| {
+                    let syms = extract_diff_hunk_symbols(&text);
+                    let clipped: String = text.chars().take(12_000).collect();
+                    if syms.is_empty() {
+                        clipped
+                    } else {
+                        format!(
+                            "[auto-diff-symbols: {}]\n{}",
+                            syms.join(", "),
+                            clipped
+                        )
+                    }
+                })
                 .map_err(|error| redact(&error, &settings.token))
         }
         _ => {
@@ -1304,5 +1465,24 @@ mod tests {
         assert!(!repo.auto_push);
         let guard = !repo.auto_push;
         assert!(guard, "publishing must require an explicit opt-in");
+    }
+
+    #[test]
+    fn extracts_hunk_symbols_and_conventional_commit_summary() {
+        let sample_diff = "\
+@@ -10,4 +10,8 @@ pub fn process_payment(amount: u64) {
++pub fn validate_invoice(id: &str) -> bool {
++    true
++}";
+        let syms = extract_diff_hunk_symbols(sample_diff);
+        assert!(syms.contains(&"process_payment".to_string()));
+        assert!(syms.contains(&"validate_invoice".to_string()));
+
+        let files = vec![ChangedFile {
+            status: " M".into(),
+            path: "src/billing.rs".into(),
+        }];
+        let summary = generate_conventional_commit_summary(std::path::Path::new("."), &files);
+        assert!(summary.starts_with("fix(billing): update billing.rs"));
     }
 }

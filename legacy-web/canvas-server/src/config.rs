@@ -232,7 +232,7 @@ pub fn is_loopback_bind(host: &str) -> bool {
         && parts[0] == "127"
         && parts[1..]
             .iter()
-            .all(|p| !p.is_empty() && p.len() <= 3 && p.chars().all(|c| c.is_ascii_digit()))
+            .all(|p| !p.is_empty() && p.parse::<u8>().is_ok())
 }
 
 pub struct SessionKeyPolicy {

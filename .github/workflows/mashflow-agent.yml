@@ -1,0 +1,89 @@
+name: MashFlow agent
+
+# Runs the harness agent on GitHub runners.
+# Triggered from the phone ("Mode GitHub") when the PC is off, through
+#   POST /repos/{owner}/{repo}/dispatches  { event_type: "mashflow-task" }
+
+on:
+  repository_dispatch:
+    types: [mashflow-task]
+  workflow_dispatch:
+    inputs:
+      prompt:
+        description: "Task for the agent"
+        required: true
+      branch:
+        description: "Branch to work on"
+        required: false
+        default: ""
+      model:
+        description: "Model id (OpenAI-compatible)"
+        required: false
+        default: ""
+      mode:
+        description: "code | architect | debug | autonomous | fast"
+        required: false
+        default: "code"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mashflow-agent-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  agent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.client_payload.branch || github.event.inputs.branch || github.ref_name }}
+          fetch-depth: 0
+
+      - name: Configure git
+        run: |
+          git config user.name "MashFlow Agent"
+          git config user.email "mashflow-agent@users.noreply.github.com"
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Run the agent
+        env:
+          MASHFLOW_PROMPT: ${{ github.event.client_payload.prompt || github.event.inputs.prompt }}
+          MASHFLOW_BRANCH: ${{ github.event.client_payload.branch || github.event.inputs.branch }}
+          MASHFLOW_MODEL: ${{ github.event.client_payload.model || github.event.inputs.model }}
+          MASHFLOW_MODE: ${{ github.event.client_payload.mode || github.event.inputs.mode }}
+          MASHFLOW_PATH: ${{ github.event.client_payload.path }}
+          MASHFLOW_BASE_URL: ${{ vars.MASHFLOW_BASE_URL }}
+          MASHFLOW_API_KEY: ${{ secrets.MASHFLOW_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          MASHFLOW_MAX_STEPS: "10"
+        run: |
+          if [ -f mobile/agent/run.mjs ]; then
+            node mobile/agent/run.mjs
+          else
+            node agent/run.mjs
+          fi
+
+      - name: Commit the result
+        if: always()
+        run: |
+          git add -A -- . ':!.github/workflows' ':!mobile/.github/workflows'
+          git add -f -- .mashflow/last-run.md 2>/dev/null || true
+          if git diff --cached --quiet; then
+            echo "no changes to commit"
+            exit 0
+          fi
+          PROMPT_ONE_LINE=$(printf '%s' "${MASHFLOW_PROMPT:-manual run}" | tr '\r\n\t' '   ' | tr -cd '[:print:]' | cut -c1-72)
+          git commit -m "mashflow: ${PROMPT_ONE_LINE}"
+          TARGET_BRANCH="${MASHFLOW_BRANCH:-${GITHUB_REF_NAME}}"
+          git push origin "HEAD:refs/heads/${TARGET_BRANCH}"
+        env:
+          MASHFLOW_PROMPT: ${{ github.event.client_payload.prompt || github.event.inputs.prompt }}
+          MASHFLOW_BRANCH: ${{ github.event.client_payload.branch || github.event.inputs.branch }}

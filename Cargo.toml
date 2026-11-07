@@ -3,6 +3,7 @@ resolver = "2"
 members = [
   "crates/openhands-types",
   "crates/canvas-desktop",
+  "legacy-web/canvas-server",
 ]
 default-members = ["crates/canvas-desktop"]
 

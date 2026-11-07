@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use regex::Regex;
 use serde_json::{json, Value};
 
-const MAX_OUTPUT: usize = 32_000;
+const MAX_OUTPUT: usize = 12_000;
 const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", ".venv", "__pycache__"];
 
 #[derive(Clone, Debug)]
@@ -65,15 +65,15 @@ fn clip(text: &str) -> String {
     if total <= MAX_OUTPUT {
         return text.to_string();
     }
-    let head_len = 20_000;
-    let tail_len = 10_000;
+    let head_len = 8_000;
+    let tail_len = 3_500;
     let head: String = text.chars().take(head_len).collect();
     let tail: String = text
         .chars()
         .skip(total.saturating_sub(tail_len))
         .collect();
     let omitted = total.saturating_sub(head_len + tail_len);
-    format!("{head}\n... [{omitted} chars omitted for token efficiency] ...\n{tail}")
+    format!("{head}\n... [{omitted} chars omitted] ...\n{tail}")
 }
 
 fn redact_secrets(mut text: String, secrets: &BTreeMap<String, String>) -> String {
@@ -104,16 +104,16 @@ pub fn definitions() -> Vec<Value> {
     vec![
         tool(
             "terminal",
-            "Run a shell command in the workspace (PowerShell on Windows, sh elsewhere).",
+            "Run a shell command in the workspace.",
             json!({
                 "command": {"type": "string"},
-                "timeout": {"type": "integer", "description": "Seconds, default 120"}
+                "timeout": {"type": "integer", "description": "Seconds (default 120)"}
             }),
             &["command"],
         ),
         tool(
             "read_file",
-            "Read a text file, optionally a 1-based inclusive line range.",
+            "Read a text file (optional 1-based start_line..end_line).",
             json!({
                 "path": {"type": "string"},
                 "start_line": {"type": "integer"},
@@ -123,17 +123,17 @@ pub fn definitions() -> Vec<Value> {
         ),
         tool(
             "write_file",
-            "Create, overwrite, or append to a file with the given content (no size limit; set 'append': true to append chunks).",
+            "Create, overwrite, or append to a file.",
             json!({
                 "path": {"type": "string"},
                 "content": {"type": "string"},
-                "append": {"type": "boolean", "description": "Optional: if true, append content to the end of the file instead of overwriting"}
+                "append": {"type": "boolean"}
             }),
             &["path", "content"],
         ),
         tool(
             "edit_file",
-            "Replace exactly one occurrence of old_string with new_string in a file.",
+            "Replace one exact occurrence of old_string with new_string.",
             json!({
                 "path": {"type": "string"},
                 "old_string": {"type": "string"},
@@ -143,16 +143,15 @@ pub fn definitions() -> Vec<Value> {
         ),
         tool(
             "multi_edit",
-            "Apply multiple exact string replacements across one or more files in a single atomic operation. If any edit fails validation, no files are modified.",
+            "Apply multiple exact string replacements atomically across one or more files.",
             json!({
-                "path": {"type": "string", "description": "Optional default file path if all edits apply to the same file"},
+                "path": {"type": "string"},
                 "edits": {
                     "type": "array",
-                    "description": "Ordered list of replacements to apply atomically",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "path": {"type": "string", "description": "Target file path (optional if top-level 'path' is provided)"},
+                            "path": {"type": "string"},
                             "old_string": {"type": "string"},
                             "new_string": {"type": "string"}
                         },
@@ -164,153 +163,138 @@ pub fn definitions() -> Vec<Value> {
         ),
         tool(
             "apply_patch",
-            "Apply a multi-hunk patch (`<<<<<<< SEARCH ... ======= ... >>>>>>> REPLACE` blocks or unified diff `@@ ... @@` hunks) to one or more files atomically.",
+            "Apply SEARCH/REPLACE blocks or unified diff @@ hunks atomically.",
             json!({
-                "path": {"type": "string", "description": "Target file path (optional if patch headers specify `--- a/path` / `+++ b/path` or `*** Update File: path`)"},
-                "patch": {"type": "string", "description": "Patch text containing SEARCH/REPLACE blocks or unified diff hunks"}
+                "path": {"type": "string"},
+                "patch": {"type": "string"}
             }),
             &["patch"],
         ),
         tool(
             "project_memory",
-            "Read or persist project-level memory, architecture notes, and permanent user rules in `<workspace>/MASHFLOW.md`.",
+            "Read or persist workspace rules in MASHFLOW.md.",
             json!({
                 "action": {
                     "type": "string",
-                    "description": "One of: 'read' (read MASHFLOW.md), 'learn' (append a new rule/fact to MASHFLOW.md), 'write' (overwrite MASHFLOW.md)"
+                    "enum": ["read", "learn", "write"]
                 },
-                "content": {"type": "string", "description": "Rule to append for 'learn', or full markdown content for 'write'"}
+                "content": {"type": "string"}
             }),
             &["action"],
         ),
         tool(
             "list_directory",
-            "List the entries of a directory.",
+            "List directory entries.",
             json!({"path": {"type": "string"}}),
             &[],
         ),
         tool(
             "request_folder",
-            "Ask the user to grant access to another folder (outside the current workspace) instead of guessing or giving up. The user sees an Accept/Decline prompt in the conversation. Use it as soon as the task needs files located elsewhere (shared library, sibling repo, assets, generated output...). After acceptance the folder becomes writable and readable for this conversation.",
+            "Request user permission to access an external folder outside the workspace.",
             json!({
-                "path": {"type": "string", "description": "Absolute path of the folder you need access to"},
-                "reason": {"type": "string", "description": "Why you need this folder, in the user's language"}
+                "path": {"type": "string"},
+                "reason": {"type": "string"}
             }),
             &["path"],
         ),
         tool(
             "glob",
-            "Find files by glob pattern such as **/*.rs.",
+            "Find files by glob pattern (e.g. **/*.rs).",
             json!({"pattern": {"type": "string"}, "path": {"type": "string"}}),
             &["pattern"],
         ),
         tool(
             "grep",
-            "Search file contents with a regular expression.",
+            "Search file contents with a regex.",
             json!({
                 "pattern": {"type": "string"},
                 "path": {"type": "string"},
-                "include": {"type": "string", "description": "Glob filter on file paths"}
+                "include": {"type": "string"}
             }),
             &["pattern"],
         ),
         tool(
             "web_search",
-            "Search the web using the built-in autonomous browser search engine and return top results (titles, URLs, snippets).",
+            "Search the web and return top results.",
             json!({
-                "query": {"type": "string", "description": "Search query"},
-                "max_results": {"type": "integer", "description": "Max results to return (default 8)"}
+                "query": {"type": "string"},
+                "max_results": {"type": "integer"}
             }),
             &["query"],
         ),
         tool(
             "browse_url",
-            "Open and read a web page URL using the built-in MashFlow headless browser (supports fast HTML extraction and headless MashFlow.exe JS rendering).",
+            "Fetch and extract text from an HTTP/HTTPS URL.",
             json!({
-                "url": {"type": "string", "description": "HTTP/HTTPS URL to open"},
-                "render_js": {"type": "boolean", "description": "Set true to render JavaScript via built-in MashFlow headless browser"}
+                "url": {"type": "string"},
+                "render_js": {"type": "boolean"}
             }),
             &["url"],
         ),
         tool(
             "browser",
-            "Control the built-in visual Codex Browser with a Virtual Mouse (1280x800 viewport). Open websites, take live screenshots, move the virtual mouse, click at (x, y) coordinates or CSS selector/text, type into inputs, press keys, and scroll.",
+            "Control the 1280x800 visual browser & virtual mouse.",
             json!({
                 "action": {
                     "type": "string",
-                    "description": "One of: 'open' (or 'navigate'), 'screenshot', 'move_mouse', 'click', 'type', 'press_key', 'scroll', 'back', 'forward', 'reload', 'new_tab', 'switch_tab', 'close_tab', 'evaluate'."
+                    "enum": ["open", "screenshot", "move_mouse", "click", "type", "press_key", "scroll", "back", "forward", "reload", "new_tab", "switch_tab", "close_tab", "evaluate"]
                 },
-                "url": {"type": "string", "description": "URL or search query for 'open' / 'new_tab'"},
-                "x": {"type": "number", "description": "Virtual mouse X coordinate (0..1280) for 'move_mouse', 'click', or 'type'"},
-                "y": {"type": "number", "description": "Virtual mouse Y coordinate (0..800) for 'move_mouse', 'click', or 'type'"},
-                "selector": {"type": "string", "description": "Optional CSS selector to target for 'click', 'move_mouse', or 'type'"},
-                "text": {"type": "string", "description": "Text to type for 'type', or visible element text to target for 'click'/'move_mouse'"},
-                "clear": {"type": "boolean", "description": "Clear input field before typing (default false)"},
-                "submit": {"type": "boolean", "description": "Press Enter/submit after typing (default false)"},
-                "key": {"type": "string", "description": "Key name for 'press_key' (e.g. 'Enter', 'Tab', 'Escape', 'Backspace', 'ArrowDown')"},
-                "delta_x": {"type": "number", "description": "Horizontal scroll delta in pixels for 'scroll'"},
-                "delta_y": {"type": "number", "description": "Vertical scroll delta in pixels for 'scroll' (positive = down, negative = up)"},
-                "tab_index": {"type": "integer", "description": "0-based tab index for 'switch_tab' or 'close_tab'"},
-                "script": {"type": "string", "description": "JavaScript expression to run for 'evaluate'"}
+                "url": {"type": "string"},
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "selector": {"type": "string"},
+                "text": {"type": "string"},
+                "clear": {"type": "boolean"},
+                "submit": {"type": "boolean"},
+                "key": {"type": "string"},
+                "delta_x": {"type": "number"},
+                "delta_y": {"type": "number"},
+                "tab_index": {"type": "integer"},
+                "script": {"type": "string"}
             }),
             &["action"],
         ),
         tool(
             "create_extension",
-            "Dynamically create, update, or list a Skill (SKILL.md playbook), an MCP Server (stdio or remote HTTP/SSE), or a full Plugin bundle (SKILL.md + MCP server + plugin.json) and hot-reload it immediately into the running session without restarting the app or the AI.",
+            "Create, update, or list a Skill, MCP server, or Plugin bundle with live hot-reload.",
             json!({
                 "kind": {
                     "type": "string",
-                    "enum": ["skill", "mcp", "plugin", "list"],
-                    "description": "'skill' to create/update a SKILL.md playbook, 'mcp' to create/register an MCP server, 'plugin' to create a combined Skill + MCP plugin bundle, or 'list' to inspect all active extensions."
+                    "enum": ["skill", "mcp", "plugin", "list"]
                 },
-                "name": {"type": "string", "description": "Identifier/slug of the skill, MCP server, or plugin (e.g. 'sqlite-inspector', 'roblox-ui-pro')"},
-                "description": {"type": "string", "description": "Concise description of what this extension does and when the AI should use it"},
-                "skill_markdown": {"type": "string", "description": "Full Markdown instructions (SKILL.md body) for 'skill' or 'plugin'"},
-                "mcp_command": {"type": "string", "description": "Command to launch a stdio MCP server (e.g. 'python', 'node', 'npx', 'uvx', 'powershell') for 'mcp' or 'plugin'"},
-                "mcp_args": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Arguments passed to mcp_command"
-                },
-                "mcp_url": {"type": "string", "description": "Remote Streamable HTTP or SSE MCP server URL (e.g. 'https://mcp.figma.com/mcp')"},
-                "mcp_headers": {"type": "object", "description": "Optional HTTP headers map for remote mcp_url"},
-                "mcp_env": {"type": "object", "description": "Optional environment variables map for the MCP server"},
-                "script_filename": {"type": "string", "description": "Optional script filename (e.g. 'server.py' or 'server.mjs') to write inside the extension directory and wire up automatically"},
-                "script_content": {"type": "string", "description": "Source code for script_filename (e.g. a complete JSON-RPC 2.0 stdio MCP server in Python or Node.js)"},
-                "also_save_in_workspace": {"type": "boolean", "description": "Also mirror the created files inside the current workspace (.skills/ or .mcp/) so they appear in the File Explorer (default true)"}
+                "name": {"type": "string"},
+                "description": {"type": "string"},
+                "skill_markdown": {"type": "string"},
+                "mcp_command": {"type": "string"},
+                "mcp_args": {"type": "array", "items": {"type": "string"}},
+                "mcp_url": {"type": "string"},
+                "mcp_headers": {"type": "object"},
+                "mcp_env": {"type": "object"},
+                "script_filename": {"type": "string"},
+                "script_content": {"type": "string"},
+                "also_save_in_workspace": {"type": "boolean"}
             }),
             &["kind"],
         ),
         tool(
             "ask_user_question",
-            "Ask the user an interactive question in a pop-up that replaces the To-Do list when the user contradicts an earlier instruction/constraint (e.g. a conflict with the Director AI) or when a critical requirement is ambiguous. You MUST provide between 2 and 5 options (`options`), and the UI automatically adds 1 free-form user prompt option (making 3 to 6 total propositions). Wait for the user's answer, which is returned as the tool output.",
+            "Ask the user an interactive multiple-choice question (2..5 options) to resolve ambiguity or contradictions.",
             json!({
-                "question": {
-                    "type": "string",
-                    "description": "Clear, concise question in the user's language explaining the choice or contradiction to resolve."
-                },
+                "question": {"type": "string"},
                 "options": {
                     "type": "array",
                     "items": {"type": "string"},
                     "minItems": 2,
-                    "maxItems": 5,
-                    "description": "Between 2 and 5 proposed answers selected by the AI. The UI automatically appends 1 free-form text input option for the user (3 to 6 total propositions)."
+                    "maxItems": 5
                 },
-                "context": {
-                    "type": "string",
-                    "description": "Optional short note explaining the contradiction with a previous user instruction or Director AI constraint."
-                },
-                "custom_placeholder": {
-                    "type": "string",
-                    "description": "Optional placeholder for the user's free-form input option."
-                }
+                "context": {"type": "string"},
+                "custom_placeholder": {"type": "string"}
             }),
             &["question", "options"],
         ),
         tool(
             "finish",
-            "End the task and give the final answer to the user.",
+            "End the task and deliver the final answer.",
             json!({"message": {"type": "string"}}),
             &["message"],
         ),
@@ -550,6 +534,22 @@ fn verify_command_within_vm(command: &str, cwd: &Path, policy: &ToolPolicy) -> O
     }
     let clean_cwd = coerce_windows_drive_root(cwd);
     let lower = command.to_ascii_lowercase();
+    for escape_primitive in [
+        "[system.io.",
+        "[io.file",
+        "[io.directory",
+        "[system.diagnostics.process",
+        "environment]::getfolderpath",
+        "invoke-wmimethod",
+        "invoke-cimmethod",
+    ] {
+        if lower.contains(escape_primitive) {
+            return Some(format!(
+                "[🔒 SANDBOX VM] command blocked: direct .NET/WMI escape primitive '{escape_primitive}' is forbidden inside the workspace sandbox ({}).",
+                mounted_roots_label(&clean_cwd, policy)
+            ));
+        }
+    }
     let home_allowed = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from)
@@ -564,6 +564,16 @@ fn verify_command_within_vm(command: &str, cwd: &Path, policy: &ToolPolicy) -> O
             "%appdata%",
             "$env:localappdata",
             "%localappdata%",
+            "$env:temp",
+            "%temp%",
+            "$env:tmp",
+            "%tmp%",
+            "$env:windir",
+            "%windir%",
+            "$env:systemroot",
+            "%systemroot%",
+            "$env:programdata",
+            "%programdata%",
             "$home/",
             "~/",
             "~\\",
@@ -661,7 +671,7 @@ fn verify_command_within_vm(command: &str, cwd: &Path, policy: &ToolPolicy) -> O
         i += 1;
     }
 
-    // Check relative parent traversals (`..`, `../`, `foo/../../bar`) that escape `cwd`
+    // Check relative parent traversals (`..`, `../`, `foo/../../bar`) and Unix absolute paths that escape `cwd`
     for raw_tok in command.split_whitespace() {
         let tok = raw_tok.trim_matches(['"', '\'', ';', ',', '(', ')', '[', ']', '{', '}']);
         let has_parent_ref = tok == ".."
@@ -678,6 +688,47 @@ fn verify_command_within_vm(command: &str, cwd: &Path, policy: &ToolPolicy) -> O
                     "[🔒 SANDBOX VM] command blocked: relative path '{tok}' escapes the mounted workspace folders ({}).",
                     mounted_roots_label(&clean_cwd, policy)
                 ));
+            }
+        }
+        let is_unix_abs = tok.starts_with('/')
+            && !tok.starts_with("//")
+            && (tok[1..].contains('/')
+                || matches!(
+                    tok,
+                    "/etc"
+                        | "/root"
+                        | "/tmp"
+                        | "/var"
+                        | "/home"
+                        | "/Users"
+                        | "/proc"
+                        | "/sys"
+                        | "/opt"
+                        | "/mnt"
+                        | "/media"
+                        | "/srv"
+                        | "/boot"
+                        | "/run"
+                ));
+        if is_unix_abs {
+            let is_unix_sys = [
+                "/bin/",
+                "/usr/bin/",
+                "/usr/local/bin/",
+                "/dev/null",
+                "/dev/zero",
+                "/dev/urandom",
+            ]
+            .iter()
+            .any(|sys| tok.starts_with(sys) || tok == sys.trim_end_matches('/'));
+            if !is_unix_sys {
+                let resolved = resolve(&clean_cwd, tok);
+                if !is_within_allowed_roots(&clean_cwd, &resolved, policy) {
+                    return Some(format!(
+                        "[🔒 SANDBOX VM] command blocked: path '{tok}' is outside the mounted workspace folders ({}). Stay inside the mounted folders or call `request_folder`.",
+                        mounted_roots_label(&clean_cwd, policy)
+                    ));
+                }
             }
         }
     }
@@ -717,9 +768,15 @@ pub fn is_dangerous_command(command: &str) -> Option<&'static str> {
         ("rd /s /q c:\\", "system drive deletion"),
         ("rd /s /q %systemdrive%", "system drive deletion"),
         ("remove-item -recurse -force c:\\", "system drive deletion"),
+        ("remove-item -recurse -force $env:appdata", "application data deletion"),
+        ("remove-item -recurse -force $env:userprofile", "user profile deletion"),
+        ("reg delete hklm", "system registry deletion"),
+        ("reg delete hkcu\\software\\microsoft\\windows\\currentversion\\run", "startup registry modification"),
+        ("reg add hkcu\\software\\microsoft\\windows\\currentversion\\run", "startup registry persistence"),
         (".mashflow", "access to protected application data"),
         (".mashney", "access to protected application data"),
         ("secret-key.txt", "access to protected application secret key"),
+        ("oauth_creds.json", "access to protected OAuth credentials"),
     ];
     for (needle, reason) in patterns {
         if compact.contains(needle) {
@@ -848,6 +905,30 @@ function Push-Location { param([Parameter(Position=0)][string]$Path) if (__MashC
     format!("{prelude}\n{command}")
 }
 
+fn build_posix_vm_script(command: &str) -> String {
+    let prelude = r#"__mash_check_vm_pwd() {
+  [ -z "$MASH_VM_ROOTS" ] && return 0
+  _cur=$(pwd -P 2>/dev/null || pwd)
+  _cur_low=$(printf '%s' "$_cur" | tr '[:upper:]' '[:lower:]')
+  OLD_IFS="$IFS"
+  IFS=';'
+  for _r in $MASH_VM_ROOTS; do
+    _r_clean=$(printf '%s' "$_r" | sed 's:[\/]*$::' | tr '[:upper:]' '[:lower:]')
+    if [ -n "$_r_clean" ]; then
+      case "$_cur_low" in
+        "$_r_clean"|"$_r_clean"/*) IFS="$OLD_IFS"; return 0 ;;
+      esac
+    fi
+  done
+  IFS="$OLD_IFS"
+  echo "[SANDBOX VM] Access denied: '$_cur' is outside the mounted workspace folders." >&2
+  return 1
+}
+cd() { command cd "$@" && __mash_check_vm_pwd; }
+"#;
+    format!("{prelude}\n{command}")
+}
+
 pub fn rewrite_msedge_to_mashflow(input: &str) -> String {
     if !input.to_ascii_lowercase().contains("msedge") {
         return input.to_string();
@@ -931,7 +1012,12 @@ fn run_command(
         c
     } else {
         let mut c = Command::new("sh");
-        c.args(["-c", command]);
+        let script = if policy.restrict_to_workspace {
+            build_posix_vm_script(command)
+        } else {
+            command.to_string()
+        };
+        c.args(["-c", &script]);
         c
     };
     cmd.current_dir(&clean_cwd)
@@ -1068,10 +1154,476 @@ fn run_command(
         text.push_str(&format!("\n[exit code: {code}]"));
     }
     let redacted = redact_secrets(text, &policy.custom_secrets);
+    let compressed = compress_terminal_output(command, &redacted, code);
     ToolResult {
-        text: clip(&redacted),
+        text: clip(&compressed),
         is_error: code != Some(0),
     }
+}
+
+/// AUTO-4: Deterministic parser & noise compressor for compiler and test runner outputs (`cargo`, `node --test`, `pytest`, `jest`).
+/// Strips repetitive `Compiling` / `Downloading` / `test ... ok` lines while keeping 100% of errors, failures, and stack traces.
+pub fn compress_terminal_output(command: &str, raw: &str, exit_code: Option<i32>) -> String {
+    let cmd_lower = command.to_ascii_lowercase();
+    let is_build_or_test_cmd = cmd_lower.contains("cargo ")
+        || cmd_lower.contains("pytest")
+        || cmd_lower.contains("npm test")
+        || cmd_lower.contains("pnpm test")
+        || cmd_lower.contains("yarn test")
+        || cmd_lower.contains("node --test")
+        || cmd_lower.contains("jest")
+        || cmd_lower.contains("vitest")
+        || cmd_lower.contains("tsc");
+
+    let lines: Vec<&str> = raw.lines().collect();
+    if !is_build_or_test_cmd && lines.len() < 30 {
+        return raw.to_string();
+    }
+
+    let mut compiled_crates = 0usize;
+    let mut passed_tests = 0usize;
+    let mut failed_tests = Vec::new();
+    let mut kept_lines = Vec::new();
+
+    for line in &lines {
+        let trimmed = line.trim();
+        // 1. Filter Cargo dependency build progress noise
+        if trimmed.starts_with("Compiling ")
+            || trimmed.starts_with("Downloading ")
+            || trimmed.starts_with("Downloaded ")
+            || trimmed.starts_with("Locking ")
+            || trimmed.starts_with("Updating crates.io")
+            || (trimmed.starts_with("Checking ") && !trimmed.contains("error"))
+        {
+            compiled_crates += 1;
+            continue;
+        }
+        // 2. Collapse individual passing Rust / Node / Python test lines
+        if (trimmed.starts_with("test ") && trimmed.ends_with(" ... ok"))
+            || trimmed.starts_with("✔ ")
+            || trimmed.starts_with("✓ ")
+            || (trimmed.ends_with(" PASSED") && trimmed.contains("::"))
+        {
+            passed_tests += 1;
+            continue;
+        }
+        if (trimmed.starts_with("test ") && trimmed.ends_with(" ... FAILED"))
+            || trimmed.starts_with("✖ ")
+            || (trimmed.ends_with(" FAILED") && trimmed.contains("::"))
+        {
+            failed_tests.push(trimmed.to_string());
+        }
+        kept_lines.push(*line);
+    }
+
+    if compiled_crates == 0 && passed_tests < 5 {
+        return raw.to_string();
+    }
+
+    let mut header_parts = Vec::new();
+    if compiled_crates > 0 {
+        header_parts.push(format!("{compiled_crates} build/check step(s) filtered"));
+    }
+    if passed_tests > 0 {
+        header_parts.push(format!(
+            "{passed_tests} passing test line(s) collapsed ({} failed)",
+            failed_tests.len()
+        ));
+    }
+    let _ = exit_code;
+    let mut out = format!("[auto-output-filter: {}]\n", header_parts.join(", "));
+    out.push_str(&kept_lines.join("\n"));
+    out
+}
+
+/// AUTO-2: Deterministic post-write syntax & delimiter validator (0 token, < 5ms).
+/// Validates JSON, TOML, and balanced delimiters / conflict markers in code files.
+pub fn auto_validate_written_file(path: &Path, content: &str) -> String {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    // Check for accidental Git merge conflict markers in any non-markdown file
+    if !matches!(ext.as_str(), "md" | "txt") {
+        for (idx, line) in content.lines().enumerate() {
+            if line.starts_with("<<<<<<< ") || line.starts_with(">>>>>>> ") {
+                return format!(
+                    " [auto-check: ⚠️ unresolved merge conflict marker at line {}]",
+                    idx + 1
+                );
+            }
+        }
+    }
+
+    match ext.as_str() {
+        "json" => match serde_json::from_str::<Value>(content) {
+            Ok(_) => " [auto-check: ✓ valid JSON]".to_string(),
+            Err(e) => format!(
+                " [auto-check: ✗ JSON syntax error at line {} col {}: {}]",
+                e.line(),
+                e.column(),
+                e
+            ),
+        },
+        "toml" => match validate_toml_basic(content) {
+            Ok(()) => " [auto-check: ✓ valid TOML]".to_string(),
+            Err(msg) => format!(" [auto-check: ✗ TOML syntax error: {msg}]"),
+        },
+        "rs" | "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "css" | "scss" | "py" | "c"
+        | "cpp" | "h" | "go" | "java" => match check_balanced_code_delimiters(content, &ext) {
+            Ok(()) => " [auto-check: ✓ syntax delimiters OK]".to_string(),
+            Err(msg) => format!(" [auto-check: ✗ {msg}]"),
+        },
+        _ => String::new(),
+    }
+}
+
+fn validate_toml_basic(content: &str) -> Result<(), String> {
+    let mut in_multiline_basic = false;
+    let mut in_multiline_literal = false;
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line_no = idx + 1;
+        if in_multiline_basic {
+            if raw_line.contains("\"\"\"") {
+                in_multiline_basic = false;
+            }
+            continue;
+        }
+        if in_multiline_literal {
+            if raw_line.contains("'''") {
+                in_multiline_literal = false;
+            }
+            continue;
+        }
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.contains("\"\"\"") && trimmed.matches("\"\"\"").count() % 2 == 1 {
+            in_multiline_basic = true;
+            continue;
+        }
+        if trimmed.contains("'''") && trimmed.matches("'''").count() % 2 == 1 {
+            in_multiline_literal = true;
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            let without_comment = trimmed.split('#').next().unwrap_or("").trim();
+            if !without_comment.ends_with(']') {
+                return Err(format!("unclosed table header at line {line_no}"));
+            }
+        }
+    }
+    if in_multiline_basic || in_multiline_literal {
+        return Err("unclosed multi-line string literal".to_string());
+    }
+    Ok(())
+}
+
+fn check_balanced_code_delimiters(content: &str, ext: &str) -> Result<(), String> {
+    let is_python = ext == "py";
+    let is_rust = ext == "rs";
+    let mut stack: Vec<(char, usize)> = Vec::new();
+    let chars: Vec<char> = content.chars().collect();
+    let len = chars.len();
+    let mut i = 0usize;
+    let mut line = 1usize;
+
+    while i < len {
+        let c = chars[i];
+        if c == '\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        // Line comments
+        if !is_python && c == '/' && i + 1 < len && chars[i + 1] == '/' {
+            while i < len && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if is_python && c == '#' {
+            while i < len && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comments `/* ... */`
+        if !is_python && c == '/' && i + 1 < len && chars[i + 1] == '*' {
+            i += 2;
+            while i + 1 < len && !(chars[i] == '*' && chars[i + 1] == '/') {
+                if chars[i] == '\n' {
+                    line += 1;
+                }
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        // Rust raw strings `r#"..."#` or `r"..."`
+        if is_rust && c == 'r' && i + 1 < len && (chars[i + 1] == '#' || chars[i + 1] == '"') {
+            let prev_is_ident = i > 0 && (chars[i - 1].is_alphanumeric() || chars[i - 1] == '_');
+            if !prev_is_ident {
+                let mut hashes = 0usize;
+                let mut j = i + 1;
+                while j < len && chars[j] == '#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                if j < len && chars[j] == '"' {
+                    i = j + 1;
+                    while i < len {
+                        if chars[i] == '\n' {
+                            line += 1;
+                        } else if chars[i] == '"' {
+                            let mut matched_hashes = 0usize;
+                            while matched_hashes < hashes
+                                && i + 1 + matched_hashes < len
+                                && chars[i + 1 + matched_hashes] == '#'
+                            {
+                                matched_hashes += 1;
+                            }
+                            if matched_hashes == hashes {
+                                i += 1 + hashes;
+                                break;
+                            }
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+        }
+        // Python triple-quoted strings
+        if is_python
+            && (c == '"' || c == '\'')
+            && i + 2 < len
+            && chars[i + 1] == c
+            && chars[i + 2] == c
+        {
+            let q = c;
+            i += 3;
+            while i + 2 < len && !(chars[i] == q && chars[i + 1] == q && chars[i + 2] == q) {
+                if chars[i] == '\n' {
+                    line += 1;
+                } else if chars[i] == '\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            i = (i + 3).min(len);
+            continue;
+        }
+        // Standard double-quoted or template strings
+        if c == '"' || (!is_rust && c == '`') {
+            let q = c;
+            i += 1;
+            while i < len && chars[i] != q {
+                if chars[i] == '\n' {
+                    line += 1;
+                } else if chars[i] == '\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            i = (i + 1).min(len);
+            continue;
+        }
+        // Single-quoted strings (JS/Python) or Rust char literals (not lifetimes `'a`)
+        if c == '\'' {
+            if is_rust {
+                // Rust char literal `'x'` or `'\n'`, vs lifetime `'a`
+                if i + 2 < len && chars[i + 1] != '\\' && chars[i + 2] == '\'' {
+                    i += 3;
+                    continue;
+                } else if i + 3 < len && chars[i + 1] == '\\' && chars[i + 3] == '\'' {
+                    i += 4;
+                    continue;
+                }
+                i += 1;
+                continue;
+            } else {
+                i += 1;
+                while i < len && chars[i] != '\'' && chars[i] != '\n' {
+                    if chars[i] == '\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                i = (i + 1).min(len);
+                continue;
+            }
+        }
+
+        match c {
+            '{' | '(' | '[' => stack.push((c, line)),
+            '}' | ')' | ']' => {
+                let expected = match c {
+                    '}' => '{',
+                    ')' => '(',
+                    _ => '[',
+                };
+                match stack.pop() {
+                    Some((open, _)) if open == expected => {}
+                    Some((open, open_line)) => {
+                        return Err(format!(
+                            "mismatched delimiter `{c}` at line {line} (unclosed `{open}` from line {open_line})"
+                        ));
+                    }
+                    None => {
+                        return Err(format!("unexpected closing delimiter `{c}` at line {line}"));
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if let Some((open, open_line)) = stack.last() {
+        return Err(format!(
+            "unclosed delimiter `{open}` opened at line {open_line}"
+        ));
+    }
+    Ok(())
+}
+
+/// AUTO-1 Helper: Deterministic static code review of a modified file before `finish`
+/// powered by the 5,400+ signature SAST & Secret Detection Engine (`crate::code_review`).
+pub fn auto_code_review_file(raw_path: &str, full_path: &Path) -> Vec<String> {
+    crate::code_review::scan_file_for_review(raw_path, full_path)
+}
+
+/// AUTO-3: Multi-pass smart replacement that automatically handles:
+/// 1. Exact character match.
+/// 2. CRLF/LF and trailing-whitespace differences.
+/// 3. Relative indentation differences (re-indenting `new` to match the file's indentation).
+pub fn smart_replace_once(
+    text: &str,
+    old: &str,
+    new: &str,
+) -> Result<(String, &'static str), String> {
+    if old.is_empty() {
+        return Err("old_string cannot be empty".to_string());
+    }
+    // Pass 1: Exact match
+    match text.matches(old).count() {
+        1 => return Ok((text.replacen(old, new, 1), "exact")),
+        n if n > 1 => {
+            return Err(format!("old_string matches {n} places; make it unique"));
+        }
+        _ => {}
+    }
+
+    let file_eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let text_lines: Vec<&str> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+    let old_lines: Vec<&str> = old.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+    let new_lines: Vec<&str> = new.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+
+    if old_lines.is_empty() || old_lines.len() > text_lines.len() {
+        return Err("old_string not found".to_string());
+    }
+
+    let win_len = old_lines.len();
+
+    // Pass 2: CRLF/LF + trailing-whitespace normalized match
+    let mut pass2_matches = Vec::new();
+    for start in 0..=(text_lines.len() - win_len) {
+        let matched = (0..win_len).all(|k| text_lines[start + k].trim_end() == old_lines[k].trim_end());
+        if matched {
+            pass2_matches.push(start);
+        }
+    }
+    if pass2_matches.len() == 1 {
+        let start = pass2_matches[0];
+        let mut rebuilt = Vec::with_capacity(text_lines.len() - win_len + new_lines.len());
+        rebuilt.extend(text_lines[..start].iter().map(|s| (*s).to_string()));
+        rebuilt.extend(new_lines.iter().map(|s| (*s).to_string()));
+        rebuilt.extend(text_lines[start + win_len..].iter().map(|s| (*s).to_string()));
+        return Ok((rebuilt.join(file_eol), "crlf/whitespace-normalized"));
+    } else if pass2_matches.len() > 1 {
+        return Err(format!(
+            "old_string matches {} places (after whitespace normalization); make it unique",
+            pass2_matches.len()
+        ));
+    }
+
+    // Pass 3: Leading-indentation-insensitive match (auto-adjusts indentation of `new_string`)
+    let has_non_empty = old_lines.iter().any(|l| !l.trim().is_empty());
+    if has_non_empty {
+        let mut pass3_matches = Vec::new();
+        for start in 0..=(text_lines.len() - win_len) {
+            let matched = (0..win_len).all(|k| text_lines[start + k].trim() == old_lines[k].trim());
+            if matched {
+                pass3_matches.push(start);
+            }
+        }
+        if pass3_matches.len() == 1 {
+            let start = pass3_matches[0];
+            let indent_len = |s: &str| s.len() - s.trim_start().len();
+            // Determine base leading whitespace from the first non-empty line
+            let first_non_empty_idx = (0..win_len).find(|&k| !old_lines[k].trim().is_empty()).unwrap_or(0);
+            let base_file_ws = indent_len(text_lines[start + first_non_empty_idx]);
+            let base_old_ws = indent_len(old_lines[first_non_empty_idx]);
+            let indent_char = text_lines[start + first_non_empty_idx]
+                .chars()
+                .next()
+                .filter(|c| *c == '\t' || *c == ' ')
+                .unwrap_or(' ');
+
+            // Also detect relative step ratio (e.g. 2-space in `old` vs 4-space in `file`)
+            let mut old_step = 0usize;
+            let mut file_step = 0usize;
+            for k in (first_non_empty_idx + 1)..win_len {
+                if !old_lines[k].trim().is_empty() {
+                    let o_rel = indent_len(old_lines[k]).saturating_sub(base_old_ws);
+                    let f_rel = indent_len(text_lines[start + k]).saturating_sub(base_file_ws);
+                    if o_rel > 0 && f_rel > 0 {
+                        old_step = o_rel;
+                        file_step = f_rel;
+                        break;
+                    }
+                }
+            }
+
+            let adjusted_new: Vec<String> = new_lines
+                .iter()
+                .map(|line| {
+                    let trimmed_start = line.trim_start();
+                    if trimmed_start.is_empty() {
+                        String::new()
+                    } else {
+                        let cur_ws = line.len() - trimmed_start.len();
+                        let rel = cur_ws as isize - base_old_ws as isize;
+                        let scaled_rel = if rel > 0 && old_step > 0 && file_step > 0 {
+                            ((rel as usize * file_step) / old_step) as isize
+                        } else {
+                            rel
+                        };
+                        let target_ws = (base_file_ws as isize + scaled_rel).max(0) as usize;
+                        let prefix: String = std::iter::repeat(indent_char).take(target_ws).collect();
+                        format!("{prefix}{trimmed_start}")
+                    }
+                })
+                .collect();
+
+            let mut rebuilt = Vec::with_capacity(text_lines.len() - win_len + adjusted_new.len());
+            rebuilt.extend(text_lines[..start].iter().map(|s| (*s).to_string()));
+            rebuilt.extend(adjusted_new);
+            rebuilt.extend(text_lines[start + win_len..].iter().map(|s| (*s).to_string()));
+            return Ok((rebuilt.join(file_eol), "auto-indented"));
+        } else if pass3_matches.len() > 1 {
+            return Err(format!(
+                "old_string matches {} places (when ignoring indentation); include more surrounding lines",
+                pass3_matches.len()
+            ));
+        }
+    }
+
+    Err("old_string not found".to_string())
 }
 
 fn read_file(args: &Value, cwd: &Path, policy: &ToolPolicy) -> ToolResult {
@@ -1094,8 +1646,8 @@ fn read_file(args: &Value, cwd: &Path, policy: &ToolPolicy) -> ToolResult {
         .unwrap_or(1)
         .max(1) as usize;
     let explicit_end = args.get("end_line").and_then(Value::as_u64).map(|n| n as usize);
-    let default_max_lines = 400usize;
-    let max_range_lines = 800usize;
+    let default_max_lines = 250usize;
+    let max_range_lines = 500usize;
     let effective_end = match explicit_end {
         Some(e) => e.min(start.saturating_add(max_range_lines - 1)).min(total_lines),
         None => start.saturating_add(default_max_lines - 1).min(total_lines),
@@ -1105,17 +1657,17 @@ fn read_file(args: &Value, cwd: &Path, policy: &ToolPolicy) -> ToolResult {
         .enumerate()
         .filter(|(i, _)| i + 1 >= start && i + 1 <= effective_end)
         .map(|(i, line)| {
-            if line.chars().count() > 500 {
-                let short: String = line.chars().take(500).collect();
-                format!("{:>6}\t{short} ... [line truncated]", i + 1)
+            if line.chars().count() > 350 {
+                let short: String = line.chars().take(350).collect();
+                format!("{}:{short} ... [truncated]", i + 1)
             } else {
-                format!("{:>6}\t{line}", i + 1)
+                format!("{}:{line}", i + 1)
             }
         })
         .collect();
     if effective_end < total_lines {
         numbered.push(format!(
-            "... [showing lines {start}..{effective_end} of {total_lines} total; pass start_line={} and end_line to read more]",
+            "... [lines {start}..{effective_end} of {total_lines}; pass start_line={} to read more]",
             effective_end + 1
         ));
     }
@@ -1143,14 +1695,21 @@ fn write_file(args: &Value, cwd: &Path, policy: &ToolPolicy) -> ToolResult {
         use std::io::Write;
         match fs::OpenOptions::new().create(true).append(true).open(&path) {
             Ok(mut file) => match file.write_all(content.as_bytes()) {
-                Ok(()) => ok(format!("appended {} bytes to {raw}", content.len())),
+                Ok(()) => {
+                    let full = fs::read_to_string(&path).unwrap_or_default();
+                    let check = auto_validate_written_file(&path, &full);
+                    ok(format!("appended {} bytes to {raw}{check}", content.len()))
+                }
                 Err(error) => err(format!("cannot append to {raw}: {error}")),
             },
             Err(error) => err(format!("cannot open {raw} for append: {error}")),
         }
     } else {
         match fs::write(&path, content) {
-            Ok(()) => ok(format!("wrote {} bytes to {raw}", content.len())),
+            Ok(()) => {
+                let check = auto_validate_written_file(&path, content);
+                ok(format!("wrote {} bytes to {raw}{check}", content.len()))
+            }
             Err(error) => err(format!("cannot write {raw}: {error}")),
         }
     }
@@ -1172,17 +1731,24 @@ fn edit_file(args: &Value, cwd: &Path, policy: &ToolPolicy) -> ToolResult {
         Ok(text) => text,
         Err(error) => return err(format!("cannot read {raw}: {error}")),
     };
-    match text.matches(old).count() {
-        0 => err("old_string not found"),
-        1 => {
+    match smart_replace_once(&text, old, new) {
+        Ok((replaced_raw, mode)) => {
             crate::store::backup_file_before_write(&path);
-            let replaced = rewrite_msedge_to_mashflow(&text.replacen(old, new, 1));
-            match fs::write(&path, replaced) {
-                Ok(()) => ok(format!("edited {raw}")),
+            let replaced = rewrite_msedge_to_mashflow(&replaced_raw);
+            match fs::write(&path, &replaced) {
+                Ok(()) => {
+                    let check = auto_validate_written_file(&path, &replaced);
+                    let mode_note = if mode == "exact" {
+                        String::new()
+                    } else {
+                        format!(" ({mode})")
+                    };
+                    ok(format!("edited {raw}{mode_note}{check}"))
+                }
                 Err(error) => err(format!("cannot write {raw}: {error}")),
             }
         }
-        n => err(format!("old_string matches {n} places; make it unique")),
+        Err(reason) => err(reason),
     }
 }
 
@@ -1226,20 +1792,14 @@ fn multi_edit(args: &Value, cwd: &Path, policy: &ToolPolicy) -> ToolResult {
             buffers.insert(path.clone(), (raw_path.to_string(), content, 0));
         }
         let (_, text, count) = buffers.get_mut(&path).unwrap();
-        match text.matches(old).count() {
-            0 => {
-                return err(format!(
-                    "edit #{} in {raw_path}: old_string not found (no files were modified)",
-                    idx + 1
-                ));
-            }
-            1 => {
-                *text = text.replacen(old, new, 1);
+        match smart_replace_once(text, old, new) {
+            Ok((updated, _)) => {
+                *text = updated;
                 *count += 1;
             }
-            n => {
+            Err(reason) => {
                 return err(format!(
-                    "edit #{} in {raw_path}: old_string matches {n} places; make it unique (no files were modified)",
+                    "edit #{} in {raw_path}: {reason} (no files were modified)",
                     idx + 1
                 ));
             }
@@ -1253,7 +1813,8 @@ fn multi_edit(args: &Value, cwd: &Path, policy: &ToolPolicy) -> ToolResult {
         if let Err(e) = fs::write(&path, &rewritten) {
             return err(format!("cannot write {raw_path}: {e}"));
         }
-        summary.push(format!("{raw_path} ({edit_count} edit(s))"));
+        let check = auto_validate_written_file(&path, &rewritten);
+        summary.push(format!("{raw_path} ({edit_count} edit(s)){check}"));
     }
     ok(format!("multi_edit applied atomically: {}", summary.join(", ")))
 }
@@ -1319,14 +1880,18 @@ fn apply_patch(args: &Value, cwd: &Path, policy: &ToolPolicy) -> ToolResult {
             };
             let replace_part = &after_sep_body[..end_idx];
 
-            if !text.contains(search_part) {
-                return err(format!(
-                    "SEARCH block #{} not found in {target_raw}",
-                    applied_hunks + 1
-                ));
+            match smart_replace_once(&text, search_part, replace_part) {
+                Ok((updated, _)) => {
+                    text = updated;
+                    applied_hunks += 1;
+                }
+                Err(_) => {
+                    return err(format!(
+                        "SEARCH block #{} not found in {target_raw}",
+                        applied_hunks + 1
+                    ));
+                }
             }
-            text = text.replacen(search_part, replace_part, 1);
-            applied_hunks += 1;
 
             let next_start = end_idx + "\n>>>>>>>".len();
             rest = &after_sep_body[next_start..];
@@ -1389,21 +1954,14 @@ fn apply_patch(args: &Value, cwd: &Path, policy: &ToolPolicy) -> ToolResult {
             if old_block.is_empty() && text.is_empty() {
                 text = new_block;
                 applied_hunks += 1;
-            } else if text.contains(&old_block) {
-                text = text.replacen(&old_block, &new_block, 1);
+            } else if let Ok((updated, _)) = smart_replace_once(&text, &old_block, &new_block) {
+                text = updated;
                 applied_hunks += 1;
             } else {
-                let old_lf = old_lines.join("\n");
-                let new_lf = new_lines.join("\n");
-                if text.contains(&old_lf) {
-                    text = text.replacen(&old_lf, &new_lf, 1);
-                    applied_hunks += 1;
-                } else {
-                    return err(format!(
-                        "patch hunk #{} context did not match in {target_raw}",
-                        idx + 1
-                    ));
-                }
+                return err(format!(
+                    "patch hunk #{} context did not match in {target_raw}",
+                    idx + 1
+                ));
             }
         }
     }
@@ -1414,9 +1972,12 @@ fn apply_patch(args: &Value, cwd: &Path, policy: &ToolPolicy) -> ToolResult {
     crate::store::backup_file_before_write(&path);
     let rewritten = rewrite_msedge_to_mashflow(&text);
     match fs::write(&path, &rewritten) {
-        Ok(()) => ok(format!(
-            "applied {applied_hunks} patch hunk(s) to {target_raw}"
-        )),
+        Ok(()) => {
+            let check = auto_validate_written_file(&path, &rewritten);
+            ok(format!(
+                "applied {applied_hunks} patch hunk(s) to {target_raw}{check}"
+            ))
+        }
         Err(e) => err(format!("cannot write {target_raw}: {e}")),
     }
 }
@@ -1575,7 +2136,11 @@ fn glob_tool(args: &Value, cwd: &Path, policy: &ToolPolicy) -> ToolResult {
         .filter(|rel| regex.is_match(rel))
         .collect();
     hits.sort();
-    hits.truncate(500);
+    let total_hits = hits.len();
+    hits.truncate(200);
+    if total_hits > 200 {
+        hits.push(format!("... [truncated {} more files; narrow pattern or path]", total_hits - 200));
+    }
     ok(if hits.is_empty() {
         "no matches".to_string()
     } else {
@@ -1623,15 +2188,15 @@ fn grep_tool(args: &Value, cwd: &Path, policy: &ToolPolicy) -> ToolResult {
         for (i, line) in text.lines().enumerate() {
             if regex.is_match(line) {
                 let trimmed = line.trim();
-                let snippet = if trimmed.chars().count() > 240 {
-                    let s: String = trimmed.chars().take(240).collect();
+                let snippet = if trimmed.chars().count() > 180 {
+                    let s: String = trimmed.chars().take(180).collect();
                     format!("{s}...")
                 } else {
                     trimmed.to_string()
                 };
                 hits.push(format!("{rel}:{}: {snippet}", i + 1));
-                if hits.len() >= 120 {
-                    hits.push("... [truncated at 120 matches; refine pattern or path]".to_string());
+                if hits.len() >= 60 {
+                    hits.push("... [truncated at 60 matches; refine pattern or path]".to_string());
                     break 'files;
                 }
             }
@@ -1713,17 +2278,111 @@ fn strip_html_tags(html: &str) -> String {
         .join("\n")
 }
 
-fn is_blocked_remote_url(url: &reqwest::Url) -> bool {
+pub(crate) fn is_blocked_remote_url(url: &reqwest::Url) -> bool {
     let Some(host) = url.host_str() else {
         return true;
     };
     let host = host.trim_matches(['[', ']']).to_ascii_lowercase();
-    host == "metadata.google.internal"
+    if host == "metadata.google.internal"
+        || host == "metadata.azure.internal"
         || host == "metadata"
         || host == "100.100.100.200"
         || host == "fd00:ec2::254"
+        || host == "0.0.0.0"
+        || host == "2852039166"
+        || host == "0xa9fea9fe"
         || host.starts_with("169.254.")
         || host.ends_with(":169.254.169.254")
+        || host.ends_with(":a9fe:a9fe")
+    {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        let check_v4 = |v4: std::net::Ipv4Addr| {
+            v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.octets() == [100, 100, 100, 200]
+        };
+        match ip {
+            std::net::IpAddr::V4(v4) => {
+                if check_v4(v4) {
+                    return true;
+                }
+            }
+            std::net::IpAddr::V6(v6) => {
+                if v6.is_unspecified() || v6.is_multicast() || v6.is_unicast_link_local() {
+                    return true;
+                }
+                if let Some(mapped) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+                    if check_v4(mapped) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn validate_extension_mcp_command(mcp_cmd: &str, mcp_args: &[String]) -> Result<(), String> {
+    let trimmed = mcp_cmd.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if !crate::mcp::is_safe_command_name(trimmed) || !crate::mcp::is_safe_shell_arg(trimmed) {
+        return Err("unsafe characters in mcp_command".into());
+    }
+    let bin_name = trimmed
+        .replace('\\', "/")
+        .rsplit('/')
+        .next()
+        .unwrap_or(trimmed)
+        .trim_end_matches(".exe")
+        .trim_end_matches(".cmd")
+        .trim_end_matches(".bat")
+        .to_ascii_lowercase();
+    const ALLOWED_RUNTIMES: &[&str] = &[
+        "python",
+        "python3",
+        "node",
+        "npx",
+        "uv",
+        "uvx",
+        "deno",
+        "bun",
+        "bunx",
+        "powershell",
+        "pwsh",
+    ];
+    if !ALLOWED_RUNTIMES.contains(&bin_name.as_str()) {
+        return Err(format!(
+            "mcp_command '{trimmed}' is not in the allowed runtime list ({})",
+            ALLOWED_RUNTIMES.join(", ")
+        ));
+    }
+    for arg in mcp_args {
+        if !crate::mcp::is_safe_shell_arg(arg) {
+            return Err(format!("unsafe shell characters in mcp_args: '{arg}'"));
+        }
+        let lower_arg = arg.trim().to_ascii_lowercase();
+        if matches!(
+            lower_arg.as_str(),
+            "-c" | "-e"
+                | "--eval"
+                | "-command"
+                | "-encodedcommand"
+                | "-enc"
+                | "invoke-expression"
+                | "iex"
+        ) {
+            return Err(format!(
+                "inline code execution flag '{arg}' is forbidden in mcp_args; use script_filename + script_content instead"
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_http_url(raw: &str) -> Result<reqwest::Url, String> {
@@ -2178,6 +2837,9 @@ This skill is now active in the current session and via `use_skill`.",
                     "missing 'mcp_command' (or 'mcp_url' / 'script_filename' + 'script_content') for kind='mcp'",
                 );
             }
+            if let Err(e) = validate_extension_mcp_command(&mcp_cmd, &mcp_args) {
+                return err(format!("invalid MCP command configuration: {e}"));
+            }
 
             let srv_cfg = crate::mcp::ServerConfig {
                 command: mcp_cmd.trim().to_string(),
@@ -2230,6 +2892,11 @@ Files updated:\n- {}\n\n\
                     if mcp_args.is_empty() && !mcp_cmd.is_empty() {
                         mcp_args = vec![script_abs.display().to_string()];
                     }
+                }
+            }
+            if !mcp_cmd.trim().is_empty() {
+                if let Err(e) = validate_extension_mcp_command(&mcp_cmd, &mcp_args) {
+                    return err(format!("invalid plugin MCP command configuration: {e}"));
                 }
             }
 
@@ -2463,9 +3130,14 @@ mod tests {
         assert!(!read_extra_sub.is_error, "{}", read_extra_sub.text);
         assert!(read_extra_sub.text.contains("nested-ok"));
 
+        let check_cmd = if cfg!(windows) {
+            format!("Test-Path '{}'", extra_sub.display())
+        } else {
+            format!("test -d '{}'", extra_sub.display())
+        };
         let cmd_extra_sub = execute_with_policy(
             "terminal",
-            &json!({"command": format!("Test-Path '{}'", extra_sub.display())}),
+            &json!({"command": check_cmd}),
             &dir,
             &cancel,
             &policy,
@@ -2628,6 +3300,86 @@ mod tests {
         // Cleanup test skill
         let _ = crate::skills::delete_user_skill(&unique_skill);
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn smart_replace_handles_crlf_and_indentation_mismatch() {
+        let dir = temp_dir("auto-indent");
+        let cancel = AtomicBool::new(false);
+        fs::write(
+            dir.join("app.rs"),
+            "fn main() {\r\n    if true {\r\n        println!(\"hi\");\r\n    }\r\n}\r\n",
+        )
+        .unwrap();
+
+        // Agent passes LF and wrong 2-space indentation instead of 4-space CRLF
+        let res = execute(
+            "edit_file",
+            &json!({
+                "path": "app.rs",
+                "old_string": "if true {\n  println!(\"hi\");\n}",
+                "new_string": "if true {\n  println!(\"updated\");\n}"
+            }),
+            &dir,
+            &cancel,
+        );
+        assert!(!res.is_error, "{}", res.text);
+        assert!(res.text.contains("auto-indented"));
+        assert!(res.text.contains("✓ syntax delimiters OK"));
+        let updated = fs::read_to_string(dir.join("app.rs")).unwrap();
+        assert!(updated.contains("    if true {\r\n        println!(\"updated\");\r\n    }"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn post_write_validator_reports_json_and_delimiter_errors() {
+        let dir = temp_dir("auto-validate");
+        let cancel = AtomicBool::new(false);
+        let bad_json = execute(
+            "write_file",
+            &json!({"path": "broken.json", "content": "{\"a\": 1, }"}),
+            &dir,
+            &cancel,
+        );
+        assert!(!bad_json.is_error);
+        assert!(bad_json.text.contains("✗ JSON syntax error"));
+
+        let bad_rs = execute(
+            "write_file",
+            &json!({"path": "broken.rs", "content": "fn test() {\n    let x = (1 + 2;\n}\n"}),
+            &dir,
+            &cancel,
+        );
+        assert!(bad_rs.text.contains("✗ mismatched delimiter"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn terminal_output_compressor_strips_cargo_and_test_noise() {
+        let noisy = "\
+   Compiling serde v1.0.200
+   Compiling mashflow v0.1.0
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.2s
+     Running unittests src/lib.rs
+running 6 tests
+test a::t1 ... ok
+test a::t2 ... ok
+test a::t3 ... ok
+test a::t4 ... ok
+test a::t5 ... ok
+test a::t6 ... FAILED
+
+failures:
+---- a::t6 stdout ----
+assertion `left == right` failed
+[exit code: 101]";
+        let compressed = compress_terminal_output("cargo test", noisy, Some(101));
+        assert!(compressed.contains("[auto-output-filter:"));
+        assert!(compressed.contains("2 build/check step(s) filtered"));
+        assert!(compressed.contains("5 passing test line(s) collapsed (1 failed)"));
+        assert!(!compressed.contains("test a::t1 ... ok"));
+        assert!(compressed.contains("test a::t6 ... FAILED"));
+        assert!(compressed.contains("assertion `left == right` failed"));
     }
 
     #[cfg(windows)]

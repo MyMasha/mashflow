@@ -111,8 +111,7 @@ public class MainActivity extends Activity {
             settings.setCacheMode(WebSettings.LOAD_DEFAULT);
             settings.setMediaPlaybackRequiresUserGesture(false);
             if (Build.VERSION.SDK_INT >= 21) {
-                // the LAN bridge speaks plain http on purpose (local network)
-                settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+                settings.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
             }
             settings.setUserAgentString(settings.getUserAgentString() + " MashFlowMobile/" + versionName());
 
@@ -506,6 +505,10 @@ public class MainActivity extends Activity {
             if (file.exists()) file.delete();
             tmp.renameTo(file);
         }
+        file.setReadable(false, false);
+        file.setReadable(true, true);
+        file.setWritable(false, false);
+        file.setWritable(true, true);
     }
 
     private static long stampOf(String json) {
@@ -536,6 +539,15 @@ public class MainActivity extends Activity {
                     URL parsedUrl = new URL(rawUrl);
                     if (!"https".equalsIgnoreCase(parsedUrl.getProtocol())) {
                         emitUpdateEvent("error", 0, "HTTPS requis pour télécharger l'APK", safeVersion);
+                        return;
+                    }
+                    String host = parsedUrl.getHost() != null ? parsedUrl.getHost().toLowerCase() : "";
+                    boolean trustedHost = host.equals("github.com")
+                            || host.equals("api.github.com")
+                            || host.endsWith(".github.com")
+                            || host.endsWith(".githubusercontent.com");
+                    if (!trustedHost) {
+                        emitUpdateEvent("error", 0, "Hôte APK non autorisé : " + host, safeVersion);
                         return;
                     }
                     HttpURLConnection conn = (HttpURLConnection) parsedUrl.openConnection();

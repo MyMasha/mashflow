@@ -104,6 +104,8 @@ pub enum UpdateArtifact {
         name: String,
         size: u64,
         is_installer: bool,
+        #[serde(default)]
+        expected_sha256: Option<String>,
     },
     /// Source-only update on `main` (uses `git pull` / tarball + `cargo build --release`).
     SourceBranch {
@@ -155,7 +157,14 @@ pub fn save_settings(settings: &UpdaterSettings) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let body = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    fs::write(&path, body).map_err(|e| e.to_string())
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, &body).map_err(|e| e.to_string())?;
+    if fs::rename(&tmp, &path).is_err() {
+        fs::write(&path, body).map_err(|e| e.to_string())?;
+        let _ = fs::remove_file(&tmp);
+    }
+    crate::providers::restrict_permissions(&path);
+    Ok(())
 }
 
 fn http_client(timeout_secs: u64) -> Result<reqwest::blocking::Client, String> {
@@ -358,6 +367,12 @@ pub fn check_for_update(
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_string();
+                    let expected_sha256 = asset
+                        .get("digest")
+                        .and_then(Value::as_str)
+                        .and_then(|d| d.strip_prefix("sha256:"))
+                        .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
+                        .map(|h| h.to_ascii_lowercase());
                     let is_installer = lower.contains("setup") || lower.contains("install");
                     *best_tuple = asset_ver_tuple;
                     *best_str = format!(
@@ -371,6 +386,7 @@ pub fn check_for_update(
                         name,
                         size,
                         is_installer,
+                        expected_sha256,
                     });
                 }
             }
@@ -567,9 +583,12 @@ pub fn download_and_apply_update(
             branch,
             path,
             blob_sha,
+            size,
             is_installer,
-            ..
         } => {
+            if !crate::github::is_valid_full_name(repo) {
+                return Err(format!("Nom de dépôt invalide : « {repo} »."));
+            }
             if *is_installer {
                 let blob_ver = extract_setup_version(path);
                 if blob_ver > (0, 0, 1) && blob_ver <= parse_semver(CURRENT_VERSION) {
@@ -581,6 +600,12 @@ pub fn download_and_apply_update(
             }
             let client = http_client(180)?;
             let bytes = download_git_blob(&client, repo, branch, path, blob_sha, &tokens)?;
+            if *size > 0 && bytes.len() as u64 != *size {
+                return Err(format!(
+                    "Intégrité du binaire compromise : taille reçue ({}) différente de la taille attendue ({size}).",
+                    bytes.len()
+                ));
+            }
             validate_pe_executable(&bytes)?;
 
             let filename = if *is_installer {
@@ -618,7 +643,9 @@ pub fn download_and_apply_update(
             asset_api_url,
             browser_download_url,
             name,
+            size,
             is_installer,
+            expected_sha256,
             ..
         } => {
             if *is_installer {
@@ -638,6 +665,15 @@ pub fn download_and_apply_update(
             let client = http_client(180)?;
             let bytes =
                 download_release_asset(&client, asset_api_url, browser_download_url, &tokens)?;
+            if *size > 0 && bytes.len() as u64 != *size {
+                return Err(format!(
+                    "Intégrité de l'installateur compromise : taille reçue ({}) différente de la taille attendue ({size}).",
+                    bytes.len()
+                ));
+            }
+            if let Some(expected) = expected_sha256 {
+                verify_sha256(&bytes, expected)?;
+            }
             validate_pe_executable(&bytes)?;
 
             let dest_path = update_dir.join(safe_name);
@@ -902,6 +938,24 @@ fn download_release_asset(
     Err("Impossible de télécharger l'installateur depuis la release GitHub.".to_string())
 }
 
+fn verify_sha256(bytes: &[u8], expected_hex: &str) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let actual_hex: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if !actual_hex.eq_ignore_ascii_case(expected_hex.trim()) {
+        return Err(format!(
+            "Somme de contrôle SHA-256 invalide (attendu : {}, calculé : {actual_hex}).",
+            expected_hex.trim()
+        ));
+    }
+    Ok(())
+}
+
 fn validate_pe_executable(bytes: &[u8]) -> Result<(), String> {
     if bytes.len() < 100_000 || &bytes[0..2] != b"MZ" {
         return Err(
@@ -910,7 +964,7 @@ fn validate_pe_executable(bytes: &[u8]) -> Result<(), String> {
         );
     }
     let pe_offset = u32::from_le_bytes([bytes[0x3C], bytes[0x3D], bytes[0x3E], bytes[0x3F]]) as usize;
-    if pe_offset < 0x40 || pe_offset + 6 > bytes.len() || &bytes[pe_offset..pe_offset + 4] != b"PE\0\0" {
+    if pe_offset < 0x40 || pe_offset + 26 > bytes.len() || &bytes[pe_offset..pe_offset + 4] != b"PE\0\0" {
         return Err(
             "Le fichier téléchargé n'est pas un exécutable PE valide (signature PE\\0\\0 absente)."
                 .to_string(),
@@ -920,6 +974,16 @@ fn validate_pe_executable(bytes: &[u8]) -> Result<(), String> {
     if !matches!(machine, 0x8664 | 0xAA64 | 0x014C) {
         return Err(format!(
             "Architecture PE non supportée (0x{machine:04X})."
+        ));
+    }
+    let num_sections = u16::from_le_bytes([bytes[pe_offset + 6], bytes[pe_offset + 7]]);
+    if num_sections == 0 || num_sections > 96 {
+        return Err("En-tête COFF PE invalide (nombre de sections incohérent).".to_string());
+    }
+    let opt_magic = u16::from_le_bytes([bytes[pe_offset + 24], bytes[pe_offset + 25]]);
+    if !matches!(opt_magic, 0x010B | 0x020B) {
+        return Err(format!(
+            "En-tête OptionalHeader PE invalide (0x{opt_magic:04X})."
         ));
     }
     Ok(())
@@ -982,7 +1046,7 @@ fn spawn_installer_and_relaunch(installer_path: &std::path::Path) -> Result<(), 
 
     let ps_script = format!(
         "Wait-Process -Id {pid} -Timeout 8 -ErrorAction SilentlyContinue; \
-         Stop-Process -Name 'MashFlow' -Force -ErrorAction SilentlyContinue; \
+         Stop-Process -Id {pid} -Force -ErrorAction SilentlyContinue; \
          Start-Sleep -Milliseconds 350; \
          Start-Process -FilePath '{inst}' -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/FORCECLOSEAPPLICATIONS','{dir_arg}' -Wait; \
          $cur = '{cur}'; \

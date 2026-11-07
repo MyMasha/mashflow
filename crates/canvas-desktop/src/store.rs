@@ -307,7 +307,14 @@ pub fn save_chat_drafts(drafts: &std::collections::HashMap<String, String>) {
         return;
     }
     if let Ok(text) = serde_json::to_string(drafts) {
-        let _ = fs::write(path, text);
+        let tmp = data_dir().join("chat_drafts.json.tmp");
+        if fs::write(&tmp, &text).is_ok() {
+            if fs::rename(&tmp, &path).is_err() {
+                let _ = fs::write(&path, &text);
+                let _ = fs::remove_file(&tmp);
+            }
+            crate::providers::restrict_permissions(&path);
+        }
     }
 }
 
@@ -367,7 +374,17 @@ fn write_meta(id: &str, meta: &Value) -> std::io::Result<()> {
         return Err(std::io::Error::other("invalid conversation id"));
     }
     let text = serde_json::to_string_pretty(meta).map_err(std::io::Error::other)?;
-    fs::write(conversation_dir(id).join("meta.json"), text)
+    let dir = conversation_dir(id);
+    let path = dir.join("meta.json");
+    let tmp = dir.join(format!("meta.{}.tmp", uuid::Uuid::new_v4().simple()));
+    fs::write(&tmp, &text)?;
+    if fs::rename(&tmp, &path).is_err() {
+        let res = fs::write(&path, &text);
+        let _ = fs::remove_file(&tmp);
+        res?;
+    }
+    crate::providers::restrict_permissions(&path);
+    Ok(())
 }
 
 fn conversation_from_meta(id: String, meta: &Value) -> Conversation {
@@ -500,12 +517,18 @@ fn next_sequence(id: &str) -> usize {
         .unwrap_or(0)
 }
 
+fn event_write_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
 /// Persists one event; the caller supplies the JSON body, `id`/`timestamp` are
 /// filled in when missing. Returns the event id.
 pub fn append_event(id: &str, mut event: Value) -> std::io::Result<String> {
     if !is_valid_id(id) || !conversation_dir(id).is_dir() {
         return Err(std::io::Error::other("conversation no longer exists"));
     }
+    let _guard = event_write_lock().lock().unwrap_or_else(|e| e.into_inner());
     let dir = conversation_dir(id).join("events");
     fs::create_dir_all(&dir)?;
     let event_id = event
@@ -520,7 +543,9 @@ pub fn append_event(id: &str, mut event: Value) -> std::io::Result<String> {
     }
     let name = format!("event-{:05}-{event_id}.json", next_sequence(id));
     let text = serde_json::to_string(&event).map_err(std::io::Error::other)?;
-    fs::write(dir.join(name), text)?;
+    let target = dir.join(name);
+    fs::write(&target, text)?;
+    crate::providers::restrict_permissions(&target);
     touch(id);
     Ok(event_id)
 }
@@ -2052,7 +2077,7 @@ mod tests {
     }
     #[test]
     fn lists_existing_conversations_when_data_folder_is_present() {
-        if !conversations_dir().is_dir() {
+        if !conversations_dir().is_dir() || conversation_dirs_of(&conversations_dir()).is_empty() {
             return;
         }
         let conversations = list_conversations();

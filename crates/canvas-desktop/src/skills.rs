@@ -1199,7 +1199,7 @@ pub fn adaptive_skills_section(skills: &[Skill], active_names: &[String]) -> Str
     let active_skills: Vec<&Skill> = skills
         .iter()
         .filter(|s| active_names.iter().any(|n| n.eq_ignore_ascii_case(&s.name)))
-        .take(3)
+        .take(2)
         .collect();
     let inactive_skills: Vec<&Skill> = skills
         .iter()
@@ -1207,25 +1207,25 @@ pub fn adaptive_skills_section(skills: &[Skill], active_names: &[String]) -> Str
         .collect();
 
     if !active_skills.is_empty() {
-        out.push_str("\n\n<active_skills>\nThe following specialized skill playbooks are active for this task:\n");
+        out.push_str("\n\n<active_skills>\n");
         for skill in active_skills {
             let dir_note = skill
                 .folder
                 .as_ref()
-                .map(|p| format!("\nSkill directory on disk: {}\n", p.display()))
+                .map(|p| format!("\nSkill dir: {}\n", p.display()))
                 .unwrap_or_default();
             let raw_body = skill.body.trim();
-            let body_cow = if raw_body.chars().count() > 2_200 {
-                let snippet: String = raw_body.chars().take(2_200).collect();
+            let body_cow = if raw_body.chars().count() > 1_200 {
+                let snippet: String = raw_body.chars().take(1_200).collect();
                 format!(
-                    "{snippet}\n... [skill summary truncated; call `use_skill` with name=\"{}\" if full details are needed]",
+                    "{snippet}\n... [call `use_skill` with name=\"{}\" for full playbook]",
                     skill.name
                 )
             } else {
                 raw_body.to_string()
             };
             out.push_str(&format!(
-                "\n### Skill: {} ({}){}\n{}\n",
+                "### Skill: {} ({}){}\n{}\n",
                 skill.name, skill.description, dir_note, body_cow
             ));
         }
@@ -1233,44 +1233,37 @@ pub fn adaptive_skills_section(skills: &[Skill], active_names: &[String]) -> Str
     }
 
     if !inactive_skills.is_empty() {
-        out.push_str("\n\n<available_skills_catalog>\nOther available skill playbooks (call `use_skill` only if needed):\n");
-        for skill in inactive_skills.iter().take(25) {
-            let desc: String = if skill.description.chars().count() > 90 {
-                let short: String = skill.description.chars().take(90).collect();
-                format!("{short}...")
-            } else {
-                skill.description.clone()
-            };
-            out.push_str(&format!("- `{}`: {}\n", skill.name, desc));
-        }
-        if inactive_skills.len() > 25 {
-            let extra_names: Vec<&str> = inactive_skills
-                .iter()
-                .skip(25)
-                .take(40)
-                .map(|s| s.name.as_str())
-                .collect();
-            out.push_str(&format!("- More skills: {}\n", extra_names.join(", ")));
-        }
-        out.push_str("</available_skills_catalog>");
+        let names: Vec<String> = inactive_skills
+            .iter()
+            .take(30)
+            .map(|s| format!("`{}`", s.name))
+            .collect();
+        out.push_str(&format!(
+            "\n\n<available_skills_catalog>\nOther skills (`use_skill` if needed): {}\n</available_skills_catalog>",
+            names.join(", ")
+        ));
     }
 
     out
 }
 
 pub fn tool_definition(skills: &[Skill]) -> Value {
+    let mut name_prop = json!({
+        "type": "string",
+        "description": "Skill name from <available_skills_catalog>",
+    });
+    if skills.len() <= 20 {
+        name_prop["enum"] = json!(skills.iter().map(|skill| skill.name.clone()).collect::<Vec<_>>());
+    }
     json!({
         "type": "function",
         "function": {
             "name": "use_skill",
-            "description": "Load the instructions of a skill playbook before doing the task.",
+            "description": "Load full instructions of a skill playbook.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "name": {
-                        "type": "string",
-                        "enum": skills.iter().map(|skill| skill.name.clone()).collect::<Vec<_>>(),
-                    }
+                    "name": name_prop
                 },
                 "required": ["name"],
             }

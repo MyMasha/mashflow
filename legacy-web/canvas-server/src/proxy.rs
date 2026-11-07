@@ -109,7 +109,12 @@ impl Proxy {
             req = req.header("x-forwarded-for", addr.ip().to_string());
             req = req.header("x-forwarded-port", addr.port().to_string());
         }
-        req = req.header("x-forwarded-proto", "http");
+        let forwarded_proto = headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| *s == "https" || *s == "http")
+            .unwrap_or("http");
+        req = req.header("x-forwarded-proto", forwarded_proto);
         if let Some(host) = original_host {
             req = req.header("x-forwarded-host", host);
         }

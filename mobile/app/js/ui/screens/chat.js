@@ -242,6 +242,16 @@ export function render(app, params) {
   function renderBranchMenu() {
     clear(branchMenu);
     const branches = ['main', 'mobile', 'dev'];
+    if (settings.githubBranch && !branches.includes(settings.githubBranch)) {
+      branches.push(settings.githubBranch);
+    }
+    if (Array.isArray(app.conversations)) {
+      for (const c of app.conversations) {
+        if (c && typeof c.branch === 'string' && c.branch.trim() && !branches.includes(c.branch.trim())) {
+          branches.push(c.branch.trim());
+        }
+      }
+    }
     if (activeBranchLabel && !branches.includes(activeBranchLabel)) {
       branches.unshift(activeBranchLabel);
     }
@@ -296,6 +306,27 @@ export function render(app, params) {
       settings.githubRepo || 'MyMasha/mashflow',
       'MyMasha/mashflow-mobile',
     ];
+    const recentObj = typeof getRecent === 'function' ? getRecent() : null;
+    const recentFolders = Array.isArray(recentObj)
+      ? recentObj
+      : Array.isArray(recentObj?.folders)
+        ? recentObj.folders
+        : [];
+    const dynamicSources = [
+      ...recentFolders,
+      ...(Array.isArray(app.conversations)
+        ? app.conversations.map((c) => c?.workspace || c?.working_dir || c?.selected_workspace || '').filter(Boolean)
+        : []),
+    ];
+    for (const raw of dynamicSources) {
+      const candidate = String(raw || '').trim();
+      if (!candidate) continue;
+      if (/^[\w.-]+\/[\w.-]+$/.test(candidate)) {
+        if (!githubOrgItems.includes(candidate)) githubOrgItems.push(candidate);
+      } else if (!thisPcItems.includes(candidate)) {
+        thisPcItems.push(candidate);
+      }
+    }
 
     const catBar = el(
       'div',

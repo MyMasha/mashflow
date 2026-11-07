@@ -1181,6 +1181,8 @@ class BridgeState:
         now = time.time()
         ok = hmac.compare_digest(str(provided), str(self.token))
         with self.lock:
+            now = time.time()
+            blocked_until = self._blocked_until.get(ip, 0.0)
             if ok:
                 self._failures = 0
                 self._failures_by_ip.pop(ip, None)
@@ -1190,10 +1192,12 @@ class BridgeState:
             failures = self._failures_by_ip.get(ip, 0) + 1
             self._failures_by_ip[ip] = failures
             if failures >= MAX_AUTH_FAILURES:
-                delay = min(2.0, 0.02 * (2 ** min(failures - MAX_AUTH_FAILURES, 7)))
-                self._blocked_until[ip] = now + delay
+                step_delay = min(2.0, 0.02 * (2 ** min(failures - MAX_AUTH_FAILURES, 7)))
+                base_time = max(now, blocked_until)
+                self._blocked_until[ip] = base_time + step_delay
+                delay = min(4.0, self._blocked_until[ip] - now)
             else:
-                delay = 0.0
+                delay = max(0.0, blocked_until - now)
         if delay > 0:
             time.sleep(delay)
         return False

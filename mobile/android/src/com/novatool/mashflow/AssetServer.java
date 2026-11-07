@@ -145,10 +145,28 @@ public final class AssetServer {
                 client.close();
                 return;
             }
-            // drain headers
+            // inspect headers for cross-site / DNS-rebinding protection
+            boolean crossSite = false;
             String line;
             while ((line = reader.readLine()) != null && line.length() > 0) {
-                // nothing to do: no request body is expected on this server
+                String lower = line.toLowerCase(Locale.ROOT);
+                if (lower.startsWith("sec-fetch-site:")) {
+                    String val = lower.substring("sec-fetch-site:".length()).trim();
+                    if ("cross-site".equals(val)) {
+                        crossSite = true;
+                    }
+                } else if (lower.startsWith("host:")) {
+                    String hostVal = lower.substring("host:".length()).trim();
+                    if (!hostVal.startsWith("127.0.0.1") && !hostVal.startsWith("localhost")) {
+                        crossSite = true;
+                    }
+                }
+            }
+            if (crossSite) {
+                OutputStream out = client.getOutputStream();
+                writeResponse(out, "403 Forbidden", "text/plain; charset=utf-8", "Forbidden".getBytes("UTF-8"), false);
+                client.close();
+                return;
             }
 
             String[] parts = requestLine.split(" ");

@@ -59,6 +59,14 @@ export function assertWritable(root, relative) {
 
 export async function listFiles(root, dir = '.', depth = 1) {
   const base = resolveSafe(root, dir);
+  const realBase = await fs.realpath(base).catch(() => base);
+  const realRoot = await fs.realpath(root).catch(() => path.resolve(root));
+  if (realBase !== base) {
+    const relBase = path.relative(realRoot, realBase);
+    if (relBase === '..' || relBase.startsWith(`..${path.sep}`) || path.isAbsolute(relBase)) {
+      throw new Error(`path escapes the repository through a link: ${dir}`);
+    }
+  }
   const out = [];
   // depth borné : `depth: 50` faisait parcourir tout l'arbre à chaque étape
   const maxDepth = Math.min(4, Math.max(0, Number.isFinite(depth) ? Math.floor(depth) : 1));
@@ -75,6 +83,7 @@ export async function listFiles(root, dir = '.', depth = 1) {
       if (out.length >= 400) return;
       if (entry.name.startsWith('.') && entry.name !== '.mashflow') continue;
       if (SKIP_DIRS.has(entry.name)) continue;
+      if (typeof entry.isSymbolicLink === 'function' && entry.isSymbolicLink()) continue;
       const full = path.join(current, entry.name);
       const rel = path.relative(root, full).split(path.sep).join('/');
       if (entry.isDirectory()) {
@@ -95,7 +104,7 @@ export async function listFiles(root, dir = '.', depth = 1) {
   return out;
 }
 
-export async function readFileTool(root, filePath) {
+export async function readFileTool(root, filePath, startLine, endLine) {
   const full = resolveSafe(root, filePath);
   // resolveSafe ne suit pas les liens : un symlink sortait du checkout
   const real = await fs.realpath(full).catch(() => full);
@@ -113,11 +122,18 @@ export async function readFileTool(root, filePath) {
     const length = Math.min(stat.size, MAX_FILE_BYTES);
     const buffer = Buffer.alloc(length);
     await handle.read(buffer, 0, length, 0);
+    let content = buffer.toString('utf8');
+    if (Number.isFinite(startLine) || Number.isFinite(endLine)) {
+      const lines = content.split('\n');
+      const s = Math.max(1, Math.floor(Number(startLine) || 1));
+      const e = Math.min(lines.length, Math.max(s, Math.floor(Number(endLine) || s + 250)));
+      content = lines.slice(s - 1, e).join('\n');
+    }
     return {
       path: filePath,
       size: stat.size,
       truncated: stat.size > length,
-      content: buffer.toString('utf8'),
+      content,
     };
   } finally {
     await handle.close();
@@ -154,9 +170,16 @@ async function assertRealpathWritable(root, full, relative) {
   }
 }
 
-export async function writeFileTool(root, filePath, content) {
+export async function writeFileTool(root, filePath, content, oldString, newString) {
   const full = assertWritable(root, filePath);
-  const text = String(content == null ? '' : content);
+  let text = String(content == null ? '' : content);
+  if (content == null && typeof oldString === 'string' && oldString.length > 0 && typeof newString === 'string') {
+    const existing = await fs.readFile(full, 'utf8');
+    if (!existing.includes(oldString)) {
+      throw new Error(`old_string not found in ${filePath}`);
+    }
+    text = existing.replace(oldString, () => newString);
+  }
   const bytes = Buffer.byteLength(text, 'utf8');
   if (bytes > MAX_FILE_BYTES) {
     throw new Error(`content too large (${bytes} > ${MAX_FILE_BYTES} bytes) — write a smaller file`);
@@ -178,8 +201,8 @@ export function toolDefinitions() {
         parameters: {
           type: 'object',
           properties: {
-            dir: { type: 'string', description: 'Directory to list, default "."' },
-            depth: { type: 'integer', description: 'Recursion depth, default 1' },
+            dir: { type: 'string' },
+            depth: { type: 'integer' },
           },
         },
       },
@@ -188,10 +211,14 @@ export function toolDefinitions() {
       type: 'function',
       function: {
         name: 'read_file',
-        description: 'Read a UTF-8 text file (truncated to 200 KB).',
+        description: 'Read a UTF-8 text file (optional start_line/end_line).',
         parameters: {
           type: 'object',
-          properties: { path: { type: 'string' } },
+          properties: {
+            path: { type: 'string' },
+            start_line: { type: 'integer' },
+            end_line: { type: 'integer' },
+          },
           required: ['path'],
         },
       },
@@ -200,11 +227,16 @@ export function toolDefinitions() {
       type: 'function',
       function: {
         name: 'write_file',
-        description: 'Create or overwrite a file with full content. Always write the whole file.',
+        description: 'Write a file (`content`) or replace a substring (`old_string` + `new_string`).',
         parameters: {
           type: 'object',
-          properties: { path: { type: 'string' }, content: { type: 'string' } },
-          required: ['path', 'content'],
+          properties: {
+            path: { type: 'string' },
+            content: { type: 'string' },
+            old_string: { type: 'string' },
+            new_string: { type: 'string' },
+          },
+          required: ['path'],
         },
       },
     },
@@ -212,7 +244,7 @@ export function toolDefinitions() {
       type: 'function',
       function: {
         name: 'finish',
-        description: 'Stop working and summarise what changed. Call this when the task is done.',
+        description: 'Stop working and summarise what changed.',
         parameters: {
           type: 'object',
           properties: { message: { type: 'string' } },
@@ -226,8 +258,8 @@ export function toolDefinitions() {
 export async function executeTool(root, name, args) {
   const a = args && typeof args === 'object' ? args : {};
   if (name === 'list_files') return listFiles(root, a.dir || '.', Number.isFinite(a.depth) ? a.depth : 1);
-  if (name === 'read_file') return readFileTool(root, a.path);
-  if (name === 'write_file') return writeFileTool(root, a.path, a.content);
+  if (name === 'read_file') return readFileTool(root, a.path, a.start_line, a.end_line);
+  if (name === 'write_file') return writeFileTool(root, a.path, a.content, a.old_string, a.new_string);
   if (name === 'finish') return { done: true, message: a.message || 'done' };
   throw new Error(`unknown tool ${name}`);
 }
@@ -241,7 +273,8 @@ export function systemPrompt({ repo, branch, mode, pathHint }) {
     pathHint ? `Prefer working inside: ${pathHint}.` : '',
     'Rules:',
     '- You can only use list_files / read_file / write_file; there is no shell.',
-    '- Read a file before rewriting it, and always write complete file contents.',
+    '- Read a file before editing it; prefer old_string/new_string in write_file for targeted edits.',
+    '- Never hardcode secrets/tokens; `.git/`, `.github/workflows/`, and `.mashflow/` are write-protected.',
     '- Keep changes minimal, coherent and immediately mergeable.',
     '- When the task is complete (or impossible), call finish with a short summary of the changes.',
     '- Answer in the language of the task.',
@@ -344,9 +377,16 @@ export async function runAgent({
       messages.push({
         role: 'tool',
         tool_call_id: callId,
-        content: JSON.stringify(result).slice(0, 8000),
+        content: JSON.stringify(result).slice(0, 6000),
       });
       onStep({ step, name, args: args || {} });
+    }
+
+    const boundary = Math.floor(Math.max(0, messages.length - 4) / 4) * 4;
+    for (let i = 0; i < boundary; i += 1) {
+      if (messages[i].role === 'tool' && typeof messages[i].content === 'string' && messages[i].content.length > 600) {
+        messages[i].content = `${messages[i].content.slice(0, 600)}... [compacted]`;
+      }
     }
   }
 

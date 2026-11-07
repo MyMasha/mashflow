@@ -1719,12 +1719,13 @@ impl DesktopApp {
                 serde_json::json!({"role": "user", "content": user_msg}),
             ];
             let cancel_flag = AtomicBool::new(false);
-            let res = crate::llm::complete_streaming_with_url(
+            let res = crate::llm::complete_streaming_with_effort(
                 &base_url,
                 &key,
                 &model,
                 &messages,
                 &[],
+                "none",
                 &cancel_flag,
                 &mut |_| {},
                 &mut |_| {},

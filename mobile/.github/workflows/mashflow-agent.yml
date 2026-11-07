@@ -64,7 +64,12 @@ jobs:
           MASHFLOW_API_KEY: ${{ secrets.MASHFLOW_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           MASHFLOW_MAX_STEPS: "10"
-        run: node agent/run.mjs
+        run: |
+          if [ -f mobile/agent/run.mjs ]; then
+            node mobile/agent/run.mjs
+          else
+            node agent/run.mjs
+          fi
 
       - name: Commit the result
         # même si l'agent échoue : le rapport .mashflow/last-run.md est ce que le

@@ -831,7 +831,7 @@ html[data-update] .tabbar__item[data-tab="settings"]::after {
 
 .sheet {
   position: fixed;
-  left: 0; right: 0; bottom: 0;
+  left: 0; right: 0;
   /* dvh: `88vh` is measured against the un-resized viewport, so with the
    * keyboard up the top ~380px of the sheet was cut off. --kb is subtracted so
    * the sheet also fits in runtimes that ignore interactive-widget. */
@@ -1030,7 +1030,7 @@ progress { accent-color: var(--primary); }
 
 .project-sidebar {
   position: fixed;
-  top: calc(var(--appbar-h) + var(--safe-top));
+  top: calc(var(--appbar-h, 52px) + var(--safe-top));
   bottom: calc(var(--tabbar-h) + var(--safe-bottom));
   right: 0;
   width: min(84vw, 310px);
@@ -1138,7 +1138,8 @@ progress { accent-color: var(--primary); }
 
 /* --------------------------------- Pierre Chaude & Terre Cuite (v1.0.7) --- */
 
-html[data-theme="dark"] {
+html[data-theme="dark"],
+html:not([data-theme="light"]) {
   --stone-bg: #141413;
   --stone-surface: #1C1C1A;
   --stone-raised: #242421;
@@ -1154,30 +1155,38 @@ html[data-theme="dark"] {
 
 html[data-theme="dark"] body,
 html[data-theme="dark"] #app,
-html[data-theme="dark"] .appbar {
+html[data-theme="dark"] .appbar,
+html:not([data-theme="light"]) body,
+html:not([data-theme="light"]) #app,
+html:not([data-theme="light"]) .appbar {
   background: var(--stone-bg, var(--background));
 }
 
-html[data-theme="dark"] .sendbtn {
+html[data-theme="dark"] .sendbtn,
+html:not([data-theme="light"]) .sendbtn {
   background: var(--clay, #D97757);
   color: #141413;
 }
-html[data-theme="dark"] .sendbtn--stop {
+html[data-theme="dark"] .sendbtn--stop,
+html:not([data-theme="light"]) .sendbtn--stop {
   background: #C9635B;
   color: #ECEAE4;
 }
 
-html[data-theme="dark"] .tabbar__item[data-active="true"] {
+html[data-theme="dark"] .tabbar__item[data-active="true"],
+html:not([data-theme="light"]) .tabbar__item[data-active="true"] {
   color: var(--clay, #D97757);
 }
 
-html[data-theme="dark"] .bubble--user {
+html[data-theme="dark"] .bubble--user,
+html:not([data-theme="light"]) .bubble--user {
   background: var(--stone-raised, #242421);
   border: 1px solid var(--stone-border, #262624);
   color: var(--stone-text, #ECEAE4);
 }
 
-html[data-theme="dark"] .composer {
+html[data-theme="dark"] .composer,
+html:not([data-theme="light"]) .composer {
   background: var(--stone-surface, #1C1C1A);
   border-color: var(--stone-border-strong, #32322E);
 }

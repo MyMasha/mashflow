@@ -178,13 +178,13 @@ fn default_max_iterations() -> usize {
     0
 }
 fn default_keep_tail() -> usize {
-    8
+    6
 }
 fn default_max_tool_chars() -> usize {
-    1_200
+    600
 }
 fn default_max_events() -> usize {
-    60
+    36
 }
 fn default_router_provider() -> String {
     "gemini".into()
@@ -388,7 +388,7 @@ impl Default for Prefs {
             router_vision_model: String::new(),
             router_threshold_chars: default_router_threshold(),
             condenser_enabled: true,
-            condenser_use_llm: true,
+            condenser_use_llm: false,
             condenser_keep_tail: default_keep_tail(),
             condenser_max_tool_chars: default_max_tool_chars(),
             condenser_max_events: default_max_events(),
@@ -510,7 +510,12 @@ impl Prefs {
             }
         }
         if let Ok(text) = serde_json::to_string_pretty(&encrypted) {
-            if std::fs::write(&path, text).is_ok() {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, &text).is_ok() {
+                if std::fs::rename(&tmp, &path).is_err() {
+                    let _ = std::fs::write(&path, &text);
+                    let _ = std::fs::remove_file(&tmp);
+                }
                 crate::providers::restrict_permissions(&path);
             }
         }

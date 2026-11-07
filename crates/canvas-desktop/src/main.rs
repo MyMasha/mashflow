@@ -5,6 +5,7 @@
 
 mod app;
 mod browser;
+mod code_review;
 mod flowy;
 mod i18n;
 mod engine;

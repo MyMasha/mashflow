@@ -137,6 +137,7 @@
    * anchored on --dock-offset so they can never sit on top of the send button.
    * --kb is the virtual-keyboard inset written by main.js from visualViewport
    * (fallback for browsers that keep `interactive-widget=resizes-visual`). */
+  --appbar-h: 52px;
   --tabbar-h: 58px;
   --dock-h: 104px;
   --kb: 0px;

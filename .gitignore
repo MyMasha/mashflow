@@ -4,3 +4,7 @@
 /*.err
 /*.txt
 /.main-wt
+*.keystore
+*.jks
+mobile/android/debug.keystore
+

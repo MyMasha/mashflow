@@ -233,6 +233,7 @@ fn wait_for_oauth_callback(
     listener: &std::net::TcpListener,
     timeout: std::time::Duration,
     provider_label: &str,
+    expected_state: Option<&str>,
 ) -> Result<String, String> {
     use std::io::{Read, Write};
     let _ = listener.set_nonblocking(true);
@@ -285,6 +286,16 @@ fn wait_for_oauth_callback(
                     return Err(format!("OAuth refusé : {desc}"));
                 }
                 if let Some(code) = extract_query_param(query, "code") {
+                    if let Some(expected) = expected_state {
+                        let actual_state = extract_query_param(query, "state");
+                        if actual_state.as_deref() != Some(expected) {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 20\r\nConnection: close\r\n\r\nInvalid OAuth state.",
+                            );
+                            let _ = stream.flush();
+                            return Err("Paramètre state OAuth invalide (protection CSRF).".to_string());
+                        }
+                    }
                     let html = format!(
                         "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>MashFlow — Connecté</title></head>\
                         <body style=\"background:#141413;color:#F5F4EF;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;\">\
@@ -318,6 +329,22 @@ const GEMINI_OAUTH_CLIENT_SECRET: &str = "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";
 const OPENAI_CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const CLAUDE_OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const CLAUDE_OAUTH_REDIRECT_URI: &str = "https://console.anthropic.com/oauth/code/callback";
+
+fn gemini_oauth_client_id() -> String {
+    std::env::var("MASHFLOW_GEMINI_CLIENT_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| GEMINI_OAUTH_CLIENT_ID.to_string())
+}
+
+fn gemini_oauth_client_secret() -> String {
+    std::env::var("MASHFLOW_GEMINI_CLIENT_SECRET")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| GEMINI_OAUTH_CLIENT_SECRET.to_string())
+}
 
 /// Checks whether a pasted string in the API Key box is an Anthropic OAuth authorization code (`code#state` or callback URL).
 pub fn looks_like_claude_oauth_code(raw: &str) -> bool {
@@ -478,9 +505,11 @@ pub fn start_browser_oauth_flow(provider_id: &str) -> Result<(String, String), S
             let (verifier, challenge) = generate_pkce_pair();
             let state = uuid::Uuid::new_v4().simple().to_string();
             let scope = "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/generative-language.retriever https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile";
+            let client_id = gemini_oauth_client_id();
+            let client_secret = gemini_oauth_client_secret();
             let auth_url = format!(
                 "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent&code_challenge={}&code_challenge_method=S256&state={}",
-                url_encode(GEMINI_OAUTH_CLIENT_ID),
+                url_encode(&client_id),
                 url_encode(&redirect_uri),
                 url_encode(scope),
                 url_encode(&challenge),
@@ -491,11 +520,12 @@ pub fn start_browser_oauth_flow(provider_id: &str) -> Result<(String, String), S
                 &listener,
                 std::time::Duration::from_secs(180),
                 "Google Gemini",
+                Some(&state),
             )?;
             let form_body = format!(
                 "client_id={}&client_secret={}&code={}&code_verifier={}&grant_type=authorization_code&redirect_uri={}",
-                url_encode(GEMINI_OAUTH_CLIENT_ID),
-                url_encode(GEMINI_OAUTH_CLIENT_SECRET),
+                url_encode(&client_id),
+                url_encode(&client_secret),
                 url_encode(&code),
                 url_encode(&verifier),
                 url_encode(&redirect_uri),
@@ -569,6 +599,7 @@ pub fn start_browser_oauth_flow(provider_id: &str) -> Result<(String, String), S
                 &listener,
                 std::time::Duration::from_secs(180),
                 "OpenAI ChatGPT",
+                Some(&state),
             )?;
             let form_body = format!(
                 "grant_type=authorization_code&client_id={}&code={}&redirect_uri={}&code_verifier={}",
@@ -638,6 +669,7 @@ pub fn start_browser_oauth_flow(provider_id: &str) -> Result<(String, String), S
                 &listener,
                 std::time::Duration::from_secs(180),
                 "OpenRouter",
+                None,
             )?;
             let resp = client
                 .post("https://openrouter.ai/api/v1/auth/keys")
@@ -693,7 +725,12 @@ pub fn start_browser_oauth_flow(provider_id: &str) -> Result<(String, String), S
                 if let Ok(mut cb) = arboard::Clipboard::new() {
                     if let Ok(clip_text) = cb.get_text() {
                         let t = clip_text.trim();
-                        if t.ends_with(&state_suffix) && looks_like_claude_oauth_code(t) {
+                        if t.len() >= 20
+                            && t.len() <= 512
+                            && t.ends_with(&state_suffix)
+                            && looks_like_claude_oauth_code(t)
+                        {
+                            let _ = cb.set_text(String::new());
                             return exchange_claude_oauth_code(t);
                         }
                     }
@@ -720,10 +757,12 @@ fn try_refresh_gemini_oauth_token(creds_path: &std::path::Path, v: &Value) -> Op
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .ok()?;
+    let client_id = gemini_oauth_client_id();
+    let client_secret = gemini_oauth_client_secret();
     let body = format!(
         "client_id={}&client_secret={}&refresh_token={}&grant_type=refresh_token",
-        url_encode(GEMINI_OAUTH_CLIENT_ID),
-        url_encode(GEMINI_OAUTH_CLIENT_SECRET),
+        url_encode(&client_id),
+        url_encode(&client_secret),
         url_encode(refresh_token),
     );
     let resp = client
@@ -1376,8 +1415,6 @@ pub fn model_rates(model: &str, provider: &str) -> (f64, f64, f64) {
         (&["o1", "o3", "o4"], (2.00, 0.50, 8.00)),
         (&["gpt-5"], (1.25, 0.13, 10.00)),
         (&["gpt-4.1", "gpt-4o"], (2.00, 0.50, 8.00)),
-        (&["gemini-2.5-pro", "gemini-1.5-pro", "gemini-pro"], (1.25, 0.31, 5.00)),
-        (&["gemini"], (0.50, 0.12, 1.50)),
         (&["qwen"], (0.30, 0.08, 1.20)),
     ];
     for (needles, rates) in table {

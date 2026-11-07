@@ -16,7 +16,7 @@ pub const DIM: egui::Color32 = egui::Color32::from_rgb(0x6E, 0x6D, 0x66);
 pub const GREEN: egui::Color32 = egui::Color32::from_rgb(0x5A, 0x9E, 0x6F);
 pub const SUCCESS: egui::Color32 = GREEN;
 pub const RED: egui::Color32 = egui::Color32::from_rgb(0xC9, 0x63, 0x5B);
-pub const BLUE: egui::Color32 = egui::Color32::from_rgb(0xD9, 0x77, 0x57);
+pub const BLUE: egui::Color32 = egui::Color32::from_rgb(0x5B, 0x8C, 0xC9);
 pub const ACCENT: egui::Color32 = egui::Color32::from_rgb(0xEC, 0xEA, 0xE4);
 pub const GOLD: egui::Color32 = egui::Color32::from_rgb(0xD9, 0x77, 0x57);
 
@@ -85,8 +85,8 @@ fn apply_style(ctx: &egui::Context) {
     visuals.faint_bg_color = SURFACE_RAISED;
     visuals.code_bg_color = SURFACE;
     visuals.override_text_color = Some(TEXT);
-    visuals.selection.bg_fill = BLUE;
-    visuals.selection.stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+    visuals.selection.bg_fill = egui::Color32::from_rgba_unmultiplied(0xD9, 0x77, 0x57, 0x55);
+    visuals.selection.stroke = egui::Stroke::new(1.0, TEXT);
     visuals.widgets.noninteractive.bg_fill = SURFACE;
     visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, BORDER);
     visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, TEXT);

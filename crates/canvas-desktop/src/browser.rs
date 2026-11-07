@@ -433,7 +433,21 @@ fn engine_lock() -> &'static Mutex<NativeBrowserEngine> {
             .user_agent(
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) MashFlowBrowser/1.0 Safari/537.36",
             )
-            .redirect(reqwest::redirect::Policy::limited(8))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 8 {
+                    return attempt.error(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        "too many redirects",
+                    ));
+                }
+                if crate::tools::is_blocked_remote_url(attempt.url()) {
+                    return attempt.error(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "redirect to a blocked metadata endpoint",
+                    ));
+                }
+                attempt.follow()
+            }))
             .build()
             .unwrap_or_else(|_| reqwest::blocking::Client::new());
         Mutex::new(NativeBrowserEngine {
@@ -497,12 +511,17 @@ impl NativeBrowserEngine {
         let (final_url, html_body, content_type) = if let Some(file_path) =
             target_url.strip_prefix("file://")
         {
-            let clean = file_path.trim_start_matches('/');
-            if crate::tools::is_protected_path(std::path::Path::new(clean)) {
+            let stripped = file_path.trim_start_matches('/');
+            let clean = if cfg!(windows) || stripped.as_bytes().get(1) == Some(&b':') {
+                stripped.to_string()
+            } else {
+                format!("/{stripped}")
+            };
+            if crate::tools::is_protected_path(std::path::Path::new(&clean)) {
                 return Err("access denied: protected application data directory".to_string());
             }
             let body =
-                fs::read_to_string(clean).map_err(|e| format!("failed to read {clean}: {e}"))?;
+                fs::read_to_string(&clean).map_err(|e| format!("failed to read {clean}: {e}"))?;
             (target_url.clone(), body, "text/html".to_string())
         } else {
             crate::tools::validate_http_url(&target_url)?;

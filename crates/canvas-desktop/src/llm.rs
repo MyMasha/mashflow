@@ -98,7 +98,7 @@ pub fn normalize_reasoning_effort(raw: &str) -> &'static str {
         "medium" | "med" | "balanced" | "normal" => "medium",
         "high" | "deep" => "high",
         "max" | "maximum" | "xhigh" | "best" => "max",
-        _ => "high",
+        _ => "medium",
     }
 }
 
@@ -520,14 +520,37 @@ pub fn complete_streaming_with_effort(
     let base_lower = base_url.to_ascii_lowercase();
     let is_deepseek = base_lower.contains("api.deepseek.com");
     let is_openrouter = base_lower.contains("openrouter.ai");
+    let is_anthropic = base_lower.contains("api.anthropic.com");
     let is_gemini = base_lower.contains("generativelanguage.googleapis.com");
     let is_openai = base_lower.contains("api.openai.com");
     let model_lower = model.trim().to_ascii_lowercase();
+    let use_ephemeral_cache = is_anthropic
+        || (is_openrouter
+            && (model_lower.starts_with("anthropic/") || model_lower.contains("claude")));
 
     let wire_model_owned = normalize_wire_model_for_endpoint(base_url, model, effort);
     let mut wire_model = wire_model_owned.as_str();
     let use_ds_reasoner = is_deepseek && wire_model.eq_ignore_ascii_case("deepseek-reasoner");
-    let wire_messages = prepare_messages_for_wire(messages, use_ds_reasoner);
+    let mut wire_messages = prepare_messages_for_wire(messages, use_ds_reasoner);
+    let mut wire_tools = tools.to_vec();
+    if use_ephemeral_cache {
+        if let Some(first) = wire_messages.first_mut() {
+            if first.get("role").and_then(Value::as_str) == Some("system") {
+                if let Some(s) = first.get("content").and_then(Value::as_str) {
+                    first["content"] = json!([{
+                        "type": "text",
+                        "text": s,
+                        "cache_control": {"type": "ephemeral"}
+                    }]);
+                }
+            }
+        }
+        if let Some(last_tool) = wire_tools.last_mut() {
+            if let Some(obj) = last_tool.as_object_mut() {
+                obj.insert("cache_control".into(), json!({"type": "ephemeral"}));
+            }
+        }
+    }
     let mut body = json!({
         "model": wire_model,
         "messages": wire_messages,
@@ -537,10 +560,10 @@ pub fn complete_streaming_with_effort(
     if is_deepseek {
         if wire_model.eq_ignore_ascii_case("deepseek-reasoner") {
             let max_tok = match effort {
-                "low" => 16_384,
-                "medium" => 32_768,
-                "high" => 48_000,
-                _ => 64_000,
+                "low" => 8_192,
+                "medium" => 16_384,
+                "high" => 32_768,
+                _ => 48_000,
             };
             body["max_tokens"] = json!(max_tok);
         } else {
@@ -582,8 +605,8 @@ pub fn complete_streaming_with_effort(
             body["reasoning_effort"] = json!("minimal");
         }
     }
-    if !tools.is_empty() {
-        body["tools"] = Value::Array(tools.to_vec());
+    if !wire_tools.is_empty() {
+        body["tools"] = Value::Array(wire_tools);
     }
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let mut last_error = String::new();
@@ -608,8 +631,9 @@ pub fn complete_streaming_with_effort(
                 if req_url.to_ascii_lowercase().contains("api.anthropic.com") {
                     req = req.header("anthropic-version", "2023-06-01");
                     if req_key.starts_with("sk-ant-oat") {
-                        req = req.header("anthropic-beta", "oauth-2025-04-20");
+                        req = req.header("anthropic-beta", "oauth-2025-04-20,prompt-caching-2024-07-31");
                     } else {
+                        req = req.header("anthropic-beta", "prompt-caching-2024-07-31");
                         req = req.header("x-api-key", &req_key);
                     }
                 }
