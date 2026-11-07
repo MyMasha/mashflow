@@ -610,6 +610,8 @@ pub struct DesktopApp {
     branch_last_workspace: Option<String>,
     github_connect_modal_open: bool,
     github_repos_fetched_once: bool,
+    github_fetch_silent: bool,
+    github_last_poll: Instant,
     /// Filter tab in the GitHub project submenu: 0 = All, 1 = Private, 2 = Organization, 3 = Public.
     github_repo_filter: u8,
     /// Auto-updater persistent settings (`https://github.com/MyMasha/mashflow`, branch `main`).
@@ -964,6 +966,8 @@ impl DesktopApp {
             branch_last_workspace: None,
             github_connect_modal_open: false,
             github_repos_fetched_once: false,
+            github_fetch_silent: false,
+            github_last_poll: Instant::now(),
             github_repo_filter: 0,
             updater: crate::updater::load_settings(),
             updater_checking: false,
@@ -1543,17 +1547,19 @@ impl DesktopApp {
 
     /// Returns all local projects ordered from most recent to oldest:
     /// 1) `prefs.workspace_paths` in MRU order (with pinned projects prioritized if any),
-    /// 2) followed by any additional conversation workspaces sorted by `updated_at` desc.
-    fn ordered_local_projects(&self) -> Vec<Workspace> {
+    /// 2) registered GitHub local clones (`github.repos`),
+    /// 3) conversation workspaces sorted by `updated_at` desc,
+    /// 4) auto-discovered git repositories in `Documents/MashFlow-Projects` and sibling folders.
+    pub(super) fn ordered_local_projects(&self) -> Vec<Workspace> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for p in &self.prefs.pinned_projects {
-            let norm = crate::model::normalize_workspace_path(p);
+        let mut push_path = |raw: &str| {
+            let norm = crate::model::normalize_workspace_path(raw);
             if norm.is_empty()
                 || crate::model::is_internal_sandbox_workspace(&norm)
                 || !seen.insert(norm.to_lowercase())
             {
-                continue;
+                return;
             }
             out.push(Workspace {
                 id: norm.clone(),
@@ -1561,35 +1567,56 @@ impl DesktopApp {
                 path: norm,
                 parent_path: None,
             });
+        };
+        for p in &self.prefs.pinned_projects {
+            push_path(p);
         }
         for p in &self.prefs.workspace_paths {
-            let norm = crate::model::normalize_workspace_path(p);
-            if norm.is_empty()
-                || crate::model::is_internal_sandbox_workspace(&norm)
-                || !seen.insert(norm.to_lowercase())
+            push_path(p);
+        }
+        for repo in &self.github.repos {
+            if !repo.local_path.trim().is_empty()
+                && std::path::Path::new(&repo.local_path).is_dir()
             {
-                continue;
+                push_path(&repo.local_path);
             }
-            out.push(Workspace {
-                id: norm.clone(),
-                name: crate::model::workspace_label(&norm),
-                path: norm,
-                parent_path: None,
-            });
         }
         let mut conv_list = self.visible_conversations();
         conv_list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         for conv in conv_list {
             if let Some(norm) = conv.normalized_workspace() {
-                if !crate::model::is_internal_sandbox_workspace(&norm)
-                    && seen.insert(norm.to_lowercase())
+                push_path(&norm);
+            }
+        }
+        // Auto-discover newly created local repositories in `<USERPROFILE>/Documents/MashFlow-Projects`
+        // and sibling git repositories in parent folders of existing workspaces.
+        let mut scan_roots: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(base_dir) = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(std::path::PathBuf::from)
+            .map(|p| p.join("Documents").join("MashFlow-Projects"))
+        {
+            if base_dir.is_dir() {
+                scan_roots.push(base_dir);
+            }
+        }
+        for p in self.prefs.workspace_paths.iter().take(3) {
+            if let Some(parent) = std::path::Path::new(p).parent() {
+                if parent.parent().is_some()
+                    && parent.is_dir()
+                    && !scan_roots.iter().any(|r| r == parent)
                 {
-                    out.push(Workspace {
-                        id: norm.clone(),
-                        name: crate::model::workspace_label(&norm),
-                        path: norm,
-                        parent_path: None,
-                    });
+                    scan_roots.push(parent.to_path_buf());
+                }
+            }
+        }
+        for root in scan_roots {
+            if let Ok(entries) = std::fs::read_dir(&root) {
+                for entry in entries.flatten().take(40) {
+                    let path = entry.path();
+                    if path.is_dir() && path.join(".git").exists() {
+                        push_path(&path.to_string_lossy());
+                    }
                 }
             }
         }
@@ -1608,11 +1635,17 @@ impl DesktopApp {
         self.project_submenu = initial_submenu;
         self.project_submenu_search.clear();
         if crate::github::is_configured(&self.github) {
-            self.ensure_github_repos_loaded(false);
+            let force_refresh = self.github_remotes.is_empty()
+                || self.github_last_poll.elapsed() >= Duration::from_secs(3);
+            self.ensure_github_repos_loaded_ex(force_refresh, true);
         }
     }
 
     pub(super) fn ensure_github_repos_loaded(&mut self, force: bool) {
+        self.ensure_github_repos_loaded_ex(force, !force);
+    }
+
+    pub(super) fn ensure_github_repos_loaded_ex(&mut self, force: bool, silent: bool) {
         if !crate::github::is_configured(&self.github) || self.github_busy {
             return;
         }
@@ -1621,6 +1654,8 @@ impl DesktopApp {
         }
         self.github_repos_fetched_once = true;
         self.github_busy = true;
+        self.github_fetch_silent = silent;
+        self.github_last_poll = Instant::now();
         let settings = self.github.clone();
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
@@ -1630,7 +1665,7 @@ impl DesktopApp {
         });
     }
 
-    fn select_project_workspace(&mut self, path: Option<String>) {
+    pub(super) fn select_project_workspace(&mut self, path: Option<String>) {
         match path {
             Some(raw) => {
                 let norm = crate::model::normalize_workspace_path(&raw);
@@ -1643,55 +1678,92 @@ impl DesktopApp {
                 self.selected_workspace = Some(Workspace {
                     id: norm.clone(),
                     name: crate::model::workspace_label(&norm),
-                    path: norm,
+                    path: norm.clone(),
                     parent_path: None,
                 });
+                if let Screen::Conversation(conv_id) = self.screen.clone() {
+                    self.move_conversation_to_project(conv_id, Some(norm));
+                }
             }
             None => {
                 self.workspace_pick = None;
                 self.selected_workspace = None;
+                if let Screen::Conversation(conv_id) = self.screen.clone() {
+                    self.move_conversation_to_project(conv_id, None);
+                }
             }
         }
     }
 
     pub(super) fn select_or_clone_github_repo(&mut self, repo: crate::github::RemoteRepo) {
-        // 1. Check if already registered in `self.github.repos` with an existing local path
-        if let Some(existing) = self
-            .github
-            .repos
-            .iter()
-            .find(|r| r.full_name.eq_ignore_ascii_case(&repo.full_name))
-        {
-            if std::path::Path::new(&existing.local_path).is_dir() {
-                let path = existing.local_path.clone();
-                self.select_project_workspace(Some(path));
-                return;
-            }
-        }
-        // 2. Check if a folder in `ordered_local_projects` matches the repo short name
+        // 1. If already present on disk (in `self.github.repos` or `ordered_local_projects`),
+        // switch the workspace immediately AND still run `clone_or_open_repo` in the background
+        // so `git pull --ff-only` updates the local copy automatically.
         let short_name = repo
             .full_name
             .split('/')
             .nth(1)
             .unwrap_or(&repo.full_name);
-        if let Some(ws) = self
-            .ordered_local_projects()
-            .into_iter()
-            .find(|w| w.name.eq_ignore_ascii_case(short_name) && std::path::Path::new(&w.path).is_dir())
-        {
-            self.select_project_workspace(Some(ws.path));
-            return;
+        let existing_local: Option<String> = self
+            .github
+            .repos
+            .iter()
+            .find(|r| r.full_name.eq_ignore_ascii_case(&repo.full_name))
+            .map(|r| r.local_path.clone())
+            .filter(|p| std::path::Path::new(p).is_dir())
+            .or_else(|| {
+                self.ordered_local_projects()
+                    .into_iter()
+                    .find(|w| {
+                        w.name.eq_ignore_ascii_case(short_name)
+                            && std::path::Path::new(&w.path).is_dir()
+                    })
+                    .map(|w| w.path)
+            });
+
+        if let Some(ref path) = existing_local {
+            if !self
+                .github
+                .repos
+                .iter()
+                .any(|r| r.full_name.eq_ignore_ascii_case(&repo.full_name))
+            {
+                let default_br = if repo.default_branch.trim().is_empty() {
+                    "main".to_string()
+                } else {
+                    repo.default_branch.trim().to_string()
+                };
+                self.github.repos.push(crate::github::RepoConfig {
+                    id: repo.full_name.clone(),
+                    full_name: repo.full_name.clone(),
+                    local_path: path.clone(),
+                    default_branch: default_br.clone(),
+                    branch: default_br,
+                    auto_push: false,
+                    author_name: String::new(),
+                    author_email: String::new(),
+                });
+                let _ = crate::github::save_settings(&self.github);
+            }
+            self.select_project_workspace(Some(path.clone()));
         }
-        // 3. Otherwise clone or open in background thread
+
         if self.github_busy {
             return;
         }
         self.github_busy = true;
         self.toast(
-            self.tr(
-                &format!("Opening GitHub project {}…", repo.full_name),
-                &format!("Ouverture / clonage du projet GitHub {}…", repo.full_name),
-            ),
+            if existing_local.is_some() {
+                self.tr(
+                    &format!("Pulling latest changes for {}…", repo.full_name),
+                    &format!("Mise à jour locale (git pull) de {}…", repo.full_name),
+                )
+            } else {
+                self.tr(
+                    &format!("Cloning GitHub project {}…", repo.full_name),
+                    &format!("Clonage du dépôt GitHub {} en local…", repo.full_name),
+                )
+            },
             false,
         );
         let settings = self.github.clone();
@@ -3712,6 +3784,12 @@ try {{ \
         {
             self.trigger_update_check(false);
         }
+        if crate::github::is_configured(&self.github)
+            && !self.github_busy
+            && self.github_last_poll.elapsed() > Duration::from_secs(20)
+        {
+            self.ensure_github_repos_loaded_ex(true, true);
+        }
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Msg::Engine(EngineMsg::Changed(id)) => {
@@ -3911,24 +3989,68 @@ try {{ \
                 }
                 Msg::GitHubRepos(result) => {
                     self.github_busy = false;
+                    let was_silent = self.github_fetch_silent;
+                    self.github_fetch_silent = false;
                     match result {
                         Ok(repos) => {
-                            self.github_remotes = repos;
-                            self.github_pick_repo = self
+                            let prev_names: HashSet<String> = self
                                 .github_remotes
-                                .first()
-                                .map(|repo| repo.full_name.clone())
-                                .unwrap_or_default();
-                            let count = self.github_remotes.len();
-                            self.toast(
-                                self.tr(
-                                    &format!("{count} GitHub repository(ies) available."),
-                                    &format!("{count} dépôt(s) GitHub disponible(s)."),
-                                ),
-                                false,
-                            );
+                                .iter()
+                                .map(|r| r.full_name.to_lowercase())
+                                .collect();
+                            let had_prev = !prev_names.is_empty();
+                            let newly_discovered: Vec<String> = if had_prev {
+                                repos
+                                    .iter()
+                                    .filter(|r| !prev_names.contains(&r.full_name.to_lowercase()))
+                                    .map(|r| r.full_name.clone())
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            self.github_remotes = repos;
+                            if self.github_pick_repo.is_empty()
+                                || !self
+                                    .github_remotes
+                                    .iter()
+                                    .any(|r| r.full_name.eq_ignore_ascii_case(&self.github_pick_repo))
+                            {
+                                self.github_pick_repo = self
+                                    .github_remotes
+                                    .first()
+                                    .map(|repo| repo.full_name.clone())
+                                    .unwrap_or_default();
+                            }
+                            if !newly_discovered.is_empty() {
+                                let preview = newly_discovered
+                                    .iter()
+                                    .take(2)
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                self.toast(
+                                    self.tr(
+                                        &format!("New GitHub repository synced: {preview}"),
+                                        &format!("Nouveau dépôt GitHub synchronisé : {preview}"),
+                                    ),
+                                    false,
+                                );
+                            } else if !was_silent {
+                                let count = self.github_remotes.len();
+                                self.toast(
+                                    self.tr(
+                                        &format!("{count} GitHub repository(ies) available."),
+                                        &format!("{count} dépôt(s) GitHub disponible(s)."),
+                                    ),
+                                    false,
+                                );
+                            }
                         }
-                        Err(err) => self.toast(err, true),
+                        Err(err) => {
+                            if !was_silent {
+                                self.toast(err, true);
+                            }
+                        }
                     }
                 }
                 Msg::GitHubAction(result) => {
@@ -3943,20 +4065,25 @@ try {{ \
                     match result {
                         Ok((local_path, cfg)) => {
                             let full_name = cfg.full_name.clone();
-                            if !self
+                            if let Some(existing) = self
                                 .github
                                 .repos
-                                .iter()
-                                .any(|r| r.full_name.eq_ignore_ascii_case(&full_name))
+                                .iter_mut()
+                                .find(|r| r.full_name.eq_ignore_ascii_case(&full_name))
                             {
+                                existing.local_path = local_path.clone();
+                                existing.branch = cfg.branch.clone();
+                                existing.default_branch = cfg.default_branch.clone();
+                            } else {
                                 self.github.repos.push(cfg);
-                                let _ = crate::github::save_settings(&self.github);
                             }
-                            self.select_project_workspace(Some(local_path));
+                            let _ = crate::github::save_settings(&self.github);
+                            self.select_project_workspace(Some(local_path.clone()));
+                            self.refresh_git();
                             self.toast(
                                 self.tr(
-                                    &format!("GitHub project {full_name} ready."),
-                                    &format!("Projet GitHub {full_name} prêt."),
+                                    &format!("GitHub repository {full_name} pulled & synced locally: {local_path}"),
+                                    &format!("Dépôt GitHub {full_name} à jour en local (git pull ✓) : {local_path}"),
                                 ),
                                 false,
                             );

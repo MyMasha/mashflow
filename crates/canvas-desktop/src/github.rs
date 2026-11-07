@@ -286,6 +286,8 @@ fn get_json(url: &str, token: &str) -> Result<Value, String> {
         .header("Authorization", format!("Bearer {}", token.trim()))
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
+        .header("Cache-Control", "no-cache, no-store, max-age=0")
+        .header("Pragma", "no-cache")
         .send()
         .map_err(|error| format!("Requête GitHub échouée : {error}"))?;
     let status = response.status();
@@ -382,10 +384,12 @@ fn parse_remote_repo(item: &Value, force_org: bool) -> Option<RemoteRepo> {
             .pointer("/owner/type")
             .and_then(Value::as_str)
             .is_some_and(|t| t.eq_ignore_ascii_case("Organization"));
-    let updated_at = item
-        .get("pushed_at")
-        .and_then(Value::as_str)
-        .or_else(|| item.get("updated_at").and_then(Value::as_str))
+    // Pick the newest timestamp across `pushed_at`, `updated_at`, and `created_at` so newly
+    // created repositories (including empty or template-cloned ones) always sort at the top.
+    let updated_at = ["pushed_at", "updated_at", "created_at"]
+        .iter()
+        .filter_map(|k| item.get(*k).and_then(Value::as_str))
+        .max()
         .unwrap_or("")
         .to_string();
     Some(RemoteRepo {
@@ -440,6 +444,29 @@ pub fn list_repos(token: &str) -> Result<Vec<RemoteRepo>, String> {
             break;
         }
     }
+    // Also query `sort=created&direction=desc` (page 1) so brand-new empty repositories
+    // are immediately discovered even before their first push.
+    let created_url = format!(
+        "{API}/user/repos?per_page=50&page=1&visibility=all&affiliation=owner,collaborator,organization_member&sort=created&direction=desc"
+    );
+    if let Ok(value) = get_json(&created_url, token) {
+        if let Some(array) = value.as_array() {
+            for item in array {
+                if let Some(repo) = parse_remote_repo(item, false) {
+                    if let Some(existing) = repos
+                        .iter_mut()
+                        .find(|r| r.full_name.eq_ignore_ascii_case(&repo.full_name))
+                    {
+                        if repo.updated_at > existing.updated_at {
+                            existing.updated_at = repo.updated_at;
+                        }
+                    } else {
+                        repos.push(repo);
+                    }
+                }
+            }
+        }
+    }
     // Fallback query explicitly requesting `type=private` in case an endpoint or token
     // configuration omitted private repositories from the `visibility=all` query.
     if repos.iter().all(|r| !r.private) {
@@ -460,31 +487,49 @@ pub fn list_repos(token: &str) -> Result<Vec<RemoteRepo>, String> {
             }
         }
     }
-    // Also fetch repositories from every GitHub Organization visible to this token (`/user/orgs` -> `/orgs/{org}/repos`).
+    // Also fetch repositories from every GitHub Organization visible to this token
+    // (`/user/orgs` + explicit `MyMasha` org + any org owner already discovered).
+    let mut org_logins: Vec<String> = vec!["MyMasha".to_string()];
+    for r in &repos {
+        if r.is_org
+            && !r.owner.is_empty()
+            && !org_logins.iter().any(|o| o.eq_ignore_ascii_case(&r.owner))
+        {
+            org_logins.push(r.owner.clone());
+        }
+    }
     if let Ok(orgs_val) = get_json(&format!("{API}/user/orgs?per_page=100"), token) {
         if let Some(orgs) = orgs_val.as_array() {
             for org in orgs {
-                let Some(org_login) = org.get("login").and_then(Value::as_str) else {
-                    continue;
-                };
-                if org_login.is_empty() {
-                    continue;
+                if let Some(org_login) = org.get("login").and_then(Value::as_str) {
+                    if !org_login.is_empty()
+                        && !org_logins.iter().any(|o| o.eq_ignore_ascii_case(org_login))
+                    {
+                        org_logins.push(org_login.to_string());
+                    }
                 }
-                let org_repos_url = format!(
-                    "{API}/orgs/{org_login}/repos?per_page=100&type=all&sort=updated&direction=desc"
-                );
-                if let Ok(org_repos_val) = get_json(&org_repos_url, token) {
-                    if let Some(array) = org_repos_val.as_array() {
-                        for item in array {
-                            if let Some(repo) = parse_remote_repo(item, true) {
-                                if let Some(existing) = repos
-                                    .iter_mut()
-                                    .find(|r| r.full_name.eq_ignore_ascii_case(&repo.full_name))
-                                {
-                                    existing.is_org = true;
-                                } else {
-                                    repos.push(repo);
+            }
+        }
+    }
+    for org_login in org_logins {
+        for sort_mode in ["updated", "created"] {
+            let org_repos_url = format!(
+                "{API}/orgs/{org_login}/repos?per_page=100&type=all&sort={sort_mode}&direction=desc"
+            );
+            if let Ok(org_repos_val) = get_json(&org_repos_url, token) {
+                if let Some(array) = org_repos_val.as_array() {
+                    for item in array {
+                        if let Some(repo) = parse_remote_repo(item, true) {
+                            if let Some(existing) = repos
+                                .iter_mut()
+                                .find(|r| r.full_name.eq_ignore_ascii_case(&repo.full_name))
+                            {
+                                existing.is_org = true;
+                                if repo.updated_at > existing.updated_at {
+                                    existing.updated_at = repo.updated_at;
                                 }
+                            } else {
+                                repos.push(repo);
                             }
                         }
                     }
@@ -645,9 +690,14 @@ pub fn status(repo: &RepoConfig) -> Result<RepoStatus, String> {
     for line in outcome.stdout.lines() {
         if let Some(rest) = line.strip_prefix("## ") {
             if let Some(name) = rest.split("...").next() {
-                let name = name.trim();
-                if !name.is_empty() && !name.starts_with("HEAD") {
-                    branch = name.to_string();
+                let cleaned = name
+                    .trim()
+                    .strip_prefix("No commits yet on ")
+                    .or_else(|| name.trim().strip_prefix("Initial commit on "))
+                    .unwrap_or(name.trim())
+                    .trim();
+                if !cleaned.is_empty() && !cleaned.starts_with("HEAD") && !cleaned.contains(' ') {
+                    branch = cleaned.to_string();
                 }
             }
             for part in rest.split([',', ' ']) {
@@ -1118,8 +1168,9 @@ pub fn pull(settings: &GitHubSettings, repo: &RepoConfig) -> Result<String, Stri
     Err(format!("Récupération impossible : {last_err}"))
 }
 
-/// Opens an already-cloned GitHub repository on disk or clones it into
-/// `<USERPROFILE>/Documents/MashFlow-Projects/<repo>` (or `<data_dir>/repos/<repo>`).
+/// Opens an already-cloned GitHub repository on disk (and runs `git pull --ff-only` to keep it
+/// up-to-date locally) or clones it into `<USERPROFILE>/Documents/MashFlow-Projects/<repo>`
+/// (or `<data_dir>/repos/<repo>`).
 /// Supports both private/organization repositories (using configured tokens) and public
 /// repositories (via unauthenticated `https://github.com/<owner>/<repo>.git` fallback).
 pub fn clone_or_open_repo(
@@ -1132,15 +1183,12 @@ pub fn clone_or_open_repo(
         return Err(format!("Nom ou URL de dépôt invalide : « {full_name} »."));
     }
     let full_name = parsed_name.as_str();
-    if let Some(existing) = settings
+    let existing_cfg = settings
         .repos
         .iter()
         .find(|r| r.full_name.eq_ignore_ascii_case(full_name))
-    {
-        if std::path::Path::new(&existing.local_path).is_dir() {
-            return Ok((existing.local_path.clone(), existing.clone()));
-        }
-    }
+        .cloned();
+
     let repo_short = full_name.split('/').nth(1).unwrap_or(full_name);
     let base_dir = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
@@ -1148,14 +1196,23 @@ pub fn clone_or_open_repo(
         .map(|p| p.join("Documents").join("MashFlow-Projects"))
         .unwrap_or_else(|| store::data_dir().join("repos"));
     let _ = fs::create_dir_all(&base_dir);
-    let target_dir = base_dir.join(repo_short);
+    let target_dir = existing_cfg
+        .as_ref()
+        .map(|c| PathBuf::from(&c.local_path))
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| base_dir.join(repo_short));
     let branch = if default_branch.trim().is_empty() {
-        "main".to_string()
+        existing_cfg
+            .as_ref()
+            .map(|c| c.branch.clone())
+            .filter(|b| !b.trim().is_empty())
+            .unwrap_or_else(|| "main".to_string())
     } else {
         default_branch.trim().to_string()
     };
 
-    if !target_dir.join(".git").exists() {
+    let already_had_git = target_dir.join(".git").exists();
+    if !already_had_git {
         let tokens = candidate_tokens(settings);
         let target_str = target_dir.to_string_lossy().into_owned();
         let mut cloned = false;
@@ -1192,12 +1249,18 @@ pub fn clone_or_open_repo(
 
     // Detect the checked-out branch if possible
     let detected_branch = {
-        let out = git(&["rev-parse", "--abbrev-ref", "HEAD"], Some(&target_dir), None);
+        let out = git(&["symbolic-ref", "--short", "HEAD"], Some(&target_dir), None);
         let b = out.stdout.trim();
         if out.success && !b.is_empty() && b != "HEAD" {
             b.to_string()
         } else {
-            branch
+            let rev = git(&["rev-parse", "--abbrev-ref", "HEAD"], Some(&target_dir), None);
+            let rb = rev.stdout.trim();
+            if rev.success && !rb.is_empty() && rb != "HEAD" {
+                rb.to_string()
+            } else {
+                branch
+            }
         }
     };
 
@@ -1208,10 +1271,23 @@ pub fn clone_or_open_repo(
         local_path: local_path.clone(),
         default_branch: detected_branch.clone(),
         branch: detected_branch,
-        auto_push: false,
-        author_name: String::new(),
-        author_email: String::new(),
+        auto_push: existing_cfg.as_ref().is_some_and(|c| c.auto_push),
+        author_name: existing_cfg
+            .as_ref()
+            .map(|c| c.author_name.clone())
+            .unwrap_or_default(),
+        author_email: existing_cfg
+            .as_ref()
+            .map(|c| c.author_email.clone())
+            .unwrap_or_default(),
     };
+
+    // If the repository was already cloned on disk, run `git pull --ff-only` automatically
+    // so the local copy is always brought up to date with GitHub.
+    if already_had_git {
+        let _ = pull(settings, &cfg);
+    }
+
     Ok((local_path, cfg))
 }
 

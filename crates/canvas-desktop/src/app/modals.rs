@@ -2132,6 +2132,12 @@ impl DesktopApp {
                                     self.project_submenu = None;
                                 } else {
                                     self.project_submenu = Some(ProjectSubmenu::GitHub);
+                                    if self.github_remotes.is_empty()
+                                        || self.github_last_poll.elapsed()
+                                            >= std::time::Duration::from_secs(3)
+                                    {
+                                        self.ensure_github_repos_loaded_ex(true, true);
+                                    }
                                 }
                             }
                         }
@@ -2390,9 +2396,31 @@ impl DesktopApp {
                                         .font(theme::semibold(11.0))
                                         .color(DIM),
                                     );
-                                    if self.github_busy {
-                                        ui.add(egui::Spinner::new().size(10.0).color(GOLD));
-                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if self.github_busy {
+                                                ui.add(egui::Spinner::new().size(11.0).color(GOLD));
+                                            } else if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new("↻")
+                                                            .font(theme::semibold(11.5))
+                                                            .color(GOLD),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .on_hover_text(self.tr(
+                                                    "Refresh GitHub repositories now",
+                                                    "Actualiser les dépôts GitHub maintenant",
+                                                ))
+                                                .clicked()
+                                            {
+                                                self.ensure_github_repos_loaded_ex(true, false);
+                                            }
+                                        },
+                                    );
                                 });
                                 ui.add_space(2.0);
 
@@ -2456,12 +2484,18 @@ impl DesktopApp {
                                 let filtered_repos: Vec<crate::github::RemoteRepo> = self
                                     .github_remotes
                                     .iter()
-                                    .filter(|r| match active_filter {
-                                        1 => r.private,
-                                        2 => r.is_org,
-                                        3 => !r.private,
-                                        4 => !r.is_org,
-                                        _ => true,
+                                    .filter(|r| {
+                                        let cat_ok = match active_filter {
+                                            1 => r.private,
+                                            2 => r.is_org,
+                                            3 => !r.private,
+                                            4 => !r.is_org,
+                                            _ => true,
+                                        };
+                                        let search_ok = search_q.is_empty()
+                                            || r.full_name.to_lowercase().contains(&search_q)
+                                            || r.description.to_lowercase().contains(&search_q);
+                                        cat_ok && search_ok
                                     })
                                     .cloned()
                                     .collect();

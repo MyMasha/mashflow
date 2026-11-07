@@ -199,6 +199,170 @@ impl DesktopApp {
             return items;
         }
 
+        // Special case: when typing `/github` or `/github <filter>`, list GitHub repositories
+        // so the user can pick one to `git pull` (or clone) and have it up-to-date locally in the conversation!
+        if lower == "/github"
+            || lower == "/gh"
+            || lower.starts_with("/github ")
+            || lower.starts_with("/gh ")
+        {
+            let filter = raw_input
+                .trim_start()
+                .find(char::is_whitespace)
+                .map(|i| raw_input.trim_start()[i..].trim())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let active_ws_norm = self
+                .current_conversation()
+                .and_then(|c| c.normalized_workspace())
+                .or_else(|| {
+                    self.selected_workspace
+                        .as_ref()
+                        .map(|w| crate::model::normalize_workspace_path(&w.path))
+                })
+                .map(|p| p.to_lowercase());
+            let local_projects = self.ordered_local_projects();
+            let mut items = Vec::new();
+
+            if let Some(ref ws_norm) = active_ws_norm {
+                if filter.is_empty() || "pull".contains(&filter) || "actuel".contains(&filter) {
+                    let ws_label = crate::model::workspace_label(ws_norm);
+                    items.push((
+                        "/github pull".to_string(),
+                        "Pull actif ↻".to_string(),
+                        format!(
+                            "Faire un git pull immédiat sur le dépôt actif ({ws_label}) pour le mettre à jour en local"
+                        ),
+                        false,
+                    ));
+                }
+            }
+
+            let mut seen_repos = std::collections::HashSet::new();
+            let mut all_remotes: Vec<crate::github::RemoteRepo> = self.github_remotes.clone();
+            for cfg in &self.github.repos {
+                if !all_remotes
+                    .iter()
+                    .any(|r| r.full_name.eq_ignore_ascii_case(&cfg.full_name))
+                {
+                    let owner = cfg
+                        .full_name
+                        .split('/')
+                        .next()
+                        .unwrap_or_default()
+                        .to_string();
+                    all_remotes.push(crate::github::RemoteRepo {
+                        full_name: cfg.full_name.clone(),
+                        owner: owner.clone(),
+                        default_branch: cfg.default_branch.clone(),
+                        private: false,
+                        is_org: owner.eq_ignore_ascii_case("MyMasha"),
+                        can_push: true,
+                        description: String::new(),
+                        updated_at: String::new(),
+                    });
+                }
+            }
+
+            for repo in &all_remotes {
+                if !seen_repos.insert(repo.full_name.to_lowercase()) {
+                    continue;
+                }
+                if !filter.is_empty()
+                    && !repo.full_name.to_ascii_lowercase().contains(&filter)
+                    && !repo.description.to_ascii_lowercase().contains(&filter)
+                {
+                    continue;
+                }
+                let short_name = repo
+                    .full_name
+                    .split('/')
+                    .nth(1)
+                    .unwrap_or(&repo.full_name);
+                let local_match: Option<String> = self
+                    .github
+                    .repos
+                    .iter()
+                    .find(|c| c.full_name.eq_ignore_ascii_case(&repo.full_name))
+                    .map(|c| c.local_path.clone())
+                    .filter(|p| std::path::Path::new(p).is_dir())
+                    .or_else(|| {
+                        local_projects
+                            .iter()
+                            .find(|w| {
+                                w.name.eq_ignore_ascii_case(short_name)
+                                    && std::path::Path::new(&w.path).is_dir()
+                            })
+                            .map(|w| w.path.clone())
+                    });
+                let is_active = match (&local_match, &active_ws_norm) {
+                    (Some(lp), Some(aw)) => {
+                        crate::model::normalize_workspace_path(lp).eq_ignore_ascii_case(aw)
+                    }
+                    _ => false,
+                };
+                let is_cloned = local_match.is_some();
+                let vis = if repo.private { "Privé" } else { "Public" };
+                let badge = if is_active {
+                    "Actif · Pull ↻".to_string()
+                } else if is_cloned {
+                    "Local · Pull & Activer ↻".to_string()
+                } else if repo.is_org {
+                    "Org · Cloner & Pull ⬇".to_string()
+                } else {
+                    "Compte · Cloner & Pull ⬇".to_string()
+                };
+                let desc = if is_cloned {
+                    format!(
+                        "Pull en local (git pull --ff-only {}) & lier à la conversation ({vis})",
+                        repo.default_branch
+                    )
+                } else {
+                    format!(
+                        "Cloner en local ({vis} · branche {}) & lier à la conversation",
+                        repo.default_branch
+                    )
+                };
+                items.push((format!("/github {}", repo.full_name), badge, desc, false));
+            }
+
+            if filter.is_empty()
+                || "refresh".contains(&filter)
+                || "actualiser".contains(&filter)
+                || "sync".contains(&filter)
+            {
+                items.push((
+                    "/github refresh".to_string(),
+                    if self.github_busy {
+                        "Sync… ↻".to_string()
+                    } else {
+                        "Actualiser ↻".to_string()
+                    },
+                    "Rafraîchir la liste des dépôts depuis GitHub (Compte & Organisation)"
+                        .to_string(),
+                    false,
+                ));
+            }
+
+            if !filter.is_empty()
+                && filter != "pull"
+                && filter != "refresh"
+                && !items
+                    .iter()
+                    .any(|(c, _, _, _)| c.eq_ignore_ascii_case(&format!("/github {filter}")))
+            {
+                items.push((
+                    format!("/github {filter}"),
+                    "Cloner & Pull ↻".to_string(),
+                    format!(
+                        "Cloner ou faire un git pull sur le dépôt GitHub '{filter}' en local"
+                    ),
+                    false,
+                ));
+            }
+            return items;
+        }
+
         let current_model = self.llm.model();
         let active_effort = crate::llm::normalize_reasoning_effort(&self.prefs.reasoning_effort);
         let active_mode_badge = crate::engine::AGENT_MODES
@@ -207,6 +371,12 @@ impl DesktopApp {
             .map(|(_, b, _)| *b)
             .unwrap_or("💻 Code");
         let catalog: Vec<(&str, &str, &str, bool)> = vec![
+            (
+                "/github",
+                "Pull & Sync Local",
+                "Choisir un dépôt GitHub pour faire un git pull (ou cloner) et l'avoir à jour en local dans la conversation",
+                true,
+            ),
             (
                 "/effort",
                 active_effort,
@@ -748,6 +918,186 @@ impl DesktopApp {
                 }
                 true
             }
+            "/github" | "/gh" | "/pull" => {
+                let effective_arg = if cmd == "/pull" && rest_part.is_empty() {
+                    "pull"
+                } else {
+                    rest_part
+                };
+                if effective_arg.is_empty() {
+                    let target = if is_home {
+                        &mut self.composer
+                    } else {
+                        &mut self.chat_input
+                    };
+                    *target = "/github ".to_string();
+                    self.slash_selected_idx = 0;
+                    self.ensure_github_repos_loaded_ex(true, true);
+                    return true;
+                }
+                if effective_arg.eq_ignore_ascii_case("refresh")
+                    || effective_arg.eq_ignore_ascii_case("sync")
+                    || effective_arg.eq_ignore_ascii_case("--refresh")
+                {
+                    let target = if is_home {
+                        &mut self.composer
+                    } else {
+                        &mut self.chat_input
+                    };
+                    *target = "/github ".to_string();
+                    self.slash_selected_idx = 0;
+                    self.ensure_github_repos_loaded_ex(true, false);
+                    return true;
+                }
+                if effective_arg.eq_ignore_ascii_case("pull") {
+                    clear_input(self);
+                    let active_ws = self
+                        .current_conversation()
+                        .and_then(|c| c.normalized_workspace())
+                        .or_else(|| self.selected_workspace.as_ref().map(|w| w.path.clone()));
+                    let Some(ws_path) = active_ws else {
+                        self.toast(
+                            self.tr(
+                                "Select a repository first using /github <owner/repo>.",
+                                "Choisissez d'abord un dépôt avec /github <owner/repo>.",
+                            ),
+                            true,
+                        );
+                        return true;
+                    };
+                    let norm_ws = crate::model::normalize_workspace_path(&ws_path);
+                    let ws_short = crate::model::workspace_label(&norm_ws);
+                    let matched_remote = self
+                        .github
+                        .repos
+                        .iter()
+                        .find(|r| {
+                            crate::model::normalize_workspace_path(&r.local_path)
+                                .eq_ignore_ascii_case(&norm_ws)
+                        })
+                        .and_then(|cfg| {
+                            self.github_remotes
+                                .iter()
+                                .find(|rem| rem.full_name.eq_ignore_ascii_case(&cfg.full_name))
+                                .cloned()
+                                .or_else(|| {
+                                    let owner = cfg
+                                        .full_name
+                                        .split('/')
+                                        .next()
+                                        .unwrap_or_default()
+                                        .to_string();
+                                    Some(crate::github::RemoteRepo {
+                                        full_name: cfg.full_name.clone(),
+                                        owner: owner.clone(),
+                                        default_branch: cfg.default_branch.clone(),
+                                        private: false,
+                                        is_org: owner.eq_ignore_ascii_case("MyMasha"),
+                                        can_push: true,
+                                        description: String::new(),
+                                        updated_at: String::new(),
+                                    })
+                                })
+                        })
+                        .or_else(|| {
+                            self.github_remotes
+                                .iter()
+                                .find(|rem| {
+                                    rem.full_name
+                                        .split('/')
+                                        .nth(1)
+                                        .unwrap_or(&rem.full_name)
+                                        .eq_ignore_ascii_case(&ws_short)
+                                })
+                                .cloned()
+                        });
+                    if let Some(repo) = matched_remote {
+                        self.select_or_clone_github_repo(repo);
+                    } else if let Some(cfg) = self
+                        .github
+                        .repos
+                        .iter()
+                        .find(|r| {
+                            crate::model::normalize_workspace_path(&r.local_path)
+                                .eq_ignore_ascii_case(&norm_ws)
+                        })
+                        .cloned()
+                    {
+                        self.github_busy = true;
+                        let settings = self.github.clone();
+                        let tx = self.tx.clone();
+                        let ctx = self.ctx.clone();
+                        std::thread::spawn(move || {
+                            let res = crate::github::pull(&settings, &cfg);
+                            deliver(&tx, &ctx, Msg::GitHubAction(res));
+                        });
+                    } else {
+                        self.toast(
+                            self.tr(
+                                &format!("Running git pull in {ws_short}…"),
+                                &format!("Exécution de git pull dans {ws_short}…"),
+                            ),
+                            false,
+                        );
+                        let tx = self.tx.clone();
+                        let ctx = self.ctx.clone();
+                        std::thread::spawn(move || {
+                            let mut cmd = std::process::Command::new("git");
+                            cmd.args(["pull", "--ff-only"])
+                                .current_dir(&norm_ws)
+                                .env("GIT_TERMINAL_PROMPT", "0");
+                            #[cfg(windows)]
+                            {
+                                use std::os::windows::process::CommandExt;
+                                cmd.creation_flags(0x0800_0000);
+                            }
+                            let res = match cmd.output() {
+                                Ok(out) if out.status.success() => {
+                                    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                                    Ok(if stdout.is_empty() {
+                                        format!("Dépôt {ws_short} mis à jour en local (git pull ✓).")
+                                    } else {
+                                        format!("Dépôt {ws_short} à jour (git pull ✓) : {stdout}")
+                                    })
+                                }
+                                Ok(out) => Err(format!(
+                                    "Échec git pull dans {ws_short} : {}",
+                                    String::from_utf8_lossy(&out.stderr).trim()
+                                )),
+                                Err(e) => Err(format!("Impossible de lancer git pull : {e}")),
+                            };
+                            deliver(&tx, &ctx, Msg::GitHubAction(res));
+                        });
+                        self.refresh_git();
+                    }
+                    return true;
+                }
+                let arg = effective_arg.trim().to_string();
+                clear_input(self);
+                let matched_repo = self
+                    .github_remotes
+                    .iter()
+                    .find(|r| r.full_name.eq_ignore_ascii_case(&arg))
+                    .cloned()
+                    .or_else(|| {
+                        self.github_remotes
+                            .iter()
+                            .find(|r| {
+                                r.full_name
+                                    .split('/')
+                                    .nth(1)
+                                    .unwrap_or(&r.full_name)
+                                    .eq_ignore_ascii_case(&arg)
+                            })
+                            .cloned()
+                    });
+                if let Some(repo) = matched_repo {
+                    self.select_or_clone_github_repo(repo);
+                } else {
+                    let _ = self.clone_github_url(&arg);
+                }
+                true
+            }
             "/stop" => {
                 clear_input(self);
                 if let Screen::Conversation(id) = self.screen.clone() {
@@ -767,7 +1117,8 @@ impl DesktopApp {
                 self.btw_loading = false;
                 self.btw_open = true;
                 self.btw_answer = Some(Ok(
-                    "• **/forge <description>** : Créer et activer à chaud un Skill, Serveur MCP ou Plugin sans relancer l'app\n\
+                    "• **/github [owner/repo | pull | refresh]** : Choisir un dépôt GitHub pour le cloner / faire un `git pull` et l'avoir à jour en local dans la conversation\n\
+                     • **/forge <description>** : Créer et activer à chaud un Skill, Serveur MCP ou Plugin sans relancer l'app\n\
                      • **/create-skill <description>** : Créer et charger immédiatement un nouveau Skill (`SKILL.md`)\n\
                      • **/create-mcp <description>** : Créer et connecter à chaud un serveur MCP (stdio ou HTTP/SSE)\n\
                      • **/create-plugin <description>** : Créer et activer à chaud un Plugin complet (Skill + MCP + script)\n\
@@ -1809,6 +2160,18 @@ impl DesktopApp {
         } else {
             self.chat_input.clone()
         };
+        let lower_trim = current_input.trim_start().to_ascii_lowercase();
+        if (lower_trim == "/github"
+            || lower_trim == "/gh"
+            || lower_trim.starts_with("/github ")
+            || lower_trim.starts_with("/gh "))
+            && crate::github::is_configured(&self.github)
+            && !self.github_busy
+            && (self.github_remotes.is_empty()
+                || self.github_last_poll.elapsed() >= std::time::Duration::from_secs(4))
+        {
+            self.ensure_github_repos_loaded_ex(true, true);
+        }
         let items = self.matching_slash_items(&current_input);
         if items.is_empty() {
             return;
@@ -1875,15 +2238,24 @@ impl DesktopApp {
                                     egui::Color32::from_rgb(0x20, 0x20, 0x20),
                                 );
                             }
-                            ui.painter().text(
-                                egui::pos2(r_rect.left() + 10.0, r_rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                cmd,
+                            let cmd_color = if is_sel { GOLD } else { TEXT };
+                            let cmd_gal = ui.painter().layout_no_wrap(
+                                cmd.clone(),
                                 theme::semibold(12.0),
-                                if is_sel { GOLD } else { TEXT },
+                                cmd_color,
                             );
+                            let cmd_w = cmd_gal.size().x;
+                            ui.painter().galley(
+                                egui::pos2(
+                                    r_rect.left() + 10.0,
+                                    r_rect.center().y - cmd_gal.size().y * 0.5,
+                                ),
+                                cmd_gal,
+                                cmd_color,
+                            );
+                            let desc_x = r_rect.left() + (cmd_w + 26.0).max(170.0);
                             ui.painter().text(
-                                egui::pos2(r_rect.left() + 170.0, r_rect.center().y),
+                                egui::pos2(desc_x, r_rect.center().y),
                                 egui::Align2::LEFT_CENTER,
                                 ellipsize(desc, 58),
                                 egui::FontId::proportional(11.5),
