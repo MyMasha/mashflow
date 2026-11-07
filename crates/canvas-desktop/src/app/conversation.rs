@@ -2542,7 +2542,19 @@ impl DesktopApp {
                         arrow_stroke,
                     );
                     if send_resp.clicked() && can_send {
-                        self.send_chat();
+                        let slash_items = self.matching_slash_items(&self.chat_input);
+                        if !slash_items.is_empty() {
+                            let idx = self.slash_selected_idx.min(slash_items.len() - 1);
+                            let (cmd, _, _, fill_only) = &slash_items[idx];
+                            if *fill_only {
+                                self.chat_input = format!("{cmd} ");
+                                self.slash_selected_idx = 0;
+                            } else {
+                                self.try_execute_slash_command(cmd, false);
+                            }
+                        } else {
+                            self.send_chat();
+                        }
                     }
                 }
 
@@ -2553,6 +2565,7 @@ impl DesktopApp {
                         let (cmd, _, _, fill_only) = &slash_items[idx];
                         if *fill_only {
                             self.chat_input = format!("{cmd} ");
+                            self.slash_selected_idx = 0;
                         } else {
                             self.try_execute_slash_command(cmd, false);
                         }

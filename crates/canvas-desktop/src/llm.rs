@@ -531,6 +531,24 @@ pub fn complete_streaming_with_effort(
     let use_ds_reasoner = is_deepseek && wire_model.eq_ignore_ascii_case("deepseek-reasoner");
     let mut wire_messages = prepare_messages_for_wire(messages, use_ds_reasoner);
     let mut wire_tools = tools.to_vec();
+
+    if is_gemini && api_key.trim().starts_with("ya29.") {
+        let (fresh_tok, project_id) = crate::providers::ensure_fresh_gemini_oauth_session(api_key);
+        if let Ok(comp) = complete_gemini_code_assist_streaming(
+            &client,
+            &fresh_tok,
+            &project_id,
+            wire_model,
+            &wire_messages,
+            &wire_tools,
+            effort,
+            cancel,
+            on_text,
+            on_reasoning,
+        ) {
+            return Ok(comp);
+        }
+    }
     if use_ephemeral_cache {
         if let Some(first) = wire_messages.first_mut() {
             if first.get("role").and_then(Value::as_str) == Some("system") {
@@ -899,6 +917,346 @@ pub fn complete_streaming_with_effort(
     Err(last_error)
 }
 
+fn sanitize_gemini_schema(schema: &Value) -> Value {
+    match schema {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                if matches!(
+                    k.as_str(),
+                    "additionalProperties"
+                        | "patternProperties"
+                        | "$schema"
+                        | "$id"
+                        | "$ref"
+                        | "$defs"
+                        | "definitions"
+                        | "examples"
+                        | "default"
+                ) {
+                    continue;
+                }
+                out.insert(k.clone(), sanitize_gemini_schema(v));
+            }
+            if !out.contains_key("type") && out.contains_key("properties") {
+                out.insert("type".to_string(), json!("object"));
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(sanitize_gemini_schema).collect()),
+        other => other.clone(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn complete_gemini_code_assist_streaming(
+    client: &reqwest::blocking::Client,
+    access_token: &str,
+    project_id: &str,
+    model: &str,
+    wire_messages: &[Value],
+    wire_tools: &[Value],
+    effort: &str,
+    cancel: &AtomicBool,
+    on_text: &mut dyn FnMut(&str),
+    on_reasoning: &mut dyn FnMut(&str),
+) -> Result<Completion, String> {
+    use std::io::Read;
+
+    let clean_model = model
+        .trim()
+        .strip_prefix("models/")
+        .or_else(|| model.trim().strip_prefix("google/"))
+        .or_else(|| model.trim().strip_prefix("gemini/"))
+        .unwrap_or(model.trim());
+
+    let mut system_parts: Vec<Value> = Vec::new();
+    let mut contents: Vec<Value> = Vec::new();
+
+    for msg in wire_messages {
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
+        if role == "system" {
+            if let Some(s) = msg.get("content").and_then(Value::as_str) {
+                if !s.trim().is_empty() {
+                    system_parts.push(json!({"text": s}));
+                }
+            }
+            continue;
+        }
+        if role == "tool" {
+            let name = msg
+                .get("name")
+                .or_else(|| msg.get("tool_call_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("tool");
+            let content_str = msg.get("content").and_then(Value::as_str).unwrap_or("");
+            contents.push(json!({
+                "role": "user",
+                "parts": [{
+                    "functionResponse": {
+                        "name": name,
+                        "response": { "result": content_str }
+                    }
+                }]
+            }));
+            continue;
+        }
+        let gemini_role = if role == "assistant" { "model" } else { "user" };
+        let mut parts: Vec<Value> = Vec::new();
+        if let Some(s) = msg.get("content").and_then(Value::as_str) {
+            if !s.is_empty() {
+                parts.push(json!({"text": s}));
+            }
+        } else if let Some(arr) = msg.get("content").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(t) = item.get("text").and_then(Value::as_str) {
+                    if !t.is_empty() {
+                        parts.push(json!({"text": t}));
+                    }
+                }
+            }
+        }
+        if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
+            for tc in tcs {
+                if let Some(func) = tc.get("function") {
+                    let fname = func.get("name").and_then(Value::as_str).unwrap_or("");
+                    let fargs_str = func
+                        .get("arguments")
+                        .and_then(Value::as_str)
+                        .unwrap_or("{}");
+                    let fargs: Value =
+                        serde_json::from_str(fargs_str).unwrap_or_else(|_| json!({}));
+                    if !fname.is_empty() {
+                        parts.push(json!({
+                            "functionCall": {
+                                "name": fname,
+                                "args": fargs,
+                            }
+                        }));
+                    }
+                }
+            }
+        }
+        if parts.is_empty() {
+            parts.push(json!({"text": " "}));
+        }
+        contents.push(json!({
+            "role": gemini_role,
+            "parts": parts,
+        }));
+    }
+
+    if contents.is_empty() {
+        contents.push(json!({
+            "role": "user",
+            "parts": [{"text": "Hello"}]
+        }));
+    }
+
+    let mut req_inner = json!({
+        "contents": contents,
+        "generationConfig": {
+            "temperature": 0.2,
+        }
+    });
+    if matches!(effort, "medium" | "high" | "max") {
+        req_inner["generationConfig"]["thinkingConfig"] = json!({
+            "includeThoughts": true
+        });
+    }
+    if !system_parts.is_empty() {
+        req_inner["systemInstruction"] = json!({
+            "parts": system_parts
+        });
+    }
+    if !wire_tools.is_empty() {
+        let mut func_decls: Vec<Value> = Vec::new();
+        for t in wire_tools {
+            if let Some(f) = t.get("function") {
+                let name = f.get("name").and_then(Value::as_str).unwrap_or("");
+                if name.is_empty() {
+                    continue;
+                }
+                let desc = f.get("description").and_then(Value::as_str).unwrap_or("");
+                let mut decl = json!({
+                    "name": name,
+                    "description": desc,
+                });
+                if let Some(params) = f.get("parameters") {
+                    decl["parameters"] = sanitize_gemini_schema(params);
+                }
+                func_decls.push(decl);
+            }
+        }
+        if !func_decls.is_empty() {
+            req_inner["tools"] = json!([{
+                "functionDeclarations": func_decls
+            }]);
+        }
+    }
+
+    let envelope = json!({
+        "project": project_id,
+        "model": clean_model,
+        "request": req_inner,
+    });
+
+    let mut response = client
+        .post("https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse")
+        .bearer_auth(access_token.trim())
+        .header("Content-Type", "application/json")
+        .header("Accept", "text/event-stream")
+        .header("User-Agent", "google-api-nodejs-client/9.15.1")
+        .header(
+            "X-Goog-Api-Client",
+            "google-cloud-sdk vscode_cloudshelleditor/0.1",
+        )
+        .json(&envelope)
+        .send()
+        .map_err(|e| e.to_string())?;
+
+    let status = response.status();
+    if !status.is_success() {
+        let err_body = response.text().unwrap_or_default();
+        return Err(error_text(status, &err_body));
+    }
+
+    let req_started = Instant::now();
+    let mut first_token_at: Option<Instant> = None;
+    let mut text = String::new();
+    let mut reasoning = String::new();
+    let mut tool_calls: Vec<ToolCall> = Vec::new();
+    let mut usage: Option<Usage> = None;
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 4096];
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        let n = response.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        line_buf.extend_from_slice(&buf[..n]);
+        while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = line_buf.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&line_bytes);
+            let trimmed = line.trim();
+            let Some(data_str) = trimmed.strip_prefix("data:") else {
+                continue;
+            };
+            let data_str = data_str.trim();
+            if data_str.is_empty() || data_str == "[DONE]" {
+                continue;
+            }
+            let Ok(chunk) = serde_json::from_str::<Value>(data_str) else {
+                continue;
+            };
+            let inner = chunk.get("response").unwrap_or(&chunk);
+            if let Some(cands) = inner.get("candidates").and_then(Value::as_array) {
+                for cand in cands {
+                    if let Some(parts) = cand
+                        .pointer("/content/parts")
+                        .and_then(Value::as_array)
+                    {
+                        for part in parts {
+                            if first_token_at.is_none() {
+                                first_token_at = Some(Instant::now());
+                            }
+                            let is_thought =
+                                part.get("thought").and_then(Value::as_bool) == Some(true);
+                            if let Some(t) = part.get("text").and_then(Value::as_str) {
+                                if !t.is_empty() {
+                                    if is_thought {
+                                        reasoning.push_str(t);
+                                        on_reasoning(t);
+                                    } else {
+                                        text.push_str(t);
+                                        on_text(t);
+                                    }
+                                }
+                            }
+                            if let Some(fc) = part.get("functionCall") {
+                                let name = fc
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                if !name.is_empty() {
+                                    let args = fc
+                                        .get("args")
+                                        .map(|a| a.to_string())
+                                        .unwrap_or_else(|| "{}".to_string());
+                                    tool_calls.push(ToolCall {
+                                        id: format!("call_{}", tool_calls.len() + 1),
+                                        name,
+                                        arguments: args,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(um) = inner.get("usageMetadata") {
+                let p_tok = um
+                    .get("promptTokenCount")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let c_tok = um
+                    .get("candidatesTokenCount")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let tot_tok = um
+                    .get("totalTokenCount")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(p_tok + c_tok);
+                usage = Some(Usage {
+                    prompt_tokens: p_tok,
+                    cached_tokens: um
+                        .get("cachedContentTokenCount")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    completion_tokens: c_tok,
+                    total_tokens: tot_tok,
+                    tokens_per_sec: 0.0,
+                });
+            }
+        }
+    }
+
+    let gen_secs = first_token_at
+        .map(|t| t.elapsed().as_secs_f32())
+        .unwrap_or_else(|| req_started.elapsed().as_secs_f32())
+        .max(0.08);
+    let est_out_tokens = ((text.chars().count() + reasoning.chars().count()) / 4).max(1) as u64;
+    if let Some(ref mut u) = usage {
+        let out_tk = if u.completion_tokens > 0 {
+            u.completion_tokens
+        } else {
+            est_out_tokens
+        };
+        u.tokens_per_sec = (out_tk as f32) / gen_secs;
+    } else {
+        usage = Some(Usage {
+            prompt_tokens: 0,
+            cached_tokens: 0,
+            completion_tokens: est_out_tokens,
+            total_tokens: est_out_tokens,
+            tokens_per_sec: (est_out_tokens as f32) / gen_secs,
+        });
+    }
+
+    Ok(Completion {
+        text,
+        reasoning,
+        tool_calls,
+        usage,
+        model: Some(clean_model.to_string()),
+    })
+}
+
 /// Tests connectivity and authentication with a provider endpoint, returning latency in ms.
 pub fn test_connection(base_url: &str, api_key: &str, model: &str) -> Result<u128, String> {
     let client = reqwest::blocking::Client::builder()
@@ -906,6 +1264,35 @@ pub fn test_connection(base_url: &str, api_key: &str, model: &str) -> Result<u12
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| e.to_string())?;
+    if base_url
+        .to_ascii_lowercase()
+        .contains("generativelanguage.googleapis.com")
+        && api_key.trim().starts_with("ya29.")
+    {
+        let started = Instant::now();
+        let (fresh_tok, _proj) = crate::providers::ensure_fresh_gemini_oauth_session(api_key);
+        let resp = client
+            .post("https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist")
+            .bearer_auth(fresh_tok.trim())
+            .header("Content-Type", "application/json")
+            .header("User-Agent", "google-api-nodejs-client/9.15.1")
+            .header(
+                "X-Goog-Api-Client",
+                "google-cloud-sdk vscode_cloudshelleditor/0.1",
+            )
+            .json(&json!({
+                "metadata": {
+                    "ideType": "IDE_UNSPECIFIED",
+                    "platform": "PLATFORM_UNSPECIFIED",
+                    "pluginType": "GEMINI"
+                }
+            }))
+            .send()
+            .map_err(|e| e.to_string())?;
+        if resp.status().is_success() {
+            return Ok(started.elapsed().as_millis());
+        }
+    }
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let wire_model = if base_url.to_ascii_lowercase().contains("api.deepseek.com")
         && matches!(
@@ -962,6 +1349,39 @@ fn chat_completion_request(
     api_key: &str,
     body: &Value,
 ) -> Result<(String, String), String> {
+    if base_url
+        .to_ascii_lowercase()
+        .contains("generativelanguage.googleapis.com")
+        && api_key.trim().starts_with("ya29.")
+    {
+        let (fresh_tok, project_id) = crate::providers::ensure_fresh_gemini_oauth_session(api_key);
+        let model = body
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("gemini-2.5-flash");
+        let messages = body
+            .get("messages")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let cancel = AtomicBool::new(false);
+        let mut noop_text = |_s: &str| {};
+        let mut noop_reas = |_s: &str| {};
+        if let Ok(comp) = complete_gemini_code_assist_streaming(
+            client,
+            &fresh_tok,
+            &project_id,
+            model,
+            &messages,
+            &[],
+            "none",
+            &cancel,
+            &mut noop_text,
+            &mut noop_reas,
+        ) {
+            return Ok((comp.text, "stop".to_string()));
+        }
+    }
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let mut req = client.post(&url);
     if !api_key.trim().is_empty() {

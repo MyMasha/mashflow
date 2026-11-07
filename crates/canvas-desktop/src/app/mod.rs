@@ -1778,7 +1778,62 @@ impl DesktopApp {
     }
 
     pub(super) fn clone_github_url(&mut self, raw_url: &str) -> bool {
-        let norm = match crate::github::parse_repo_url(raw_url) {
+        let mut candidate = raw_url.trim().to_string();
+        loop {
+            let lower = candidate.to_ascii_lowercase();
+            let mut stripped = false;
+            for prefix in [
+                "/github ",
+                "/gh ",
+                "/pull ",
+                "/clone ",
+                "pull ",
+                "clone ",
+                "url ",
+                "mes-repos ",
+                "nos-repos ",
+            ] {
+                if lower.starts_with(prefix) {
+                    candidate = candidate[prefix.len()..].trim().to_string();
+                    stripped = true;
+                    break;
+                }
+            }
+            if !stripped {
+                break;
+            }
+        }
+        if !candidate.is_empty() && !candidate.contains('/') && !candidate.contains(':') {
+            if let Some(found) = self
+                .github_remotes
+                .iter()
+                .find(|r| {
+                    r.full_name
+                        .split('/')
+                        .nth(1)
+                        .unwrap_or(&r.full_name)
+                        .eq_ignore_ascii_case(&candidate)
+                })
+                .cloned()
+            {
+                self.select_or_clone_github_repo(found);
+                return true;
+            }
+            if let Some(cfg) = self.github.repos.iter().find(|r| {
+                r.full_name
+                    .split('/')
+                    .nth(1)
+                    .unwrap_or(&r.full_name)
+                    .eq_ignore_ascii_case(&candidate)
+            }) {
+                candidate = cfg.full_name.clone();
+            } else if !self.github.login.trim().is_empty() {
+                candidate = format!("{}/{}", self.github.login.trim(), candidate);
+            } else {
+                candidate = format!("MyMasha/{candidate}");
+            }
+        }
+        let norm = match crate::github::parse_repo_url(&candidate) {
             Ok(n) => n,
             Err(_) => {
                 self.toast(
@@ -1791,15 +1846,24 @@ impl DesktopApp {
                 return false;
             }
         };
+        if let Some(existing_remote) = self
+            .github_remotes
+            .iter()
+            .find(|r| r.full_name.eq_ignore_ascii_case(&norm))
+            .cloned()
+        {
+            self.select_or_clone_github_repo(existing_remote);
+            return true;
+        }
         let owner = norm.split('/').next().unwrap_or_default().to_string();
         let repo = crate::github::RemoteRepo {
             full_name: norm,
-            owner,
+            owner: owner.clone(),
             private: false,
             default_branch: "main".to_string(),
             description: String::new(),
             updated_at: String::new(),
-            is_org: false,
+            is_org: owner.eq_ignore_ascii_case("MyMasha"),
             can_push: true,
         };
         self.select_or_clone_github_repo(repo);

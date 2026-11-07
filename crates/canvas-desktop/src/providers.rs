@@ -406,7 +406,7 @@ fn wait_for_oauth_callback(
                                 b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 20\r\nConnection: close\r\n\r\nInvalid OAuth state.",
                             );
                             let _ = stream.flush();
-                            return Err("Paramètre state OAuth invalide (protection CSRF).".to_string());
+                            continue;
                         }
                     }
                     let html = format!(
@@ -608,10 +608,13 @@ pub fn start_browser_oauth_flow(provider_id: &str) -> Result<(String, String), S
     match provider_id {
         "gemini" => {
             let (listeners, port) = bind_oauth_loopback(0)?;
-            let redirect_uri = format!("http://127.0.0.1:{port}/oauth2callback");
+            let redirect_uri = format!("http://localhost:{port}/oauth2callback");
             let (verifier, challenge) = generate_pkce_pair();
             let state = uuid::Uuid::new_v4().simple().to_string();
-            let scope = "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/generative-language.retriever https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile";
+            // IMPORTANT: Only request scopes registered on the official Gemini CLI OAuth client
+            // (`cloud-platform`, `userinfo.email`, `userinfo.profile`). Adding `generative-language.retriever`
+            // triggers Google 403 `restricted_client` ("Unregistered scope(s) in the request").
+            let scope = "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile";
             let client_id = gemini_oauth_client_id();
             let client_secret = gemini_oauth_client_secret();
             let auth_url = format!(
@@ -660,6 +663,9 @@ pub fn start_browser_oauth_flow(provider_id: &str) -> Result<(String, String), S
                 .ok_or_else(|| "Aucun access_token retourné par Google OAuth".to_string())?
                 .to_string();
 
+            let user_email = fetch_google_user_email(&client, &access_token);
+            let project_id = discover_or_onboard_gemini_project(&client, &access_token);
+
             // Persist to ~/.gemini/oauth_creds.json (compatible with Gemini CLI)
             if let Some(home) = std::env::var_os("USERPROFILE")
                 .or_else(|| std::env::var_os("HOME"))
@@ -674,12 +680,22 @@ pub fn start_browser_oauth_flow(provider_id: &str) -> Result<(String, String), S
                         chrono::Utc::now().timestamp_millis() + expires_in * 1000
                     );
                 }
+                if !project_id.is_empty() {
+                    stored["project_id"] = serde_json::json!(project_id);
+                }
+                if let Some(ref email) = user_email {
+                    stored["email"] = serde_json::json!(email);
+                }
                 if let Ok(pretty) = serde_json::to_string_pretty(&stored) {
                     let _ = fs::write(&creds_path, pretty);
                     restrict_permissions(&creds_path);
                 }
             }
-            Ok((access_token, "Compte Google (OAuth 2.0)".to_string()))
+            let label = match user_email {
+                Some(email) if !email.is_empty() => format!("Compte Google ({email})"),
+                _ => "Compte Google (OAuth 2.0)".to_string(),
+            };
+            Ok((access_token, label))
         }
         "chatgpt" => {
             let (listeners, port) = bind_oauth_loopback(1455)?;
@@ -845,6 +861,192 @@ pub fn start_browser_oauth_flow(provider_id: &str) -> Result<(String, String), S
             Err(format!("Page de connexion ouverte ({label})."))
         }
     }
+}
+
+fn fetch_google_user_email(client: &reqwest::blocking::Client, access_token: &str) -> Option<String> {
+    let resp = client
+        .get("https://www.googleapis.com/oauth2/v1/userinfo?alt=json")
+        .bearer_auth(access_token.trim())
+        .send()
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val: Value = resp.json().ok()?;
+    val.get("email")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_cloud_project_id(val: &Value) -> Option<String> {
+    if let Some(s) = val.get("cloudaicompanionProject").and_then(Value::as_str) {
+        let t = s.trim().trim_start_matches("projects/");
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    if let Some(s) = val
+        .pointer("/cloudaicompanionProject/id")
+        .or_else(|| val.pointer("/response/cloudaicompanionProject/id"))
+        .or_else(|| val.pointer("/response/cloudaicompanionProject"))
+        .and_then(Value::as_str)
+    {
+        let t = s.trim().trim_start_matches("projects/");
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    None
+}
+
+/// Discovers or provisions the user's Cloud Code Assist project (`cloudaicompanionProject`)
+/// for personal Google OAuth accounts using `v1internal:loadCodeAssist` and `v1internal:onboardUser`.
+pub fn discover_or_onboard_gemini_project(
+    client: &reqwest::blocking::Client,
+    access_token: &str,
+) -> String {
+    if let Ok(env_proj) = std::env::var("GOOGLE_CLOUD_PROJECT") {
+        let t = env_proj.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    let metadata = serde_json::json!({
+        "ideType": "IDE_UNSPECIFIED",
+        "platform": "PLATFORM_UNSPECIFIED",
+        "pluginType": "GEMINI",
+    });
+    let load_body = serde_json::json!({
+        "metadata": metadata,
+    });
+    let mut tier_id = "free-tier".to_string();
+    if let Ok(resp) = client
+        .post("https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist")
+        .bearer_auth(access_token.trim())
+        .header("Content-Type", "application/json")
+        .header("User-Agent", "google-api-nodejs-client/9.15.1")
+        .header(
+            "X-Goog-Api-Client",
+            "google-cloud-sdk vscode_cloudshelleditor/0.1",
+        )
+        .json(&load_body)
+        .send()
+    {
+        if let Ok(val) = resp.json::<Value>() {
+            if let Some(proj) = extract_cloud_project_id(&val) {
+                return proj;
+            }
+            if let Some(tiers) = val.get("allowedTiers").and_then(Value::as_array) {
+                if let Some(default_tier) = tiers
+                    .iter()
+                    .find(|t| t.get("isDefault").and_then(Value::as_bool) == Some(true))
+                    .or_else(|| tiers.first())
+                    .and_then(|t| t.get("id"))
+                    .and_then(Value::as_str)
+                {
+                    if !default_tier.trim().is_empty() {
+                        tier_id = default_tier.trim().to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    let onboard_body = serde_json::json!({
+        "tierId": tier_id,
+        "metadata": {
+            "ideType": "IDE_UNSPECIFIED",
+            "platform": "PLATFORM_UNSPECIFIED",
+            "pluginType": "GEMINI",
+        }
+    });
+    if let Ok(resp) = client
+        .post("https://cloudcode-pa.googleapis.com/v1internal:onboardUser")
+        .bearer_auth(access_token.trim())
+        .header("Content-Type", "application/json")
+        .header("User-Agent", "google-api-nodejs-client/9.15.1")
+        .header(
+            "X-Goog-Api-Client",
+            "google-cloud-sdk vscode_cloudshelleditor/0.1",
+        )
+        .json(&onboard_body)
+        .send()
+    {
+        if let Ok(val) = resp.json::<Value>() {
+            if let Some(proj) = extract_cloud_project_id(&val) {
+                return proj;
+            }
+        }
+    }
+
+    "rising-fact-p41fc".to_string()
+}
+
+/// Ensures the Google OAuth access token (`ya29....`) is fresh (auto-refreshing via `~/.gemini/oauth_creds.json`
+/// if expired or within 2 minutes of expiry) and returns `(fresh_access_token, project_id)`.
+pub fn ensure_fresh_gemini_oauth_session(current_token: &str) -> (String, String) {
+    let mut active_tok = current_token.trim().to_string();
+    let mut project_id = String::new();
+
+    if let Some(home) = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(std::path::PathBuf::from)
+    {
+        let creds_path = home.join(".gemini").join("oauth_creds.json");
+        if let Ok(text) = fs::read_to_string(&creds_path) {
+            if let Ok(mut v) = serde_json::from_str::<Value>(&text) {
+                if let Some(p) = v
+                    .get("project_id")
+                    .or_else(|| v.get("cloudaicompanionProject"))
+                    .and_then(Value::as_str)
+                {
+                    project_id = p.trim().to_string();
+                }
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                let exp_ms = v.get("expiry_date").and_then(Value::as_i64).unwrap_or(0);
+                let needs_refresh = exp_ms > 0 && now_ms + 120_000 >= exp_ms;
+                if needs_refresh {
+                    if let Some(refreshed) = try_refresh_gemini_oauth_token(&creds_path, &v) {
+                        active_tok = refreshed.clone();
+                        v["access_token"] = serde_json::json!(refreshed);
+                    }
+                } else if let Some(stored_tok) = v.get("access_token").and_then(Value::as_str) {
+                    let st = stored_tok.trim();
+                    if !st.is_empty() && active_tok.is_empty() {
+                        active_tok = st.to_string();
+                    }
+                }
+                if project_id.is_empty() && !active_tok.is_empty() {
+                    if let Ok(client) = reqwest::blocking::Client::builder()
+                        .timeout(std::time::Duration::from_secs(12))
+                        .build()
+                    {
+                        project_id = discover_or_onboard_gemini_project(&client, &active_tok);
+                        if !project_id.is_empty() {
+                            v["project_id"] = serde_json::json!(project_id);
+                            if let Ok(pretty) = serde_json::to_string_pretty(&v) {
+                                let _ = fs::write(&creds_path, pretty);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if project_id.is_empty() && !active_tok.is_empty() {
+        if let Ok(client) = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(12))
+            .build()
+        {
+            project_id = discover_or_onboard_gemini_project(&client, &active_tok);
+        }
+    }
+    if project_id.is_empty() {
+        project_id = "rising-fact-p41fc".to_string();
+    }
+    (active_tok, project_id)
 }
 
 /// Refreshes a stored Google OAuth token in `~/.gemini/oauth_creds.json` using its `refresh_token`.

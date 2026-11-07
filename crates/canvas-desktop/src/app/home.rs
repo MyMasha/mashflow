@@ -259,7 +259,19 @@ impl DesktopApp {
                 let send_clicked = send_resp.clicked();
                 send_resp.on_hover_text(self.t("CHAT_INTERFACE$TOOLTIP_SEND_MESSAGE"));
                 if send_clicked && can_send {
-                    self.submit();
+                    let slash_items = self.matching_slash_items(&self.composer);
+                    if !slash_items.is_empty() {
+                        let idx = self.slash_selected_idx.min(slash_items.len() - 1);
+                        let (cmd, _, _, fill_only) = &slash_items[idx];
+                        if *fill_only {
+                            self.composer = format!("{cmd} ");
+                            self.slash_selected_idx = 0;
+                        } else {
+                            self.try_execute_slash_command(cmd, true);
+                        }
+                    } else {
+                        self.submit();
+                    }
                 }
             }
 
@@ -268,12 +280,9 @@ impl DesktopApp {
                 if !slash_items.is_empty() {
                     let idx = self.slash_selected_idx.min(slash_items.len() - 1);
                     let (cmd, _, _, fill_only) = &slash_items[idx];
-                    if *fill_only
-                        && self.composer.trim().to_ascii_lowercase() != cmd.to_ascii_lowercase()
-                    {
+                    if *fill_only {
                         self.composer = format!("{cmd} ");
-                    } else if *fill_only {
-                        self.composer = format!("{cmd} ");
+                        self.slash_selected_idx = 0;
                     } else {
                         self.try_execute_slash_command(cmd, true);
                     }

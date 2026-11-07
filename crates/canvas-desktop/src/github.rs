@@ -612,7 +612,8 @@ fn git(args: &[&str], cwd: Option<&std::path::Path>, token: Option<&str>) -> Com
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         // Never block on an interactive credential prompt (would freeze the caller thread).
-        .env("GIT_TERMINAL_PROMPT", "0");
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never");
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
@@ -931,13 +932,13 @@ pub fn diff(repo: &RepoConfig, staged: bool) -> Result<String, String> {
     Ok(text)
 }
 
-/// Remote URL to push to, using the `x-access-token` credential form.
+/// Remote URL to push/pull against; credentials are injected via `http.https://github.com/.extraheader` in `git()`.
 fn push_url(full_name: &str, token: &str) -> Result<String, String> {
     validate_token(token)?;
     if !is_valid_full_name(full_name) {
         return Err(format!("Nom de dépôt invalide : « {full_name} »."));
     }
-    Ok(format!("https://x-access-token@github.com/{full_name}.git"))
+    Ok(format!("https://github.com/{full_name}.git"))
 }
 
 /// `owner/name` with a strict character set: no scheme, no `..`, no whitespace.
@@ -1132,7 +1133,7 @@ pub fn commit_and_push(
     ))
 }
 
-/// `git pull --ff-only` before publishing, so a push is never rejected for being behind.
+/// `git pull` to bring the local repository up to date with GitHub.
 pub fn pull(settings: &GitHubSettings, repo: &RepoConfig) -> Result<String, String> {
     let dir = validate_repo_path(&repo.local_path)?;
     let tokens = candidate_tokens(settings);
@@ -1154,12 +1155,28 @@ pub fn pull(settings: &GitHubSettings, repo: &RepoConfig) -> Result<String, Stri
         if outcome.success {
             return Ok("Dépôt mis à jour depuis GitHub.".to_string());
         }
+        let outcome_merge = git(
+            &["pull", "--no-rebase", &url, &branch],
+            Some(&dir),
+            Some(tok),
+        );
+        if outcome_merge.success {
+            return Ok("Dépôt mis à jour depuis GitHub.".to_string());
+        }
         last_err = redact_settings(&outcome.error_text(), settings);
     }
     // Fallback for public repositories when no token is configured
     let public_url = format!("https://github.com/{}.git", repo.full_name);
     let outcome = git(&["pull", "--ff-only", &public_url, &branch], Some(&dir), None);
     if outcome.success {
+        return Ok("Dépôt public mis à jour depuis GitHub.".to_string());
+    }
+    let outcome_merge = git(
+        &["pull", "--no-rebase", &public_url, &branch],
+        Some(&dir),
+        None,
+    );
+    if outcome_merge.success {
         return Ok("Dépôt public mis à jour depuis GitHub.".to_string());
     }
     if last_err.is_empty() {
@@ -1239,6 +1256,39 @@ pub fn clone_or_open_repo(
                 cloned = true;
             } else {
                 last_err = redact_settings(&outcome.error_text(), settings);
+            }
+        }
+
+        // 3. If target_dir already existed as a non-empty folder without `.git`, initialize git in-place and fetch
+        if !cloned && target_dir.is_dir() {
+            let _ = git(&["init"], Some(&target_dir), None);
+            let _ = git(&["remote", "remove", "origin"], Some(&target_dir), None);
+            let _ = git(&["remote", "add", "origin", &clean_url], Some(&target_dir), None);
+            for tok in &tokens {
+                if validate_token(tok).is_err() {
+                    continue;
+                }
+                let fetch = git(&["fetch", "origin", &branch], Some(&target_dir), Some(tok));
+                if fetch.success {
+                    let _ = git(
+                        &["checkout", "-f", "-B", &branch, "FETCH_HEAD"],
+                        Some(&target_dir),
+                        None,
+                    );
+                    cloned = true;
+                    break;
+                }
+            }
+            if !cloned {
+                let fetch = git(&["fetch", "origin", &branch], Some(&target_dir), None);
+                if fetch.success {
+                    let _ = git(
+                        &["checkout", "-f", "-B", &branch, "FETCH_HEAD"],
+                        Some(&target_dir),
+                        None,
+                    );
+                    cloned = true;
+                }
             }
         }
 
