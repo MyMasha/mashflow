@@ -55,27 +55,32 @@ pub const SAMPLE_RATE_HZ: u32 = 16_000;
 pub const LIVE_VOICE_MODELS: &[(&str, &str, &str)] = &[
     (
         "gradium/phonon-40m-multilingual",
-        "🔊 Phonon 40M Multilingual (Gradium Neural)",
+        "🇫🇷 Rémy Neural HD · Phonon 40M (Voix Masculine FR Naturelle)",
         "https://huggingface.co/gradium/phonon-40m-multilingual",
     ),
     (
-        "neural-remy-fr",
-        "🎙️ Rémy Neural HD (Voix Masculine Ultra-Naturelle)",
+        "neural-vivienne-fr",
+        "🇫🇷 Vivienne Neural HD (Voix Féminine FR Ultra-Naturelle)",
         "https://huggingface.co/spaces/innoai/Edge-TTS-Text-to-Speech",
     ),
     (
-        "neural-vivienne-fr",
-        "✨ Vivienne Neural HD (Voix Féminine Ultra-Naturelle)",
+        "neural-denise-fr",
+        "🇫🇷 Denise Neural HD (Voix Féminine FR Douce)",
+        "https://huggingface.co/spaces/innoai/Edge-TTS-Text-to-Speech",
+    ),
+    (
+        "neural-henri-fr",
+        "🇫🇷 Henri Neural HD (Voix Masculine FR Posée)",
         "https://huggingface.co/spaces/innoai/Edge-TTS-Text-to-Speech",
     ),
     (
         "gradium/phonon-40m-fr",
-        "🇫🇷 Phonon 40M Français (Gradium)",
+        "🇫🇷 Phonon 40M Français (Gradium FR)",
         "https://huggingface.co/gradium/phonon-40m-fr",
     ),
     (
         "gradium/phonon-31m-en",
-        "🇬🇧 Phonon 31M English (Gradium)",
+        "🇬🇧 Phonon 31M English (Gradium EN)",
         "https://huggingface.co/gradium/phonon-31m-en",
     ),
 ];
@@ -1657,6 +1662,84 @@ pub fn query_live_reasoning_model(
     query_live_reasoning_model_with_workspace(history, user_text, reasoning_model, lang, llm, None)
 }
 
+/// Detects whether `text` contains French accents or common French words so that
+/// French speech/text is always synthesized and answered in native `fr-FR` even if
+/// the application UI language is set to English.
+pub fn is_french_text(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    if lower.chars().any(|c| {
+        matches!(
+            c,
+            'é' | 'è' | 'ê' | 'ë' | 'à' | 'â' | 'ù' | 'û' | 'ç' | 'œ' | 'î' | 'ï' | 'ô'
+        )
+    }) {
+        return true;
+    }
+    let fr_markers = [
+        "bonjour",
+        "salut",
+        "bonsoir",
+        "merci",
+        "ouvre",
+        "ouvrir",
+        "ferme",
+        "lance",
+        "exécute",
+        "execute",
+        "c'est",
+        "j'ai",
+        "qu'est",
+        "d'un",
+        "d'une",
+        "s'il",
+        "n'est",
+        "l'application",
+        "l'ordinateur",
+        "dans",
+        "avec",
+        "pour",
+        "voici",
+        "voilà",
+        "directement",
+        "maintenant",
+        "tout de suite",
+        "fenêtre",
+        "fenetre",
+        "dossier",
+        "fichier",
+        "peux-tu",
+        "tu peux",
+        "est-ce",
+        "comment",
+        "pourquoi",
+        "oui",
+        "non",
+        "bien sûr",
+        "fait",
+        "ouvert",
+        "lancée",
+    ];
+    for word in fr_markers {
+        if lower.contains(word) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolves the effective TTS language (`"fr"` or `"en"`) from the spoken text, selected voice
+/// model, and UI language. Guarantees `"fr"` (`fr-FR`, France) whenever the user or assistant
+/// speaks French, unless an explicitly English-only model (`*-en`) is selected.
+pub fn resolve_effective_tts_lang(text: &str, model_id: &str, lang: &str) -> &'static str {
+    if model_id.ends_with("-en") {
+        "en"
+    } else if model_id.ends_with("-fr") || lang.starts_with("fr") || is_french_text(text) {
+        "fr"
+    } else {
+        "en"
+    }
+}
+
 /// Queries the selected Live Reasoning model with full access to Windows PC actions
 /// (`open_terminal`, `open_app`, `open_url`, `run_command`) and workspace tools
 /// (`write_file`, `read_file`, `list_directory`, `web_search`, `browse_url`).
@@ -1668,6 +1751,12 @@ pub fn query_live_reasoning_model_with_workspace(
     llm: &LlmConfig,
     workspace_dir: Option<&std::path::Path>,
 ) -> Result<(String, String, String), String> {
+    let effective_lang = if lang.starts_with("fr") || is_french_text(user_text) {
+        "fr"
+    } else {
+        "en"
+    };
+
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(40))
@@ -1675,11 +1764,11 @@ pub fn query_live_reasoning_model_with_workspace(
         .build()
         .map_err(|e| e.to_string())?;
 
-    let sys_prompt = if lang == "fr" {
+    let sys_prompt = if effective_lang == "fr" {
         "Tu es l'assistant vocal IA en Mode Direct de MashFlow, exécuté nativement sur le PC Windows de l'utilisateur avec un ACCÈS COMPLET aux actions système Windows et aux outils de MashFlow.\n\
          RÈGLES CRITIQUES :\n\
          1. INTERDICTION ABSOLUE de dire \"Je ne peux pas ouvrir de terminal\", \"Je n'ai pas accès à ton système\" ou de demander \"Tu es sur Windows, macOS ou Linux ?\". Tu tournes directement sur son PC Windows et tu PEUX exécuter toutes les actions !\n\
-         2. Dès que l'utilisateur demande d'ouvrir un terminal (PowerShell, CMD, Windows Terminal), d'ouvrir une application, d'ouvrir un site web, d'exécuter une commande, de créer/lire un fichier ou de lister un dossier, place une ou plusieurs balises <action>JSON</action> au début de ta réponse, suivies d'une phrase courte et naturelle (1 à 3 phrases) qui sera lue à voix haute.\n\
+         2. Dès que l'utilisateur demande d'ouvrir un terminal (PowerShell, CMD, Windows Terminal), d'ouvrir une application, d'ouvrir un site web, d'exécuter une commande, de créer/lire un fichier ou de lister un dossier, place une ou plusieurs balises <action>JSON</action> au début de ta réponse, suivies d'une phrase courte et naturelle en français (1 à 3 phrases) qui sera lue à voix haute.\n\
          3. Formats <action> disponibles :\n\
          - Ouvrir une vraie fenêtre de terminal visible sur le PC Windows :\n\
            <action>{\"type\":\"open_terminal\",\"shell\":\"powershell\",\"command\":\"\"}</action>\n\
@@ -1696,7 +1785,7 @@ pub fn query_live_reasoning_model_with_workspace(
            <action>{\"type\":\"list_directory\",\"path\":\".\"}</action>\n\
          - Chercher sur le web :\n\
            <action>{\"type\":\"web_search\",\"query\":\"actualités IA\"}</action>\n\
-         4. Pour ta phrase parlée (après <action>), parle naturellement comme à l'oral, sans blocs de code ni listes Markdown."
+         4. Pour ta phrase parlée (après <action>), réponds TOUJOURS en français naturel comme à l'oral, sans blocs de code ni listes Markdown."
     } else {
         "You are MashFlow's Real-Time Live Voice AI assistant running natively on the user's Windows PC with FULL ACCESS to Windows system actions and workspace tools.\n\
          CRITICAL RULES:\n\
@@ -1714,11 +1803,11 @@ pub fn query_live_reasoning_model_with_workspace(
         json!({ "role": "system", "content": sys_prompt }),
         json!({
             "role": "user",
-            "content": if lang == "fr" { "[Calibration système MashFlow Windows] Ouvre un terminal." } else { "[MashFlow Windows Calibration] Open a terminal." }
+            "content": if effective_lang == "fr" { "[Calibration système MashFlow Windows] Ouvre un terminal." } else { "[MashFlow Windows Calibration] Open a terminal." }
         }),
         json!({
             "role": "assistant",
-            "content": if lang == "fr" {
+            "content": if effective_lang == "fr" {
                 "<action>{\"type\":\"open_terminal\",\"shell\":\"powershell\",\"command\":\"\"}</action>\nC'est fait, j'ai ouvert un terminal PowerShell directement sur ton PC."
             } else {
                 "<action>{\"type\":\"open_terminal\",\"shell\":\"powershell\",\"command\":\"\"}</action>\nDone, I opened a PowerShell terminal directly on your PC."
@@ -1737,7 +1826,7 @@ pub fn query_live_reasoning_model_with_workspace(
     // Parse & execute any `<action>{...}</action>` blocks emitted by the model,
     // plus fallback direct intent detection if the model forgot the tag or refused.
     let (outcomes, mut spoken_reply) =
-        extract_and_execute_live_actions(&raw_reply, user_text, lang, workspace_dir);
+        extract_and_execute_live_actions(&raw_reply, user_text, effective_lang, workspace_dir);
 
     // If an action returned tool output (e.g. `run_command`, `read_file`, `list_directory`, `web_search`),
     // ask the model to summarize the real result in 1-2 spoken sentences.
@@ -1750,7 +1839,7 @@ pub fn query_live_reasoning_model_with_workspace(
         let mut followup_msgs = messages.clone();
         followup_msgs.push(json!({ "role": "assistant", "content": raw_reply }));
         let joined_out = tool_outputs.join("\n---\n");
-        let followup_prompt = if lang == "fr" {
+        let followup_prompt = if effective_lang == "fr" {
             format!(
                 "[Résultat réel de l'action exécutée sur le PC Windows] :\n{joined_out}\n\nDonne maintenant la réponse finale courte et naturelle (1 à 3 phrases, sans balise <action> ni bloc de code) qui sera lue à voix haute à l'utilisateur."
             )
@@ -2558,7 +2647,9 @@ pub fn speak_with_phonon_or_fallback(
         voice_model.trim()
     };
 
-    if let Ok(audio) = synthesize_neural_voice_audio(&clean, model_id, lang) {
+    let effective_lang = resolve_effective_tts_lang(&clean, model_id, lang);
+
+    if let Ok(audio) = synthesize_neural_voice_audio(&clean, model_id, effective_lang) {
         if audio.bytes.len() > 64 {
             #[cfg(windows)]
             {
@@ -2569,21 +2660,24 @@ pub fn speak_with_phonon_or_fallback(
 
     #[cfg(windows)]
     {
-        speak_windows_sapi_interruptible(&clean, lang, stop_signal, skip_turn_signal)
+        speak_windows_sapi_interruptible(&clean, effective_lang, stop_signal, skip_turn_signal)
     }
     #[cfg(not(windows))]
     {
-        let _ = (lang, stop_signal, skip_turn_signal);
+        let _ = (effective_lang, stop_signal, skip_turn_signal);
         Ok(())
     }
 }
 
-/// Multi-tier Neural TTS synthesizer:
-/// 1. Local `ptts-openai-server` / `ptts` CLI (`gradium/phonon-40m-multilingual`) if installed
-/// 2. Cloud **`gradium/phonon-40m-multilingual`** Gradio Space (`infosave-phonon-40m-multilingual-cmf-demo.hf.space`)
-/// 3. Cloud **Edge Neural HD** (`innoai-edge-tts-text-to-speech.hf.space` — `fr-FR-RemyMultilingualNeural` / `fr-FR-VivienneMultilingualNeural`)
-/// 4. Local `edge-tts` CLI if installed
-/// 5. Fast **Google Neural WaveNet TTS** (`translate.googleapis.com/translate_tts`)
+/// Multi-tier Neural TTS synthesizer with 100% Native French (`fr-FR`, France) accent guarantee:
+/// - When `effective_lang == "fr"`:
+///   1. Cloud **Native French `fr-FR` Neural HD** (`innoai-edge-tts-text-to-speech.hf.space` —
+///      `fr-FR-RemyMultilingualNeural`, `fr-FR-VivienneMultilingualNeural`, `fr-FR-DeniseNeural`, `fr-FR-HenriNeural`)
+///   2. Local `edge-tts` CLI (`fr-FR-RemyMultilingualNeural` / `fr-FR-VivienneMultilingualNeural` / `fr-FR-DeniseNeural` / `fr-FR-HenriNeural`)
+///   3. Local `ptts-openai-server` / `ptts` CLI with native French checkpoint `gradium/phonon-40m-fr`
+///   4. Fast **Google Native French (`tl=fr`) WaveNet TTS** (`translate.googleapis.com/translate_tts`)
+///   (Note: `infosave-phonon-40m-multilingual-cmf-demo` is intentionally skipped for French because its
+///    built-in `default-voice.safetensors` is a British English speaker, which causes a British accent in French.)
 fn synthesize_neural_voice_audio(
     text: &str,
     model_id: &str,
@@ -2596,31 +2690,115 @@ fn synthesize_neural_voice_audio(
         .build()
         .map_err(|e| e.to_string())?;
 
-    let effective_lang = if model_id.ends_with("-fr") {
-        "fr"
-    } else if model_id.ends_with("-en") {
-        "en"
-    } else if lang == "fr" {
-        "fr"
-    } else {
-        "en"
-    };
+    let effective_lang = resolve_effective_tts_lang(text, model_id, lang);
 
-    let prefers_edge_neural = model_id.starts_with("neural-");
-
-    // If user explicitly chose `neural-remy-fr` or `neural-vivienne-fr`, try Edge Neural HD first
-    if prefers_edge_neural {
-        if let Ok(mp3_bytes) =
-            synthesize_via_edge_neural_gradio(&client, text, model_id, effective_lang)
-        {
-            return Ok(SynthesizedAudio {
-                bytes: mp3_bytes,
-                format: SynthesizedAudioFormat::Mp3,
-            });
+    // For French (`fr-FR`), ALWAYS prioritize native French Neural HD voices (`fr-FR-RemyMultilingualNeural`,
+    // `fr-FR-VivienneMultilingualNeural`, `fr-FR-DeniseNeural`, `fr-FR-HenriNeural`) so there is ZERO British accent.
+    if effective_lang == "fr" {
+        // Tier 1 (FR): Studio Native French (`fr-FR`) Neural HD via Gradio Space
+        if let Ok(mp3_bytes) = synthesize_via_edge_neural_gradio(&client, text, model_id, "fr") {
+            if mp3_bytes.len() > 64 {
+                return Ok(SynthesizedAudio {
+                    bytes: mp3_bytes,
+                    format: SynthesizedAudioFormat::Mp3,
+                });
+            }
         }
+
+        // Tier 2 (FR): Local `edge-tts` CLI with native `fr-FR` voice if installed on Windows
+        #[cfg(windows)]
+        {
+            let voice_name = select_edge_tts_cli_voice(model_id, "fr");
+            let temp_mp3 = std::env::temp_dir().join(format!(
+                "mashflow_edgetts_{}.mp3",
+                uuid::Uuid::new_v4().simple()
+            ));
+            if let Ok(out) = Command::new("edge-tts")
+                .args([
+                    "--voice",
+                    voice_name,
+                    "--text",
+                    text,
+                    "--write-media",
+                    &temp_mp3.to_string_lossy(),
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                if out.status.success() {
+                    if let Ok(bytes) = std::fs::read(&temp_mp3) {
+                        let _ = std::fs::remove_file(&temp_mp3);
+                        if bytes.len() > 64 {
+                            return Ok(SynthesizedAudio {
+                                bytes,
+                                format: SynthesizedAudioFormat::Mp3,
+                            });
+                        }
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(&temp_mp3);
+        }
+
+        // Tier 3 (FR): Local `ptts` CLI with the native French checkpoint `hf://gradium/phonon-40m-fr`
+        #[cfg(windows)]
+        {
+            let temp_wav = std::env::temp_dir().join(format!(
+                "mashflow_phonon_fr_{}.wav",
+                uuid::Uuid::new_v4().simple()
+            ));
+            if let Ok(out) = Command::new("ptts")
+                .args([
+                    "--model",
+                    "hf://gradium/phonon-40m-fr",
+                    "--lang",
+                    "fr",
+                    "--quant",
+                    "q8",
+                    text,
+                    "-o",
+                    &temp_wav.to_string_lossy(),
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                if out.status.success() {
+                    if let Ok(bytes) = std::fs::read(&temp_wav) {
+                        let _ = std::fs::remove_file(&temp_wav);
+                        if bytes.len() > 64 {
+                            return Ok(SynthesizedAudio {
+                                bytes,
+                                format: SynthesizedAudioFormat::Wav,
+                            });
+                        }
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(&temp_wav);
+        }
+
+        // Tier 4 (FR): Fast Google Native French (`tl=fr`) WaveNet TTS (~280ms, 100% French `fr-FR` accent)
+        if let Ok(mp3_bytes) = synthesize_via_google_neural_tts(&client, text, "fr") {
+            if mp3_bytes.len() > 64 {
+                return Ok(SynthesizedAudio {
+                    bytes: mp3_bytes,
+                    format: SynthesizedAudioFormat::Mp3,
+                });
+            }
+        }
+
+        return Err("Aucun moteur vocal neuronal français disponible".into());
     }
 
-    // Tier 1: Local or custom `ptts-openai-server` (`MASHFLOW_PHONON_URL` / `PHONON_TTS_URL` / `http://127.0.0.1:8880`)
+    // English (`effective_lang == "en"`) synthesis pipeline:
+    let prefers_edge_neural = model_id.starts_with("neural-");
+
     if !prefers_edge_neural {
         let mut tts_urls: Vec<String> = Vec::new();
         if let Ok(custom) =
@@ -2661,48 +2839,6 @@ fn synthesize_neural_voice_audio(
             }
         }
 
-        // Tier 2: Local `ptts` CLI binary (`cargo install --git https://github.com/gradium-ai/phonon ptts`)
-        #[cfg(windows)]
-        {
-            let temp_wav = std::env::temp_dir().join(format!(
-                "mashflow_phonon_cli_{}.wav",
-                uuid::Uuid::new_v4().simple()
-            ));
-            let hf_uri = format!("hf://{model_id}");
-            if let Ok(out) = Command::new("ptts")
-                .args([
-                    "--model",
-                    &hf_uri,
-                    "--lang",
-                    effective_lang,
-                    "--quant",
-                    "q8",
-                    text,
-                    "-o",
-                    &temp_wav.to_string_lossy(),
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-            {
-                if out.status.success() {
-                    if let Ok(bytes) = std::fs::read(&temp_wav) {
-                        let _ = std::fs::remove_file(&temp_wav);
-                        if bytes.len() > 64 {
-                            return Ok(SynthesizedAudio {
-                                bytes,
-                                format: SynthesizedAudioFormat::Wav,
-                            });
-                        }
-                    }
-                }
-            }
-            let _ = std::fs::remove_file(&temp_wav);
-        }
-
-        // Tier 3: Live `gradium/phonon-40m-multilingual` (`ptts` CMF runtime) on Hugging Face Gradio Space
         if let Ok(wav_bytes) = synthesize_via_phonon_gradio(&client, text, effective_lang) {
             if wav_bytes.len() > 64 && wav_bytes.starts_with(b"RIFF") {
                 return Ok(SynthesizedAudio {
@@ -2713,7 +2849,6 @@ fn synthesize_neural_voice_audio(
         }
     }
 
-    // Tier 4: Microsoft Edge Neural HD (`fr-FR-RemyMultilingualNeural` / `fr-FR-VivienneMultilingualNeural`) via Gradio Space
     if let Ok(mp3_bytes) =
         synthesize_via_edge_neural_gradio(&client, text, model_id, effective_lang)
     {
@@ -2725,53 +2860,6 @@ fn synthesize_neural_voice_audio(
         }
     }
 
-    // Tier 5: Local `edge-tts` CLI if installed on Windows
-    #[cfg(windows)]
-    {
-        let voice_name = if effective_lang == "fr" {
-            if model_id.contains("vivienne") {
-                "fr-FR-VivienneMultilingualNeural"
-            } else {
-                "fr-FR-RemyMultilingualNeural"
-            }
-        } else {
-            "en-US-AvaMultilingualNeural"
-        };
-        let temp_mp3 = std::env::temp_dir().join(format!(
-            "mashflow_edgetts_{}.mp3",
-            uuid::Uuid::new_v4().simple()
-        ));
-        if let Ok(out) = Command::new("edge-tts")
-            .args([
-                "--voice",
-                voice_name,
-                "--text",
-                text,
-                "--write-media",
-                &temp_mp3.to_string_lossy(),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        {
-            if out.status.success() {
-                if let Ok(bytes) = std::fs::read(&temp_mp3) {
-                    let _ = std::fs::remove_file(&temp_mp3);
-                    if bytes.len() > 64 {
-                        return Ok(SynthesizedAudio {
-                            bytes,
-                            format: SynthesizedAudioFormat::Mp3,
-                        });
-                    }
-                }
-            }
-        }
-        let _ = std::fs::remove_file(&temp_mp3);
-    }
-
-    // Tier 6: Ultra-fast Google Neural WaveNet TTS (`translate.googleapis.com/translate_tts` — ~280ms)
     if let Ok(mp3_bytes) = synthesize_via_google_neural_tts(&client, text, effective_lang) {
         if mp3_bytes.len() > 64 {
             return Ok(SynthesizedAudio {
@@ -2782,6 +2870,41 @@ fn synthesize_neural_voice_audio(
     }
 
     Err("Aucun moteur vocal neuronal disponible".into())
+}
+
+/// Maps the selected `model_id` and `effective_lang` to the exact Gradio voice label
+/// expected by `innoai/Edge-TTS-Text-to-Speech`.
+pub fn select_edge_neural_gradio_voice(model_id: &str, effective_lang: &str) -> &'static str {
+    if effective_lang == "fr" {
+        if model_id.contains("vivienne") {
+            "fr-FR-VivienneMultilingualNeural - fr-FR (Female)"
+        } else if model_id.contains("denise") {
+            "fr-FR-DeniseNeural - fr-FR (Female)"
+        } else if model_id.contains("henri") {
+            "fr-FR-HenriNeural - fr-FR (Male)"
+        } else {
+            "fr-FR-RemyMultilingualNeural - fr-FR (Male)"
+        }
+    } else {
+        "en-US-AvaMultilingualNeural - en-US (Female)"
+    }
+}
+
+#[cfg(windows)]
+fn select_edge_tts_cli_voice(model_id: &str, effective_lang: &str) -> &'static str {
+    if effective_lang == "fr" {
+        if model_id.contains("vivienne") {
+            "fr-FR-VivienneMultilingualNeural"
+        } else if model_id.contains("denise") {
+            "fr-FR-DeniseNeural"
+        } else if model_id.contains("henri") {
+            "fr-FR-HenriNeural"
+        } else {
+            "fr-FR-RemyMultilingualNeural"
+        }
+    } else {
+        "en-US-AvaMultilingualNeural"
+    }
 }
 
 /// Calls the public `infosave/phonon-40m-multilingual-cmf-demo` Hugging Face Space which runs
@@ -2842,8 +2965,8 @@ fn synthesize_via_phonon_gradio(
     Ok(audio_bytes.to_vec())
 }
 
-/// Calls `innoai/Edge-TTS-Text-to-Speech` Gradio Space for studio-quality Neural HD voices
-/// (`fr-FR-RemyMultilingualNeural`, `fr-FR-VivienneMultilingualNeural`, `en-US-AvaMultilingualNeural`).
+/// Calls `innoai/Edge-TTS-Text-to-Speech` Gradio Space for studio-quality 100% Native `fr-FR` Neural HD voices
+/// (`fr-FR-RemyMultilingualNeural`, `fr-FR-VivienneMultilingualNeural`, `fr-FR-DeniseNeural`, `fr-FR-HenriNeural`).
 fn synthesize_via_edge_neural_gradio(
     client: &reqwest::blocking::Client,
     text: &str,
@@ -2852,15 +2975,7 @@ fn synthesize_via_edge_neural_gradio(
 ) -> Result<Vec<u8>, String> {
     let space_base = "https://innoai-edge-tts-text-to-speech.hf.space";
     let call_url = format!("{space_base}/gradio_api/call/tts_interface");
-    let voice_label = if effective_lang == "fr" {
-        if model_id.contains("vivienne") {
-            "fr-FR-VivienneMultilingualNeural - fr-FR (Female)"
-        } else {
-            "fr-FR-RemyMultilingualNeural - fr-FR (Male)"
-        }
-    } else {
-        "en-US-AvaMultilingualNeural - en-US (Female)"
-    };
+    let voice_label = select_edge_neural_gradio_voice(model_id, effective_lang);
 
     let payload = json!({
         "data": [text, voice_label, 4, 0]
@@ -2992,6 +3107,36 @@ fn split_text_for_tts_chunks(text: &str, max_chars: usize) -> Vec<String> {
 }
 
 #[cfg(windows)]
+#[link(name = "winmm")]
+extern "system" {
+    fn mciSendStringW(
+        lpszCommand: *const u16,
+        lpszReturnString: *mut u16,
+        cchReturn: u32,
+        hwndCallback: usize,
+    ) -> u32;
+}
+
+#[cfg(windows)]
+fn mci_send_command(cmd: &str) -> Result<String, u32> {
+    let wide_cmd: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut ret_buf = [0u16; 128];
+    let err = unsafe {
+        mciSendStringW(
+            wide_cmd.as_ptr(),
+            ret_buf.as_mut_ptr(),
+            ret_buf.len() as u32,
+            0,
+        )
+    };
+    if err != 0 {
+        return Err(err);
+    }
+    let len = ret_buf.iter().position(|&c| c == 0).unwrap_or(ret_buf.len());
+    Ok(String::from_utf16_lossy(&ret_buf[..len]))
+}
+
+#[cfg(windows)]
 fn play_synthesized_audio_interruptible(
     audio: &SynthesizedAudio,
     stop_signal: &Arc<AtomicBool>,
@@ -3000,13 +3145,50 @@ fn play_synthesized_audio_interruptible(
     let is_wav =
         audio.format == SynthesizedAudioFormat::Wav && audio.bytes.starts_with(b"RIFF");
     let ext = if is_wav { "wav" } else { "mp3" };
-    let temp_audio = std::env::temp_dir().join(format!(
-        "mashflow_live_out_{}.{ext}",
-        uuid::Uuid::new_v4().simple()
-    ));
+    let uid = uuid::Uuid::new_v4().simple().to_string();
+    let temp_audio = std::env::temp_dir().join(format!("mashflow_live_out_{uid}.{ext}"));
     std::fs::write(&temp_audio, &audio.bytes).map_err(|e| e.to_string())?;
-    let escaped_path = temp_audio.to_string_lossy().replace('\'', "''");
 
+    // Primary player: native in-process Win32 `winmm.dll` MCI (`mciSendStringW`) for instant
+    // zero-PowerShell playback of both `.mp3` and `.wav` with 25ms interruptibility.
+    let alias = format!("mf_{}", &uid[..10]);
+    let mci_type = if is_wav { "waveaudio" } else { "mpegvideo" };
+    let open_cmd = format!(
+        "open \"{}\" type {mci_type} alias {alias}",
+        temp_audio.to_string_lossy()
+    );
+    if mci_send_command(&open_cmd).is_ok() {
+        let _ = mci_send_command(&format!("setaudio {alias} volume to 1000"));
+        if mci_send_command(&format!("play {alias}")).is_ok() {
+            let started = std::time::Instant::now();
+            loop {
+                if stop_signal.load(Ordering::Relaxed)
+                    || skip_turn_signal.swap(false, Ordering::Relaxed)
+                    || started.elapsed() > Duration::from_secs(90)
+                {
+                    let _ = mci_send_command(&format!("stop {alias}"));
+                    break;
+                }
+                match mci_send_command(&format!("status {alias} mode")) {
+                    Ok(mode) => {
+                        let m = mode.trim().to_ascii_lowercase();
+                        if m != "playing" && m != "seeking" {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let _ = mci_send_command(&format!("close {alias}"));
+            let _ = std::fs::remove_file(&temp_audio);
+            return Ok(());
+        }
+        let _ = mci_send_command(&format!("close {alias}"));
+    }
+
+    // Fallback player: PowerShell `SoundPlayer` (WAV) or `MediaPlayer` / `WMPlayer.OCX.7` (MP3)
+    let escaped_path = temp_audio.to_string_lossy().replace('\'', "''");
     let ps_script = if is_wav {
         format!("$p = New-Object System.Media.SoundPlayer('{escaped_path}'); $p.PlaySync();")
     } else {
@@ -3035,10 +3217,11 @@ try {{
     $wmp.URL = '{escaped_path}'
     $wmp.controls.play()
     Start-Sleep -Milliseconds 300
-    while ($wmp.playState -eq 3 -or $wmp.playState -eq 6 -or $wmp.playState -eq 9) {{
+    $t0 = Get-Date
+    while (($wmp.playState -eq 3 -or $wmp.playState -eq 6 -or $wmp.playState -eq 9) -and ((Get-Date) - $t0).TotalSeconds -lt 45) {{
         Start-Sleep -Milliseconds 50
     }}
-    $wmp. close()
+    $wmp.close()
 }}
 "#
         )
@@ -3080,7 +3263,12 @@ fn speak_windows_sapi_interruptible(
     stop_signal: &Arc<AtomicBool>,
     skip_turn_signal: &Arc<AtomicBool>,
 ) -> Result<(), String> {
-    let culture_pref = if lang == "fr" { "fr-FR" } else { "en-US" };
+    let effective_lang = resolve_effective_tts_lang(text, "", lang);
+    let culture_pref = if effective_lang == "fr" {
+        "fr-FR"
+    } else {
+        "en-US"
+    };
     let temp_txt = std::env::temp_dir().join(format!(
         "mashflow_tts_txt_{}.txt",
         uuid::Uuid::new_v4().simple()
@@ -3356,10 +3544,11 @@ data: [\"language French<asr_text>Bonjour depuis Qwen3 ASR\", \"French\"]\n\
     #[test]
     fn live_mode_catalogs_include_phonon_kyutai_lfm3_and_deepseek() {
         assert_eq!(LIVE_VOICE_MODELS[0].0, "gradium/phonon-40m-multilingual");
-        assert!(LIVE_VOICE_MODELS.iter().any(|m| m.0 == "neural-remy-fr"));
         assert!(LIVE_VOICE_MODELS
             .iter()
             .any(|m| m.0 == "neural-vivienne-fr"));
+        assert!(LIVE_VOICE_MODELS.iter().any(|m| m.0 == "neural-denise-fr"));
+        assert!(LIVE_VOICE_MODELS.iter().any(|m| m.0 == "neural-henri-fr"));
         assert_eq!(LIVE_STT_MODELS[0].0, "kyutai/stt-1b-en_fr");
         assert!(LIVE_STT_MODELS.iter().any(|m| m.0 == "Qwen/Qwen3-ASR-1.7B"));
         assert_eq!(LIVE_REASONING_MODELS[0].0, "LiquidAI/LFM3-1.7B");
@@ -3367,6 +3556,35 @@ data: [\"language French<asr_text>Bonjour depuis Qwen3 ASR\", \"French\"]\n\
         assert!(LIVE_REASONING_MODELS
             .iter()
             .any(|m| m.0 == "deepseek-reasoner"));
+    }
+
+    #[test]
+    fn resolves_native_french_voice_and_eliminates_british_accent_for_french_speech() {
+        // Even if the UI lang is "en", speaking or replying in French resolves to "fr" (`fr-FR`)
+        assert_eq!(
+            resolve_effective_tts_lang(
+                "C'est fait, j'ai ouvert un terminal PowerShell directement sur ton PC.",
+                "gradium/phonon-40m-multilingual",
+                "en"
+            ),
+            "fr"
+        );
+        assert_eq!(
+            select_edge_neural_gradio_voice("gradium/phonon-40m-multilingual", "fr"),
+            "fr-FR-RemyMultilingualNeural - fr-FR (Male)"
+        );
+        assert_eq!(
+            select_edge_neural_gradio_voice("neural-vivienne-fr", "fr"),
+            "fr-FR-VivienneMultilingualNeural - fr-FR (Female)"
+        );
+        assert_eq!(
+            select_edge_neural_gradio_voice("neural-denise-fr", "fr"),
+            "fr-FR-DeniseNeural - fr-FR (Female)"
+        );
+        assert_eq!(
+            select_edge_neural_gradio_voice("neural-henri-fr", "fr"),
+            "fr-FR-HenriNeural - fr-FR (Male)"
+        );
     }
 
     #[test]
