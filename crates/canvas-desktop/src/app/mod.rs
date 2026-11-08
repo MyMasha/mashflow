@@ -2998,6 +2998,30 @@ impl DesktopApp {
         }
     }
 
+    pub(super) fn active_live_workspace(&self) -> Option<std::path::PathBuf> {
+        if let Screen::Conversation(ref id) = self.screen {
+            if let Some(conv) = self.conversations.iter().find(|c| &c.id == id) {
+                if let Some(ws) = conv.normalized_workspace() {
+                    let p = std::path::PathBuf::from(ws);
+                    if p.exists() {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+        if let Some(ref ws) = self.selected_workspace {
+            if !ws.path.trim().is_empty() {
+                let p = std::path::PathBuf::from(ws.path.trim());
+                if p.exists() {
+                    return Some(p);
+                }
+            }
+        }
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(std::path::PathBuf::from)
+    }
+
     pub(super) fn start_live_session(&mut self) {
         if self.live_running {
             return;
@@ -3039,6 +3063,7 @@ impl DesktopApp {
             lang: self.tr("en", "fr"),
             llm: self.llm.clone(),
             initial_history: history,
+            workspace_dir: self.active_live_workspace(),
         };
 
         let tx = self.tx.clone();
@@ -3094,6 +3119,7 @@ impl DesktopApp {
             .iter()
             .map(|t| (t.user_text.clone(), t.reply.clone()))
             .collect();
+        let workspace_dir = self.active_live_workspace();
         let llm_cfg = self.llm.clone();
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
@@ -3113,12 +3139,13 @@ impl DesktopApp {
                     crate::speech::LiveVoicePhase::Reasoning,
                 )),
             );
-            match crate::speech::query_live_reasoning_model(
+            match crate::speech::query_live_reasoning_model_with_workspace(
                 &history,
                 &user_text,
                 &reasoning_model,
                 &lang,
                 &llm_cfg,
+                workspace_dir.as_deref(),
             ) {
                 Ok((reasoning, reply, model_used)) => {
                     deliver(

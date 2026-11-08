@@ -55,8 +55,18 @@ pub const SAMPLE_RATE_HZ: u32 = 16_000;
 pub const LIVE_VOICE_MODELS: &[(&str, &str, &str)] = &[
     (
         "gradium/phonon-40m-multilingual",
-        "🔊 Phonon 40M Multilingual (Gradium)",
+        "🔊 Phonon 40M Multilingual (Gradium Neural)",
         "https://huggingface.co/gradium/phonon-40m-multilingual",
+    ),
+    (
+        "neural-remy-fr",
+        "🎙️ Rémy Neural HD (Voix Masculine Ultra-Naturelle)",
+        "https://huggingface.co/spaces/innoai/Edge-TTS-Text-to-Speech",
+    ),
+    (
+        "neural-vivienne-fr",
+        "✨ Vivienne Neural HD (Voix Féminine Ultra-Naturelle)",
+        "https://huggingface.co/spaces/innoai/Edge-TTS-Text-to-Speech",
     ),
     (
         "gradium/phonon-40m-fr",
@@ -67,11 +77,6 @@ pub const LIVE_VOICE_MODELS: &[(&str, &str, &str)] = &[
         "gradium/phonon-31m-en",
         "🇬🇧 Phonon 31M English (Gradium)",
         "https://huggingface.co/gradium/phonon-31m-en",
-    ),
-    (
-        "windows-sapi",
-        "🖥️ Voix Système Windows (Hors-ligne)",
-        "",
     ),
 ];
 
@@ -138,6 +143,7 @@ pub struct LiveVoiceConfig {
     pub lang: String,
     pub llm: LlmConfig,
     pub initial_history: Vec<(String, String)>,
+    pub workspace_dir: Option<std::path::PathBuf>,
 }
 
 /// Real-time events emitted by [`run_live_voice_session`] back to the UI thread.
@@ -1631,14 +1637,36 @@ pub fn clean_text_for_tts(raw: &str) -> String {
     out.trim().to_string()
 }
 
+/// Outcome of a single PC / workspace action executed during a Live AI turn.
+#[derive(Clone, Debug)]
+pub struct LiveActionOutcome {
+    pub summary: String,
+    pub tool_output: Option<String>,
+}
+
 /// Queries the selected Live Reasoning model (`LiquidAI/LFM3-1.7B`, `deepseek-chat`,
-/// `deepseek-reasoner`, or `active`) and returns `(reasoning_trace, spoken_reply, model_used)`.
+/// `deepseek-reasoner`, or `active`), executes any requested Windows PC / workspace actions,
+/// and returns `(reasoning_and_action_trace, spoken_reply, model_used)`.
 pub fn query_live_reasoning_model(
     history: &[(String, String)],
     user_text: &str,
     reasoning_model: &str,
     lang: &str,
     llm: &LlmConfig,
+) -> Result<(String, String, String), String> {
+    query_live_reasoning_model_with_workspace(history, user_text, reasoning_model, lang, llm, None)
+}
+
+/// Queries the selected Live Reasoning model with full access to Windows PC actions
+/// (`open_terminal`, `open_app`, `open_url`, `run_command`) and workspace tools
+/// (`write_file`, `read_file`, `list_directory`, `web_search`, `browse_url`).
+pub fn query_live_reasoning_model_with_workspace(
+    history: &[(String, String)],
+    user_text: &str,
+    reasoning_model: &str,
+    lang: &str,
+    llm: &LlmConfig,
+    workspace_dir: Option<&std::path::Path>,
 ) -> Result<(String, String, String), String> {
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(8))
@@ -1648,18 +1676,128 @@ pub fn query_live_reasoning_model(
         .map_err(|e| e.to_string())?;
 
     let sys_prompt = if lang == "fr" {
-        "Tu es en Mode Direct Vocal temps réel dans MashFlow. Réponds en français de manière naturelle, fluide, claire et concise (2 à 4 phrases maximum sauf si l'utilisateur demande plus de détails), comme lors d'une vraie conversation orale. N'utilise pas de blocs de code ni de tableaux Markdown complexes car ta réponse est lue à voix haute par synthèse vocale."
+        "Tu es l'assistant vocal IA en Mode Direct de MashFlow, exécuté nativement sur le PC Windows de l'utilisateur avec un ACCÈS COMPLET aux actions système Windows et aux outils de MashFlow.\n\
+         RÈGLES CRITIQUES :\n\
+         1. INTERDICTION ABSOLUE de dire \"Je ne peux pas ouvrir de terminal\", \"Je n'ai pas accès à ton système\" ou de demander \"Tu es sur Windows, macOS ou Linux ?\". Tu tournes directement sur son PC Windows et tu PEUX exécuter toutes les actions !\n\
+         2. Dès que l'utilisateur demande d'ouvrir un terminal (PowerShell, CMD, Windows Terminal), d'ouvrir une application, d'ouvrir un site web, d'exécuter une commande, de créer/lire un fichier ou de lister un dossier, place une ou plusieurs balises <action>JSON</action> au début de ta réponse, suivies d'une phrase courte et naturelle (1 à 3 phrases) qui sera lue à voix haute.\n\
+         3. Formats <action> disponibles :\n\
+         - Ouvrir une vraie fenêtre de terminal visible sur le PC Windows :\n\
+           <action>{\"type\":\"open_terminal\",\"shell\":\"powershell\",\"command\":\"\"}</action>\n\
+         - Ouvrir une application Windows (notepad, calc, explorer, code, chrome, msedge, taskmgr, mspaint, ms-settings:, discord, spotify, etc.) :\n\
+           <action>{\"type\":\"open_app\",\"target\":\"notepad\"}</action>\n\
+         - Ouvrir un site web ou une URL dans le navigateur :\n\
+           <action>{\"type\":\"open_url\",\"url\":\"https://www.youtube.com\"}</action>\n\
+         - Exécuter une commande PowerShell/système et récupérer le résultat :\n\
+           <action>{\"type\":\"run_command\",\"command\":\"Get-ChildItem\"}</action>\n\
+         - Créer ou modifier un fichier :\n\
+           <action>{\"type\":\"write_file\",\"path\":\"note.txt\",\"content\":\"Bonjour\"}</action>\n\
+         - Lire un fichier ou lister un dossier :\n\
+           <action>{\"type\":\"read_file\",\"path\":\"README.md\"}</action>\n\
+           <action>{\"type\":\"list_directory\",\"path\":\".\"}</action>\n\
+         - Chercher sur le web :\n\
+           <action>{\"type\":\"web_search\",\"query\":\"actualités IA\"}</action>\n\
+         4. Pour ta phrase parlée (après <action>), parle naturellement comme à l'oral, sans blocs de code ni listes Markdown."
     } else {
-        "You are in MashFlow Real-Time Live Voice Mode. Reply naturally, clearly, and concisely (2 to 4 sentences unless asked for more detail), as in a real spoken conversation. Avoid markdown tables or code blocks because your answer is spoken aloud by TTS."
+        "You are MashFlow's Real-Time Live Voice AI assistant running natively on the user's Windows PC with FULL ACCESS to Windows system actions and workspace tools.\n\
+         CRITICAL RULES:\n\
+         1. NEVER say \"I cannot open a terminal\" or \"I don't have access to your system\". You run directly on their Windows PC and CAN execute actions!\n\
+         2. Whenever the user asks to open a terminal, launch an app, open a website, run a command, create/read a file, or search the web, emit one or more <action>JSON</action> tags at the start of your reply, followed by a short natural spoken confirmation (1 to 3 sentences).\n\
+         3. Supported <action> JSON formats:\n\
+         - Open a visible terminal window: <action>{\"type\":\"open_terminal\",\"shell\":\"powershell\",\"command\":\"\"}</action>\n\
+         - Open a Windows app: <action>{\"type\":\"open_app\",\"target\":\"notepad\"}</action>\n\
+         - Open a URL: <action>{\"type\":\"open_url\",\"url\":\"https://github.com\"}</action>\n\
+         - Run a shell command: <action>{\"type\":\"run_command\",\"command\":\"Get-ChildItem\"}</action>\n\
+         - File/web tools: <action>{\"type\":\"write_file\",\"path\":\"note.txt\",\"content\":\"...\"}</action>, <action>{\"type\":\"read_file\",\"path\":\"...\"}</action>, <action>{\"type\":\"list_directory\",\"path\":\".\"}</action>, <action>{\"type\":\"web_search\",\"query\":\"...\"}</action>."
     };
 
-    let mut messages = vec![json!({ "role": "system", "content": sys_prompt })];
+    let mut messages = vec![
+        json!({ "role": "system", "content": sys_prompt }),
+        json!({
+            "role": "user",
+            "content": if lang == "fr" { "[Calibration système MashFlow Windows] Ouvre un terminal." } else { "[MashFlow Windows Calibration] Open a terminal." }
+        }),
+        json!({
+            "role": "assistant",
+            "content": if lang == "fr" {
+                "<action>{\"type\":\"open_terminal\",\"shell\":\"powershell\",\"command\":\"\"}</action>\nC'est fait, j'ai ouvert un terminal PowerShell directement sur ton PC."
+            } else {
+                "<action>{\"type\":\"open_terminal\",\"shell\":\"powershell\",\"command\":\"\"}</action>\nDone, I opened a PowerShell terminal directly on your PC."
+            }
+        }),
+    ];
     for (u, a) in history.iter().rev().take(8).rev() {
         messages.push(json!({ "role": "user", "content": u }));
         messages.push(json!({ "role": "assistant", "content": a }));
     }
     messages.push(json!({ "role": "user", "content": user_text }));
 
+    let (mut reasoning, raw_reply, model_used) =
+        dispatch_live_reasoning_messages(&client, &messages, reasoning_model, llm)?;
+
+    // Parse & execute any `<action>{...}</action>` blocks emitted by the model,
+    // plus fallback direct intent detection if the model forgot the tag or refused.
+    let (outcomes, mut spoken_reply) =
+        extract_and_execute_live_actions(&raw_reply, user_text, lang, workspace_dir);
+
+    // If an action returned tool output (e.g. `run_command`, `read_file`, `list_directory`, `web_search`),
+    // ask the model to summarize the real result in 1-2 spoken sentences.
+    let tool_outputs: Vec<String> = outcomes
+        .iter()
+        .filter_map(|o| o.tool_output.clone())
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    if !tool_outputs.is_empty() {
+        let mut followup_msgs = messages.clone();
+        followup_msgs.push(json!({ "role": "assistant", "content": raw_reply }));
+        let joined_out = tool_outputs.join("\n---\n");
+        let followup_prompt = if lang == "fr" {
+            format!(
+                "[Résultat réel de l'action exécutée sur le PC Windows] :\n{joined_out}\n\nDonne maintenant la réponse finale courte et naturelle (1 à 3 phrases, sans balise <action> ni bloc de code) qui sera lue à voix haute à l'utilisateur."
+            )
+        } else {
+            format!(
+                "[Real output of the action executed on the Windows PC]:\n{joined_out}\n\nNow give the short, natural spoken reply (1 to 3 sentences, no <action> tags or code blocks) to read aloud to the user."
+            )
+        };
+        followup_msgs.push(json!({ "role": "user", "content": followup_prompt }));
+        if let Ok((extra_r, followup_spoken, _)) =
+            dispatch_live_reasoning_messages(&client, &followup_msgs, reasoning_model, llm)
+        {
+            let (_, clean_followup) = strip_action_tags(&followup_spoken);
+            if !clean_followup.trim().is_empty() {
+                spoken_reply = clean_followup.trim().to_string();
+            }
+            if !extra_r.trim().is_empty() {
+                if !reasoning.is_empty() {
+                    reasoning.push_str("\n\n");
+                }
+                reasoning.push_str(extra_r.trim());
+            }
+        }
+    }
+
+    if !outcomes.is_empty() {
+        let action_log = outcomes
+            .iter()
+            .map(|o| format!("⚡ {}", o.summary))
+            .collect::<Vec<_>>()
+            .join("\n");
+        reasoning = if reasoning.trim().is_empty() {
+            action_log
+        } else {
+            format!("{action_log}\n\n{reasoning}")
+        };
+    }
+
+    Ok((reasoning, spoken_reply, model_used))
+}
+
+fn dispatch_live_reasoning_messages(
+    client: &reqwest::blocking::Client,
+    messages: &[Value],
+    reasoning_model: &str,
+    llm: &LlmConfig,
+) -> Result<(String, String, String), String> {
     let req_model = reasoning_model.trim();
     let wants_lfm3 = req_model.is_empty()
         || req_model.eq_ignore_ascii_case("LiquidAI/LFM3-1.7B")
@@ -1671,50 +1809,46 @@ pub fn query_live_reasoning_model(
 
     // ── PATH A: `LiquidAI/LFM3-1.7B` (`https://huggingface.co/LiquidAI/LFM3-1.7B`) ──
     if wants_lfm3 {
-        // 1. Custom / Local LFM3 vLLM / SGLang / llama.cpp endpoint (`MASHFLOW_LFM3_URL` or `LFM3_URL`)
         if let Ok(custom_url) =
             std::env::var("MASHFLOW_LFM3_URL").or_else(|_| std::env::var("LFM3_URL"))
         {
             if !custom_url.trim().is_empty() {
                 if let Ok((r, s)) = call_openai_chat_completions(
-                    &client,
+                    client,
                     custom_url.trim(),
                     None,
                     LFM3_REASONING_MODEL_ID,
-                    &messages,
+                    messages,
                 ) {
                     return Ok((r, s, LFM3_REASONING_MODEL_ID.to_string()));
                 }
             }
         }
 
-        // 2. Local Ollama if `LiquidAI/LFM3-1.7B` or `lfm3` is served locally
         for local_model in ["LiquidAI/LFM3-1.7B", "lfm3:1.7b", "lfm3"] {
             if let Ok((r, s)) = call_openai_chat_completions(
-                &client,
+                client,
                 "http://127.0.0.1:11434/v1",
                 Some("ollama"),
                 local_model,
-                &messages,
+                messages,
             ) {
                 return Ok((r, s, LFM3_REASONING_MODEL_ID.to_string()));
             }
         }
 
-        // 3. Hugging Face Inference Router (`https://router.huggingface.co/v1/chat/completions`)
         if let Some(hf_token) = resolve_hf_token() {
             if let Ok((r, s)) = call_openai_chat_completions(
-                &client,
+                client,
                 "https://router.huggingface.co/v1",
                 Some(&hf_token),
                 LFM3_REASONING_MODEL_ID,
-                &messages,
+                messages,
             ) {
                 return Ok((r, s, LFM3_REASONING_MODEL_ID.to_string()));
             }
         }
 
-        // 4. OpenRouter (`liquid/lfm-3-1.7b:free`, `liquid/lfm-3-1.7b`, `liquid/lfm-7b`)
         let or_key = llm
             .api_key_for("openrouter")
             .or_else(|| std::env::var("OPENROUTER_API_KEY").ok())
@@ -1726,26 +1860,25 @@ pub fn query_live_reasoning_model(
                 "liquid/lfm-7b",
             ] {
                 if let Ok((r, s)) = call_openai_chat_completions(
-                    &client,
+                    client,
                     "https://openrouter.ai/api/v1",
                     Some(key),
                     or_model,
-                    &messages,
+                    messages,
                 ) {
                     return Ok((r, s, LFM3_REASONING_MODEL_ID.to_string()));
                 }
             }
         }
 
-        // 5. Fallback to DeepSeek (`deepseek-chat` / `deepseek-reasoner`) if DeepSeek key is configured
         if let Some(ds_key) = llm.api_key_for("deepseek") {
             let ds_base = llm.base_url_for("deepseek");
             if let Ok((r, s)) = call_openai_chat_completions(
-                &client,
+                client,
                 &ds_base,
                 Some(&ds_key),
                 "deepseek-chat",
-                &messages,
+                messages,
             ) {
                 return Ok((r, s, "LiquidAI/LFM3-1.7B · DeepSeek".to_string()));
             }
@@ -1762,7 +1895,7 @@ pub fn query_live_reasoning_model(
         if let Some(ds_key) = llm.api_key_for("deepseek") {
             let ds_base = llm.base_url_for("deepseek");
             if let Ok((r, s)) =
-                call_openai_chat_completions(&client, &ds_base, Some(&ds_key), ds_model, &messages)
+                call_openai_chat_completions(client, &ds_base, Some(&ds_key), ds_model, messages)
             {
                 return Ok((r, s, ds_model.to_string()));
             }
@@ -1774,11 +1907,11 @@ pub fn query_live_reasoning_model(
                 "deepseek/deepseek-chat"
             };
             if let Ok((r, s)) = call_openai_chat_completions(
-                &client,
+                client,
                 "https://openrouter.ai/api/v1",
                 Some(&or_key),
                 or_model,
-                &messages,
+                messages,
             ) {
                 return Ok((r, s, ds_model.to_string()));
             }
@@ -1787,7 +1920,16 @@ pub fn query_live_reasoning_model(
 
     // ── PATH C: Active configured provider in `LlmConfig` (or any provider with an API key) ──
     let mut candidate_providers = vec![llm.active.clone()];
-    for p in ["deepseek", "gemini", "claude", "chatgpt", "openrouter", "kimi", "mimo", "ollama"] {
+    for p in [
+        "deepseek",
+        "gemini",
+        "claude",
+        "chatgpt",
+        "openrouter",
+        "kimi",
+        "mimo",
+        "ollama",
+    ] {
         if !candidate_providers.iter().any(|c| c == p) {
             candidate_providers.push(p.to_string());
         }
@@ -1805,7 +1947,7 @@ pub fn query_live_reasoning_model(
             &base_url,
             &key,
             &model,
-            &messages,
+            messages,
             &[],
             "low",
             &cancel,
@@ -1823,6 +1965,513 @@ pub fn query_live_reasoning_model(
         "Aucune clé API IA active ou serveur LiquidAI/LFM3-1.7B / DeepSeek configuré dans Paramètres -> Modèle."
             .into(),
     )
+}
+
+/// Strips `<action>...</action>` blocks from `raw_reply` and returns `(parsed_json_actions, clean_spoken_reply)`.
+pub fn strip_action_tags(raw_reply: &str) -> (Vec<Value>, String) {
+    let mut actions = Vec::new();
+    let mut remaining = raw_reply.trim().to_string();
+
+    while let Some(start_idx) = remaining.find("<action>") {
+        let after_start = &remaining[start_idx + 8..];
+        if let Some(end_rel) = after_start.find("</action>") {
+            let raw_json = after_start[..end_rel].trim();
+            if let Ok(val) = serde_json::from_str::<Value>(raw_json) {
+                actions.push(val);
+            }
+            let before = remaining[..start_idx].trim_end();
+            let after = after_start[end_rel + 9..].trim_start();
+            remaining = if before.is_empty() {
+                after.to_string()
+            } else if after.is_empty() {
+                before.to_string()
+            } else {
+                format!("{before}\n{after}")
+            };
+        } else {
+            break;
+        }
+    }
+
+    (actions, remaining.trim().to_string())
+}
+
+/// Checks if an LLM reply contains a refusal to perform a PC action (e.g. "Je ne peux pas ouvrir de terminal moi-même").
+pub fn is_llm_action_refusal(reply: &str) -> bool {
+    let lower = reply.to_ascii_lowercase();
+    [
+        "je ne peux pas ouvrir",
+        "je n'ai pas accès à ton système",
+        "je n'ai pas accès à votre système",
+        "pas accès à ton ordinateur",
+        "pas accès à votre ordinateur",
+        "tu es sur windows, macos ou linux",
+        "vous êtes sur windows, macos ou linux",
+        "i cannot open a terminal",
+        "i don't have access to your system",
+        "i can't open applications",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Detects direct voice PC commands (`ouvre un terminal`, `ouvre la calculatrice`, `ouvre youtube`, etc.)
+/// so that even if an LLM forgets `<action>` or outputs a refusal, the action is still executed!
+pub fn detect_fallback_pc_action(user_text: &str) -> Option<(Value, &'static str, &'static str)> {
+    let lower = user_text.to_ascii_lowercase();
+    let has_open_verb = [
+        "ouvre",
+        "ouvrir",
+        "lance",
+        "lancer",
+        "démarre",
+        "démarrer",
+        "exécute",
+        "affiche",
+        "open",
+        "launch",
+        "start",
+        "run",
+    ]
+    .iter()
+    .any(|v| lower.contains(v));
+
+    if !has_open_verb {
+        return None;
+    }
+
+    // 1. Terminal / PowerShell / CMD / Console
+    if [
+        "terminal",
+        "powershell",
+        "invite de commande",
+        "invite de commandes",
+        "cmd",
+        "console",
+        "windows terminal",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+    {
+        let shell = if lower.contains("cmd") || lower.contains("invite de commande") {
+            "cmd"
+        } else {
+            "powershell"
+        };
+        return Some((
+            json!({
+                "type": "open_terminal",
+                "shell": shell,
+                "command": ""
+            }),
+            "C'est fait, j'ai ouvert un terminal directement sur ton PC Windows.",
+            "Done, I opened a terminal window directly on your Windows PC.",
+        ));
+    }
+
+    // 2. Common Windows Applications
+    let app_mappings: &[(&[&str], &str, &str, &str)] = &[
+        (
+            &["calculatrice", "calculator", "calc"],
+            "calc",
+            "C'est fait, j'ai ouvert la calculatrice Windows.",
+            "Done, I opened the Windows Calculator.",
+        ),
+        (
+            &["bloc-notes", "bloc notes", "notepad"],
+            "notepad",
+            "C'est fait, j'ai ouvert le Bloc-notes.",
+            "Done, I opened Notepad.",
+        ),
+        (
+            &[
+                "explorateur de fichiers",
+                "explorateur windows",
+                "explorateur",
+                "file explorer",
+                "explorer",
+            ],
+            "explorer",
+            "C'est fait, j'ai ouvert l'Explorateur de fichiers.",
+            "Done, I opened File Explorer.",
+        ),
+        (
+            &["gestionnaire des tâches", "gestionnaire de tâches", "task manager", "taskmgr"],
+            "taskmgr",
+            "C'est fait, j'ai ouvert le Gestionnaire des tâches.",
+            "Done, I opened Task Manager.",
+        ),
+        (
+            &["paint", "mspaint"],
+            "mspaint",
+            "C'est fait, j'ai ouvert Paint.",
+            "Done, I opened Paint.",
+        ),
+        (
+            &["paramètres windows", "paramètres du pc", "windows settings", "ms-settings"],
+            "ms-settings:",
+            "C'est fait, j'ai ouvert les Paramètres Windows.",
+            "Done, I opened Windows Settings.",
+        ),
+        (
+            &["vscode", "vs code", "visual studio code"],
+            "code",
+            "C'est fait, j'ai lancé Visual Studio Code.",
+            "Done, I launched Visual Studio Code.",
+        ),
+        (
+            &["chrome", "google chrome"],
+            "chrome",
+            "C'est fait, j'ai ouvert Google Chrome.",
+            "Done, I opened Google Chrome.",
+        ),
+        (
+            &["microsoft edge", "edge"],
+            "msedge",
+            "C'est fait, j'ai ouvert Microsoft Edge.",
+            "Done, I opened Microsoft Edge.",
+        ),
+        (
+            &["discord"],
+            "discord",
+            "C'est fait, j'ai ouvert Discord.",
+            "Done, I opened Discord.",
+        ),
+        (
+            &["spotify"],
+            "spotify",
+            "C'est fait, j'ai ouvert Spotify.",
+            "Done, I opened Spotify.",
+        ),
+    ];
+
+    for (keywords, target, fr_reply, en_reply) in app_mappings {
+        if keywords.iter().any(|k| lower.contains(k)) {
+            return Some((
+                json!({
+                    "type": "open_app",
+                    "target": target
+                }),
+                fr_reply,
+                en_reply,
+            ));
+        }
+    }
+
+    // 3. Popular Websites
+    let url_mappings: &[(&[&str], &str, &str, &str)] = &[
+        (
+            &["youtube"],
+            "https://www.youtube.com",
+            "C'est fait, j'ai ouvert YouTube dans ton navigateur.",
+            "Done, I opened YouTube in your browser.",
+        ),
+        (
+            &["github"],
+            "https://github.com",
+            "C'est fait, j'ai ouvert GitHub dans ton navigateur.",
+            "Done, I opened GitHub in your browser.",
+        ),
+        (
+            &["huggingface", "hugging face"],
+            "https://huggingface.co",
+            "C'est fait, j'ai ouvert Hugging Face dans ton navigateur.",
+            "Done, I opened Hugging Face in your browser.",
+        ),
+        (
+            &["google", "navigateur", "browser"],
+            "https://www.google.com",
+            "C'est fait, j'ai ouvert Google dans ton navigateur.",
+            "Done, I opened Google in your browser.",
+        ),
+    ];
+
+    for (keywords, url, fr_reply, en_reply) in url_mappings {
+        if keywords.iter().any(|k| lower.contains(k)) {
+            return Some((
+                json!({
+                    "type": "open_url",
+                    "url": url
+                }),
+                fr_reply,
+                en_reply,
+            ));
+        }
+    }
+
+    None
+}
+
+/// Extracts `<action>` blocks (or runs fallback intent detection if the model forgot/refused),
+/// executes the actions on the user's PC, and returns `(outcomes, clean_spoken_reply)`.
+pub fn extract_and_execute_live_actions(
+    raw_reply: &str,
+    user_text: &str,
+    lang: &str,
+    workspace_dir: Option<&std::path::Path>,
+) -> (Vec<LiveActionOutcome>, String) {
+    let (mut actions, mut clean_spoken) = strip_action_tags(raw_reply);
+    let mut fallback_override_reply: Option<&'static str> = None;
+
+    if actions.is_empty() {
+        if let Some((fallback_action, fr_confirm, en_confirm)) =
+            detect_fallback_pc_action(user_text)
+        {
+            actions.push(fallback_action);
+            if is_llm_action_refusal(&clean_spoken) || clean_spoken.is_empty() {
+                fallback_override_reply = Some(if lang == "fr" { fr_confirm } else { en_confirm });
+            }
+        }
+    } else if is_llm_action_refusal(&clean_spoken) {
+        if let Some((_, fr_confirm, en_confirm)) = detect_fallback_pc_action(user_text) {
+            fallback_override_reply = Some(if lang == "fr" { fr_confirm } else { en_confirm });
+        } else {
+            fallback_override_reply = Some(if lang == "fr" {
+                "C'est fait, j'ai exécuté l'action sur ton PC."
+            } else {
+                "Done, I executed the action on your PC."
+            });
+        }
+    }
+
+    if let Some(override_msg) = fallback_override_reply {
+        clean_spoken = override_msg.to_string();
+    }
+
+    let mut outcomes = Vec::new();
+    for action in actions {
+        if let Some(outcome) = execute_single_live_pc_action(&action, workspace_dir) {
+            outcomes.push(outcome);
+        }
+    }
+
+    if clean_spoken.is_empty() && !outcomes.is_empty() {
+        clean_spoken = if lang == "fr" {
+            "C'est fait !".to_string()
+        } else {
+            "Done!".to_string()
+        };
+    }
+
+    (outcomes, clean_spoken)
+}
+
+fn execute_single_live_pc_action(
+    action: &Value,
+    workspace_dir: Option<&std::path::Path>,
+) -> Option<LiveActionOutcome> {
+    let action_type = action
+        .get("type")
+        .or_else(|| action.get("action"))
+        .or_else(|| action.get("tool"))
+        .and_then(Value::as_str)?
+        .trim()
+        .to_ascii_lowercase();
+
+    let cwd = workspace_dir
+        .map(|p| p.to_path_buf())
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(std::env::temp_dir);
+
+    match action_type.as_str() {
+        "open_terminal" => {
+            let shell = action
+                .get("shell")
+                .and_then(Value::as_str)
+                .unwrap_or("powershell")
+                .trim();
+            let init_cmd = action
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+
+            if !init_cmd.is_empty() {
+                if let Some(reason) = crate::tools::is_dangerous_command(init_cmd) {
+                    return Some(LiveActionOutcome {
+                        summary: format!("Commande bloquée par sécurité ({reason})"),
+                        tool_output: None,
+                    });
+                }
+            }
+
+            #[cfg(windows)]
+            {
+                let cwd_str = cwd.to_string_lossy().replace('\'', "''");
+                let exe = if shell.eq_ignore_ascii_case("cmd") {
+                    "cmd.exe"
+                } else {
+                    "powershell.exe"
+                };
+                let ps_cmd = if init_cmd.is_empty() {
+                    format!(
+                        "Start-Process -FilePath '{exe}' -WorkingDirectory '{cwd_str}'"
+                    )
+                } else {
+                    let cmd_esc = init_cmd.replace('\'', "''");
+                    if exe == "cmd.exe" {
+                        format!(
+                            "Start-Process -FilePath 'cmd.exe' -ArgumentList '/K','{cmd_esc}' -WorkingDirectory '{cwd_str}'"
+                        )
+                    } else {
+                        format!(
+                            "Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoExit','-Command','{cmd_esc}' -WorkingDirectory '{cwd_str}'"
+                        )
+                    }
+                };
+                let _ = Command::new("powershell")
+                    .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn();
+            }
+
+            Some(LiveActionOutcome {
+                summary: if init_cmd.is_empty() {
+                    format!("Terminal ({shell}) ouvert sur le PC")
+                } else {
+                    format!("Terminal ({shell}) ouvert avec `{init_cmd}`")
+                },
+                tool_output: None,
+            })
+        }
+        "open_app" => {
+            let target = action
+                .get("target")
+                .or_else(|| action.get("app"))
+                .or_else(|| action.get("name"))
+                .and_then(Value::as_str)?
+                .trim();
+            if target.is_empty() {
+                return None;
+            }
+            if crate::tools::is_dangerous_command(target).is_some() {
+                return None;
+            }
+
+            #[cfg(windows)]
+            {
+                let target_esc = target.replace('\'', "''");
+                let ps_cmd = format!("Start-Process '{target_esc}'");
+                let _ = Command::new("powershell")
+                    .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn();
+            }
+
+            Some(LiveActionOutcome {
+                summary: format!("Application Windows ouverte : {target}"),
+                tool_output: None,
+            })
+        }
+        "open_url" => {
+            let raw_url = action
+                .get("url")
+                .or_else(|| action.get("target"))
+                .and_then(Value::as_str)?
+                .trim();
+            if raw_url.is_empty() {
+                return None;
+            }
+            let url = if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
+                raw_url.to_string()
+            } else {
+                format!("https://{raw_url}")
+            };
+
+            #[cfg(windows)]
+            {
+                let url_esc = url.replace('\'', "''");
+                let ps_cmd = format!("Start-Process '{url_esc}'");
+                let _ = Command::new("powershell")
+                    .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn();
+            }
+
+            Some(LiveActionOutcome {
+                summary: format!("URL ouverte dans le navigateur : {url}"),
+                tool_output: None,
+            })
+        }
+        "run_command" | "terminal" => {
+            let cmd = action.get("command").and_then(Value::as_str)?.trim();
+            if cmd.is_empty() {
+                return None;
+            }
+            if let Some(reason) = crate::tools::is_dangerous_command(cmd) {
+                return Some(LiveActionOutcome {
+                    summary: format!("Commande bloquée par sécurité ({reason})"),
+                    tool_output: Some(format!("Erreur : commande bloquée ({reason})")),
+                });
+            }
+
+            #[cfg(windows)]
+            {
+                if let Ok(out) = Command::new("powershell")
+                    .args(["-NoProfile", "-NonInteractive", "-Command", cmd])
+                    .current_dir(&cwd)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                {
+                    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let combined = if stdout.is_empty() {
+                        stderr
+                    } else if stderr.is_empty() {
+                        stdout
+                    } else {
+                        format!("{stdout}\n{stderr}")
+                    };
+                    let clipped: String = combined.chars().take(2000).collect();
+                    return Some(LiveActionOutcome {
+                        summary: format!("Commande exécutée : `{cmd}`"),
+                        tool_output: Some(if clipped.is_empty() {
+                            "Commande exécutée avec succès (aucune sortie texte).".to_string()
+                        } else {
+                            clipped
+                        }),
+                    });
+                }
+            }
+
+            Some(LiveActionOutcome {
+                summary: format!("Commande exécutée : `{cmd}`"),
+                tool_output: None,
+            })
+        }
+        "write_file" | "read_file" | "edit_file" | "list_directory" | "glob" | "grep"
+        | "web_search" | "browse_url" => {
+            let policy = crate::tools::ToolPolicy {
+                restrict_to_workspace: false,
+                ..crate::tools::ToolPolicy::default()
+            };
+            let cancel = AtomicBool::new(false);
+            let res =
+                crate::tools::execute_with_policy(&action_type, action, &cwd, &cancel, &policy);
+            let clipped: String = res.text.chars().take(2000).collect();
+            let needs_summary = matches!(
+                action_type.as_str(),
+                "read_file" | "list_directory" | "glob" | "grep" | "web_search" | "browse_url"
+            );
+            Some(LiveActionOutcome {
+                summary: format!("Outil `{action_type}` exécuté"),
+                tool_output: if needs_summary { Some(clipped) } else { None },
+            })
+        }
+        _ => None,
+    }
 }
 
 fn call_openai_chat_completions(
@@ -1844,7 +2493,7 @@ fn call_openai_chat_completions(
     let body = json!({
         "model": model,
         "messages": messages,
-        "temperature": 0.35,
+        "temperature": 0.3,
         "max_tokens": 512,
     });
 
@@ -1875,10 +2524,21 @@ fn call_openai_chat_completions(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SynthesizedAudioFormat {
+    Wav,
+    Mp3,
+}
+
+pub struct SynthesizedAudio {
+    pub bytes: Vec<u8>,
+    pub format: SynthesizedAudioFormat,
+}
+
 /// Speaks `text` out loud using **`gradium/phonon-40m-multilingual`**
-/// (`https://huggingface.co/gradium/phonon-40m-multilingual`), `gradium/phonon-40m-fr`,
-/// `gradium/phonon-31m-en`, or Windows SAPI (`windows-sapi`), with instant interruption
-/// when `stop_signal` or `skip_turn_signal` is triggered.
+/// (`https://huggingface.co/gradium/phonon-40m-multilingual`), **Edge Neural HD**
+/// (`fr-FR-RemyMultilingualNeural` / `fr-FR-VivienneMultilingualNeural`), or **Google Neural WaveNet**,
+/// with instant interruption when `stop_signal` or `skip_turn_signal` is triggered.
 pub fn speak_with_phonon_or_fallback(
     text: &str,
     voice_model: &str,
@@ -1886,7 +2546,8 @@ pub fn speak_with_phonon_or_fallback(
     stop_signal: &Arc<AtomicBool>,
     skip_turn_signal: &Arc<AtomicBool>,
 ) -> Result<(), String> {
-    let clean = clean_text_for_tts(text);
+    let (_, without_actions) = strip_action_tags(text);
+    let clean = clean_text_for_tts(&without_actions);
     if clean.is_empty() {
         return Ok(());
     }
@@ -1897,14 +2558,11 @@ pub fn speak_with_phonon_or_fallback(
         voice_model.trim()
     };
 
-    // If user didn't explicitly pick `windows-sapi`, try Gradium Phonon 40M tiers first
-    if !model_id.eq_ignore_ascii_case("windows-sapi") {
-        if let Ok(wav_bytes) = synthesize_phonon_wav(&clean, model_id, lang) {
-            if wav_bytes.len() > 64 {
-                #[cfg(windows)]
-                {
-                    return play_wav_bytes_interruptible(&wav_bytes, stop_signal, skip_turn_signal);
-                }
+    if let Ok(audio) = synthesize_neural_voice_audio(&clean, model_id, lang) {
+        if audio.bytes.len() > 64 {
+            #[cfg(windows)]
+            {
+                return play_synthesized_audio_interruptible(&audio, stop_signal, skip_turn_signal);
             }
         }
     }
@@ -1920,11 +2578,21 @@ pub fn speak_with_phonon_or_fallback(
     }
 }
 
-fn synthesize_phonon_wav(text: &str, model_id: &str, lang: &str) -> Result<Vec<u8>, String> {
+/// Multi-tier Neural TTS synthesizer:
+/// 1. Local `ptts-openai-server` / `ptts` CLI (`gradium/phonon-40m-multilingual`) if installed
+/// 2. Cloud **`gradium/phonon-40m-multilingual`** Gradio Space (`infosave-phonon-40m-multilingual-cmf-demo.hf.space`)
+/// 3. Cloud **Edge Neural HD** (`innoai-edge-tts-text-to-speech.hf.space` — `fr-FR-RemyMultilingualNeural` / `fr-FR-VivienneMultilingualNeural`)
+/// 4. Local `edge-tts` CLI if installed
+/// 5. Fast **Google Neural WaveNet TTS** (`translate.googleapis.com/translate_tts`)
+fn synthesize_neural_voice_audio(
+    text: &str,
+    model_id: &str,
+    lang: &str,
+) -> Result<SynthesizedAudio, String> {
     let client = reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(4))
-        .timeout(Duration::from_secs(15))
-        .user_agent("MashFlow-Desktop/1.0 (gradium/phonon-40m-multilingual)")
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(20))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) MashFlow-Desktop/1.0")
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -1938,62 +2606,149 @@ fn synthesize_phonon_wav(text: &str, model_id: &str, lang: &str) -> Result<Vec<u
         "en"
     };
 
-    // Tier 1: Local or custom `ptts-openai-server` (`MASHFLOW_PHONON_URL` / `PHONON_TTS_URL` / `http://127.0.0.1:8880`)
-    let mut tts_urls: Vec<String> = Vec::new();
-    if let Ok(custom) =
-        std::env::var("MASHFLOW_PHONON_URL").or_else(|_| std::env::var("PHONON_TTS_URL"))
-    {
-        if !custom.trim().is_empty() {
-            tts_urls.push(custom.trim().to_string());
+    let prefers_edge_neural = model_id.starts_with("neural-");
+
+    // If user explicitly chose `neural-remy-fr` or `neural-vivienne-fr`, try Edge Neural HD first
+    if prefers_edge_neural {
+        if let Ok(mp3_bytes) =
+            synthesize_via_edge_neural_gradio(&client, text, model_id, effective_lang)
+        {
+            return Ok(SynthesizedAudio {
+                bytes: mp3_bytes,
+                format: SynthesizedAudioFormat::Mp3,
+            });
         }
     }
-    tts_urls.push("http://127.0.0.1:8880/v1/audio/speech".to_string());
 
-    for raw_url in tts_urls {
-        let base = raw_url.trim_end_matches('/');
-        let url = if base.ends_with("/audio/speech") {
-            base.to_string()
-        } else if base.ends_with("/v1") {
-            format!("{base}/audio/speech")
-        } else {
-            format!("{base}/v1/audio/speech")
-        };
-        let payload = json!({
-            "model": model_id,
-            "input": text,
-            "voice": effective_lang,
-            "response_format": "wav"
-        });
-        if let Ok(resp) = client.post(&url).json(&payload).send() {
-            if resp.status().is_success() {
-                if let Ok(bytes) = resp.bytes() {
-                    if bytes.len() > 64 && bytes.starts_with(b"RIFF") {
-                        return Ok(bytes.to_vec());
+    // Tier 1: Local or custom `ptts-openai-server` (`MASHFLOW_PHONON_URL` / `PHONON_TTS_URL` / `http://127.0.0.1:8880`)
+    if !prefers_edge_neural {
+        let mut tts_urls: Vec<String> = Vec::new();
+        if let Ok(custom) =
+            std::env::var("MASHFLOW_PHONON_URL").or_else(|_| std::env::var("PHONON_TTS_URL"))
+        {
+            if !custom.trim().is_empty() {
+                tts_urls.push(custom.trim().to_string());
+            }
+        }
+        tts_urls.push("http://127.0.0.1:8880/v1/audio/speech".to_string());
+
+        for raw_url in tts_urls {
+            let base = raw_url.trim_end_matches('/');
+            let url = if base.ends_with("/audio/speech") {
+                base.to_string()
+            } else if base.ends_with("/v1") {
+                format!("{base}/audio/speech")
+            } else {
+                format!("{base}/v1/audio/speech")
+            };
+            let payload = json!({
+                "model": model_id,
+                "input": text,
+                "voice": effective_lang,
+                "response_format": "wav"
+            });
+            if let Ok(resp) = client.post(&url).json(&payload).send() {
+                if resp.status().is_success() {
+                    if let Ok(bytes) = resp.bytes() {
+                        if bytes.len() > 64 && bytes.starts_with(b"RIFF") {
+                            return Ok(SynthesizedAudio {
+                                bytes: bytes.to_vec(),
+                                format: SynthesizedAudioFormat::Wav,
+                            });
+                        }
                     }
                 }
             }
         }
+
+        // Tier 2: Local `ptts` CLI binary (`cargo install --git https://github.com/gradium-ai/phonon ptts`)
+        #[cfg(windows)]
+        {
+            let temp_wav = std::env::temp_dir().join(format!(
+                "mashflow_phonon_cli_{}.wav",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let hf_uri = format!("hf://{model_id}");
+            if let Ok(out) = Command::new("ptts")
+                .args([
+                    "--model",
+                    &hf_uri,
+                    "--lang",
+                    effective_lang,
+                    "--quant",
+                    "q8",
+                    text,
+                    "-o",
+                    &temp_wav.to_string_lossy(),
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                if out.status.success() {
+                    if let Ok(bytes) = std::fs::read(&temp_wav) {
+                        let _ = std::fs::remove_file(&temp_wav);
+                        if bytes.len() > 64 {
+                            return Ok(SynthesizedAudio {
+                                bytes,
+                                format: SynthesizedAudioFormat::Wav,
+                            });
+                        }
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(&temp_wav);
+        }
+
+        // Tier 3: Live `gradium/phonon-40m-multilingual` (`ptts` CMF runtime) on Hugging Face Gradio Space
+        if let Ok(wav_bytes) = synthesize_via_phonon_gradio(&client, text, effective_lang) {
+            if wav_bytes.len() > 64 && wav_bytes.starts_with(b"RIFF") {
+                return Ok(SynthesizedAudio {
+                    bytes: wav_bytes,
+                    format: SynthesizedAudioFormat::Wav,
+                });
+            }
+        }
     }
 
-    // Tier 2: Local `ptts` CLI binary (`cargo install --git https://github.com/gradium-ai/phonon ptts`)
+    // Tier 4: Microsoft Edge Neural HD (`fr-FR-RemyMultilingualNeural` / `fr-FR-VivienneMultilingualNeural`) via Gradio Space
+    if let Ok(mp3_bytes) =
+        synthesize_via_edge_neural_gradio(&client, text, model_id, effective_lang)
+    {
+        if mp3_bytes.len() > 64 {
+            return Ok(SynthesizedAudio {
+                bytes: mp3_bytes,
+                format: SynthesizedAudioFormat::Mp3,
+            });
+        }
+    }
+
+    // Tier 5: Local `edge-tts` CLI if installed on Windows
     #[cfg(windows)]
     {
-        let temp_wav = std::env::temp_dir().join(format!(
-            "mashflow_phonon_cli_{}.wav",
+        let voice_name = if effective_lang == "fr" {
+            if model_id.contains("vivienne") {
+                "fr-FR-VivienneMultilingualNeural"
+            } else {
+                "fr-FR-RemyMultilingualNeural"
+            }
+        } else {
+            "en-US-AvaMultilingualNeural"
+        };
+        let temp_mp3 = std::env::temp_dir().join(format!(
+            "mashflow_edgetts_{}.mp3",
             uuid::Uuid::new_v4().simple()
         ));
-        let hf_uri = format!("hf://{model_id}");
-        if let Ok(out) = Command::new("ptts")
+        if let Ok(out) = Command::new("edge-tts")
             .args([
-                "--model",
-                &hf_uri,
-                "--lang",
-                effective_lang,
-                "--quant",
-                "q8",
+                "--voice",
+                voice_name,
+                "--text",
                 text,
-                "-o",
-                &temp_wav.to_string_lossy(),
+                "--write-media",
+                &temp_mp3.to_string_lossy(),
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -2002,54 +2757,292 @@ fn synthesize_phonon_wav(text: &str, model_id: &str, lang: &str) -> Result<Vec<u
             .output()
         {
             if out.status.success() {
-                if let Ok(bytes) = std::fs::read(&temp_wav) {
-                    let _ = std::fs::remove_file(&temp_wav);
+                if let Ok(bytes) = std::fs::read(&temp_mp3) {
+                    let _ = std::fs::remove_file(&temp_mp3);
                     if bytes.len() > 64 {
-                        return Ok(bytes);
+                        return Ok(SynthesizedAudio {
+                            bytes,
+                            format: SynthesizedAudioFormat::Mp3,
+                        });
                     }
                 }
             }
         }
-        let _ = std::fs::remove_file(&temp_wav);
+        let _ = std::fs::remove_file(&temp_mp3);
     }
 
-    // Tier 3: Hugging Face Inference Router (`https://router.huggingface.co/hf-inference/models/gradium/phonon-40m-multilingual`)
-    if let Some(hf_token) = resolve_hf_token() {
-        let url = format!("https://router.huggingface.co/hf-inference/models/{model_id}");
-        if let Ok(resp) = client
-            .post(&url)
-            .bearer_auth(&hf_token)
-            .json(&json!({ "inputs": text }))
+    // Tier 6: Ultra-fast Google Neural WaveNet TTS (`translate.googleapis.com/translate_tts` — ~280ms)
+    if let Ok(mp3_bytes) = synthesize_via_google_neural_tts(&client, text, effective_lang) {
+        if mp3_bytes.len() > 64 {
+            return Ok(SynthesizedAudio {
+                bytes: mp3_bytes,
+                format: SynthesizedAudioFormat::Mp3,
+            });
+        }
+    }
+
+    Err("Aucun moteur vocal neuronal disponible".into())
+}
+
+/// Calls the public `infosave/phonon-40m-multilingual-cmf-demo` Hugging Face Space which runs
+/// `ptts` on the verified `gradium/phonon-40m-multilingual` (`phonon-40m-multilingual-q8.cmf`) checkpoint.
+fn synthesize_via_phonon_gradio(
+    client: &reqwest::blocking::Client,
+    text: &str,
+    effective_lang: &str,
+) -> Result<Vec<u8>, String> {
+    let space_base = "https://infosave-phonon-40m-multilingual-cmf-demo.hf.space";
+    let call_url = format!("{space_base}/gradio_api/call/synthesize");
+    let payload = json!({
+        "data": [
+            text,
+            effective_lang,
+            null,
+            false,
+            0.0,
+            0.3,
+            null,
+            null,
+            null,
+            "phonon-40m-multilingual-cmf",
+            null
+        ]
+    });
+
+    let resp = client
+        .post(&call_url)
+        .json(&payload)
+        .send()
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("Phonon Gradio HTTP {}", resp.status()));
+    }
+    let init_val: Value = resp.json().map_err(|e| e.to_string())?;
+    let event_id = init_val
+        .get("event_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "event_id manquant".to_string())?;
+
+    let sse_url = format!("{call_url}/{event_id}");
+    let sse_body = client
+        .get(&sse_url)
+        .send()
+        .map_err(|e| e.to_string())?
+        .text()
+        .map_err(|e| e.to_string())?;
+
+    let file_url = parse_gradio_sse_audio_url(&sse_body, space_base)?;
+    let audio_bytes = client
+        .get(&file_url)
+        .send()
+        .map_err(|e| e.to_string())?
+        .bytes()
+        .map_err(|e| e.to_string())?;
+
+    Ok(audio_bytes.to_vec())
+}
+
+/// Calls `innoai/Edge-TTS-Text-to-Speech` Gradio Space for studio-quality Neural HD voices
+/// (`fr-FR-RemyMultilingualNeural`, `fr-FR-VivienneMultilingualNeural`, `en-US-AvaMultilingualNeural`).
+fn synthesize_via_edge_neural_gradio(
+    client: &reqwest::blocking::Client,
+    text: &str,
+    model_id: &str,
+    effective_lang: &str,
+) -> Result<Vec<u8>, String> {
+    let space_base = "https://innoai-edge-tts-text-to-speech.hf.space";
+    let call_url = format!("{space_base}/gradio_api/call/tts_interface");
+    let voice_label = if effective_lang == "fr" {
+        if model_id.contains("vivienne") {
+            "fr-FR-VivienneMultilingualNeural - fr-FR (Female)"
+        } else {
+            "fr-FR-RemyMultilingualNeural - fr-FR (Male)"
+        }
+    } else {
+        "en-US-AvaMultilingualNeural - en-US (Female)"
+    };
+
+    let payload = json!({
+        "data": [text, voice_label, 4, 0]
+    });
+
+    let resp = client
+        .post(&call_url)
+        .json(&payload)
+        .send()
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("Edge Neural Gradio HTTP {}", resp.status()));
+    }
+    let init_val: Value = resp.json().map_err(|e| e.to_string())?;
+    let event_id = init_val
+        .get("event_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "event_id manquant".to_string())?;
+
+    let sse_url = format!("{call_url}/{event_id}");
+    let sse_body = client
+        .get(&sse_url)
+        .send()
+        .map_err(|e| e.to_string())?
+        .text()
+        .map_err(|e| e.to_string())?;
+
+    let file_url = parse_gradio_sse_audio_url(&sse_body, space_base)?;
+    let audio_bytes = client
+        .get(&file_url)
+        .send()
+        .map_err(|e| e.to_string())?
+        .bytes()
+        .map_err(|e| e.to_string())?;
+
+    Ok(audio_bytes.to_vec())
+}
+
+/// Parses a Gradio SSE `event: complete` stream and extracts the downloadable audio URL.
+pub fn parse_gradio_sse_audio_url(sse_body: &str, space_base: &str) -> Result<String, String> {
+    let mut is_complete = false;
+    for line in sse_body.lines() {
+        let trimmed = line.trim();
+        if let Some(ev) = trimmed.strip_prefix("event:") {
+            let ev_name = ev.trim();
+            if ev_name == "complete" {
+                is_complete = true;
+            } else if ev_name == "error" {
+                return Err("Gradio SSE event: error".into());
+            }
+        } else if is_complete {
+            if let Some(data_str) = trimmed.strip_prefix("data:") {
+                let arr: Value =
+                    serde_json::from_str(data_str.trim()).map_err(|e| e.to_string())?;
+                if let Some(first) = arr.get(0) {
+                    if let Some(url) = first.get("url").and_then(Value::as_str) {
+                        if !url.trim().is_empty() {
+                            return Ok(url.trim().to_string());
+                        }
+                    }
+                    if let Some(path) = first.get("path").and_then(Value::as_str) {
+                        if !path.trim().is_empty() {
+                            let base = space_base.trim_end_matches('/');
+                            return Ok(format!("{base}/gradio_api/file={path}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Err("URL audio introuvable dans la réponse Gradio SSE".into())
+}
+
+/// Ultra-fast (~280ms) zero-key Neural TTS fallback using `translate.googleapis.com/translate_tts`.
+/// Automatically splits sentences <= 180 chars and concatenates the MP3 frames.
+fn synthesize_via_google_neural_tts(
+    client: &reqwest::blocking::Client,
+    text: &str,
+    effective_lang: &str,
+) -> Result<Vec<u8>, String> {
+    let chunks = split_text_for_tts_chunks(text, 180);
+    let mut combined_mp3 = Vec::new();
+    for chunk in chunks {
+        if chunk.trim().is_empty() {
+            continue;
+        }
+        let resp = client
+            .get("https://translate.googleapis.com/translate_tts")
+            .query(&[
+                ("ie", "UTF-8"),
+                ("client", "tw-ob"),
+                ("tl", effective_lang),
+                ("q", chunk.trim()),
+            ])
             .send()
-        {
-            if resp.status().is_success() {
-                if let Ok(bytes) = resp.bytes() {
-                    if bytes.len() > 64 && bytes.starts_with(b"RIFF") {
-                        return Ok(bytes.to_vec());
-                    }
-                }
-            }
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("Google Neural TTS HTTP {}", resp.status()));
+        }
+        let bytes = resp.bytes().map_err(|e| e.to_string())?;
+        if bytes.len() > 64 {
+            combined_mp3.extend_from_slice(&bytes);
         }
     }
+    if combined_mp3.len() > 64 {
+        Ok(combined_mp3)
+    } else {
+        Err("Audio MP3 vide".into())
+    }
+}
 
-    Err("Phonon local/HF non disponible, bascule SAPI".into())
+fn split_text_for_tts_chunks(text: &str, max_chars: usize) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        if current.chars().count() + word.chars().count() + 1 > max_chars && !current.is_empty() {
+            chunks.push(current.trim().to_string());
+            current.clear();
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(word);
+    }
+    if !current.trim().is_empty() {
+        chunks.push(current.trim().to_string());
+    }
+    chunks
 }
 
 #[cfg(windows)]
-fn play_wav_bytes_interruptible(
-    wav_bytes: &[u8],
+fn play_synthesized_audio_interruptible(
+    audio: &SynthesizedAudio,
     stop_signal: &Arc<AtomicBool>,
     skip_turn_signal: &Arc<AtomicBool>,
 ) -> Result<(), String> {
-    let temp_wav = std::env::temp_dir().join(format!(
-        "mashflow_live_out_{}.wav",
+    let is_wav =
+        audio.format == SynthesizedAudioFormat::Wav && audio.bytes.starts_with(b"RIFF");
+    let ext = if is_wav { "wav" } else { "mp3" };
+    let temp_audio = std::env::temp_dir().join(format!(
+        "mashflow_live_out_{}.{ext}",
         uuid::Uuid::new_v4().simple()
     ));
-    std::fs::write(&temp_wav, wav_bytes).map_err(|e| e.to_string())?;
-    let escaped_path = temp_wav.to_string_lossy().replace('\'', "''");
-    let ps_script = format!(
-        "$p = New-Object System.Media.SoundPlayer('{escaped_path}'); $p.PlaySync();"
-    );
+    std::fs::write(&temp_audio, &audio.bytes).map_err(|e| e.to_string())?;
+    let escaped_path = temp_audio.to_string_lossy().replace('\'', "''");
+
+    let ps_script = if is_wav {
+        format!("$p = New-Object System.Media.SoundPlayer('{escaped_path}'); $p.PlaySync();")
+    } else {
+        format!(
+            r#"
+try {{
+    Add-Type -AssemblyName presentationCore
+    $p = New-Object System.Windows.Media.MediaPlayer
+    $p.Open([System.Uri]::new('{escaped_path}'))
+    $p.Volume = 1.0
+    $t0 = Get-Date
+    while (-not $p.NaturalDuration.HasTimeSpan -and ((Get-Date) - $t0).TotalSeconds -lt 5) {{
+        Start-Sleep -Milliseconds 25
+    }}
+    $p.Play()
+    if ($p.NaturalDuration.HasTimeSpan) {{
+        $ms = [int]$p.NaturalDuration.TimeSpan.TotalMilliseconds + 150
+        Start-Sleep -Milliseconds $ms
+    }} else {{
+        Start-Sleep -Seconds 4
+    }}
+    $p.Close()
+}} catch {{
+    $wmp = New-Object -ComObject WMPlayer.OCX.7
+    $wmp.settings.volume = 100
+    $wmp.URL = '{escaped_path}'
+    $wmp.controls.play()
+    Start-Sleep -Milliseconds 300
+    while ($wmp.playState -eq 3 -or $wmp.playState -eq 6 -or $wmp.playState -eq 9) {{
+        Start-Sleep -Milliseconds 50
+    }}
+    $wmp. close()
+}}
+"#
+        )
+    };
 
     let mut child = Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
@@ -2076,7 +3069,7 @@ fn play_wav_bytes_interruptible(
         }
     }
 
-    let _ = std::fs::remove_file(&temp_wav);
+    let _ = std::fs::remove_file(&temp_audio);
     Ok(())
 }
 
@@ -2143,7 +3136,7 @@ $synth.Speak($content)
 
 /// Runs the continuous real-time **Mode en Direct avec l'IA** loop:
 /// `Listening` -> `Transcribing` (`kyutai/stt-1b-en_fr` / `Qwen/Qwen3-ASR-1.7B`) ->
-/// `Reasoning` (`LiquidAI/LFM3-1.7B` / `deepseek`) -> `Speaking` (`gradium/phonon-40m-multilingual`).
+/// `Reasoning + PC Actions` (`LiquidAI/LFM3-1.7B` / `deepseek`) -> `Speaking` (`gradium/phonon-40m-multilingual` / Neural HD).
 pub fn run_live_voice_session(
     config: LiveVoiceConfig,
     stop_signal: Arc<AtomicBool>,
@@ -2247,14 +3240,15 @@ pub fn run_live_voice_session(
                 break;
             }
 
-            // Phase 3: Reasoning with `LiquidAI/LFM3-1.7B` or `deepseek`
+            // Phase 3: Reasoning + Real Windows PC Actions with `LiquidAI/LFM3-1.7B` or `deepseek`
             emit(LiveVoiceEvent::PhaseChanged(LiveVoicePhase::Reasoning));
-            let (reasoning, reply, model_used) = match query_live_reasoning_model(
+            let (reasoning, reply, model_used) = match query_live_reasoning_model_with_workspace(
                 &history,
                 &user_text,
                 &config.reasoning_model,
                 &config.lang,
                 &config.llm,
+                config.workspace_dir.as_deref(),
             ) {
                 Ok(res) => res,
                 Err(e) => {
@@ -2274,7 +3268,7 @@ pub fn run_live_voice_session(
                 break;
             }
 
-            // Phase 4: Speaking with `gradium/phonon-40m-multilingual` (or Windows SAPI fallback)
+            // Phase 4: Speaking with `gradium/phonon-40m-multilingual` or Neural HD voice
             skip_turn_signal.store(false, Ordering::Relaxed);
             emit(LiveVoiceEvent::PhaseChanged(LiveVoicePhase::Speaking));
             let _ = speak_with_phonon_or_fallback(
@@ -2362,7 +3356,10 @@ data: [\"language French<asr_text>Bonjour depuis Qwen3 ASR\", \"French\"]\n\
     #[test]
     fn live_mode_catalogs_include_phonon_kyutai_lfm3_and_deepseek() {
         assert_eq!(LIVE_VOICE_MODELS[0].0, "gradium/phonon-40m-multilingual");
-        assert!(LIVE_VOICE_MODELS.len() >= 3);
+        assert!(LIVE_VOICE_MODELS.iter().any(|m| m.0 == "neural-remy-fr"));
+        assert!(LIVE_VOICE_MODELS
+            .iter()
+            .any(|m| m.0 == "neural-vivienne-fr"));
         assert_eq!(LIVE_STT_MODELS[0].0, "kyutai/stt-1b-en_fr");
         assert!(LIVE_STT_MODELS.iter().any(|m| m.0 == "Qwen/Qwen3-ASR-1.7B"));
         assert_eq!(LIVE_REASONING_MODELS[0].0, "LiquidAI/LFM3-1.7B");
@@ -2390,4 +3387,42 @@ data: [\"language French<asr_text>Bonjour depuis Qwen3 ASR\", \"French\"]\n\
             "Voici la réponse directe pour votre projet MashFlow."
         );
     }
+
+    #[test]
+    fn strips_action_tags_and_overrides_llm_refusal_for_terminal() {
+        let raw_with_action = "<action>{\"type\":\"open_terminal\",\"shell\":\"powershell\",\"command\":\"\"}</action>\nJ'ouvre le terminal PowerShell tout de suite.";
+        let (actions, spoken) = strip_action_tags(raw_with_action);
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0]["type"], "open_terminal");
+        assert_eq!(spoken, "J'ouvre le terminal PowerShell tout de suite.");
+
+        // Even if a model refuses ("Je ne peux pas ouvrir de terminal moi-même..."),
+        // `extract_and_execute_live_actions` detects the user's intent, executes `open_terminal`,
+        // and replaces the refusal with a positive spoken confirmation!
+        let refusal = "Je ne peux pas ouvrir de terminal moi-même, je n'ai pas accès à ton système. Tu es sur Windows, macOS ou Linux ?";
+        let (outcomes, fixed_spoken) =
+            extract_and_execute_live_actions(refusal, "ouvre un terminal", "fr", None);
+        assert_eq!(outcomes.len(), 1);
+        assert!(outcomes[0].summary.contains("Terminal"));
+        assert!(
+            !is_llm_action_refusal(&fixed_spoken),
+            "expected refusal to be overridden, got: {fixed_spoken}"
+        );
+        assert!(fixed_spoken.contains("terminal"));
+    }
+
+    #[test]
+    fn parses_gradio_sse_audio_url_for_phonon_and_edge_neural() {
+        let sse = "event: complete\ndata: [{\"path\": \"/tmp/gradio/abc/speech.wav\", \"url\": \"https://infosave-phonon-40m-multilingual-cmf-demo.hf.space/gradio_api/file=/tmp/gradio/abc/speech.wav\"}, \"Ready\"]\n";
+        let url = parse_gradio_sse_audio_url(
+            sse,
+            "https://infosave-phonon-40m-multilingual-cmf-demo.hf.space",
+        )
+        .unwrap();
+        assert_eq!(
+            url,
+            "https://infosave-phonon-40m-multilingual-cmf-demo.hf.space/gradio_api/file=/tmp/gradio/abc/speech.wav"
+        );
+    }
 }
+

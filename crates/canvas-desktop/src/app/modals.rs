@@ -4415,12 +4415,12 @@ impl DesktopApp {
                                         "Conversion de votre voix en texte avec le modèle STT sélectionné…",
                                     ),
                                     crate::speech::LiveVoicePhase::Reasoning => self.tr(
-                                        "Thinking and generating response with the selected Reasoning model…",
-                                        "Réflexion et génération de la réponse avec le modèle de Raisonnement…",
+                                        "Thinking & executing PC actions with the selected Reasoning model…",
+                                        "Réflexion et exécution des actions PC avec le modèle de Raisonnement…",
                                     ),
                                     crate::speech::LiveVoicePhase::Speaking => self.tr(
-                                        "Synthesizing voice response via Phonon TTS / Windows Voice…",
-                                        "Synthèse vocale de la réponse avec Phonon TTS / Voix Système…",
+                                        "Synthesizing neural voice via Gradium Phonon 40M / Neural HD…",
+                                        "Synthèse vocale neuronale HD (Gradium Phonon 40M / Neural HD)…",
                                     ),
                                 };
                                 ui.label(
@@ -4529,8 +4529,8 @@ impl DesktopApp {
                                 if self.live_turns.is_empty() && self.live_pending_user.is_none() {
                                     ui.label(
                                         egui::RichText::new(self.tr(
-                                            "No live exchanges yet. Start Live Mode or type a message below to talk with Phonon 40M + Kyutai STT + LiquidAI LFM3-1.7B / DeepSeek.",
-                                            "Aucun échange en direct pour l'instant. Démarrez le Direct ou écrivez ci-dessous pour dialoguer avec Phonon 40M + Kyutai STT + LiquidAI LFM3-1.7B / DeepSeek.",
+                                            "No live exchanges yet. Start Live Mode or type a message below (e.g. 'Open a terminal', 'Open calculator', or ask any question).",
+                                            "Aucun échange en direct pour l'instant. Démarrez le Direct ou écrivez ci-dessous (ex. : « Ouvre un terminal », « Ouvre la calculatrice », ou posez n'importe quelle question).",
                                         ))
                                         .size(12.0)
                                         .color(DIM),
@@ -4565,20 +4565,27 @@ impl DesktopApp {
                                         );
                                     });
                                     if !turn.reasoning.trim().is_empty() {
-                                        egui::CollapsingHeader::new(
-                                            egui::RichText::new(format!(
-                                                "🧠 Raisonnement ({})",
+                                        let has_action = turn.reasoning.contains('⚡');
+                                        let hdr_label = if has_action {
+                                            format!(
+                                                "⚡ Actions PC & Raisonnement ({})",
                                                 turn.model_used
-                                            ))
-                                            .size(11.0)
-                                            .color(MUTED),
+                                            )
+                                        } else {
+                                            format!("🧠 Raisonnement ({})", turn.model_used)
+                                        };
+                                        egui::CollapsingHeader::new(
+                                            egui::RichText::new(hdr_label)
+                                                .size(11.0)
+                                                .color(if has_action { GREEN } else { MUTED }),
                                         )
                                         .id_salt(("live-turn-think", idx))
+                                        .default_open(has_action)
                                         .show(ui, |ui| {
                                             ui.label(
                                                 egui::RichText::new(&turn.reasoning)
                                                     .size(11.0)
-                                                    .color(DIM),
+                                                    .color(if has_action { TEXT } else { DIM }),
                                             );
                                         });
                                     }
