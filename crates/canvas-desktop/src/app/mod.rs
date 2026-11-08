@@ -2933,17 +2933,18 @@ impl DesktopApp {
         let cancel = Arc::new(AtomicBool::new(false));
         self.speech_cancel = cancel.clone();
         let lang = self.tr("en", "fr");
+        let llm_cfg = self.llm.clone();
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         self.toast(
             self.tr(
-                "Listening... Speak now (click Mic again to stop).",
-                "Écoute en cours... Parlez maintenant (cliquez sur le micro pour arrêter).",
+                "🎙️ Listening (Qwen3-ASR-1.7B)... Speak now (click Mic again to transcribe).",
+                "🎙️ Écoute en cours (Qwen3-ASR-1.7B)... Parlez maintenant (cliquez sur le micro pour transcrire).",
             ),
             false,
         );
         std::thread::spawn(move || {
-            crate::speech::listen_streaming(cancel, &lang, move |update| {
+            crate::speech::listen_streaming(cancel, &lang, Some(llm_cfg), move |update| {
                 deliver(&tx, &ctx, Msg::Speech(update));
             });
         });
@@ -4195,6 +4196,15 @@ try {{ \
                             }
                         }
                     }
+                    crate::speech::SpeechUpdate::Transcribing => {
+                        self.toast(
+                            self.tr(
+                                "⏳ Transcribing voice with Qwen/Qwen3-ASR-1.7B…",
+                                "⏳ Transcription vocale avec Qwen/Qwen3-ASR-1.7B en cours…",
+                            ),
+                            false,
+                        );
+                    }
                     crate::speech::SpeechUpdate::Finished(result) => {
                         self.listening = false;
                         match result {
@@ -4217,6 +4227,13 @@ try {{ \
                                         self.set_draft(&curr, combined);
                                     }
                                 }
+                                self.toast(
+                                    self.tr(
+                                        "✓ Voice transcribed (Qwen/Qwen3-ASR-1.7B).",
+                                        "✓ Voix transcrite (Qwen/Qwen3-ASR-1.7B).",
+                                    ),
+                                    false,
+                                );
                             }
                             Err(error) => {
                                 if error.contains("privacy policy")

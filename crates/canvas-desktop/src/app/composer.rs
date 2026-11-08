@@ -2100,13 +2100,13 @@ impl DesktopApp {
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(if is_active {
                 self.tr(
-                    "Listening… Speak now (click to stop dictation)",
-                    "Écoute en cours… Parlez maintenant (cliquez pour arrêter la dictée)",
+                    "Listening (Qwen/Qwen3-ASR-1.7B)… Speak now (click to transcribe)",
+                    "Écoute en cours (Qwen/Qwen3-ASR-1.7B)… Parlez maintenant (cliquez pour transcrire)",
                 )
             } else {
                 self.tr(
-                    "Voice dictation — Speak to turn your voice into text",
-                    "Dictée vocale — Parler pour transformer votre voix en phrase",
+                    "Voice dictation (Qwen/Qwen3-ASR-1.7B) — Speak to turn your voice into text",
+                    "Dictée vocale (Qwen/Qwen3-ASR-1.7B) — Parler pour transformer votre voix en phrase",
                 )
             });
         let hover_t = theme::animate_hover(
