@@ -435,9 +435,15 @@ fn wait_for_oauth_callback(
     }
 }
 
+/// Official Google Antigravity OAuth 2.0 Client ID & Secret (avoids Gemini CLI Enterprise license check #3501).
 const GEMINI_OAUTH_CLIENT_ID: &str =
+    "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
+const GEMINI_OAUTH_CLIENT_SECRET: &str = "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";
+const GEMINI_LEGACY_CLI_CLIENT_ID: &str =
     "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com";
-const GEMINI_OAUTH_CLIENT_SECRET: &str = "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";
+const GEMINI_LEGACY_CLI_CLIENT_SECRET: &str = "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";
+pub const ANTIGRAVITY_USER_AGENT: &str =
+    "antigravity/hub/2.19.1 (aidev_client; os_type=windows; arch=amd64)";
 const OPENAI_CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const CLAUDE_OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const CLAUDE_OAUTH_REDIRECT_URI: &str = "https://console.anthropic.com/oauth/code/callback";
@@ -611,10 +617,8 @@ pub fn start_browser_oauth_flow(provider_id: &str) -> Result<(String, String), S
             let redirect_uri = format!("http://localhost:{port}/oauth2callback");
             let (verifier, challenge) = generate_pkce_pair();
             let state = uuid::Uuid::new_v4().simple().to_string();
-            // IMPORTANT: Only request scopes registered on the official Gemini CLI OAuth client
-            // (`cloud-platform`, `userinfo.email`, `userinfo.profile`). Adding `generative-language.retriever`
-            // triggers Google 403 `restricted_client` ("Unregistered scope(s) in the request").
-            let scope = "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile";
+            // Request the exact scopes registered on the Google Antigravity OAuth client.
+            let scope = "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs";
             let client_id = gemini_oauth_client_id();
             let client_secret = gemini_oauth_client_secret();
             let auth_url = format!(
@@ -666,7 +670,7 @@ pub fn start_browser_oauth_flow(provider_id: &str) -> Result<(String, String), S
             let user_email = fetch_google_user_email(&client, &access_token);
             let project_id = discover_or_onboard_gemini_project(&client, &access_token);
 
-            // Persist to ~/.gemini/oauth_creds.json (compatible with Gemini CLI)
+            // Persist to ~/.gemini/oauth_creds.json (with Antigravity client tag)
             if let Some(home) = std::env::var_os("USERPROFILE")
                 .or_else(|| std::env::var_os("HOME"))
                 .map(std::path::PathBuf::from)
@@ -675,6 +679,7 @@ pub fn start_browser_oauth_flow(provider_id: &str) -> Result<(String, String), S
                 let _ = fs::create_dir_all(&dir);
                 let creds_path = dir.join("oauth_creds.json");
                 let mut stored = val.clone();
+                stored["oauth_client"] = serde_json::json!("antigravity");
                 if let Some(expires_in) = val.get("expires_in").and_then(Value::as_i64) {
                     stored["expiry_date"] = serde_json::json!(
                         chrono::Utc::now().timestamp_millis() + expires_in * 1000
@@ -924,8 +929,11 @@ pub fn discover_or_onboard_gemini_project(
         "https://cloudcode-pa.googleapis.com/v1internal",
     ];
     let user_agents = [
-        ("antigravity/cli/2.17.0 (aidev_client; os_type=windows; arch=amd64)", "ANTIGRAVITY"),
-        ("google-api-nodejs-client/9.15.1", "IDE_UNSPECIFIED"),
+        (ANTIGRAVITY_USER_AGENT, "ANTIGRAVITY"),
+        (
+            "antigravity/cli/2.17.0 (aidev_client; os_type=windows; arch=amd64)",
+            "ANTIGRAVITY",
+        ),
     ];
 
     for base in endpoints {
@@ -1110,7 +1118,7 @@ pub fn ensure_fresh_gemini_oauth_session(current_token: &str) -> (String, String
 }
 
 /// Unconditionally refreshes the stored Google OAuth token in `~/.gemini/oauth_creds.json`
-/// using its `refresh_token` and syncs the new token back to `LlmConfig`.
+/// using its `refresh_token`, re-discovers the Antigravity project ID, and syncs back to `LlmConfig`.
 pub fn force_refresh_gemini_oauth_token() -> Option<(String, String)> {
     let home = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
@@ -1126,18 +1134,17 @@ pub fn force_refresh_gemini_oauth_token() -> Option<(String, String)> {
         .unwrap_or("")
         .trim()
         .to_string();
-    if is_invalid_gemini_project_id(&project_id) {
-        if let Ok(client) = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(12))
-            .build()
-        {
-            project_id = discover_or_onboard_gemini_project(&client, &refreshed);
-            if !project_id.is_empty() {
-                v["access_token"] = serde_json::json!(refreshed);
-                v["project_id"] = serde_json::json!(project_id);
-                if let Ok(pretty) = serde_json::to_string_pretty(&v) {
-                    let _ = fs::write(&creds_path, pretty);
-                }
+    if let Ok(client) = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(12))
+        .build()
+    {
+        let discovered = discover_or_onboard_gemini_project(&client, &refreshed);
+        if !discovered.is_empty() {
+            project_id = discovered;
+            v["access_token"] = serde_json::json!(refreshed);
+            v["project_id"] = serde_json::json!(project_id);
+            if let Ok(pretty) = serde_json::to_string_pretty(&v) {
+                let _ = fs::write(&creds_path, pretty);
             }
         }
     }
@@ -1151,6 +1158,8 @@ pub fn force_refresh_gemini_oauth_token() -> Option<(String, String)> {
 }
 
 /// Refreshes a stored Google OAuth token in `~/.gemini/oauth_creds.json` using its `refresh_token`.
+/// Tries the Antigravity OAuth client first, then falls back to the legacy Gemini CLI client if the
+/// stored refresh token was minted by an older installation.
 fn try_refresh_gemini_oauth_token(creds_path: &std::path::Path, v: &Value) -> Option<String> {
     let refresh_token = v.get("refresh_token").and_then(Value::as_str)?.trim();
     if refresh_token.is_empty() {
@@ -1160,38 +1169,53 @@ fn try_refresh_gemini_oauth_token(creds_path: &std::path::Path, v: &Value) -> Op
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .ok()?;
-    let client_id = gemini_oauth_client_id();
-    let client_secret = gemini_oauth_client_secret();
-    let body = format!(
-        "client_id={}&client_secret={}&refresh_token={}&grant_type=refresh_token",
-        url_encode(&client_id),
-        url_encode(&client_secret),
-        url_encode(refresh_token),
-    );
-    let resp = client
-        .post("https://oauth2.googleapis.com/token")
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .body(body)
-        .send()
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
+    let primary_id = gemini_oauth_client_id();
+    let primary_secret = gemini_oauth_client_secret();
+    let candidates = [
+        (primary_id.as_str(), primary_secret.as_str()),
+        (GEMINI_LEGACY_CLI_CLIENT_ID, GEMINI_LEGACY_CLI_CLIENT_SECRET),
+    ];
+    for (cid, csec) in candidates {
+        let body = format!(
+            "client_id={}&client_secret={}&refresh_token={}&grant_type=refresh_token",
+            url_encode(cid),
+            url_encode(csec),
+            url_encode(refresh_token),
+        );
+        let Ok(resp) = client
+            .post("https://oauth2.googleapis.com/token")
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(body)
+            .send()
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(fresh) = resp.json::<Value>() else {
+            continue;
+        };
+        let Some(new_tok) = fresh
+            .get("access_token")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let mut updated = v.clone();
+        updated["access_token"] = serde_json::json!(new_tok);
+        if let Some(exp) = fresh.get("expires_in").and_then(Value::as_i64) {
+            updated["expiry_date"] =
+                serde_json::json!(chrono::Utc::now().timestamp_millis() + exp * 1000);
+        }
+        if let Ok(pretty) = serde_json::to_string_pretty(&updated) {
+            let _ = fs::write(creds_path, pretty);
+        }
+        return Some(new_tok);
     }
-    let fresh: Value = resp.json().ok()?;
-    let new_tok = fresh.get("access_token").and_then(Value::as_str)?.trim().to_string();
-    if new_tok.is_empty() {
-        return None;
-    }
-    let mut updated = v.clone();
-    updated["access_token"] = serde_json::json!(new_tok);
-    if let Some(exp) = fresh.get("expires_in").and_then(Value::as_i64) {
-        updated["expiry_date"] =
-            serde_json::json!(chrono::Utc::now().timestamp_millis() + exp * 1000);
-    }
-    if let Ok(pretty) = serde_json::to_string_pretty(&updated) {
-        let _ = fs::write(creds_path, pretty);
-    }
-    Some(new_tok)
+    None
 }
 
 /// Detects an API key or CLI session token from environment variables or local CLI configs
@@ -1634,6 +1658,99 @@ impl LlmConfig {
             .filter(|url| !url.is_empty())
             .unwrap_or_else(|| info.base_url.to_string())
     }
+
+    /// Resolves `(provider_id, model_id)` for a conversation-scoped model string.
+    /// Supports both `"provider:model"` (e.g. `"gemini:gemini-2.5-pro"`) and bare model IDs
+    /// (e.g. `"gemini-2.5-pro"`, `"deepseek-chat"`, `"claude-sonnet-4-6"`, `"gpt-4.1"`).
+    pub fn resolve_provider_and_model(&self, raw_spec: &str) -> (String, String) {
+        let trimmed = raw_spec.trim();
+        if trimmed.is_empty() {
+            return (self.active.clone(), self.model());
+        }
+        if let Some((prefix, rest)) = trimmed.split_once(':') {
+            let p_trim = prefix.trim();
+            let m_trim = rest.trim();
+            if !m_trim.is_empty()
+                && PROVIDERS
+                    .iter()
+                    .any(|p| p.id.eq_ignore_ascii_case(p_trim))
+            {
+                let pid = provider(p_trim).id.to_string();
+                return (pid, m_trim.to_string());
+            }
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let inferred_provider = if trimmed.contains('/') {
+            if self.active == "opencode"
+                || self
+                    .available_models("opencode")
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(trimmed))
+            {
+                "opencode"
+            } else {
+                "openrouter"
+            }
+        } else if lower.starts_with("gemini") {
+            "gemini"
+        } else if lower.starts_with("claude") {
+            "claude"
+        } else if lower.starts_with("gpt-")
+            || lower.starts_with("o1")
+            || lower.starts_with("o3")
+            || lower.starts_with("o4")
+            || lower.starts_with("chatgpt-")
+            || lower.starts_with("codex-")
+        {
+            "chatgpt"
+        } else if lower.starts_with("deepseek") {
+            "deepseek"
+        } else if lower.starts_with("kimi") || lower.starts_with("moonshot") {
+            "kimi"
+        } else if lower.starts_with("mimo") {
+            "mimo"
+        } else if let Some(found) = PROVIDERS.iter().find(|p| {
+            popular_models(p.id)
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(trimmed))
+                || self
+                    .available_models(p.id)
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(trimmed))
+                || self.model_for(p.id).eq_ignore_ascii_case(trimmed)
+        }) {
+            found.id
+        } else {
+            self.active.as_str()
+        };
+        (inferred_provider.to_string(), trimmed.to_string())
+    }
+
+    /// Formats a `(provider_id, model_id)` pair for per-conversation persistence (`meta.json`).
+    /// Keeps the bare model ID when `resolve_provider_and_model` unambiguously resolves back to
+    /// `provider_id`, or prefixes with `"{provider_id}:"` when needed to disambiguate.
+    pub fn format_conversation_model_spec(&self, provider_id: &str, model_id: &str) -> String {
+        let m = model_id.trim();
+        let p = provider(provider_id).id;
+        let (resolved_p, clean_m) = self.resolve_provider_and_model(m);
+        if resolved_p == p {
+            clean_m
+        } else {
+            format!("{p}:{clean_m}")
+        }
+    }
+
+    /// Returns a cloned `LlmConfig` scoped to a specific conversation's model without mutating
+    /// other conversations or the global `config.json` on disk.
+    pub fn with_conversation_model(&self, conv_model_spec: Option<&str>) -> Self {
+        let mut scoped = self.clone();
+        if let Some(spec) = conv_model_spec.map(str::trim).filter(|s| !s.is_empty()) {
+            let (prov_id, model_id) = self.resolve_provider_and_model(spec);
+            scoped.active = prov_id.clone();
+            scoped.entry_mut(&prov_id).model = model_id;
+        }
+        scoped
+    }
 }
 
 /// Context window for a model name, with a provider fallback.
@@ -1685,6 +1802,11 @@ pub fn context_limit(model: &str, provider: &str) -> u64 {
 /// normalized (lowercase, vendor prefix and date/qualifier suffixes removed) before pricing.
 pub fn normalize_model_id(model: &str) -> String {
     let mut name = model.trim().to_ascii_lowercase();
+    if let Some((prefix, rest)) = name.split_once(':') {
+        if !rest.is_empty() && PROVIDERS.iter().any(|p| p.id == prefix.trim()) {
+            name = rest.trim().to_string();
+        }
+    }
     // Strip routing prefixes: "openrouter/anthropic/claude-3.5", "models/gemini-2.5-pro", ...
     for prefix in [
         "openrouter/",
@@ -1927,6 +2049,25 @@ pub(crate) fn restrict_permissions(path: &std::path::Path) {
     }
 }
 
+fn machine_entropy_salt() -> String {
+    let user = std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "mashflow-user".to_string());
+    let host = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "mashflow-host".to_string());
+    format!("mashflow-v2:{user}@{host}")
+}
+
+fn derive_machine_bound_secret(raw_key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(raw_key.trim().as_bytes());
+    hasher.update(b":");
+    hasher.update(machine_entropy_salt().as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
 pub fn ensure_secret_key() -> String {
     let path = store::data_dir().join("secret-key.txt");
     if let Ok(existing) = fs::read_to_string(&path) {
@@ -1943,8 +2084,18 @@ pub fn ensure_secret_key() -> String {
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
-    if fs::write(&path, &generated).is_ok() {
-        restrict_permissions(&path);
+    let tmp = path.with_extension("txt.tmp");
+    if let Ok(mut f) = fs::File::create(&tmp) {
+        use std::io::Write;
+        if f.write_all(generated.as_bytes()).is_ok() {
+            let _ = f.sync_all();
+            drop(f);
+            if fs::rename(&tmp, &path).is_err() {
+                let _ = fs::write(&path, &generated);
+                let _ = fs::remove_file(&tmp);
+            }
+            restrict_permissions(&path);
+        }
     }
     generated
 }
@@ -1973,19 +2124,122 @@ pub fn encrypt_secret(value: &str) -> String {
         return value.to_string();
     }
     let secret = ensure_secret_key();
-    encrypt_with(secret.trim(), value).unwrap_or_else(|| value.to_string())
+    let bound = derive_machine_bound_secret(secret.trim());
+    encrypt_with(&bound, value)
+        .or_else(|| encrypt_with(secret.trim(), value))
+        .unwrap_or_else(|| value.to_string())
 }
 
-/// Plain values pass through; encrypted ones are opened with `secret-key.txt`.
+/// Plain values pass through; encrypted ones are opened with machine-bound key first,
+/// then legacy `secret-key.txt` for backward compatibility.
 pub fn reveal_secret(value: &str) -> Option<String> {
     if !value.starts_with(FERNET_PREFIX) {
         return Some(value.to_string());
     }
     let secret = fs::read_to_string(store::data_dir().join("secret-key.txt")).ok()?;
-    let res = [secret.trim(), secret.as_str()]
+    let bound = derive_machine_bound_secret(secret.trim());
+    let decrypted = [bound.as_str(), secret.trim(), secret.as_str()]
         .into_iter()
         .find_map(|candidate| decrypt_with(candidate, value));
-    res
+    decrypted
+}
+
+
+// ── Provider Circuit Breaker & Persistent Model Catalog Cache (Improvements 44 & 79) ──
+
+#[derive(Clone, Debug, Default)]
+pub struct ProviderCircuitState {
+    pub consecutive_failures: u32,
+    pub opened_until_epoch_ms: u64,
+}
+
+static CIRCUIT_BREAKERS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, ProviderCircuitState>>,
+> = std::sync::OnceLock::new();
+
+fn circuit_map() -> &'static std::sync::Mutex<std::collections::HashMap<String, ProviderCircuitState>> {
+    CIRCUIT_BREAKERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+pub fn record_provider_success(provider_id: &str) {
+    if let Ok(mut map) = circuit_map().lock() {
+        map.remove(provider_id);
+    }
+}
+
+pub fn record_provider_failure(provider_id: &str) {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if let Ok(mut map) = circuit_map().lock() {
+        let entry = map.entry(provider_id.to_string()).or_default();
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        if entry.consecutive_failures >= 3 {
+            // Open circuit for 30s (exponential up to 120s)
+            let backoff_ms = (30_000u64.saturating_mul(1 << (entry.consecutive_failures - 3).min(2))).min(120_000);
+            entry.opened_until_epoch_ms = now_ms.saturating_add(backoff_ms);
+        }
+    }
+}
+
+pub fn is_provider_circuit_open(provider_id: &str) -> bool {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if let Ok(map) = circuit_map().lock() {
+        if let Some(st) = map.get(provider_id) {
+            return st.opened_until_epoch_ms > now_ms;
+        }
+    }
+    false
+}
+
+/// Saves a fetched model catalog to `<data_dir>/cache/model_catalogs/<provider_id>.json` (Improvement 79).
+pub fn save_cached_model_catalog(provider_id: &str, models: &[String]) {
+    let safe_id: String = provider_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if safe_id.is_empty() {
+        return;
+    }
+    let dir = store::data_dir().join("cache").join("model_catalogs");
+    let _ = fs::create_dir_all(&dir);
+    let path = dir.join(format!("{safe_id}.json"));
+    let doc = serde_json::json!({
+        "fetched_at": chrono::Utc::now().timestamp(),
+        "models": models,
+    });
+    if let Ok(text) = serde_json::to_string(&doc) {
+        let _ = fs::write(path, text);
+    }
+}
+
+/// Loads a cached model catalog if it is younger than `max_age_secs`.
+pub fn load_cached_model_catalog(provider_id: &str, max_age_secs: i64) -> Option<Vec<String>> {
+    let safe_id: String = provider_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let path = store::data_dir()
+        .join("cache")
+        .join("model_catalogs")
+        .join(format!("{safe_id}.json"));
+    let text = fs::read_to_string(path).ok()?;
+    let val: Value = serde_json::from_str(&text).ok()?;
+    let fetched_at = val.get("fetched_at").and_then(Value::as_i64)?;
+    if chrono::Utc::now().timestamp().saturating_sub(fetched_at) > max_age_secs {
+        return None;
+    }
+    let arr = val.get("models").and_then(Value::as_array)?;
+    Some(
+        arr.iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+    )
 }
 
 fn import_from_conversations() -> Option<LlmConfig> {

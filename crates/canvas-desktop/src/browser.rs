@@ -502,53 +502,12 @@ impl NativeBrowserEngine {
         &mut self.tabs[idx]
     }
 
-    fn load_url_into_active(&mut self, raw_url: &str, push_history: bool) -> Result<(), String> {
-        let target_url = normalize_url_or_search(raw_url);
-        if target_url.is_empty() {
-            return Err("empty URL".to_string());
-        }
-
-        let (final_url, html_body, content_type) = if let Some(file_path) =
-            target_url.strip_prefix("file://")
-        {
-            let stripped = file_path.trim_start_matches('/');
-            let clean = if cfg!(windows) || stripped.as_bytes().get(1) == Some(&b':') {
-                stripped.to_string()
-            } else {
-                format!("/{stripped}")
-            };
-            if crate::tools::is_protected_path(std::path::Path::new(&clean)) {
-                return Err("access denied: protected application data directory".to_string());
-            }
-            let body =
-                fs::read_to_string(&clean).map_err(|e| format!("failed to read {clean}: {e}"))?;
-            (target_url.clone(), body, "text/html".to_string())
-        } else {
-            crate::tools::validate_http_url(&target_url)?;
-            let resp = self
-                .client
-                .get(&target_url)
-                .header(
-                    "Accept",
-                    "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
-                )
-                .header("Accept-Language", "fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7")
-                .send()
-                .map_err(|e| format!("navigation failed for {target_url}: {e}"))?;
-            let final_u = resp.url().to_string();
-            let ct = resp
-                .headers()
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("text/html")
-                .to_ascii_lowercase();
-            let mut bytes = Vec::new();
-            let _ = resp.take(4_000_000).read_to_end(&mut bytes);
-            let body = String::from_utf8_lossy(&bytes).into_owned();
-            (final_u, body, ct)
-        };
-
-        let parsed_doc = parse_and_layout_html(&final_url, &html_body, &content_type);
+    fn apply_parsed_document(
+        &mut self,
+        final_url: String,
+        parsed_doc: ParsedDocument,
+        push_history: bool,
+    ) {
         let tab = self.active_tab_mut();
         if push_history && !tab.url.is_empty() && tab.url != final_url {
             tab.history_back.push(tab.url.clone());
@@ -567,8 +526,68 @@ impl NativeBrowserEngine {
             .map(|i| i.index);
         tab.scroll_y = 0.0;
         tab.loading = false;
+    }
+
+    fn load_url_into_active(&mut self, raw_url: &str, push_history: bool) -> Result<(), String> {
+        let client = self.client.clone();
+        let (final_url, parsed_doc) = fetch_and_parse_url(&client, raw_url)?;
+        self.apply_parsed_document(final_url, parsed_doc, push_history);
         Ok(())
     }
+}
+
+/// Fetches and parses a URL outside the global `BROWSER_ENGINE` mutex (Improvement 22)
+/// so the `egui` UI thread never blocks while waiting on network I/O.
+fn fetch_and_parse_url(
+    client: &reqwest::blocking::Client,
+    raw_url: &str,
+) -> Result<(String, ParsedDocument), String> {
+    let target_url = normalize_url_or_search(raw_url);
+    if target_url.is_empty() {
+        return Err("empty URL".to_string());
+    }
+
+    let (final_url, html_body, content_type) = if let Some(file_path) =
+        target_url.strip_prefix("file://")
+    {
+        let stripped = file_path.trim_start_matches('/');
+        let clean = if cfg!(windows) || stripped.as_bytes().get(1) == Some(&b':') {
+            stripped.to_string()
+        } else {
+            format!("/{stripped}")
+        };
+        if crate::tools::is_protected_path(std::path::Path::new(&clean)) {
+            return Err("access denied: protected application data directory".to_string());
+        }
+        let body =
+            fs::read_to_string(&clean).map_err(|e| format!("failed to read {clean}: {e}"))?;
+        (target_url, body, "text/html".to_string())
+    } else {
+        crate::tools::validate_http_url(&target_url)?;
+        let resp = client
+            .get(&target_url)
+            .header(
+                "Accept",
+                "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+            )
+            .header("Accept-Language", "fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7")
+            .send()
+            .map_err(|e| format!("navigation failed for {target_url}: {e}"))?;
+        let final_u = resp.url().to_string();
+        let ct = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("text/html")
+            .to_ascii_lowercase();
+        let mut bytes = Vec::new();
+        let _ = resp.take(4_000_000).read_to_end(&mut bytes);
+        let body = String::from_utf8_lossy(&bytes).into_owned();
+        (final_u, body, ct)
+    };
+
+    let parsed_doc = parse_and_layout_html(&final_url, &html_body, &content_type);
+    Ok((final_url, parsed_doc))
 }
 
 fn decode_html_entities(input: &str) -> String {
@@ -732,21 +751,32 @@ fn parse_and_layout_html(url: &str, raw_body: &str, content_type: &str) -> Parse
         };
     }
 
+    static RE_TITLE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?is)<title[^>]*>(.*?)</title>").expect("valid title regex")
+    });
+    static RE_CLEAN_TAGS: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(
+            r"(?is)<script\b[^>]*>.*?</script>|<style\b[^>]*>.*?</style>|<noscript\b[^>]*>.*?</noscript>|<svg\b[^>]*>.*?</svg>|<head\b[^>]*>.*?</head>|<template\b[^>]*>.*?</template>|<iframe\b[^>]*>.*?</iframe>|<!--.*?-->",
+        )
+        .expect("valid clean tags regex")
+    });
+    static RE_TOKENS: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(
+            r"(?is)<(h[1-3]|p|li|a|button|textarea)\b([^>]*)>(.*?)</(?:h[1-3]|p|li|a|button|textarea)>|<input\b([^>]*)/?>",
+        )
+        .expect("valid tokens regex")
+    });
+
     // 1. Extract <title>
-    let title = Regex::new(r"(?is)<title[^>]*>(.*?)</title>")
-        .ok()
-        .and_then(|re| re.captures(raw_body))
+    let title = RE_TITLE
+        .captures(raw_body)
         .and_then(|c| c.get(1))
         .map(|m| strip_tags_inline(m.as_str()))
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| url.to_string());
 
     // 2. Remove <script>, <style>, <noscript>, <svg>, <head>
-    let cleaned = Regex::new(
-        r"(?is)<script\b[^>]*>.*?</script>|<style\b[^>]*>.*?</style>|<noscript\b[^>]*>.*?</noscript>|<svg\b[^>]*>.*?</svg>|<head\b[^>]*>.*?</head>|<template\b[^>]*>.*?</template>|<iframe\b[^>]*>.*?</iframe>|<!--.*?-->",
-    )
-    .map(|re| re.replace_all(raw_body, " ").into_owned())
-    .unwrap_or_else(|_| raw_body.to_string());
+    let cleaned = RE_CLEAN_TAGS.replace_all(raw_body, " ").into_owned();
 
     let mut blocks: Vec<LayoutBlock> = Vec::new();
     let mut interactives: Vec<InteractiveElement> = Vec::new();
@@ -754,12 +784,7 @@ fn parse_and_layout_html(url: &str, raw_body: &str, content_type: &str) -> Parse
     let mut cursor_y = 64.0f32;
 
     // Parse real <input>, <button>, <a href>, <h1>..<h3>, <p>, <li>, <textarea> tokens in document order.
-    let token_re = Regex::new(
-        r"(?is)<(h[1-3]|p|li|a|button|textarea)\b([^>]*)>(.*?)</(?:h[1-3]|p|li|a|button|textarea)>|<input\b([^>]*)/?>",
-    )
-    .unwrap();
-
-    for caps in token_re.captures_iter(&cleaned) {
+    for caps in RE_TOKENS.captures_iter(&cleaned) {
         if let Some(self_closing_input_attrs) = caps.get(4) {
             let attrs = self_closing_input_attrs.as_str();
             let input_type = extract_attr(attrs, "type")
@@ -1507,16 +1532,34 @@ pub fn execute_tool(args: &Value, cancel: &AtomicBool) -> ToolResult {
                     is_error: true,
                 };
             };
-            if let Err(err) = guard.load_url_into_active(raw_url, true) {
-                guard.active_tab_mut().loading = false;
-                guard.sync_ui_snapshot(Some(err.clone()));
-                return ToolResult {
-                    text: err,
-                    is_error: true,
-                };
+            let client = guard.client.clone();
+            guard.active_tab_mut().loading = true;
+            guard.sync_ui_snapshot(None);
+            drop(guard);
+            let fetched = fetch_and_parse_url(&client, raw_url);
+            guard = match engine_lock().lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    return ToolResult {
+                        text: "browser mutex poisoned".into(),
+                        is_error: true,
+                    }
+                }
+            };
+            match fetched {
+                Ok((final_url, parsed_doc)) => {
+                    guard.apply_parsed_document(final_url.clone(), parsed_doc, true);
+                    action_desc = format!("Navigated to {final_url}");
+                }
+                Err(err) => {
+                    guard.active_tab_mut().loading = false;
+                    guard.sync_ui_snapshot(Some(err.clone()));
+                    return ToolResult {
+                        text: err,
+                        is_error: true,
+                    };
+                }
             }
-            let url_now = guard.active_tab_mut().url.clone();
-            action_desc = format!("Navigated to {url_now}");
         }
         "new_tab" => {
             let new_id = format!("tab-{}", guard.next_tab_num);

@@ -785,8 +785,9 @@ function wireServiceWorker() {
 async function autoCheckUpdate() {
   try {
     if (!updater.shouldAutoCheck(app.settings)) return;
-    if (!app.settings.githubToken) return; // dépôt privé : sans jeton, 404 garanti
-    const res = await updater.checkForUpdate(app.settings);
+    const token = app.settings.githubToken || updater.defaultUpdateToken();
+    if (!token) return;
+    const res = await updater.checkForUpdate({ ...app.settings, githubToken: token });
     if (!res || !res.ok) return;
     app.setSettings({ lastUpdateCheck: Date.now() }, { silent: true });
     if (!res.updateAvailable) return;

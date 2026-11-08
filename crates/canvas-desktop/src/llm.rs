@@ -496,6 +496,37 @@ pub fn normalize_wire_model_for_endpoint(base_url: &str, model: &str, effort: &s
     clean.to_string()
 }
 
+fn shared_streaming_client() -> Result<reqwest::blocking::Client, String> {
+    static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c.clone());
+    }
+    let built = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(600))
+        .pool_max_idle_per_host(8)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .tcp_keepalive(Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let _ = CLIENT.set(built.clone());
+    Ok(built)
+}
+
+/// Computes exponential backoff with deterministic pseudo-jitter and optional `Retry-After` header override (Improvement 42).
+pub fn compute_retry_backoff_ms(attempt: u64, retry_after_secs: Option<u64>) -> u64 {
+    if let Some(secs) = retry_after_secs {
+        return (secs.clamp(1, 60)) * 1_000;
+    }
+    let base_ms = 1_200u64.saturating_mul(1u64 << attempt.min(4));
+    let jitter_ms = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.subsec_nanos() as u64) % 600)
+        .unwrap_or(250))
+    .min(600);
+    (base_ms + jitter_ms).min(20_000)
+}
+
 /// Streams a chat completion with an explicit reasoning effort (`"none" | "low" | "medium" | "high" | "max"`).
 pub fn complete_streaming_with_effort(
     base_url: &str,
@@ -512,19 +543,16 @@ pub fn complete_streaming_with_effort(
 
     let effort = normalize_reasoning_effort(reasoning_effort);
     let want_reasoning = effort != "none";
-    let client = reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(600))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = shared_streaming_client()?;
     let base_lower = base_url.to_ascii_lowercase();
     let is_deepseek = base_lower.contains("api.deepseek.com");
     let is_openrouter = base_lower.contains("openrouter.ai");
+    let is_anthropic = base_lower.contains("api.anthropic.com");
     let is_gemini = base_lower.contains("generativelanguage.googleapis.com");
     let is_openai = base_lower.contains("api.openai.com");
     let model_lower = model.trim().to_ascii_lowercase();
-    let use_ephemeral_cache =
-        is_openrouter && (model_lower.starts_with("anthropic/") || model_lower.contains("claude"));
+    let use_ephemeral_cache = (is_openrouter || is_anthropic)
+        && (model_lower.starts_with("anthropic/") || model_lower.contains("claude"));
 
     let wire_model_owned = normalize_wire_model_for_endpoint(base_url, model, effort);
     let mut wire_model = wire_model_owned.as_str();
@@ -632,19 +660,22 @@ pub fn complete_streaming_with_effort(
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let mut last_error = String::new();
     let mut downgraded_400 = false;
+    let mut retry_after_hint: Option<u64> = None;
     for attempt in 0..4u64 {
         if cancel.load(Ordering::Relaxed) {
             return Err("cancelled".into());
         }
         if attempt > 0 && !downgraded_400 {
-            sleep(Duration::from_secs(2 * attempt));
+            let delay_ms = compute_retry_backoff_ms(attempt, retry_after_hint.take());
+            sleep(Duration::from_millis(delay_ms));
         }
         downgraded_400 = false;
         let req_url = url.clone();
         let req_key = api_key.trim().to_string();
         let req_body = body.clone();
         let req_client = client.clone();
-        let (chunk_tx, chunk_rx) = std::sync::mpsc::channel::<Result<Vec<u8>, (bool, String)>>();
+        let (chunk_tx, chunk_rx) =
+            std::sync::mpsc::sync_channel::<Result<Vec<u8>, (bool, Option<u64>, String)>>(256);
         std::thread::spawn(move || {
             let mut req = req_client.post(&req_url);
             if !req_key.is_empty() {
@@ -662,18 +693,23 @@ pub fn complete_streaming_with_effort(
             let mut response = match req.json(&req_body).send() {
                 Ok(resp) => resp,
                 Err(error) => {
-                    let _ = chunk_tx.send(Err((true, error.to_string())));
+                    let _ = chunk_tx.send(Err((true, None, error.to_string())));
                     return;
                 }
             };
             let status = response.status();
-            if status.as_u16() == 429 || status.is_server_error() {
-                let _ = chunk_tx.send(Err((true, format!("{status}"))));
+            let retry_after = response
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            if status.as_u16() == 429 || status.as_u16() == 529 || status.is_server_error() {
+                let _ = chunk_tx.send(Err((true, retry_after, format!("{status}"))));
                 return;
             }
             if !status.is_success() {
                 let text = response.text().unwrap_or_default();
-                let _ = chunk_tx.send(Err((false, error_text(status, &text))));
+                let _ = chunk_tx.send(Err((false, None, error_text(status, &text))));
                 return;
             }
             let mut buf = [0u8; 4096];
@@ -689,7 +725,7 @@ pub fn complete_streaming_with_effort(
                         }
                     }
                     Err(e) => {
-                        let _ = chunk_tx.send(Err((false, e.to_string())));
+                        let _ = chunk_tx.send(Err((false, None, e.to_string())));
                         break;
                     }
                 }
@@ -723,12 +759,13 @@ pub fn complete_streaming_with_effort(
             let bytes = match incoming {
                 Ok(bytes) if bytes.is_empty() => break,
                 Ok(bytes) => bytes,
-                Err((true, retry_err)) => {
+                Err((true, ra, retry_err)) => {
+                    retry_after_hint = ra;
                     last_error = retry_err;
                     retry_needed = true;
                     break;
                 }
-                Err((false, fatal_err)) => {
+                Err((false, _ra, fatal_err)) => {
                     if attempt == 0 {
                         if is_deepseek && wire_model.eq_ignore_ascii_case("deepseek-reasoner") {
                             wire_model = "deepseek-chat";
@@ -756,8 +793,14 @@ pub fn complete_streaming_with_effort(
                     return Err(fatal_err);
                 }
             };
-            raw.extend_from_slice(&bytes);
+            if raw.len() < 8 * 1024 * 1024 {
+                raw.extend_from_slice(&bytes);
+            }
             line_buf.extend_from_slice(&bytes);
+            // Cap single SSE line buffer at 4 MiB to prevent OOM on malformed streams without '\n' (Bug 1.3)
+            if line_buf.len() > 4 * 1024 * 1024 && !line_buf.contains(&b'\n') {
+                return Err("SSE stream exceeded maximum line length (4 MiB without newline)".into());
+            }
             while let Some(position) = line_buf.iter().position(|&b| b == b'\n') {
                 let line = String::from_utf8_lossy(&line_buf[..position])
                     .trim_end()
@@ -1205,8 +1248,10 @@ fn complete_gemini_code_assist_streaming(
     }
 
     let mut cur_token = access_token.trim().to_string();
-    let mut cur_project = if project_id.trim().is_empty() {
-        "rising-fact-p41fc".to_string()
+    let mut cur_project = if project_id.trim().is_empty()
+        || project_id.trim().eq_ignore_ascii_case("rising-fact-p41fc")
+    {
+        "bamboo-precept-lgxtn".to_string()
     } else {
         project_id.trim().to_string()
     };
@@ -1216,44 +1261,70 @@ fn complete_gemini_code_assist_streaming(
     let mut active_response = None;
     let mut served_model_id = primary_model.clone();
 
+    let stream_endpoints = [
+        "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+        "https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+    ];
+
     let mut idx = 0;
     while idx < candidate_models.len() {
         let candidate_model = &candidate_models[idx];
         let envelope = json!({
             "project": cur_project,
             "model": candidate_model,
+            "userAgent": "antigravity",
+            "requestType": "agent",
+            "requestId": format!("req-{}", uuid::Uuid::new_v4().simple()),
             "request": req_inner,
         });
 
-        let resp_res = client
-            .post("https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse")
-            .bearer_auth(&cur_token)
-            .header("Content-Type", "application/json")
-            .header("Accept", "text/event-stream")
-            .header("User-Agent", "google-api-nodejs-client/9.15.1")
-            .header(
-                "X-Goog-Api-Client",
-                "google-cloud-sdk vscode_cloudshelleditor/0.1",
-            )
-            .json(&envelope)
-            .send();
+        let mut got_response = None;
+        let mut status_code = 0u16;
+        let mut err_body = String::new();
 
-        let response = match resp_res {
-            Ok(r) => r,
-            Err(e) => return Err(e.to_string()),
-        };
+        for endpoint in stream_endpoints {
+            let resp_res = client
+                .post(endpoint)
+                .bearer_auth(&cur_token)
+                .header("Content-Type", "application/json")
+                .header("Accept", "text/event-stream")
+                .header("User-Agent", crate::providers::ANTIGRAVITY_USER_AGENT)
+                .json(&envelope)
+                .send();
 
-        let status = response.status();
-        if status.is_success() {
+            let response = match resp_res {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = e.to_string();
+                    continue;
+                }
+            };
+
+            let status = response.status();
+            if status.is_success() {
+                got_response = Some(response);
+                break;
+            }
+            status_code = status.as_u16();
+            err_body = response.text().unwrap_or_default();
+            last_err = error_text(status, &err_body);
+            // If it's an auth/license error (401/403), don't waste time hitting the second endpoint with the same token
+            if status_code == 401 || status_code == 403 {
+                break;
+            }
+        }
+
+        if let Some(response) = got_response {
             served_model_id = candidate_model.clone();
             active_response = Some(response);
             break;
         }
 
-        let err_body = response.text().unwrap_or_default();
-        last_err = error_text(status, &err_body);
+        let is_license_3501 = status_code == 403
+            && (err_body.contains("3501")
+                || err_body.to_ascii_lowercase().contains("valid license"));
 
-        if (status.as_u16() == 401 || status.as_u16() == 403) && !refreshed_auth {
+        if (status_code == 401 || status_code == 403) && !refreshed_auth {
             refreshed_auth = true;
             if let Some((new_tok, new_proj)) = crate::providers::force_refresh_gemini_oauth_token()
             {
@@ -1262,10 +1333,17 @@ fn complete_gemini_code_assist_streaming(
                     cur_project = new_proj;
                 }
                 continue;
+            } else {
+                let rediscovered =
+                    crate::providers::discover_or_onboard_gemini_project(client, &cur_token);
+                if !rediscovered.is_empty() && rediscovered != cur_project {
+                    cur_project = rediscovered;
+                    continue;
+                }
             }
         }
 
-        if status.as_u16() == 401 && !reauthed_browser {
+        if (status_code == 401 || is_license_3501) && !reauthed_browser {
             reauthed_browser = true;
             if let Ok((new_tok, _)) = crate::providers::start_browser_oauth_flow("gemini") {
                 let mut cfg = crate::providers::LlmConfig::load();
@@ -1440,17 +1518,13 @@ pub fn test_connection(base_url: &str, api_key: &str, model: &str) -> Result<u12
         let (mut fresh_tok, _proj) = crate::providers::ensure_fresh_gemini_oauth_session(api_key);
         let send_load = |tok: &str| {
             client
-                .post("https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist")
+                .post("https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist")
                 .bearer_auth(tok.trim())
                 .header("Content-Type", "application/json")
-                .header("User-Agent", "google-api-nodejs-client/9.15.1")
-                .header(
-                    "X-Goog-Api-Client",
-                    "google-cloud-sdk vscode_cloudshelleditor/0.1",
-                )
+                .header("User-Agent", crate::providers::ANTIGRAVITY_USER_AGENT)
                 .json(&json!({
                     "metadata": {
-                        "ideType": "IDE_UNSPECIFIED",
+                        "ideType": "ANTIGRAVITY",
                         "platform": "PLATFORM_UNSPECIFIED",
                         "pluginType": "GEMINI"
                     }

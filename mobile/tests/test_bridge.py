@@ -244,6 +244,90 @@ class BridgeTest(unittest.TestCase):
         status, payload, _ = http(f"{self.base}/api/nope")
         self.assertEqual(status, 404)
 
+    def test_conversation_detail_and_after_seq_differential_sync(self):
+        status, payload, _ = http(f"{self.base}/api/conversations/{self.conv_id}")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["id"], self.conv_id)
+        self.assertTrue(isinstance(payload["events"], list))
+        self.assertEqual(len(payload["events"]), 4)
+        self.assertEqual(payload["last_seq"], 3)
+
+        status, diff_payload, _ = http(f"{self.base}/api/conversations/{self.conv_id}?after_seq=1")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(diff_payload["events"]), 2)
+        self.assertEqual(diff_payload["events"][0]["kind"], "ObservationEvent")
+        self.assertEqual(diff_payload["events"][1]["kind"], "MessageEvent")
+
+        status, empty_diff, _ = http(f"{self.base}/api/conversations/{self.conv_id}?after_seq=3")
+        self.assertEqual(status, 200)
+        self.assertEqual(empty_diff["events"], [])
+
+    def test_messages_idempotency_key_deduplicates_replays(self):
+        idem_key = f"idem-{int(time.time() * 1000)}-abc"
+        status1, payload1, _ = http(
+            f"{self.base}/api/conversations/{self.conv_id}/messages",
+            method="POST",
+            body={"text": "message hors-ligne rejoué", "submit": True},
+            headers={"X-Idempotency-Key": idem_key},
+        )
+        self.assertEqual(status1, 200)
+        self.assertTrue(payload1["ok"])
+        self.assertFalse(payload1.get("deduplicated", False))
+        self.assertEqual(payload1.get("idempotency_key"), idem_key)
+
+        status_after1, detail1, _ = http(f"{self.base}/api/conversations/{self.conv_id}?after_seq=3")
+        self.assertEqual(status_after1, 200)
+        count_after_first = len(detail1["events"])
+        self.assertGreaterEqual(count_after_first, 1)
+
+        # Replay with the exact same X-Idempotency-Key -> must deduplicate
+        status2, payload2, _ = http(
+            f"{self.base}/api/conversations/{self.conv_id}/messages",
+            method="POST",
+            body={"text": "message hors-ligne rejoué", "submit": True},
+            headers={"X-Idempotency-Key": idem_key},
+        )
+        self.assertEqual(status2, 200)
+        self.assertTrue(payload2["ok"])
+        self.assertTrue(payload2.get("deduplicated"))
+        self.assertEqual(payload2.get("idempotency_key"), idem_key)
+
+        status_after2, detail2, _ = http(f"{self.base}/api/conversations/{self.conv_id}?after_seq=3")
+        self.assertEqual(status_after2, 200)
+        self.assertEqual(len(detail2["events"]), count_after_first)
+
+        # Clean up the added event file so other tests see the original 4 events if needed
+        conv_events = self.tmp / "dev_conversations" / self.conv_id / "events"
+        for f in conv_events.glob("event-00004-*.json"):
+            f.unlink(missing_ok=True)
+
+    def test_default_data_dir_cross_platform(self):
+        import importlib.util
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("bridge_mod", str(BRIDGE))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with mock.patch.object(mod.sys, "platform", "linux"), mock.patch.object(mod.os, "name", "posix"):
+            with mock.patch.dict(mod.os.environ, {"XDG_DATA_HOME": "/tmp/custom-xdg"}, clear=False):
+                self.assertEqual(mod._default_data_dir(), Path("/tmp/custom-xdg/.MashFlow"))
+            with mock.patch.dict(mod.os.environ, {"XDG_DATA_HOME": ""}, clear=False):
+                self.assertEqual(mod._default_data_dir(), Path.home() / ".local" / "share" / ".MashFlow")
+
+        with mock.patch.object(mod.sys, "platform", "darwin"), mock.patch.object(mod.os, "name", "posix"):
+            self.assertEqual(
+                mod._default_data_dir(),
+                Path.home() / "Library" / "Application Support" / ".MashFlow",
+            )
+
+        with mock.patch.object(mod.sys, "platform", "win32"):
+            with mock.patch.dict(mod.os.environ, {"APPDATA": "C:/Users/Test/AppData/Roaming"}, clear=False):
+                self.assertEqual(
+                    mod._default_data_dir(),
+                    Path("C:/Users/Test/AppData/Roaming") / ".MashFlow",
+                )
+
 
 class AuthTest(unittest.TestCase):
     """The pairing code must gate every /api route."""

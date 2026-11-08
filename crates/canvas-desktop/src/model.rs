@@ -31,11 +31,29 @@ pub fn normalize_workspace_path(raw: &str) -> String {
             format!("{drive}:/")
         };
     }
-    if cfg!(windows) {
+    let normalized = if cfg!(windows) {
         trimmed.replace('/', "\\")
     } else {
         trimmed.to_string()
+    };
+    let lower = normalized.to_ascii_lowercase().replace('/', "\\");
+    for marker in ["\\documents\\mashflow-projects\\", "\\documents\\mashflow-projects"] {
+        if let Some(idx) = lower.find(marker) {
+            let suffix = normalized[idx + marker.len()..].trim_matches(['/', '\\']);
+            let target = if suffix.is_empty() {
+                crate::store::data_dir().join("projects")
+            } else {
+                crate::store::data_dir().join("projects").join(suffix)
+            };
+            let target_str = target.to_string_lossy().into_owned();
+            return if cfg!(windows) {
+                target_str.replace('/', "\\")
+            } else {
+                target_str
+            };
+        }
     }
+    normalized
 }
 
 pub fn is_internal_sandbox_workspace(path: &str) -> bool {

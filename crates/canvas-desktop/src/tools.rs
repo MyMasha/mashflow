@@ -83,7 +83,54 @@ fn redact_secrets(mut text: String, secrets: &BTreeMap<String, String>) -> Strin
             text = text.replace(trimmed, "[REDACTED]");
         }
     }
-    text
+    openhands_types::redact_secrets(&text, &[])
+}
+
+/// Validates tool arguments against the declared JSON schema (required fields and primitive types)
+/// before executing a tool (Improvement 57).
+pub fn validate_tool_call_schema(name: &str, args: &Value) -> Result<(), String> {
+    if !args.is_object() && !args.is_null() {
+        return Err(format!("tool '{name}' arguments must be a JSON object"));
+    }
+    for def in definitions() {
+        let fn_obj = &def["function"];
+        if fn_obj["name"].as_str() == Some(name) {
+            if let Some(req_arr) = fn_obj["parameters"]["required"].as_array() {
+                for req in req_arr.iter().filter_map(Value::as_str) {
+                    if args.get(req).is_none_or(Value::is_null) {
+                        return Err(format!("missing required parameter '{req}' for tool '{name}'"));
+                    }
+                }
+            }
+            if let Some(props) = fn_obj["parameters"]["properties"].as_object() {
+                if let Some(arg_obj) = args.as_object() {
+                    for (k, v) in arg_obj {
+                        if v.is_null() {
+                            continue;
+                        }
+                        if let Some(expected_type) = props.get(k).and_then(|p| p.get("type")).and_then(Value::as_str) {
+                            let valid = match expected_type {
+                                "string" => v.is_string(),
+                                "integer" => v.is_i64() || v.is_u64(),
+                                "number" => v.is_number(),
+                                "boolean" => v.is_boolean(),
+                                "array" => v.is_array(),
+                                "object" => v.is_object(),
+                                _ => true,
+                            };
+                            if !valid {
+                                return Err(format!(
+                                    "parameter '{k}' for tool '{name}' must have type '{expected_type}'"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            break;
+        }
+    }
+    Ok(())
 }
 
 pub fn definitions() -> Vec<Value> {
@@ -433,11 +480,20 @@ fn resolve(cwd: &Path, raw: &str) -> PathBuf {
 
 /// Protects the application's own `.MashFlow` secret/config directory from agent access
 /// (and the legacy `.MashNey` one, still present after the rename migration),
-/// while allowing isolated VM sandbox workspaces under `.MashFlow/workspaces`.
+/// while allowing isolated VM sandbox workspaces under `.MashFlow/workspaces` and
+/// user/GitHub projects under `.MashFlow/projects`.
 pub fn is_protected_path(target: &Path) -> bool {
     let target_key = path_key(target);
     let vm_workspaces_key = path_key(&crate::store::data_dir().join("workspaces"));
     if is_path_within(&vm_workspaces_key, &target_key) {
+        return false;
+    }
+    let projects_key = path_key(&crate::store::projects_dir());
+    if is_path_within(&projects_key, &target_key) {
+        return false;
+    }
+    let repos_key = path_key(&crate::store::data_dir().join("repos"));
+    if is_path_within(&repos_key, &target_key) {
         return false;
     }
     let app_key = path_key(&crate::store::data_dir());
@@ -526,9 +582,121 @@ fn check_vm_access(
     Ok(())
 }
 
+/// Detects attempts to spawn an external visible terminal window or detached console process
+/// (`Start-Process`, `start cmd`, `cmd /c start`, `wt.exe`, `conhost.exe`, etc.) that would
+/// run outside the hidden MashFlow VM sandbox.
+pub fn is_external_terminal_escape(command: &str) -> Option<&'static str> {
+    let lower = command.to_ascii_lowercase();
+    let compact: String = lower.split_whitespace().collect::<Vec<_>>().join(" ");
+    for (pattern, label) in [
+        ("start-process", "Start-Process external window"),
+        ("cmd /c start", "cmd /c start external window"),
+        ("cmd.exe /c start", "cmd.exe /c start external window"),
+        ("cmd /k ", "interactive cmd /k console"),
+        ("cmd.exe /k ", "interactive cmd.exe /k console"),
+        ("wt.exe", "Windows Terminal external window"),
+        ("conhost.exe", "conhost external console"),
+        ("conhost ", "conhost external console"),
+        ("-newwindow", "PowerShell -NewWindow"),
+        ("-windowstyle normal", "visible -WindowStyle Normal"),
+        ("-windowstyle maximized", "visible -WindowStyle Maximized"),
+        ("start powershell", "external PowerShell window"),
+        ("start pwsh", "external pwsh window"),
+        ("start cmd", "external cmd window"),
+        ("xterm", "external xterm window"),
+        ("gnome-terminal", "external gnome-terminal window"),
+        ("x-terminal-emulator", "external terminal emulator"),
+    ] {
+        if compact.contains(pattern) {
+            return Some(label);
+        }
+    }
+    // Check standalone `start` or `saps` at the beginning of a statement (`;`, `|`, `&&`, or line start)
+    for segment in lower.split([';', '\n', '\r', '|', '&']) {
+        let trimmed = segment.trim();
+        if trimmed.starts_with("saps ")
+            || trimmed.starts_with("wt ")
+            || trimmed == "start"
+            || trimmed.starts_with("start \"\"")
+            || trimmed.starts_with("start '")
+        {
+            return Some("detached console / external terminal launch");
+        }
+    }
+    None
+}
+
+/// Returns `true` if `command` is a project compilation, build, test suite, or package install
+/// command that legitimately takes longer than a quick shell utility and streams progress output.
+pub fn is_compilation_or_build_command(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    let markers = [
+        "cargo build",
+        "cargo check",
+        "cargo test",
+        "cargo clippy",
+        "cargo run",
+        "cargo install",
+        "cargo bench",
+        "cargo doc",
+        "rustc ",
+        "npm run build",
+        "npm install",
+        "npm ci",
+        "npm test",
+        "pnpm build",
+        "pnpm install",
+        "pnpm test",
+        "yarn build",
+        "yarn install",
+        "yarn test",
+        "bun build",
+        "bun install",
+        "bun test",
+        "npx tsc",
+        "tsc ",
+        "vite build",
+        "next build",
+        "webpack",
+        "gradle",
+        "gradlew",
+        "mvn ",
+        "dotnet build",
+        "dotnet test",
+        "dotnet publish",
+        "msbuild",
+        "cmake",
+        "make ",
+        "ninja",
+        "go build",
+        "go test",
+        "pytest",
+        "pip install",
+        "uv pip",
+        "uv sync",
+        "uv build",
+        "flutter build",
+        "flutter test",
+        "xcodebuild",
+        "pyinstaller",
+        "maturin",
+        "trunk build",
+        "wasm-pack",
+    ];
+    markers.iter().any(|m| lower.contains(m))
+        || lower.trim() == "make"
+        || lower.trim() == "tsc"
+        || lower.trim() == "pytest"
+}
+
 /// Inspects a shell command before execution when `restrict_to_workspace` is active
 /// to prevent reading, modifying, or cd-ing into directories outside the mounted VM roots.
 fn verify_command_within_vm(command: &str, cwd: &Path, policy: &ToolPolicy) -> Option<String> {
+    if let Some(reason) = is_external_terminal_escape(command) {
+        return Some(format!(
+            "[🔒 SANDBOX VM] command blocked: opening a real external terminal or detached process ({reason}) outside the VM is strictly forbidden. Run the command directly inside `terminal` (compilation commands automatically extend their timeout up to 900s while active)."
+        ));
+    }
     if !policy.restrict_to_workspace {
         return None;
     }
@@ -542,10 +710,12 @@ fn verify_command_within_vm(command: &str, cwd: &Path, policy: &ToolPolicy) -> O
         "environment]::getfolderpath",
         "invoke-wmimethod",
         "invoke-cimmethod",
+        "-encodedcommand",
+        "frombase64string",
     ] {
         if lower.contains(escape_primitive) {
             return Some(format!(
-                "[🔒 SANDBOX VM] command blocked: direct .NET/WMI escape primitive '{escape_primitive}' is forbidden inside the workspace sandbox ({}).",
+                "[🔒 SANDBOX VM] command blocked: direct .NET/WMI/encoded escape primitive '{escape_primitive}' is forbidden inside the workspace sandbox ({}).",
                 mounted_roots_label(&clean_cwd, policy)
             ));
         }
@@ -777,6 +947,11 @@ pub fn is_dangerous_command(command: &str) -> Option<&'static str> {
         (".mashney", "access to protected application data"),
         ("secret-key.txt", "access to protected application secret key"),
         ("oauth_creds.json", "access to protected OAuth credentials"),
+        ("-encodedcommand", "obfuscated PowerShell encoded command"),
+        ("| iex", "piped remote code execution"),
+        ("| invoke-expression", "piped remote code execution"),
+        ("| sh", "piped shell execution"),
+        ("| bash", "piped bash execution"),
     ];
     for (needle, reason) in patterns {
         if compact.contains(needle) {
@@ -802,9 +977,17 @@ pub fn execute_with_policy(
     cancel: &AtomicBool,
     policy: &ToolPolicy,
 ) -> ToolResult {
+    if let Err(schema_err) = validate_tool_call_schema(name, args) {
+        return err(schema_err);
+    }
     match name {
         "terminal" => match str_arg(args, "command") {
             Some(command) => {
+                if let Some(escape_reason) = is_external_terminal_escape(command) {
+                    return err(format!(
+                        "[🔒 SANDBOX VM] command blocked: opening an external terminal window or detached process ({escape_reason}) outside the VM is forbidden. Execute the command directly inside `terminal` (build/compilation commands automatically extend their timeout up to 900s while active)."
+                    ));
+                }
                 if policy.block_dangerous_commands {
                     if let Some(reason) = is_dangerous_command(command) {
                         return err(format!(
@@ -815,16 +998,27 @@ pub fn execute_with_policy(
                 if let Some(vm_err) = verify_command_within_vm(command, cwd, policy) {
                     return err(vm_err);
                 }
-                let max_cap = if policy.max_command_timeout_secs > 0 {
-                    policy.max_command_timeout_secs.clamp(15, 300)
+                let is_build = is_compilation_or_build_command(command);
+                let base_cap = if policy.max_command_timeout_secs > 0 {
+                    policy.max_command_timeout_secs.clamp(15, 900)
                 } else {
-                    90
+                    120
+                };
+                let max_cap = if is_build {
+                    base_cap.max(600)
+                } else {
+                    base_cap
+                };
+                let default_timeout = if is_build {
+                    base_cap.max(300)
+                } else {
+                    base_cap
                 };
                 let timeout = args
                     .get("timeout")
                     .and_then(Value::as_u64)
-                    .unwrap_or(max_cap)
-                    .clamp(1, max_cap);
+                    .unwrap_or(default_timeout)
+                    .clamp(if is_build { 180 } else { 1 }, max_cap);
                 run_command(
                     command,
                     cwd,
@@ -889,7 +1083,8 @@ pub fn execute_with_policy(
 
 fn build_powershell_vm_script(command: &str) -> String {
     // Minimalist zero-overhead PowerShell Sandbox VM prelude:
-    // locks Set-Location / Push-Location (`cd`, `chdir`, `sl`, `pushd`) to $env:MASH_VM_ROOTS.
+    // locks Set-Location / Push-Location (`cd`, `chdir`, `sl`, `pushd`) to $env:MASH_VM_ROOTS
+    // and blocks external window creation via Start-Process / start / saps.
     let prelude = r#"function __MashCheckVmPath([string]$Target) {
   if ([string]::IsNullOrWhiteSpace($env:MASH_VM_ROOTS)) { return $true }
   $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Target).TrimEnd('\','/').ToLowerInvariant()
@@ -901,6 +1096,9 @@ fn build_powershell_vm_script(command: &str) -> String {
 }
 function Set-Location { param([Parameter(Position=0,ValueFromPipeline=$true)][string]$Path = $env:MASH_VM_PRIMARY) if (__MashCheckVmPath $Path) { Microsoft.PowerShell.Management\Set-Location -LiteralPath $Path } }
 function Push-Location { param([Parameter(Position=0)][string]$Path) if (__MashCheckVmPath $Path) { Microsoft.PowerShell.Management\Push-Location -LiteralPath $Path } }
+function Start-Process { throw "[SANDBOX VM] Start-Process / external window creation is forbidden inside the MashFlow VM. Execute commands directly in the current shell." }
+Set-Alias -Name start -Value Start-Process -Force -Scope Global -ErrorAction SilentlyContinue
+Set-Alias -Name saps -Value Start-Process -Force -Scope Global -ErrorAction SilentlyContinue
 "#;
     format!("{prelude}\n{command}")
 }
@@ -988,6 +1186,7 @@ fn run_command(
     let clean_cwd = coerce_windows_drive_root(cwd);
     let command_owned = rewrite_msedge_to_mashflow(command);
     let command = command_owned.as_str();
+    let is_build = is_compilation_or_build_command(command);
     let mut allowed_roots = Vec::new();
     for k in [path_key(&clean_cwd), logical_path_key(&clean_cwd)] {
         if !k.is_empty() && !allowed_roots.contains(&k) {
@@ -1008,7 +1207,14 @@ fn run_command(
         } else {
             command.to_string()
         };
-        c.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+        c.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &script,
+        ]);
         c
     } else {
         let mut c = Command::new("sh");
@@ -1023,7 +1229,12 @@ fn run_command(
     cmd.current_dir(&clean_cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .env("CI", "true")
+        .env("CARGO_TERM_COLOR", "never")
+        .env("CARGO_TERM_PROGRESS_WHEN", "never")
+        .env("NPM_CONFIG_YES", "true")
+        .env("NEXT_TELEMETRY_DISABLED", "1");
     if let Some(browser_bin) = crate::browser::ensure_mashflow_browser_binary() {
         cmd.env("MASHFLOW_BROWSER_PATH", browser_bin);
     }
@@ -1059,15 +1270,20 @@ fn run_command(
     let err_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
     let out_done = std::sync::Arc::new(AtomicBool::new(false));
     let err_done = std::sync::Arc::new(AtomicBool::new(false));
+    let last_activity = std::sync::Arc::new(std::sync::Mutex::new(Instant::now()));
     {
         let out_buf = out_buf.clone();
         let out_done = out_done.clone();
+        let last_activity = last_activity.clone();
         std::thread::spawn(move || {
             if let Some(s) = stdout.as_mut() {
                 let mut chunk = [0u8; 4096];
                 while let Ok(n) = s.read(&mut chunk) {
                     if n == 0 {
                         break;
+                    }
+                    if let Ok(mut ts) = last_activity.lock() {
+                        *ts = Instant::now();
                     }
                     if let Ok(mut b) = out_buf.lock() {
                         if b.len() < MAX_OUTPUT * 2 {
@@ -1082,12 +1298,16 @@ fn run_command(
     {
         let err_buf = err_buf.clone();
         let err_done = err_done.clone();
+        let last_activity = last_activity.clone();
         std::thread::spawn(move || {
             if let Some(s) = stderr.as_mut() {
                 let mut chunk = [0u8; 4096];
                 while let Ok(n) = s.read(&mut chunk) {
                     if n == 0 {
                         break;
+                    }
+                    if let Ok(mut ts) = last_activity.lock() {
+                        *ts = Instant::now();
                     }
                     if let Ok(mut b) = err_buf.lock() {
                         if b.len() < MAX_OUTPUT * 2 {
@@ -1100,6 +1320,16 @@ fn run_command(
         });
     }
     let started = Instant::now();
+    let hard_wall_cap = if is_build {
+        timeout.max(Duration::from_secs(900))
+    } else {
+        timeout
+    };
+    let idle_limit = if is_build {
+        timeout.max(Duration::from_secs(240))
+    } else {
+        timeout
+    };
     let mut note = String::new();
     let mut timed_out = false;
     let status = loop {
@@ -1112,13 +1342,18 @@ fn run_command(
             kill_process_tree(&mut child);
             return err("[command cancelled]");
         }
-        if started.elapsed() > timeout {
+        let idle_elapsed = last_activity
+            .lock()
+            .map(|ts| ts.elapsed())
+            .unwrap_or_else(|_| started.elapsed());
+        let total_elapsed = started.elapsed();
+        if idle_elapsed > idle_limit || total_elapsed > hard_wall_cap {
             timed_out = true;
             kill_process_tree(&mut child);
             note = format!(
-                "\n[🛑 DIRECTEUR IA — WATCHDOG TIMEOUT ({}s): La commande est restée bloquée plus de {}s et a été interrompue automatiquement par le Directeur IA. INTERDICTION de relancer la même commande bloquante (serveur infini, invite interactive ou processus gelé). Utilise une commande non-bloquante ou change d'approche.]",
-                timeout.as_secs(),
-                timeout.as_secs()
+                "\n[🛑 DIRECTEUR IA — WATCHDOG TIMEOUT ({}s total / {}s sans nouvelle sortie): La commande a été interrompue automatiquement. INTERDICTION STRICTE de relancer la même commande (ou une variante avec d'autres flags) et INTERDICTION d'ouvrir un terminal externe (`Start-Process` / `start` / `cmd` / `wt`). Si c'est une compilation lourde, cible uniquement le module concerné (ex: `cargo check -p <crate>`) ou modifie d'abord les fichiers nécessaires.]",
+                total_elapsed.as_secs(),
+                idle_elapsed.as_secs()
             );
             break None;
         }
@@ -1181,6 +1416,7 @@ pub fn compress_terminal_output(command: &str, raw: &str, exit_code: Option<i32>
     }
 
     let mut compiled_crates = 0usize;
+    let mut recent_compile_steps: Vec<&str> = Vec::new();
     let mut passed_tests = 0usize;
     let mut failed_tests = Vec::new();
     let mut kept_lines = Vec::new();
@@ -1196,6 +1432,10 @@ pub fn compress_terminal_output(command: &str, raw: &str, exit_code: Option<i32>
             || (trimmed.starts_with("Checking ") && !trimmed.contains("error"))
         {
             compiled_crates += 1;
+            recent_compile_steps.push(trimmed);
+            if recent_compile_steps.len() > 4 {
+                recent_compile_steps.remove(0);
+            }
             continue;
         }
         // 2. Collapse individual passing Rust / Node / Python test lines
@@ -1222,7 +1462,14 @@ pub fn compress_terminal_output(command: &str, raw: &str, exit_code: Option<i32>
 
     let mut header_parts = Vec::new();
     if compiled_crates > 0 {
-        header_parts.push(format!("{compiled_crates} build/check step(s) filtered"));
+        if exit_code.is_none() && !recent_compile_steps.is_empty() {
+            header_parts.push(format!(
+                "{compiled_crates} build/check step(s) filtered (last: {})",
+                recent_compile_steps.join(" -> ")
+            ));
+        } else {
+            header_parts.push(format!("{compiled_crates} build/check step(s) filtered"));
+        }
     }
     if passed_tests > 0 {
         header_parts.push(format!(
@@ -1230,7 +1477,6 @@ pub fn compress_terminal_output(command: &str, raw: &str, exit_code: Option<i32>
             failed_tests.len()
         ));
     }
-    let _ = exit_code;
     let mut out = format!("[auto-output-filter: {}]\n", header_parts.join(", "));
     out.push_str(&kept_lines.join("\n"));
     out
@@ -2307,6 +2553,33 @@ fn strip_html_tags(html: &str) -> String {
         .join("\n")
 }
 
+fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
+    let check_v4 = |v4: std::net::Ipv4Addr| {
+        let oct = v4.octets();
+        let is_cgnat = oct[0] == 100 && (oct[1] & 0xC0) == 64;
+        v4.is_link_local()
+            || v4.is_unspecified()
+            || v4.is_broadcast()
+            || v4.is_multicast()
+            || is_cgnat
+            || oct == [100, 100, 100, 200]
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => check_v4(v4),
+        std::net::IpAddr::V6(v6) => {
+            if v6.is_unspecified() || v6.is_multicast() || v6.is_unicast_link_local() {
+                return true;
+            }
+            if let Some(mapped) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+                if check_v4(mapped) {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
 pub(crate) fn is_blocked_remote_url(url: &reqwest::Url) -> bool {
     let Some(host) = url.host_str() else {
         return true;
@@ -2327,27 +2600,15 @@ pub(crate) fn is_blocked_remote_url(url: &reqwest::Url) -> bool {
         return true;
     }
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        let check_v4 = |v4: std::net::Ipv4Addr| {
-            v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || v4.octets() == [100, 100, 100, 200]
-        };
-        match ip {
-            std::net::IpAddr::V4(v4) => {
-                if check_v4(v4) {
+        return is_blocked_ip(ip);
+    }
+    // DNS rebinding guard: if hostname resolves locally, verify none of the resolved IPs are metadata/link-local/CGNAT.
+    if host != "localhost" {
+        let port = url.port_or_known_default().unwrap_or(443);
+        if let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), port)) {
+            for sock in addrs {
+                if is_blocked_ip(sock.ip()) {
                     return true;
-                }
-            }
-            std::net::IpAddr::V6(v6) => {
-                if v6.is_unspecified() || v6.is_multicast() || v6.is_unicast_link_local() {
-                    return true;
-                }
-                if let Some(mapped) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
-                    if check_v4(mapped) {
-                        return true;
-                    }
                 }
             }
         }
@@ -2475,13 +2736,22 @@ fn read_limited_response(resp: reqwest::blocking::Response, max: usize) -> Strin
     String::from_utf8_lossy(&buffer).into_owned()
 }
 
+static DDG_LINK_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+    Regex::new(r#"(?is)<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#)
+        .expect("valid DDG_LINK_RE")
+});
+static DDG_SNIPPET_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+    Regex::new(r#"(?is)<a[^>]*class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</a>"#)
+        .expect("valid DDG_SNIPPET_RE")
+});
+
 fn web_search_tool(args: &Value, cancel: &AtomicBool) -> ToolResult {
     let Some(query) = str_arg(args, "query") else {
         return err("missing 'query'");
     };
     if cancel.load(Ordering::Relaxed) {
         return err("[cancelled]");
-    }
+    };
     let max_results = args
         .get("max_results")
         .and_then(Value::as_u64)
@@ -2504,14 +2774,12 @@ fn web_search_tool(args: &Value, cancel: &AtomicBool) -> ToolResult {
     };
 
     let mut results = Vec::new();
-    let link_re = Regex::new(r#"(?is)<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#).unwrap();
-    let snippet_re = Regex::new(r#"(?is)<a[^>]*class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</a>"#).unwrap();
-    let snippets: Vec<String> = snippet_re
+    let snippets: Vec<String> = DDG_SNIPPET_RE
         .captures_iter(&html)
         .filter_map(|c| c.get(1).map(|m| strip_html_tags(m.as_str()).replace('\n', " ")))
         .collect();
 
-    for (idx, cap) in link_re.captures_iter(&html).enumerate() {
+    for (idx, cap) in DDG_LINK_RE.captures_iter(&html).enumerate() {
         if results.len() >= max_results {
             break;
         }
@@ -2605,14 +2873,19 @@ fn browse_url_tool(args: &Value, cancel: &AtomicBool) -> ToolResult {
                 .to_lowercase();
             let body = read_limited_response(resp, 5_000_000);
             if content_type.contains("json") || content_type.contains("text/plain") {
-                return ok(clip(&format!("### URL: {url} ({status})\n\n{body}")));
+                return ok(clip(&format!(
+                    "### URL: {url} ({status})\n<untrusted_external_content source=\"{url}\">\n{body}\n</untrusted_external_content>"
+                )));
             }
             let extracted = strip_html_tags(&body);
-            ok(clip(&format!("### Page Content ({url})\n\n{extracted}")))
+            ok(clip(&format!(
+                "### Page Content ({url})\n<untrusted_external_content source=\"{url}\">\n{extracted}\n</untrusted_external_content>"
+            )))
         }
         Err(e) => err(format!("failed to browse {url}: {e}")),
     }
 }
+
 
 fn sanitize_extension_slug(raw: &str) -> String {
     raw.trim()

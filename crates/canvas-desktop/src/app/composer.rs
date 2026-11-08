@@ -1333,13 +1333,10 @@ impl DesktopApp {
         left_x: f32,
         center_y: f32,
     ) -> egui::Rect {
-        let raw_model = self
-            .model_name()
-            .unwrap_or_else(|| "Gemini 2.5 Pro".to_string());
+        let (active_prov_id, raw_model) = self.active_conversation_provider_and_model();
         let display_model = ellipsize(&raw_model, 26);
         let font = theme::semibold(12.0);
         let is_open = self.model_menu_open.is_some();
-        let active_prov_id = self.llm.active.clone();
         let gal = ui.painter().layout_no_wrap(display_model, font, TEXT);
         let pill_rect = egui::Rect::from_min_size(
             egui::pos2(left_x, center_y - 14.0),
@@ -1429,8 +1426,7 @@ impl DesktopApp {
             let mut trigger_oauth = false;
             let mut chosen_model: Option<(String, String)> = None;
             let mut switch_prov_only: Option<&'static str> = None;
-            let active_prov = self.llm.active.clone();
-            let active_model = self.llm.model();
+            let (active_prov, active_model) = self.active_conversation_provider_and_model();
             let is_fetching = self.fetching_models_for.contains(&active_prov);
 
             let area = egui::Area::new(egui::Id::new(("model-selector-popup", id_salt)))
@@ -1567,11 +1563,13 @@ impl DesktopApp {
                             });
                             pui.add_space(3.0);
                             let mut models: Vec<(String, String, String)> = Vec::new();
+                            let active_prov_label =
+                                providers::provider(&active_prov).label.to_string();
                             for m in self.llm.available_models(&active_prov) {
                                 models.push((
                                     active_prov.clone(),
                                     m,
-                                    self.llm.info().label.to_string(),
+                                    active_prov_label.clone(),
                                 ));
                             }
                             for p in providers::PROVIDERS {
@@ -1695,37 +1693,13 @@ impl DesktopApp {
                 self.refresh_provider_models(&active_prov, false);
             }
             if let Some(p_id) = switch_prov_only {
-                self.llm.active = p_id.to_string();
-                let default_m = providers::provider(p_id).default_model.to_string();
-                let m = {
-                    let e = self.llm.entry_mut(p_id);
-                    if e.model.trim().is_empty() {
-                        e.model = default_m;
-                    }
-                    e.model.clone()
-                };
-                if self.llm.entry_mut(p_id).api_key.trim().is_empty() {
-                    if let Some((token, _)) = providers::try_detect_cli_or_env_token(p_id) {
-                        self.llm.entry_mut(p_id).api_key = token;
-                    }
-                }
-                self.llm.save();
-                self.record_model_on_open_conversation(&m);
-                self.invalidate_context_tokens();
+                let m = self.llm.model_for(p_id);
+                self.set_current_screen_model(p_id, &m);
                 self.refresh_provider_models(p_id, true);
             }
             if let Some((p_id, m_name)) = chosen_model {
-                self.llm.active = p_id.clone();
-                self.llm.entry_mut(&p_id).model = m_name.clone();
-                if self.llm.entry_mut(&p_id).api_key.trim().is_empty() {
-                    if let Some((token, _)) = providers::try_detect_cli_or_env_token(&p_id) {
-                        self.llm.entry_mut(&p_id).api_key = token;
-                    }
-                }
-                self.llm.save();
-                self.record_model_on_open_conversation(&m_name);
-                self.invalidate_context_tokens();
-                self.toast(format!("Modèle actif : {m_name}"), false);
+                self.set_current_screen_model(&p_id, &m_name);
+                self.toast(format!("Modèle de cette conversation : {m_name}"), false);
             }
             if open_full_settings {
                 self.settings_section = 0;
@@ -2115,17 +2089,17 @@ impl DesktopApp {
 
     pub(super) fn switch_model_from_slash(&mut self, raw_arg: &str) {
         let arg = raw_arg.trim();
+        if arg.is_empty() {
+            return;
+        }
         if let Some((prov, model)) = arg.split_once(':') {
             let prov_id = prov.trim().to_ascii_lowercase();
             let model_str = model.trim();
             if providers::PROVIDERS.iter().any(|p| p.id == prov_id) && !model_str.is_empty() {
-                self.llm.active = prov_id.clone();
-                self.llm.entry_mut(&prov_id).model = model_str.to_string();
-                self.llm.save();
-                self.record_model_on_open_conversation(model_str);
-                self.invalidate_context_tokens();
+                let p_label = providers::provider(&prov_id).label;
+                self.set_current_screen_model(&prov_id, model_str);
                 self.toast(
-                    format!("Modèle actif changé : {} ({})", model_str, self.llm.info().label),
+                    format!("Modèle de cette conversation : {model_str} ({p_label})"),
                     false,
                 );
                 return;
@@ -2145,39 +2119,61 @@ impl DesktopApp {
                     || p.id == "ollama"
                     || p.id == self.llm.active;
                 if has_key {
-                    self.llm.active = p.id.to_string();
-                    self.llm.entry_mut(p.id).model = arg.to_string();
-                    self.llm.save();
-                    self.record_model_on_open_conversation(arg);
-                    self.invalidate_context_tokens();
+                    self.set_current_screen_model(p.id, arg);
                     self.toast(
-                        format!("Modèle actif changé : {} ({})", arg, p.label),
+                        format!("Modèle de cette conversation : {} ({})", arg, p.label),
                         false,
                     );
                     return;
                 }
             }
         }
-        // Otherwise set on current active provider
-        let active = self.llm.active.clone();
-        self.llm.entry_mut(&active).model = arg.to_string();
-        self.llm.save();
-        self.record_model_on_open_conversation(arg);
-        self.invalidate_context_tokens();
+        // Otherwise resolve from current conversation's provider (or infer from model prefix)
+        let (cur_prov, _) = self.active_conversation_provider_and_model();
+        let (inferred_prov, model_id) = self.llm.resolve_provider_and_model(arg);
+        let target_prov = if inferred_prov != self.llm.active || arg.contains('/') {
+            inferred_prov
+        } else {
+            cur_prov
+        };
+        let p_label = providers::provider(&target_prov).label;
+        self.set_current_screen_model(&target_prov, &model_id);
         self.toast(
-            format!("Modèle actif changé : {} ({})", arg, self.llm.info().label),
+            format!("Modèle de cette conversation : {model_id} ({p_label})"),
             false,
         );
     }
 
-    /// Records the currently selected model on the open conversation.
-    ///
-    /// `context_limit()` and the price estimate read `conversation.llm_model`, so without this
-    /// a conversation kept displaying the context window of whichever model it was created
-    /// with — the "context is not correct depending on the model" bug.
-    pub(super) fn sync_active_model_to_conversation(&mut self) {
-        let model = self.llm.model();
-        self.record_model_on_open_conversation(&model);
+    /// Sets the active `(provider_id, model_id)` ONLY for the currently open conversation
+    /// (or the Home "Nouveau chat" draft), without overwriting other conversations' models
+    /// or the global default model.
+    pub(super) fn set_current_screen_model(&mut self, provider_id: &str, model_id: &str) {
+        let p_id = providers::provider(provider_id).id.to_string();
+        let m_id = model_id.trim().to_string();
+        if m_id.is_empty() {
+            return;
+        }
+        // Auto-detect CLI/env token if the provider has no API key yet
+        if self.llm.entry_mut(&p_id).api_key.trim().is_empty() {
+            if let Some((token, _)) = providers::try_detect_cli_or_env_token(&p_id) {
+                self.llm.entry_mut(&p_id).api_key = token;
+                self.llm.save();
+            }
+        }
+        match self.screen.clone() {
+            Screen::Conversation(_) => {
+                let spec = self.llm.format_conversation_model_spec(&p_id, &m_id);
+                self.record_model_on_open_conversation(&spec);
+            }
+            Screen::Home => {
+                self.home_draft_model = Some((p_id, m_id));
+                self.invalidate_context_tokens();
+            }
+            _ => {
+                let spec = self.llm.format_conversation_model_spec(&p_id, &m_id);
+                self.record_model_on_open_conversation(&spec);
+            }
+        }
     }
 
     /// Records `model` as the model of the conversation currently on screen.
@@ -2212,7 +2208,10 @@ impl DesktopApp {
         self.btw_answer = None;
         self.btw_open = true;
 
-        let llm = self.llm.clone();
+        let (prov_id, model_id) = self.active_conversation_provider_and_model();
+        let llm = self
+            .llm
+            .with_conversation_model(Some(&format!("{prov_id}:{model_id}")));
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
 

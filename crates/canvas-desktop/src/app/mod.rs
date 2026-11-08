@@ -652,6 +652,8 @@ pub struct DesktopApp {
     /// 3D SDF Flowy mascot widget anchored in the bottom-right corner.
     flowy: crate::flowy::FlowyWidget,
     show_3d_mascot: bool,
+    /// Model selected on `Screen::Home` for the next conversation to be created (`(provider_id, model_id)`).
+    home_draft_model: Option<(String, String)>,
 
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -1013,6 +1015,7 @@ impl DesktopApp {
             folder_path_dialog: None,
             folder_pick: None,
             folder_pick_for_agent: true,
+            home_draft_model: None,
             flowy: crate::flowy::FlowyWidget::new(),
             show_3d_mascot: std::env::var("MASHFLOW_SHOW_3D_MASCOT").as_deref() == Ok("1"),
             tx,
@@ -1555,7 +1558,7 @@ impl DesktopApp {
     /// 1) `prefs.workspace_paths` in MRU order (with pinned projects prioritized if any),
     /// 2) registered GitHub local clones (`github.repos`),
     /// 3) conversation workspaces sorted by `updated_at` desc,
-    /// 4) auto-discovered git repositories in `Documents/MashFlow-Projects` and sibling folders.
+    /// 4) auto-discovered git repositories in `%APPDATA%\.MashFlow\projects` and sibling folders.
     pub(super) fn ordered_local_projects(&self) -> Vec<Workspace> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
@@ -1594,17 +1597,12 @@ impl DesktopApp {
                 push_path(&norm);
             }
         }
-        // Auto-discover newly created local repositories in `<USERPROFILE>/Documents/MashFlow-Projects`
+        // Auto-discover newly created local repositories in `%APPDATA%\.MashFlow\projects`
         // and sibling git repositories in parent folders of existing workspaces.
         let mut scan_roots: Vec<std::path::PathBuf> = Vec::new();
-        if let Some(base_dir) = std::env::var_os("USERPROFILE")
-            .or_else(|| std::env::var_os("HOME"))
-            .map(std::path::PathBuf::from)
-            .map(|p| p.join("Documents").join("MashFlow-Projects"))
-        {
-            if base_dir.is_dir() {
-                scan_roots.push(base_dir);
-            }
+        let base_dir = crate::store::projects_dir();
+        if base_dir.is_dir() {
+            scan_roots.push(base_dir);
         }
         for p in self.prefs.workspace_paths.iter().take(3) {
             if let Some(parent) = std::path::Path::new(p).parent() {
@@ -1721,6 +1719,7 @@ impl DesktopApp {
                 .unwrap_or_default();
             if (!short_lower.is_empty() && base == short_lower)
                 || norm.contains("mashflow-projects")
+                || norm.contains("\\.mashflow\\projects\\")
                 || base == "mashflow"
             {
                 return false;
@@ -1818,7 +1817,7 @@ impl DesktopApp {
             .repos
             .iter()
             .find(|r| r.full_name.eq_ignore_ascii_case(&repo.full_name))
-            .map(|r| r.local_path.clone())
+            .map(|r| crate::model::normalize_workspace_path(&r.local_path))
             .filter(|p| std::path::Path::new(p).is_dir())
             .or_else(|| {
                 self.ordered_local_projects()
@@ -1830,12 +1829,8 @@ impl DesktopApp {
                     .map(|w| w.path)
             })
             .or_else(|| {
-                std::env::var_os("USERPROFILE")
-                    .or_else(|| std::env::var_os("HOME"))
-                    .map(std::path::PathBuf::from)
-                    .map(|p| p.join("Documents").join("MashFlow-Projects").join(&short_name))
-                    .filter(|p| p.is_dir())
-                    .map(|p| p.to_string_lossy().into_owned())
+                let p = crate::store::projects_dir().join(&short_name);
+                p.is_dir().then(|| p.to_string_lossy().into_owned())
             });
 
         let existing_has_files = existing_local
@@ -1899,7 +1894,7 @@ impl DesktopApp {
                 self.tr(
                     &format!("Cloning GitHub repository {}…", repo.full_name),
                     &format!(
-                        "Clonage et synchronisation du dépôt {} dans Documents/MashFlow-Projects…",
+                        "Clonage et synchronisation du dépôt {} dans .MashFlow/projects…",
                         repo.full_name
                     ),
                 )
@@ -2187,6 +2182,21 @@ impl DesktopApp {
 
     fn start_initial(&mut self) {
         self.conversations = crate::store::list_conversations();
+        let default_spec = self
+            .llm
+            .format_conversation_model_spec(&self.llm.active, &self.llm.model());
+        for conv in &mut self.conversations {
+            if conv
+                .llm_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            {
+                conv.llm_model = Some(default_spec.clone());
+                let _ = crate::store::set_conversation_model(&conv.id, &default_spec);
+            }
+        }
         self.sync_workspaces();
         if self.selected_workspace.is_none() {
             self.selected_workspace = self
@@ -2327,12 +2337,13 @@ impl DesktopApp {
                 if let Some(conversation) = self.conversations.iter_mut().find(|c| c.id == id) {
                     conversation.execution_status = Some("running".into());
                 }
+                let conv_llm = self.llm_for_conversation(&id);
                 let tx = self.tx.clone();
                 let ctx = self.ctx.clone();
                 engine::spawn_with_prefs(
                     id.clone(),
                     workspace,
-                    self.llm.clone(),
+                    conv_llm,
                     self.prefs.clone(),
                     cancel,
                     move |msg| {
@@ -2363,6 +2374,44 @@ impl DesktopApp {
         }
     }
 
+    /// Returns `(provider_id, model_id)` scoped to the currently open conversation (or Home draft),
+    /// without coupling different conversations together.
+    pub(super) fn active_conversation_provider_and_model(&self) -> (String, String) {
+        match &self.screen {
+            Screen::Conversation(id) => {
+                if let Some(spec) = self
+                    .conversations
+                    .iter()
+                    .find(|c| &c.id == id)
+                    .and_then(|c| c.llm_model.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return self.llm.resolve_provider_and_model(spec);
+                }
+                (self.llm.active.clone(), self.llm.model())
+            }
+            Screen::Home => {
+                if let Some((ref p, ref m)) = self.home_draft_model {
+                    return (p.clone(), m.clone());
+                }
+                (self.llm.active.clone(), self.llm.model())
+            }
+            _ => (self.llm.active.clone(), self.llm.model()),
+        }
+    }
+
+    /// Builds an `LlmConfig` scoped to the given conversation's own `llm_model`.
+    pub(super) fn llm_for_conversation(&self, conv_id: &str) -> LlmConfig {
+        let conv_model = self
+            .conversations
+            .iter()
+            .find(|c| c.id == conv_id)
+            .and_then(|c| c.llm_model.clone())
+            .or_else(|| store::read_conversation(conv_id).and_then(|c| c.llm_model));
+        self.llm.with_conversation_model(conv_model.as_deref())
+    }
+
     pub(super) fn send_subagent_chat(&mut self, conv_id: String, sub_id: String) {
         let prompt = self.subagent_input.trim().to_string();
         if prompt.is_empty() {
@@ -2380,6 +2429,7 @@ impl DesktopApp {
             .unwrap_or_else(|| store::vm_sandbox_dir(&conv_id));
         let cancel = Arc::new(AtomicBool::new(false));
         self.engines.insert(sub_id.clone(), cancel.clone());
+        let conv_llm = self.llm_for_conversation(&conv_id);
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         engine::spawn_subagent_followup(
@@ -2387,7 +2437,7 @@ impl DesktopApp {
             sub_id,
             prompt,
             workspace,
-            self.llm.clone(),
+            conv_llm,
             self.prefs.clone(),
             cancel,
             move |msg| {
@@ -2397,7 +2447,7 @@ impl DesktopApp {
     }
 
     fn model_name(&self) -> Option<String> {
-        Some(self.llm.model())
+        Some(self.active_conversation_provider_and_model().1)
     }
 
     fn create_conversation(&mut self, query: Option<String>, working_dir: Option<String>) {
@@ -2427,8 +2477,14 @@ impl DesktopApp {
         };
         match store::create_conversation(&title, working_dir.as_deref()) {
             Ok(mut conversation) => {
-                conversation.llm_model = Some(self.llm.model());
+                let (conv_prov, conv_model) = self
+                    .home_draft_model
+                    .take()
+                    .unwrap_or_else(|| (self.llm.active.clone(), self.llm.model()));
+                let model_spec = self.llm.format_conversation_model_spec(&conv_prov, &conv_model);
+                conversation.llm_model = Some(model_spec.clone());
                 let id = conversation.id.clone();
+                let _ = store::set_conversation_model(&id, &model_spec);
                 self.conversations.insert(0, conversation);
                 self.sync_workspaces();
                 self.composer.clear();
@@ -3907,7 +3963,8 @@ try {{ \
             return;
         }
         self.pull_new_events(&id);
-        if self.llm.api_key().is_none() && self.llm.active != "ollama" {
+        let conv_llm = self.llm_for_conversation(&id);
+        if conv_llm.api_key().is_none() && conv_llm.active != "ollama" {
             self.toast(
                 self.tr(
                     "Add an API key in Settings to chat.",
@@ -3937,7 +3994,7 @@ try {{ \
         engine::spawn_with_prefs(
             id,
             workspace,
-            self.llm.clone(),
+            conv_llm,
             self.prefs.clone(),
             cancel,
             move |msg| {

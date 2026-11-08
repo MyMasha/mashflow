@@ -46,7 +46,7 @@ impl InjectionOptions {
 /// `JSON.stringify` + the escapes that keep it safe inside an inline `<script>`.
 pub fn serialize_for_inline_script(value: &str) -> String {
     serde_json::to_string(value)
-        .unwrap()
+        .unwrap_or_else(|_| "\"\"".to_string())
         .replace('<', "\\u003c")
         .replace('>', "\\u003e")
         .replace('\u{2028}', "\\u2028")
@@ -130,7 +130,7 @@ fn text_response(status: StatusCode, body: &'static str) -> Response<Body> {
         .status(status)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .body(Body::from(body))
-        .unwrap()
+        .unwrap_or_default()
 }
 
 /// True when `Accept-Encoding` advertises `coding` with a non-zero q-value.
@@ -247,7 +247,7 @@ impl StaticSite {
         if let Some(encoding) = encoding {
             builder = builder.header(header::CONTENT_ENCODING, encoding);
         }
-        Some(builder.body(body).unwrap())
+        builder.body(body).ok()
     }
 
     /// Resolves `mounted_path` under the served directory, refusing traversal.
@@ -304,9 +304,11 @@ impl StaticSite {
         };
         let cache = cache_control_for(mounted_path);
         let len = bytes.len();
+        let ct_header = HeaderValue::from_str(&content_type)
+            .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
         let mut builder = Response::builder()
             .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, HeaderValue::from_str(&content_type).unwrap())
+            .header(header::CONTENT_TYPE, ct_header)
             .header(header::CACHE_CONTROL, cache)
             .header(header::CONTENT_LENGTH, len)
             .header(header::VARY, "Accept-Encoding");
@@ -319,7 +321,7 @@ impl StaticSite {
             } else {
                 Body::from(bytes)
             })
-            .unwrap()
+            .unwrap_or_default()
     }
 
     pub async fn handle(&self, method: &Method, raw_url: &str, accept_encoding: &str) -> Response<Body> {
@@ -346,10 +348,11 @@ impl StaticSite {
                     .status(StatusCode::PERMANENT_REDIRECT)
                     .header(header::LOCATION, location)
                     .body(Body::empty())
-                    .unwrap();
+                    .unwrap_or_default();
             }
             return text_response(StatusCode::NOT_FOUND, "Not Found");
         }
+
 
         let mounted_path = if base == "/" {
             url_path.clone()

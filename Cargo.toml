@@ -19,15 +19,24 @@ serde_json = { version = "1", features = ["preserve_order"] }
 openhands-types = { path = "crates/openhands-types" }
 
 [profile.release]
-opt-level = 1
-lto = false
-codegen-units = 256
-incremental = true
-strip = true
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+incremental = false
+strip = "symbols"
 
 [profile.release.package."*"]
 opt-level = 3
 codegen-units = 1
+
+[profile.mobile-release]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
 
 # The wasm bundle is size-sensitive; the server is not.
 [profile.wasm-release]
@@ -37,4 +46,13 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = "debuginfo"
+
+[workspace.lints.rust]
+unused_must_use = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+await_holding_lock = "warn"
+
 

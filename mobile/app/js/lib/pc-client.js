@@ -6,6 +6,13 @@
  * mocked `fetch` (see tests/lib.test.mjs).
  */
 
+import {
+  generateIdempotencyKey,
+  enqueueOutbox,
+  loadOutbox,
+  removeOutboxItem,
+} from './state.js';
+
 export class PcError extends Error {
   constructor(message, status, body) {
     super(message);
@@ -16,11 +23,45 @@ export class PcError extends Error {
 }
 
 export class PcClient {
-  constructor({ baseUrl = '', token = '', timeout = 8000, fetchImpl } = {}) {
+  constructor({ baseUrl = '', token = '', timeout = 8000, fetchImpl, onHealthChange } = {}) {
     this.baseUrl = normalizeBase(baseUrl);
     this.token = token || '';
     this.timeout = timeout;
+    this.online = false;
+    this._onHealthChange = typeof onHealthChange === 'function' ? onHealthChange : null;
     this._fetch = fetchImpl || (typeof fetch !== 'undefined' ? fetch.bind(globalThis) : null);
+    this._flushingOutbox = false;
+    this._unbindNetwork = null;
+    this.bindNetworkListeners();
+  }
+
+  bindNetworkListeners() {
+    if (this._unbindNetwork) return this._unbindNetwork;
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return () => {};
+    const onNetChange = (event) => {
+      const detail = event && event.detail;
+      if (detail && detail.online === false) {
+        this.online = false;
+        if (this._onHealthChange) this._onHealthChange({ ok: false, online: false });
+        return;
+      }
+      this.checkHealth().catch(() => {});
+    };
+    const onOnline = () => {
+      this.checkHealth().catch(() => {});
+    };
+    window.addEventListener('mashflow:network-changed', onNetChange);
+    window.addEventListener('online', onOnline);
+    this._unbindNetwork = () => {
+      window.removeEventListener('mashflow:network-changed', onNetChange);
+      window.removeEventListener('online', onOnline);
+      this._unbindNetwork = null;
+    };
+    return this._unbindNetwork;
+  }
+
+  destroy() {
+    if (this._unbindNetwork) this._unbindNetwork();
   }
 
   setToken(token) {
@@ -45,7 +86,7 @@ export class PcClient {
     return h;
   }
 
-  async request(path, { method = 'GET', params, body, raw = false, timeout, signal } = {}) {
+  async request(path, { method = 'GET', params, body, headers: extraHeaders, raw = false, timeout, signal } = {}) {
     if (!this._fetch) throw new PcError('fetch unavailable', 0);
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const ms = timeout || this.timeout;
@@ -56,9 +97,13 @@ export class PcClient {
       else if (typeof signal.addEventListener === 'function') signal.addEventListener('abort', onAbort, { once: true });
     }
     try {
+      const mergedExtra = {
+        ...(body ? { 'Content-Type': 'application/json' } : {}),
+        ...(extraHeaders || {}),
+      };
       const res = await this._fetch(this.url(path, params), {
         method,
-        headers: this.headers(body ? { 'Content-Type': 'application/json' } : undefined),
+        headers: this.headers(Object.keys(mergedExtra).length ? mergedExtra : undefined),
         body: body ? JSON.stringify(body) : undefined,
         signal: controller ? controller.signal : signal,
         cache: 'no-store',
@@ -102,6 +147,23 @@ export class PcClient {
     return this.request('/api/health', { timeout: 3000, ...(opts || {}) });
   }
 
+  /** Relance immédiatement un check de santé du pont PC et draine la file hors-ligne si disponible. */
+  async checkHealth(opts) {
+    try {
+      const res = await this.health(opts);
+      this.online = Boolean(res && (res.ok || res.app === 'mashflow-bridge'));
+      if (this._onHealthChange) this._onHealthChange({ ok: this.online, online: this.online, health: res });
+      if (this.online) {
+        await this.flushOutbox();
+      }
+      return res;
+    } catch (err) {
+      this.online = false;
+      if (this._onHealthChange) this._onHealthChange({ ok: false, online: false, error: err });
+      return null;
+    }
+  }
+
   /** Desktop app presence, window geometry, screen size, version. */
   status() {
     return this.request('/api/pc/status');
@@ -111,16 +173,27 @@ export class PcClient {
     return this.request('/api/conversations');
   }
 
+  conversation(id, { afterSeq, signal } = {}) {
+    return this.request(`/api/conversations/${encodeURIComponent(id)}`, {
+      params: afterSeq !== undefined && afterSeq !== null ? { after_seq: afterSeq } : undefined,
+      signal,
+    });
+  }
+
   /**
    * Incremental read of the desktop conversation log.
    *   { since, limit }  -> events[since : since+limit]
    *   { tail: 1 }       -> the last `limit` events, with `start` = first index
+   *   { afterSeq }      -> events strictly after `afterSeq`
    * Returns { start, total, meta, events }.
    */
   events(id, opts = {}) {
-    const { since = 0, limit = 200, tail = 0, signal } = typeof opts === 'number' ? { since: opts } : opts || {};
+    const { since = 0, limit = 200, tail = 0, afterSeq, signal } =
+      typeof opts === 'number' ? { since: opts } : opts || {};
+    const params = { since, limit, tail };
+    if (afterSeq !== undefined && afterSeq !== null) params.after_seq = afterSeq;
     return this.request(`/api/conversations/${encodeURIComponent(id)}/events`, {
-      params: { since, limit, tail },
+      params,
       signal,
     });
   }
@@ -177,13 +250,59 @@ export class PcClient {
     return this.request('/api/pc/window', { method: 'POST', body: { action } });
   }
 
-  /** Queue a prompt: the bridge focuses the desktop window, types it and validates. */
-  sendMessage(id, text, { submit = true } = {}) {
-    return this.request(`/api/conversations/${encodeURIComponent(id)}/messages`, {
-      method: 'POST',
-      body: { text, submit },
-      timeout: 10000,
-    });
+  /** Queue a prompt: sends X-Idempotency-Key and buffers into outbox on network failure. */
+  async sendMessage(id, text, { submit = true, idempotencyKey, queueOffline = false } = {}) {
+    const key = String(idempotencyKey || generateIdempotencyKey()).trim();
+    try {
+      const res = await this.request(`/api/conversations/${encodeURIComponent(id)}/messages`, {
+        method: 'POST',
+        headers: { 'X-Idempotency-Key': key },
+        body: { text, submit, idempotency_key: key },
+        timeout: 10000,
+      });
+      removeOutboxItem(key);
+      return res;
+    } catch (err) {
+      if (err instanceof PcError && err.status === 0) {
+        enqueueOutbox({ conversationId: id, text, submit, idempotencyKey: key });
+        if (queueOffline) {
+          return { ok: false, queuedOffline: true, idempotencyKey: key };
+        }
+        err.idempotencyKey = key;
+        err.queuedOffline = true;
+      }
+      throw err;
+    }
+  }
+
+  /** Draine la file d'attente hors-ligne (`outbox`) en rejouant chaque message avec son `X-Idempotency-Key`. */
+  async flushOutbox() {
+    if (this._flushingOutbox) return { sent: 0, remaining: loadOutbox().length };
+    this._flushingOutbox = true;
+    let sent = 0;
+    try {
+      const items = loadOutbox();
+      for (const item of items) {
+        if (!item || !item.conversationId || !item.text) continue;
+        try {
+          await this.sendMessage(item.conversationId, item.text, {
+            submit: item.submit !== false,
+            idempotencyKey: item.idempotencyKey,
+          });
+          removeOutboxItem(item.idempotencyKey);
+          sent += 1;
+        } catch (err) {
+          if (err instanceof PcError && err.status === 0) {
+            break; // Toujours hors-ligne : on arrête le drainage
+          }
+          // Erreur applicative (400/404) : on retire l'élément invalide pour ne pas bloquer la file
+          removeOutboxItem(item.idempotencyKey);
+        }
+      }
+      return { sent, remaining: loadOutbox().length };
+    } finally {
+      this._flushingOutbox = false;
+    }
   }
 
   /** Start a brand new prompt in the desktop app (Home composer parity). */

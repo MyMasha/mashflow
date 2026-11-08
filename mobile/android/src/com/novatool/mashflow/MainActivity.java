@@ -13,15 +13,23 @@ import android.content.pm.PackageManager;
 import android.content.pm.ShortcutInfo;
 import android.content.pm.ShortcutManager;
 import android.graphics.drawable.Icon;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
-import android.provider.Settings;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
+import android.provider.Settings;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+import android.util.Base64;
 import android.util.Log;
 import android.view.View;
 import android.view.ViewGroup;
+import android.webkit.ConsoleMessage;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.RenderProcessGoneDetail;
@@ -41,9 +49,19 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.security.KeyStore;
+import java.security.MessageDigest;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
 
 /**
  * Coquille Android de MashFlow Mobile : serveur d'assets local + WebView + pont
@@ -72,22 +90,27 @@ public class MainActivity extends Activity {
     static final String MIRROR_PREF_KEY = "settings.mirror";
     static final String MIRROR_FILE = "mashflow-settings.json";
     static final String UPDATE_DIR = "updates";
+    static final String KEYSTORE_ALIAS = "mashflow_master_key";
+    static final String ENC_PREFIX = "ENC:v1:";
+    static final int MAX_DIAGNOSTIC_LOGS = 300;
+    static final long MAX_WAKELOCK_MS = 10 * 60 * 1000L;
 
     private AssetServer server;
     private WebView web;
     private final Handler ui = new Handler(Looper.getMainLooper());
+    private final AtomicBoolean activityDestroyed = new AtomicBoolean(false);
+    private final ArrayDeque<String> diagnosticLogs = new ArrayDeque<>(MAX_DIAGNOSTIC_LOGS);
+    private ConnectivityManager.NetworkCallback networkCallback;
+    private PowerManager.WakeLock agentWakeLock;
 
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        activityDestroyed.set(false);
         // Le débogage WebView expose le localStorage (jeton GitHub, clé API) à tout hôte
-        // USB : activé pour une compilation débuggable, ou à la demande explicite
-        // des outils de vérification lorsque ADB est actif :
-        //   adb shell am start --ez webview_debug true -n com.novatool.mashflow/.MainActivity
-        boolean debuggable = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
-        boolean adbEnabled = Settings.Global.getInt(getContentResolver(), Settings.Global.ADB_ENABLED, 0) == 1;
-        boolean debugExtra = adbEnabled && getIntent() != null && getIntent().getBooleanExtra("webview_debug", false);
-        if ((debuggable || debugExtra) && Build.VERSION.SDK_INT >= 19) {
+        // USB : activé uniquement pour une compilation débuggable (jamais via un extra d'Intent).
+        boolean isDebuggable = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+        if (isDebuggable && Build.VERSION.SDK_INT >= 19) {
             WebView.setWebContentsDebuggingEnabled(true);
         }
 
@@ -157,6 +180,21 @@ public class MainActivity extends Activity {
 
             web.setWebChromeClient(new WebChromeClient() {
                 @Override
+                public boolean onConsoleMessage(ConsoleMessage cm) {
+                    if (cm != null) {
+                        String entry = "[" + cm.messageLevel() + "] "
+                                + cm.sourceId() + ":" + cm.lineNumber() + " — " + cm.message();
+                        synchronized (diagnosticLogs) {
+                            if (diagnosticLogs.size() >= MAX_DIAGNOSTIC_LOGS) {
+                                diagnosticLogs.pollFirst();
+                            }
+                            diagnosticLogs.addLast(entry);
+                        }
+                    }
+                    return super.onConsoleMessage(cm);
+                }
+
+                @Override
                 public void onPermissionRequest(final PermissionRequest request) {
                     // micro uniquement pour l'origine locale du serveur d'assets :
                     // accorder caméra/micro à une origine externe serait une faille
@@ -190,6 +228,7 @@ public class MainActivity extends Activity {
             String initialHash = resolveInitialHash(getIntent());
             web.loadUrl("http://127.0.0.1:" + port + "/index.html" + initialHash);
             registerLauncherShortcuts();
+            registerNetworkCallback();
         } catch (Exception error) {
             TextView fallback = new TextView(this);
             fallback.setText("MashFlow n'a pas pu démarrer :\n" + error);
@@ -198,6 +237,88 @@ public class MainActivity extends Activity {
             fallback.setBackgroundColor(0xFF181818);
             setContentView(fallback, new ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+    }
+
+    private void registerNetworkCallback() {
+        if (Build.VERSION.SDK_INT < 24) return;
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return;
+            networkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    emitNetworkChanged(true);
+                }
+
+                @Override
+                public void onLost(Network network) {
+                    boolean stillOnline = false;
+                    try {
+                        Network active = cm.getActiveNetwork();
+                        if (active != null && !active.equals(network)) {
+                            NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+                            stillOnline = caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    emitNetworkChanged(stillOnline);
+                }
+
+                @Override
+                public void onCapabilitiesChanged(Network network, NetworkCapabilities networkCapabilities) {
+                    boolean online = networkCapabilities != null
+                            && networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+                    emitNetworkChanged(online);
+                }
+            };
+            cm.registerDefaultNetworkCallback(networkCallback);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void unregisterNetworkCallback() {
+        if (Build.VERSION.SDK_INT < 24 || networkCallback == null) return;
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null) cm.unregisterNetworkCallback(networkCallback);
+        } catch (Throwable ignored) {
+        }
+        networkCallback = null;
+    }
+
+    private void emitNetworkChanged(final boolean online) {
+        final String js = "(function(){try{window.dispatchEvent(new CustomEvent('mashflow:network-changed',{detail:{online:"
+                + (online ? "true" : "false") + "}}));}catch(e){}})()";
+        ui.post(new Runnable() {
+            @Override
+            public void run() {
+                if (web != null && !activityDestroyed.get()) {
+                    web.evaluateJavascript(js, null);
+                }
+            }
+        });
+    }
+
+    private synchronized void updateAgentWakeLock(boolean running) {
+        try {
+            if (running) {
+                if (agentWakeLock == null) {
+                    PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                    if (pm != null) {
+                        agentWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MashFlow:AgentTurnWakeLock");
+                        agentWakeLock.setReferenceCounted(false);
+                    }
+                }
+                if (agentWakeLock != null && !agentWakeLock.isHeld()) {
+                    agentWakeLock.acquire(MAX_WAKELOCK_MS);
+                }
+            } else {
+                if (agentWakeLock != null && agentWakeLock.isHeld()) {
+                    agentWakeLock.release();
+                }
+            }
+        } catch (Throwable ignored) {
         }
     }
 
@@ -307,7 +428,7 @@ public class MainActivity extends Activity {
         ui.post(new Runnable() {
             @Override
             public void run() {
-                if (web != null) web.evaluateJavascript(js, null);
+                if (web != null && !activityDestroyed.get()) web.evaluateJavascript(js, null);
             }
         });
     }
@@ -341,15 +462,18 @@ public class MainActivity extends Activity {
 
         /**
          * Miroir des réglages : {@code {"savedAt":<ms>,"settings":{...}}}.
-         * Chaîne vide s'il n'y a jamais eu d'écriture.
+         * Déchiffre automatiquement via AndroidKeyStore AES/GCM/NoPadding, avec
+         * rétrocompatibilité automatique si la chaîne lue commence par '{'.
          */
         @JavascriptInterface
         public String readSettings() {
             try {
                 SharedPreferences prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-                String mirrored = prefs.getString(MIRROR_PREF_KEY, null);
+                String rawMirrored = prefs.getString(MIRROR_PREF_KEY, null);
+                String mirrored = decryptSettingsPayload(rawMirrored);
                 // second filet : le fichier survit à une corruption de SharedPreferences
-                String fromFile = readMirrorFile();
+                String rawFile = readMirrorFile();
+                String fromFile = decryptSettingsPayload(rawFile);
                 if (mirrored == null || mirrored.length() < 2) return fromFile == null ? "" : fromFile;
                 if (fromFile == null || fromFile.length() < 2) return mirrored;
                 long a = stampOf(mirrored);
@@ -362,8 +486,8 @@ public class MainActivity extends Activity {
         }
 
         /**
-         * Écrit le miroir. {@code commit()} (et non {@code apply()}) : l'écriture
-         * doit être sur disque avant que l'utilisateur ne ferme l'app.
+         * Écrit le miroir chiffré via AndroidKeyStore AES/GCM/NoPadding (avec
+         * fallback gracieux si le KeyStore matériel est indisponible).
          */
         @JavascriptInterface
         public boolean writeSettings(String json) {
@@ -376,9 +500,10 @@ public class MainActivity extends Activity {
                 return false;
             }
             try {
+                String encrypted = encryptSettingsPayload(json);
                 SharedPreferences prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-                boolean ok = prefs.edit().putString(MIRROR_PREF_KEY, json).commit();
-                writeMirrorFile(json);
+                boolean ok = prefs.edit().putString(MIRROR_PREF_KEY, encrypted).commit();
+                writeMirrorFile(encrypted);
                 return ok;
             } catch (Exception error) {
                 Log.w("MashFlow", "writeSettings: " + error);
@@ -469,7 +594,49 @@ public class MainActivity extends Activity {
         /** Ajoute des fichiers .apk au partage (sans androidx : voir ApkProvider). */
         @JavascriptInterface
         public void installApk(String url, String version, String headersJson) {
-            downloadApk(url, version, headersJson);
+            downloadApk(url, version, headersJson, "");
+        }
+
+        @JavascriptInterface
+        public void installApkWithHash(String url, String version, String headersJson, String expectedSha256) {
+            downloadApk(url, version, headersJson, expectedSha256);
+        }
+
+        @JavascriptInterface
+        public void downloadApk(final String urlStr) {
+            downloadApkWithHash(urlStr, "");
+        }
+
+        @JavascriptInterface
+        public void downloadApkWithHash(final String urlStr, final String expectedSha256) {
+            downloadApk(urlStr, "", "", expectedSha256);
+        }
+
+        /** Acquiert ou relâche un PARTIAL_WAKE_LOCK borné (max 10 min) pendant un tour d'agent. */
+        @JavascriptInterface
+        public void setAgentRunning(boolean running) {
+            updateAgentWakeLock(running);
+        }
+
+        /** Renvoie le contenu du tampon circulaire de logs WebView (300 entrées max). */
+        @JavascriptInterface
+        public String getDiagnosticLogs() {
+            StringBuilder sb = new StringBuilder();
+            synchronized (diagnosticLogs) {
+                for (String line : diagnosticLogs) {
+                    if (sb.length() > 0) sb.append('\n');
+                    sb.append(line);
+                }
+            }
+            return sb.toString();
+        }
+
+        /** Vide le tampon circulaire de logs WebView. */
+        @JavascriptInterface
+        public void clearDiagnosticLogs() {
+            synchronized (diagnosticLogs) {
+                diagnosticLogs.clear();
+            }
         }
 
         /** Rouvre l'activité (après import de réglages). */
@@ -485,6 +652,75 @@ public class MainActivity extends Activity {
                     Runtime.getRuntime().exit(0);
                 }
             }, Math.max(0, delayMs));
+        }
+    }
+
+    /* ----------------------------------------- chiffrement AndroidKeyStore --- */
+
+    private SecretKey getOrCreateMasterKey() throws Exception {
+        if (Build.VERSION.SDK_INT < 23) return null;
+        KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+        ks.load(null);
+        if (!ks.containsAlias(KEYSTORE_ALIAS)) {
+            KeyGenerator kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+            KeyGenParameterSpec spec = new KeyGenParameterSpec.Builder(
+                    KEYSTORE_ALIAS,
+                    KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setKeySize(256)
+                    .build();
+            kg.init(spec);
+            return kg.generateKey();
+        }
+        KeyStore.Entry entry = ks.getEntry(KEYSTORE_ALIAS, null);
+        if (entry instanceof KeyStore.SecretKeyEntry) {
+            return ((KeyStore.SecretKeyEntry) entry).getSecretKey();
+        }
+        return null;
+    }
+
+    private String encryptSettingsPayload(String plainJson) {
+        if (plainJson == null || plainJson.isEmpty()) return "";
+        try {
+            SecretKey key = getOrCreateMasterKey();
+            if (key == null) return plainJson;
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.ENCRYPT_MODE, key);
+            byte[] iv = cipher.getIV();
+            byte[] ciphertext = cipher.doFinal(plainJson.getBytes("UTF-8"));
+            return ENC_PREFIX
+                    + Base64.encodeToString(iv, Base64.NO_WRAP)
+                    + ":"
+                    + Base64.encodeToString(ciphertext, Base64.NO_WRAP);
+        } catch (Throwable error) {
+            Log.w("MashFlow", "encryptSettingsPayload fallback: " + error);
+            return plainJson;
+        }
+    }
+
+    private String decryptSettingsPayload(String stored) {
+        if (stored == null || stored.isEmpty()) return "";
+        String trimmed = stored.trim();
+        // Rétrocompatibilité automatique si la chaîne lue commence par '{' en clair
+        if (trimmed.startsWith("{")) return trimmed;
+        if (!trimmed.startsWith(ENC_PREFIX)) return "";
+        try {
+            String rest = trimmed.substring(ENC_PREFIX.length());
+            int sep = rest.indexOf(':');
+            if (sep <= 0) return "";
+            byte[] iv = Base64.decode(rest.substring(0, sep), Base64.NO_WRAP);
+            byte[] ciphertext = Base64.decode(rest.substring(sep + 1), Base64.NO_WRAP);
+            SecretKey key = getOrCreateMasterKey();
+            if (key == null) return "";
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            GCMParameterSpec spec = new GCMParameterSpec(128, iv);
+            cipher.init(Cipher.DECRYPT_MODE, key, spec);
+            byte[] plain = cipher.doFinal(ciphertext);
+            return new String(plain, "UTF-8");
+        } catch (Throwable error) {
+            Log.w("MashFlow", "decryptSettingsPayload: " + error);
+            return "";
         }
     }
 
@@ -539,26 +775,41 @@ public class MainActivity extends Activity {
     /* ------------------------------------------------- téléchargement d'APK --- */
 
     /**
-     * Télécharge l'APK dans {@code cacheDir/updates} puis ouvre l'installeur.
-     * Les en-têtes (jeton GitHub d'un dépôt privé) sont rejoués tels quels.
+     * Télécharge l'APK dans {@code cacheDir/updates}, vérifie son empreinte
+     * SHA-256 (si fournie) et le cycle de vie de l'activité, puis ouvre l'installeur.
      */
-    private void downloadApk(final String rawUrl, final String version, final String headersJson) {
+    private void downloadApk(final String rawUrl, final String version, final String headersJson, final String expectedSha256) {
         if (rawUrl == null || rawUrl.isEmpty()) {
             emitUpdateEvent("error", 0, "URL vide", version);
             return;
         }
         final String safeVersion = version == null ? "" : version.replaceAll("[^0-9A-Za-z._-]", "");
+        final String normalizedExpectedHash = expectedSha256 == null ? "" : expectedSha256.trim().toLowerCase(Locale.ROOT);
         new Thread(new Runnable() {
             @Override
             public void run() {
+                PowerManager.WakeLock downloadLock = null;
                 File target = null;
+                File partial = null;
                 try {
+                    try {
+                        PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                        if (pm != null) {
+                            downloadLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MashFlow:ApkDownloadWakeLock");
+                            downloadLock.setReferenceCounted(false);
+                            downloadLock.acquire(MAX_WAKELOCK_MS);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+
+                    if (activityDestroyed.get()) return;
+
                     URL parsedUrl = new URL(rawUrl);
                     if (!"https".equalsIgnoreCase(parsedUrl.getProtocol())) {
                         emitUpdateEvent("error", 0, "HTTPS requis pour télécharger l'APK", safeVersion);
                         return;
                     }
-                    String host = parsedUrl.getHost() != null ? parsedUrl.getHost().toLowerCase() : "";
+                    String host = parsedUrl.getHost() != null ? parsedUrl.getHost().toLowerCase(Locale.ROOT) : "";
                     boolean trustedHost = host.equals("github.com")
                             || host.equals("api.github.com")
                             || host.endsWith(".github.com")
@@ -598,7 +849,8 @@ public class MainActivity extends Activity {
                         emitUpdateEvent("error", 0, "chemin APK invalide", safeVersion);
                         return;
                     }
-                    File partial = new File(dir, target.getName() + ".part");
+                    partial = new File(dir, target.getName() + ".part");
+                    MessageDigest digest = MessageDigest.getInstance("SHA-256");
                     long done = 0;
                     int lastPercent = -1;
                     try (InputStream in = conn.getInputStream();
@@ -606,7 +858,11 @@ public class MainActivity extends Activity {
                         byte[] buffer = new byte[64 * 1024];
                         int read;
                         while ((read = in.read(buffer)) > 0) {
+                            if (activityDestroyed.get()) {
+                                break;
+                            }
                             out.write(buffer, 0, read);
+                            digest.update(buffer, 0, read);
                             done += read;
                             if (total > 0) {
                                 int percent = (int) (done * 100 / total);
@@ -618,9 +874,20 @@ public class MainActivity extends Activity {
                         }
                         out.flush();
                     }
+                    if (activityDestroyed.get()) {
+                        if (partial.exists()) partial.delete();
+                        return;
+                    }
                     if (partial.length() < 1024) {
                         partial.delete();
                         emitUpdateEvent("error", 0, "fichier reçu invalide", version);
+                        return;
+                    }
+                    String actualHash = bytesToHex(digest.digest());
+                    if (!normalizedExpectedHash.isEmpty() && !normalizedExpectedHash.equals(actualHash)) {
+                        partial.delete();
+                        if (target.exists()) target.delete();
+                        emitUpdateEvent("error", 0, "SHA-256 invalide (attendu " + normalizedExpectedHash + ", reçu " + actualHash + ")", version);
                         return;
                     }
                     if (target.exists()) target.delete();
@@ -628,14 +895,33 @@ public class MainActivity extends Activity {
                         emitUpdateEvent("error", 0, "écriture impossible", version);
                         return;
                     }
+                    if (activityDestroyed.get()) {
+                        return;
+                    }
                     emitUpdateEvent("ready", 100, target.getName(), version);
                     launchInstaller(target);
                 } catch (Exception error) {
+                    if (partial != null && partial.exists()) partial.delete();
                     Log.w("MashFlow", "downloadApk: " + error);
                     emitUpdateEvent("error", 0, String.valueOf(error.getMessage()), version);
+                } finally {
+                    if (downloadLock != null) {
+                        try {
+                            if (downloadLock.isHeld()) downloadLock.release();
+                        } catch (Throwable ignored) {
+                        }
+                    }
                 }
             }
         }, "mashflow-update").start();
+    }
+
+    private static String bytesToHex(byte[] bytes) {
+        StringBuilder sb = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) {
+            sb.append(String.format(Locale.ROOT, "%02x", b & 0xff));
+        }
+        return sb.toString();
     }
 
     /** Ouvre l'installeur système sur l'APK téléchargé. */
@@ -653,6 +939,7 @@ public class MainActivity extends Activity {
             ui.post(new Runnable() {
                 @Override
                 public void run() {
+                    if (activityDestroyed.get()) return;
                     try {
                         startActivity(intent);
                     } catch (Exception error) {
@@ -722,6 +1009,9 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        activityDestroyed.set(true);
+        unregisterNetworkCallback();
+        updateAgentWakeLock(false);
         if (server != null) server.stop();
         if (web != null) {
             web.stopLoading();

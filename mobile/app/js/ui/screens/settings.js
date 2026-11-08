@@ -145,7 +145,8 @@ export function render(app) {
         checkBtn.disabled = true;
         updateStatus.hidden = false;
         updateStatus.textContent = t('settings.updateChecking');
-        const res = await updater.checkForUpdate(app.settings);
+        const token = app.settings.githubToken || updater.defaultUpdateToken();
+        const res = await updater.checkForUpdate({ ...app.settings, githubToken: token });
         checkBtn.disabled = false;
         if (res && res.ok) silent({ lastUpdateCheck: Date.now() });
         paintUpdate(res);

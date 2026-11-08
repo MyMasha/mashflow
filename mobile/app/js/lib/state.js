@@ -42,9 +42,11 @@ export const AI_DEFAULT_MODELS = {
 };
 
 export const MODES = { AUTO: 'auto', PC: 'pc', GITHUB: 'github' };
+export const CURRENT_SCHEMA_VERSION = 2;
 
 export function defaultSettings() {
   return {
+    schemaVersion: CURRENT_SCHEMA_VERSION,
     // --- connection ---
     mode: MODES.AUTO,           // auto | pc | github
     bridgeUrl: '',              // e.g. http://192.168.1.24:8788 (empty = same origin)
@@ -232,9 +234,30 @@ const AGENT_MODES = ['code', 'architect', 'debug', 'autonomous', 'fast'];
 const THEMES = ['dark', 'light'];
 const LANGS = ['fr', 'en'];
 
+/** Migration douce des réglages v1 -> v2 sans perte de clés. */
+export function migrateSettings(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const migrated = { ...raw };
+  const version = Number(migrated.schemaVersion) || 1;
+  if (version < 2) {
+    if (!migrated.aiApiKey && typeof migrated.apiKey === 'string') {
+      migrated.aiApiKey = migrated.apiKey;
+    }
+    if (!migrated.githubToken && typeof migrated.token === 'string') {
+      migrated.githubToken = migrated.token;
+    }
+    if (!migrated.bridgeUrl && typeof migrated.pcUrl === 'string') {
+      migrated.bridgeUrl = migrated.pcUrl;
+    }
+    migrated.schemaVersion = CURRENT_SCHEMA_VERSION;
+  }
+  return migrated;
+}
+
 /** Never trust localStorage: a stringified "6" or a false enum breaks the shell. */
 export function sanitizeSettings(input) {
-  const s = { ...defaultSettings(), ...(input && typeof input === 'object' ? input : {}) };
+  const migrated = migrateSettings(input);
+  const s = { ...defaultSettings(), ...migrated };
   const str = (v) => (typeof v === 'string' ? v : v == null ? '' : String(v));
   const int = (v, fallback, min, max) => {
     const n = Math.round(Number(v));
@@ -243,7 +266,7 @@ export function sanitizeSettings(input) {
   };
   const oneOf = (v, list, fallback) => (list.includes(v) ? v : fallback);
   return {
-    ...s,
+    schemaVersion: CURRENT_SCHEMA_VERSION,
     mode: oneOf(s.mode, [MODES.AUTO, MODES.PC, MODES.GITHUB], MODES.AUTO),
     bridgeUrl: str(s.bridgeUrl).trim(),
     bridgeToken: str(s.bridgeToken).trim(),
@@ -417,6 +440,77 @@ export function removeRecent(id) {
     /* ignore */
   }
   return next.length !== list.length;
+}
+
+/* ------------------------------------------- file d'attente hors-ligne --- */
+
+const OUTBOX_KEY = 'mashflow.mobile.outbox.v1';
+const MAX_OUTBOX_ITEMS = 100;
+let memoryOutbox = [];
+
+/** Génère un identifiant d'idempotence unique (`X-Idempotency-Key`). */
+export function generateIdempotencyKey() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `idem-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export function loadOutbox() {
+  const storage = getStorage();
+  if (!storage) return [...memoryOutbox];
+  try {
+    const raw = storage.getItem(OUTBOX_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [...memoryOutbox];
+  }
+}
+
+function saveOutbox(list) {
+  const clean = Array.isArray(list) ? list.slice(-MAX_OUTBOX_ITEMS) : [];
+  memoryOutbox = [...clean];
+  const storage = getStorage();
+  if (!storage) return;
+  try {
+    storage.setItem(OUTBOX_KEY, JSON.stringify(clean));
+  } catch {
+    /* ignore */
+  }
+}
+
+export function enqueueOutbox({ conversationId, text, submit = true, idempotencyKey } = {}) {
+  const cleanText = String(text || '').trim();
+  const convId = String(conversationId || '').trim();
+  if (!convId || !cleanText) return null;
+  const key = String(idempotencyKey || generateIdempotencyKey()).trim();
+  const list = loadOutbox();
+  const existing = list.find((item) => item && item.idempotencyKey === key);
+  if (existing) return existing;
+  const entry = {
+    conversationId: convId,
+    text: cleanText,
+    submit: submit !== false,
+    idempotencyKey: key,
+    createdAt: Date.now(),
+  };
+  list.push(entry);
+  saveOutbox(list);
+  return entry;
+}
+
+export function removeOutboxItem(idempotencyKey) {
+  const key = String(idempotencyKey || '').trim();
+  if (!key) return false;
+  const list = loadOutbox();
+  const next = list.filter((item) => item && item.idempotencyKey !== key);
+  saveOutbox(next);
+  return next.length !== list.length;
+}
+
+export function clearOutbox() {
+  saveOutbox([]);
 }
 
 /* ------------------------------------------------------------- helpers --- */

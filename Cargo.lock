@@ -683,6 +683,7 @@ dependencies = [
  "egui_extras",
  "fernet",
  "image",
+ "openhands-types",
  "regex",
  "reqwest",
  "rfd",

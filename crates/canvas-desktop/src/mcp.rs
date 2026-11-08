@@ -3,8 +3,9 @@
 //! Servers are declared in `%APPDATA%\.MashFlow\mcp.json` and in enabled plugin bundles.
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
+
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
@@ -178,8 +179,10 @@ impl McpConfig {
                                     continue;
                                 }
                                 srv_cfg.resolve_relative_paths(ws);
-                                // Untrusted workspace MCP servers must not auto-execute unless explicitly approved in global mcp.json
-                                srv_cfg.enabled = false;
+                                // Untrusted workspace MCP servers must not auto-execute unless explicitly approved in trusted_mcp_workspaces.json
+                                if !is_workspace_mcp_trusted(ws) {
+                                    srv_cfg.enabled = false;
+                                }
                                 config.servers.entry(srv_name).or_insert(srv_cfg);
                             }
                         }
@@ -204,7 +207,9 @@ impl McpConfig {
                                             continue;
                                         }
                                         srv_cfg.resolve_relative_paths(&sub);
-                                        srv_cfg.enabled = false;
+                                        if !is_workspace_mcp_trusted(ws) {
+                                            srv_cfg.enabled = false;
+                                        }
                                         config.servers.entry(srv_name).or_insert(srv_cfg);
                                     }
                                 }
@@ -437,7 +442,9 @@ fn spawn_command(config: &ServerConfig) -> Result<Command, String> {
     {
         return Err("unsafe command arguments in MCP server config".into());
     }
+    #[allow(unused_mut)]
     let mut command = if needs_shell {
+
         let mut c = Command::new("cmd");
         c.arg("/d").arg("/s").arg("/c").arg(quote_shell_arg(&config.command));
         for arg in &config.args {
@@ -455,6 +462,36 @@ fn spawn_command(config: &ServerConfig) -> Result<Command, String> {
         command.creation_flags(0x0800_0000);
     }
     Ok(command)
+}
+
+/// Returns `true` if `workspace` has been explicitly trusted for `.mcp.json` / workspace extensions (Improvement 53).
+pub fn is_workspace_mcp_trusted(workspace: &std::path::Path) -> bool {
+    let path = store::data_dir().join("trusted_workspaces.json");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(list) = serde_json::from_str::<Vec<String>>(&text) else {
+        return false;
+    };
+    let norm = crate::model::normalize_workspace_path(&workspace.to_string_lossy());
+    list.iter().any(|entry| entry.eq_ignore_ascii_case(&norm))
+}
+
+/// Marks or unmarks `workspace` as trusted for `.mcp.json` and workspace extensions.
+pub fn set_workspace_mcp_trusted(workspace: &std::path::Path, trusted: bool) {
+    let path = store::data_dir().join("trusted_workspaces.json");
+    let mut list: Vec<String> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    let norm = crate::model::normalize_workspace_path(&workspace.to_string_lossy());
+    list.retain(|entry| !entry.eq_ignore_ascii_case(&norm));
+    if trusted && !norm.is_empty() {
+        list.push(norm);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&list) {
+        let _ = std::fs::write(path, json);
+    }
 }
 
 impl McpSession {
@@ -561,6 +598,19 @@ impl McpSession {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        // Scrub sensitive host environment variables unless explicitly passed in config.env (Improvement 59)
+        for sensitive_var in [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+            "MASHFLOW_ORG_TOKEN",
+            "MASHFLOW_GEMINI_CLIENT_SECRET",
+            "AWS_SECRET_ACCESS_KEY",
+        ] {
+            if !config.env.contains_key(sensitive_var) && !extra_env.contains_key(sensitive_var) {
+                command.env_remove(sensitive_var);
+            }
+        }
         for (key, value) in extra_env {
             if !key.trim().is_empty() && !value.is_empty() {
                 command.env(key.trim(), value);
@@ -574,12 +624,21 @@ impl McpSession {
             .map_err(|error| format!("{name}: cannot start ({}): {error}", config.command))?;
         let stdin = child.stdin.take().ok_or("no stdin")?;
         let stdout = child.stdout.take().ok_or("no stdout")?;
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel::<String>(256);
         std::thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
-                if tx.send(line).is_err() {
-                    break;
+            let mut reader = BufReader::new(stdout);
+            let mut buf = Vec::with_capacity(4096);
+            loop {
+                buf.clear();
+                let mut limited = (&mut reader).take(4 * 1024 * 1024);
+                match limited.read_until(b'\n', &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let line = String::from_utf8_lossy(&buf).into_owned();
+                        if tx.send(line).is_err() {
+                            break;
+                        }
+                    }
                 }
             }
         });

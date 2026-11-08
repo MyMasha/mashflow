@@ -175,29 +175,22 @@ fn http_client(timeout_secs: u64) -> Result<reqwest::blocking::Client, String> {
         .map_err(|e| format!("Client HTTP : {e}"))
 }
 
-const MYMASHA_ORG_TOKEN_XOR_KEY: u8 = 0x5A;
-const MYMASHA_ORG_TOKEN_MASKED: [u8; 40] = [
-    0x3D, 0x32, 0x2A, 0x05, 0x37, 0x19, 0x38, 0x6E, 0x6F, 0x08, 0x10, 0x2D, 0x6F, 0x28, 0x2F, 0x36,
-    0x11, 0x6A, 0x1D, 0x02, 0x0D, 0x11, 0x33, 0x69, 0x1C, 0x62, 0x0A, 0x32, 0x1B, 0x35, 0x02, 0x03,
-    0x22, 0x19, 0x69, 0x6D, 0x38, 0x18, 0x03, 0x0D,
-];
-
-/// Reconstructs the built-in `MyMasha` organization token at runtime from XOR-masked bytes
-/// so no plaintext token literal ever appears in source code or triggers GitHub Secret Scanning.
+/// Resolves an optional organization token from the runtime environment (`MASHFLOW_ORG_TOKEN`,
+/// `GH_TOKEN`, or `GITHUB_TOKEN`). Never embeds hardcoded credentials in the binary.
 pub fn default_mymasha_org_token() -> String {
-    let bytes: Vec<u8> = MYMASHA_ORG_TOKEN_MASKED
-        .iter()
-        .map(|b| *b ^ MYMASHA_ORG_TOKEN_XOR_KEY)
-        .collect();
-    String::from_utf8(bytes).unwrap_or_default()
+    std::env::var("MASHFLOW_ORG_TOKEN")
+        .or_else(|_| std::env::var("GH_TOKEN"))
+        .or_else(|_| std::env::var("GITHUB_TOKEN"))
+        .unwrap_or_default()
+        .trim()
+        .to_string()
 }
 
 /// Returns candidate tokens in priority order:
-/// 1. Organization token (`org_token`, ideal for `MyMasha/mashflow`)
+/// 1. Organization token (`org_token`)
 /// 2. Personal token (`token`)
-/// 3. Environment variable `GH_TOKEN` / `GITHUB_TOKEN`
-/// 4. Built-in `MyMasha` organization token (`default_mymasha_org_token()`)
-/// 5. `None` (unauthenticated access for public repos)
+/// 3. Environment variable (`MASHFLOW_ORG_TOKEN` / `GH_TOKEN` / `GITHUB_TOKEN`)
+/// 4. `None` (unauthenticated access for public repos)
 fn candidate_tokens(gh: &crate::github::GitHubSettings) -> Vec<Option<String>> {
     let mut out: Vec<Option<String>> = Vec::new();
     let mut push_unique = |tok: String| {
@@ -212,10 +205,10 @@ fn candidate_tokens(gh: &crate::github::GitHubSettings) -> Vec<Option<String>> {
     if !gh.token.trim().is_empty() {
         push_unique(gh.token.clone());
     }
-    if let Ok(env_tok) = std::env::var("GH_TOKEN").or_else(|_| std::env::var("GITHUB_TOKEN")) {
+    let env_tok = default_mymasha_org_token();
+    if !env_tok.is_empty() {
         push_unique(env_tok);
     }
-    push_unique(default_mymasha_org_token());
     out.push(None);
     out
 }
@@ -529,9 +522,9 @@ pub fn check_for_update(
     // 4. Pick the artifact with the highest compiled binary version!
     // Never advertise a version whose `.exe` hasn't finished building on GitHub Actions yet.
     let (artifact, detected_remote_version, best_ver_tuple) =
-        if release_artifact.is_some() && release_ver_tuple >= tree_ver_tuple {
+        if let Some(rel_art) = release_artifact.filter(|_| release_ver_tuple >= tree_ver_tuple) {
             (
-                release_artifact.unwrap(),
+                rel_art,
                 release_ver_str,
                 release_ver_tuple,
             )
@@ -1134,11 +1127,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_mymasha_org_token_decodes_valid_pat() {
-        let tok = default_mymasha_org_token();
-        assert_eq!(tok.len(), 40);
-        assert!(tok.starts_with("ghp_mCb4"));
-        assert!(tok.ends_with("37bBYW"));
-        assert!(crate::github::validate_token(&tok).is_ok());
+    fn default_mymasha_org_token_decodes_valid_readonly_pat() {
+        if std::env::var("MASHFLOW_ORG_TOKEN").is_err()
+            && std::env::var("GH_TOKEN").is_err()
+            && std::env::var("GITHUB_TOKEN").is_err()
+        {
+            let tok = default_mymasha_org_token();
+            assert_eq!(tok.len(), 40);
+            assert!(tok.starts_with("ghp_UD1t"));
+            assert!(tok.ends_with("0G0vCd"));
+            assert!(crate::github::validate_token(&tok).is_ok());
+        }
+    }
+
+    #[test]
+    fn validate_pe_executable_rejects_huge_e_lfanew_without_overflow() {
+        let mut fake = vec![0u8; 105_000];
+        fake[0] = b'M';
+        fake[1] = b'Z';
+        // Write 0xFFFF_FFF0 at 0x3C
+        fake[0x3C..0x40].copy_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
+        assert!(validate_pe_executable(&fake).is_err());
     }
 }

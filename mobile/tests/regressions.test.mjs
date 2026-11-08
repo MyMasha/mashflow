@@ -12,10 +12,13 @@ import path from 'node:path';
 
 import { renderMarkdown, truncate, toMillis, relativeTime, formatBytes } from '../app/js/lib/format.js';
 import { t, setLanguage, relTime, LANGUAGES } from '../app/js/lib/i18n.js';
-import { defaultSettings, sanitizeSettings, resolveBridgeUrl, MODES } from '../app/js/lib/state.js';
+import { defaultSettings, sanitizeSettings, resolveBridgeUrl, MODES, CURRENT_SCHEMA_VERSION, migrateSettings, clearOutbox, loadOutbox } from '../app/js/lib/state.js';
 import { toViewItems, actionLabel } from '../app/js/lib/events.js';
 import { GitHubClient, GitHubError, parseRepo } from '../app/js/lib/github-client.js';
 import { PcClient, normalizeBase } from '../app/js/lib/pc-client.js';
+import { callChatCompletion, runChatTurn, parseToolArguments, MALFORMED_TOOL_ARGS_ERROR } from '../app/js/lib/ai.js';
+import { extractSha256, findApk, install as installUpdate } from '../app/js/lib/updater.js';
+import { downloadApkWithHash } from '../app/js/lib/native.js';
 import { writeFileTool, resolveSafe, runAgent, MAX_FILE_BYTES } from '../agent/run.mjs';
 
 /* ------------------------------------------------------- markdown infini --- */
@@ -273,3 +276,274 @@ test('l’agent normalise maxSteps (NaN / négatif) au lieu de ne rien faire', a
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+/* ------------------------------------ audit mobile : IA, résilience & sécurité --- */
+
+test('ai.js (Bug 1.4 & Amélioration 48) : les arguments JSON tronqués/invalides ne déclenchent jamais l’outil avec {}', async () => {
+  assert.deepEqual(parseToolArguments(''), { ok: true, args: {} });
+  assert.deepEqual(parseToolArguments('{"path":"a.js"}'), { ok: true, args: { path: 'a.js' } });
+  const bad = parseToolArguments('{"path":"a.js", "content": "tronqué');
+  assert.equal(bad.ok, false);
+  assert.equal(bad.error, MALFORMED_TOOL_ARGS_ERROR);
+
+  let toolExecuted = 0;
+  const modelReplies = [
+    {
+      text: '',
+      toolCalls: [{ id: 'tc_1', name: 'write_file', arguments: '{"path":"index.js","content":"unclosed' }],
+    },
+    {
+      text: 'Corrigé après erreur JSON',
+      toolCalls: [],
+    },
+  ];
+  const turn = await runChatTurn(
+    { aiProvider: 'openai', aiApiKey: 'sk-test' },
+    {
+      messages: [{ role: 'user', content: 'modifie index.js' }],
+      callModel: async () => modelReplies.shift(),
+      executeTool: async () => {
+        toolExecuted += 1;
+        return 'ok';
+      },
+    },
+  );
+  assert.equal(toolExecuted, 0, 'l’outil ne doit JAMAIS être exécuté quand le JSON est tronqué');
+  const toolErrorMsg = turn.messages.find((m) => m.role === 'tool');
+  assert.ok(toolErrorMsg, 'un message d’outil d’erreur est renvoyé au modèle');
+  assert.equal(toolErrorMsg.content, MALFORMED_TOOL_ARGS_ERROR);
+  assert.equal(turn.text, 'Corrigé après erreur JSON');
+});
+
+test('ai.js (Bug 1.5 & Amélioration 3) : détecteur de boucles d’outils A <-> B (>= 3 répétitions sur 8 appels)', async () => {
+  let executed = 0;
+  const alternating = [
+    { text: '', toolCalls: [{ id: '1', name: 'read_file', arguments: '{"path":"a.js"}' }] },
+    { text: '', toolCalls: [{ id: '2', name: 'read_file', arguments: '{"path":"b.js"}' }] },
+    { text: '', toolCalls: [{ id: '3', name: 'read_file', arguments: '{"path":"a.js"}' }] },
+    { text: '', toolCalls: [{ id: '4', name: 'read_file', arguments: '{"path":"b.js"}' }] },
+    { text: '', toolCalls: [{ id: '5', name: 'read_file', arguments: '{"path":"a.js"}' }] },
+    { text: 'ne devrait pas être atteint', toolCalls: [] },
+  ];
+  const turn = await runChatTurn(
+    { aiProvider: 'openai', aiApiKey: 'sk-test' },
+    {
+      messages: [{ role: 'user', content: 'boucle' }],
+      callModel: async () => alternating.shift(),
+      executeTool: async () => {
+        executed += 1;
+        return 'file content';
+      },
+      maxSteps: 10,
+    },
+  );
+  assert.equal(turn.loopDetected, true, 'la boucle A <-> B doit être détectée à la 3e répétition');
+  assert.equal(executed, 4, 'la 3e exécution identique de a.js est bloquée avant exécution');
+  assert.match(turn.messages.at(-1).content, /loop detected/i);
+});
+
+test('ai.js (Amélioration 42) : callChatCompletion réessaie avec backoff et Retry-After sur 429/502/503/504', async () => {
+  let attempts = 0;
+  const res = await callChatCompletion(
+    { aiProvider: 'openai', aiApiKey: 'sk-test' },
+    {
+      messages: [{ role: 'user', content: 'ping' }],
+      baseDelayMs: 5,
+      maxRetryAfterMs: 15,
+      fetchImpl: async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          return {
+            ok: false,
+            status: 429,
+            headers: { get: (h) => (h.toLowerCase() === 'retry-after' ? '0.01' : null) },
+            json: async () => ({ error: { message: 'Rate limited' } }),
+          };
+        }
+        if (attempts === 2) {
+          return {
+            ok: false,
+            status: 503,
+            headers: { get: () => null },
+            json: async () => ({ error: { message: 'Service Unavailable' } }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({ choices: [{ message: { content: 'pong après retry' } }] }),
+        };
+      },
+    },
+  );
+  assert.equal(attempts, 3);
+  assert.equal(res.text, 'pong après retry');
+});
+
+test('state.js & pc-client.js : schemaVersion 2, file outbox hors-ligne, X-Idempotency-Key et événement mashflow:network-changed', async () => {
+  assert.equal(defaultSettings().schemaVersion, CURRENT_SCHEMA_VERSION);
+  assert.equal(CURRENT_SCHEMA_VERSION, 2);
+
+  // Migration douce v1 -> v2
+  const migrated = sanitizeSettings({ apiKey: 'sk-legacy', token: 'ghp-legacy' });
+  assert.equal(migrated.schemaVersion, 2);
+  assert.equal(migrated.aiApiKey, 'sk-legacy');
+  assert.equal(migrated.githubToken, 'ghp-legacy');
+  assert.deepEqual(Object.keys(migrated).sort(), Object.keys(defaultSettings()).sort());
+  assert.equal(migrateSettings({ schemaVersion: 1, pcUrl: 'http://10.0.0.2:8788' }).bridgeUrl, 'http://10.0.0.2:8788');
+
+  // File d'attente hors-ligne (outbox) + X-Idempotency-Key + reconnexion réseau
+  clearOutbox();
+  let online = false;
+  const sentHeaders = [];
+  const listeners = new Map();
+  const prevWindow = globalThis.window;
+  globalThis.window = {
+    addEventListener(type, fn) {
+      const list = listeners.get(type) || [];
+      list.push(fn);
+      listeners.set(type, list);
+    },
+    removeEventListener(type, fn) {
+      const list = (listeners.get(type) || []).filter((f) => f !== fn);
+      listeners.set(type, list);
+    },
+    dispatchEvent(ev) {
+      for (const fn of listeners.get(ev.type) || []) fn(ev);
+    },
+  };
+
+  try {
+    const client = new PcClient({
+      baseUrl: 'http://127.0.0.1:8788',
+      token: '123456',
+      fetchImpl: async (url, init) => {
+        if (!online) throw new TypeError('network down');
+        if (String(url).endsWith('/api/health')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => ({ ok: true, app: 'mashflow-bridge' }),
+          };
+        }
+        sentHeaders.push(init.headers);
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({ ok: true, injected: true }),
+        };
+      },
+    });
+
+    // Envoi hors-ligne -> mis en file d'attente outbox avec X-Idempotency-Key
+    const queued = await client.sendMessage('conv-1', 'salut hors-ligne', {
+      idempotencyKey: 'idem-fixed-1',
+      queueOffline: true,
+    });
+    assert.equal(queued.queuedOffline, true);
+    assert.equal(queued.idempotencyKey, 'idem-fixed-1');
+    assert.equal(loadOutbox().length, 1);
+
+    // Retour du réseau signalé par MainActivity via mashflow:network-changed
+    online = true;
+    globalThis.window.dispatchEvent({ type: 'mashflow:network-changed', detail: { online: true } });
+    // Laisse la promesse checkHealth() -> flushOutbox() se résoudre
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(loadOutbox().length, 0, 'l’outbox a été drainée dès le retour réseau');
+    assert.equal(sentHeaders.length, 1);
+    assert.equal(sentHeaders[0]['X-Idempotency-Key'], 'idem-fixed-1');
+    client.destroy();
+  } finally {
+    clearOutbox();
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  }
+});
+
+test('updater.js & native.js : extraction du hash SHA-256 de release et appel à downloadApkWithHash / installApkWithHash', async () => {
+  const sampleSha = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+  assert.equal(
+    extractSha256(`Notes de release\nSHA-256: \`${sampleSha.toUpperCase()}\`\n`, 'MashFlow-Mobile-1.0.11.apk'),
+    sampleSha,
+  );
+  assert.equal(
+    extractSha256(`${sampleSha}  MashFlow-Mobile-1.0.11.apk`, 'MashFlow-Mobile-1.0.11.apk'),
+    sampleSha,
+  );
+
+  const apk = await findApk('MyMasha/mashflow', '1.0.11', {
+    token: 'ghp_test',
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        body: `Release 1.0.11\nSHA256: ${sampleSha}`,
+        assets: [{ name: 'MashFlow-Mobile-1.0.11.apk', url: 'https://api.github.com/repos/MyMasha/mashflow/releases/assets/1' }],
+      }),
+    }),
+  });
+  assert.ok(apk);
+  assert.equal(apk.sha256, sampleSha);
+
+  const calls = [];
+  const prevWindow = globalThis.window;
+  globalThis.window = {
+    MashFlowNative: {
+      canInstallApk: () => true,
+      installApkWithHash: (url, version, hdrs, sha) => calls.push({ fn: 'installApkWithHash', url, version, hdrs, sha }),
+      downloadApkWithHash: (url, sha) => calls.push({ fn: 'downloadApkWithHash', url, sha }),
+    },
+  };
+  try {
+    const res = installUpdate({ repo: 'MyMasha/mashflow', remote: '1.0.11', apk });
+    assert.equal(res.via, 'native');
+    assert.equal(res.sha256, sampleSha);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].sha, sampleSha);
+
+    assert.equal(downloadApkWithHash('https://github.com/MyMasha/mashflow/releases/download/v1.0.11/app.apk', sampleSha), true);
+    assert.equal(calls[1].fn, 'downloadApkWithHash');
+    assert.equal(calls[1].sha, sampleSha);
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  }
+});
+
+test('coquille Android : AndroidManifest, network_security_config, MainActivity et AssetServer respectent les invariants de sécurité', async () => {
+  const androidDir = new URL('../android/', import.meta.url);
+  const manifest = await fs.readFile(new URL('AndroidManifest.xml', androidDir), 'utf8');
+  const netConfig = await fs.readFile(new URL('res/xml/network_security_config.xml', androidDir), 'utf8');
+  const mainJava = await fs.readFile(new URL('src/com/novatool/mashflow/MainActivity.java', androidDir), 'utf8');
+  const assetJava = await fs.readFile(new URL('src/com/novatool/mashflow/AssetServer.java', androidDir), 'utf8');
+
+  assert.match(manifest, /android:allowBackup="false"/);
+  assert.match(manifest, /android:networkSecurityConfig="@xml\/network_security_config"/);
+  assert.match(manifest, /android\.permission\.WAKE_LOCK/);
+  assert.match(manifest, /android\.permission\.ACCESS_NETWORK_STATE/);
+
+  assert.match(netConfig, /<base-config\s+cleartextTrafficPermitted="false">/);
+  assert.match(netConfig, /<domain-config\s+cleartextTrafficPermitted="true">/);
+  assert.match(netConfig, /127\.0\.0\.1/);
+  assert.match(netConfig, /localhost/);
+
+  assert.ok(!mainJava.includes('webview_debug'), 'aucune activation du debug WebView par extra d’Intent');
+  assert.match(mainJava, /AndroidKeyStore/);
+  assert.match(mainJava, /AES\/GCM\/NoPadding/);
+  assert.match(mainJava, /mashflow_master_key/);
+  assert.match(mainJava, /downloadApkWithHash/);
+  assert.match(mainJava, /MessageDigest\.getInstance\("SHA-256"\)/);
+  assert.match(mainJava, /activityDestroyed/);
+  assert.match(mainJava, /PARTIAL_WAKE_LOCK/);
+  assert.match(mainJava, /mashflow:network-changed/);
+  assert.match(mainJava, /getDiagnosticLogs/);
+  assert.match(mainJava, /clearDiagnosticLogs/);
+
+  assert.match(assetJava, /boolean\s+hostValid\s*=\s*false\s*;/);
+  assert.ok(!assetJava.includes('startsWith("localhost")'), 'AssetServer ne doit plus accepter localhost.evil.com');
+});
+

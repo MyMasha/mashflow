@@ -30,6 +30,7 @@ const NATIVE_GLOBAL = 'MashFlowNative';
 
 /** Nom d'événement émis par la coquille pendant un téléchargement d'APK. */
 export const UPDATE_EVENT = 'mashflow:update';
+export const NETWORK_EVENT = 'mashflow:network-changed';
 
 /** Le pont natif, ou `null` (web, jsdom, node). */
 export function bridge() {
@@ -163,22 +164,105 @@ export function openInstallPermission() {
 }
 
 /**
+ * Télécharge l'APK avec vérification SHA-256 optionnelle si disponible dans NativeBridge.
+ */
+export function downloadApkWithHash(url, expectedSha256 = '') {
+  const b = bridge();
+  if (!b || !url) return false;
+  const cleanUrl = String(url);
+  const cleanSha = String(expectedSha256 || '').trim().toLowerCase();
+  try {
+    if (typeof b.downloadApkWithHash === 'function') {
+      b.downloadApkWithHash(cleanUrl, cleanSha);
+      return true;
+    }
+    if (typeof b.downloadApk === 'function') {
+      b.downloadApk(cleanUrl);
+      return true;
+    }
+    if (typeof b.installApk === 'function') {
+      b.installApk(cleanUrl, '', '');
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Télécharge l'APK puis ouvre l'installeur Android. La progression arrive par
  * l'événement `mashflow:update` sur `window` :
  *   { phase: 'download'|'ready'|'error', percent: 0-100, message, version }
  */
-export function installApk(url, version = '', headers = null) {
+export function installApk(url, version = '', headers = null, expectedSha256 = '') {
   const b = bridge();
-  if (!b || typeof b.installApk !== 'function' || !url) return false;
+  if (!b || !url) return false;
   try {
     // Les en-têtes sont nécessaires pour un dépôt privé : le téléchargement
     // natif rejoue le jeton GitHub, le WebView n'a pas le droit d'écrire un APK.
     const hdrs = headers && typeof headers === 'object' ? headers : null;
-    b.installApk(String(url), String(version || ''), hdrs ? JSON.stringify(hdrs) : '');
-    return true;
+    const hdrsJson = hdrs ? JSON.stringify(hdrs) : '';
+    const cleanSha = String(expectedSha256 || '').trim().toLowerCase();
+    if (cleanSha && typeof b.installApkWithHash === 'function') {
+      b.installApkWithHash(String(url), String(version || ''), hdrsJson, cleanSha);
+      return true;
+    }
+    if (cleanSha && typeof b.downloadApkWithHash === 'function' && !hdrsJson && !version) {
+      b.downloadApkWithHash(String(url), cleanSha);
+      return true;
+    }
+    if (typeof b.installApk === 'function') {
+      b.installApk(String(url), String(version || ''), hdrsJson);
+      return true;
+    }
+    if (typeof b.downloadApkWithHash === 'function') {
+      b.downloadApkWithHash(String(url), cleanSha);
+      return true;
+    }
+    if (typeof b.downloadApk === 'function') {
+      b.downloadApk(String(url));
+      return true;
+    }
+    return false;
   } catch {
     return false;
   }
+}
+
+/** Acquiert ou relâche le WakeLock natif (max 10 min) pendant un tour d'agent. */
+export function setAgentRunning(running) {
+  return call('setAgentRunning', Boolean(running)) !== null;
+}
+
+/** Récupère les logs de diagnostic WebView depuis le tampon circulaire natif. */
+export function getDiagnosticLogs() {
+  const raw = call('getDiagnosticLogs');
+  return typeof raw === 'string' ? raw : '';
+}
+
+/** Vide le tampon circulaire de logs de diagnostic WebView. */
+export function clearDiagnosticLogs() {
+  return call('clearDiagnosticLogs') !== null;
+}
+
+/** S'abonne aux transitions réseau natives (`mashflow:network-changed`) et navigateur (`online`/`offline`). */
+export function onNetworkChanged(handler) {
+  if (typeof window === 'undefined' || typeof handler !== 'function') return () => {};
+  const onNative = (event) => {
+    const detail = (event && event.detail) || {};
+    handler({ online: detail.online !== false });
+  };
+  const onOnline = () => handler({ online: true });
+  const onOffline = () => handler({ online: false });
+  window.addEventListener(NETWORK_EVENT, onNative);
+  window.addEventListener('online', onOnline);
+  window.addEventListener('offline', onOffline);
+  return () => {
+    window.removeEventListener(NETWORK_EVENT, onNative);
+    window.removeEventListener('online', onOnline);
+    window.removeEventListener('offline', onOffline);
+  };
 }
 
 /**

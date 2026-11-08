@@ -637,7 +637,9 @@ impl FlowyWidget {
 
         // Present Flowy on the Windows desktop using a native Win32 32-bit per-pixel alpha
         // UpdateLayeredWindow (ULW_ALPHA) overlay at the bottom-right of the screen
+        #[allow(unused_mut)]
         let mut presented_native_overlay = false;
+
         #[cfg(windows)]
         {
             let x_px = (mascot_min.x * ppp).round() as i32;
@@ -840,12 +842,26 @@ impl FlowyWidget {
                                 }
                             });
                     });
-                v_ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                v_ctx.request_repaint_after(std::time::Duration::from_millis(33));
             });
         }
 
-        // Request continuous 60 FPS repaint for smooth 3D SDF animation
-        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        // Adaptive repaint interval (Bug 3.2 & Improvement 34):
+        // 60 FPS (16 ms) when actively animating/streaming/poked, 12 FPS (80 ms) when Idle & focused,
+        // and 4 FPS (250 ms) when Idle & unfocused to save battery and prevent thermal throttling.
+        let is_focused = ctx.input(|i| i.focused);
+        let repaint_ms = if self.state != FlowyState::Idle
+            || self.poke_wave > 0.005
+            || self.studio_popup_open
+            || (self.vel_x.abs() + self.vel_y.abs()) > 0.001
+        {
+            16
+        } else if is_focused {
+            80
+        } else {
+            250
+        };
+        ctx.request_repaint_after(std::time::Duration::from_millis(repaint_ms));
     }
 
     fn compute_pose(&self, t: f32) -> MascotPose {

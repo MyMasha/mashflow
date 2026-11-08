@@ -153,7 +153,7 @@ public final class AssetServer {
 
             // inspect headers for cross-site / DNS-rebinding protection
             boolean crossSite = false;
-            boolean badHost = false;
+            boolean hostValid = false;
             String line;
             while ((line = reader.readLine()) != null && line.length() > 0) {
                 String lower = line.toLowerCase(Locale.ROOT);
@@ -164,12 +164,15 @@ public final class AssetServer {
                     }
                 } else if (lower.startsWith("host:")) {
                     String hostVal = lower.substring("host:".length()).trim();
-                    if (!hostVal.startsWith("127.0.0.1") && !hostVal.startsWith("localhost")) {
-                        badHost = true;
+                    if (hostVal.equals("127.0.0.1")
+                            || hostVal.equals("localhost")
+                            || hostVal.equals("127.0.0.1:" + port)
+                            || hostVal.equals("localhost:" + port)) {
+                        hostValid = true;
                     }
                 }
             }
-            if (crossSite || badHost) {
+            if (crossSite || !hostValid) {
                 writeText(client, 403, "forbidden");
                 return;
             }

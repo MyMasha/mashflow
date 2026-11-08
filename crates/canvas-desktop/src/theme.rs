@@ -27,16 +27,39 @@ pub fn install(ctx: &egui::Context) {
     ctx.set_zoom_factor(1.0);
 }
 
-fn read_font(path: &str) -> Option<Vec<u8>> {
-    std::fs::read(path).ok()
+fn read_first_font(candidates: &[&str]) -> Option<Vec<u8>> {
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            return Some(bytes);
+        }
+    }
+    None
 }
 
 fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
-    let regular = read_font(&format!("{windir}\\Fonts\\segoeui.ttf"));
-    let semibold = read_font(&format!("{windir}\\Fonts\\seguisb.ttf"));
-    let mono = read_font(&format!("{windir}\\Fonts\\consola.ttf"));
+    let win_reg = format!("{windir}\\Fonts\\segoeui.ttf");
+    let win_sb = format!("{windir}\\Fonts\\seguisb.ttf");
+    let win_mono = format!("{windir}\\Fonts\\consola.ttf");
+    let regular = read_first_font(&[
+        &win_reg,
+        "/system/fonts/Roboto-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/System/Library/Fonts/SFNS.ttf",
+    ]);
+    let semibold = read_first_font(&[
+        &win_sb,
+        "/system/fonts/Roboto-Medium.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/System/Library/Fonts/SFNS.ttf",
+    ]);
+    let mono = read_first_font(&[
+        &win_mono,
+        "/system/fonts/DroidSansMono.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/System/Library/Fonts/Menlo.ttc",
+    ]);
     if let Some(bytes) = regular {
         fonts
             .font_data
@@ -69,6 +92,7 @@ fn install_fonts(ctx: &egui::Context) {
     }
     ctx.set_fonts(fonts);
 }
+
 
 pub fn semibold(size: f32) -> egui::FontId {
     egui::FontId::new(size, egui::FontFamily::Name("semibold".into()))

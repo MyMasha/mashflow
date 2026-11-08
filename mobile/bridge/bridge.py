@@ -59,18 +59,28 @@ APP_DIR = ROOT.parent / "app"
 # --------------------------------------------------------------------------- #
 
 
+def _default_data_dir(folder_name: str = ".MashFlow") -> Path:
+    """Répertoire de données multi-plateforme aligné sur `dirs::data_dir()` (Rust)."""
+    if sys.platform == "win32" or os.name == "nt":
+        appdata = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        return Path(appdata) / folder_name
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / folder_name
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    base = Path(xdg) if xdg else (Path.home() / ".local" / "share")
+    return base / folder_name
+
+
 def data_root() -> Path:
-    """%APPDATA%\\.MashFlow, overridable for tests and portable installs."""
+    """Répertoire de données MashFlow, surchargeable via MASHFLOW_DATA_DIR."""
     override = os.environ.get("MASHFLOW_DATA_DIR")
     if override:
         return Path(override)
-    appdata = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
-    return Path(appdata) / ".MashFlow"
+    return _default_data_dir(".MashFlow")
 
 
 def legacy_root() -> Path:
-    appdata = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
-    return Path(appdata) / ".MashNey"
+    return _default_data_dir(".MashNey")
 
 
 def conversation_roots() -> list[Path]:
@@ -90,7 +100,7 @@ def conversation_roots() -> list[Path]:
 
 # L'index n'est pas borné à 5 chiffres : au-delà de 99999 événements le fichier
 # `event-100000-…` n'était jamais listé (donc jamais livré au téléphone).
-EVENT_RE = re.compile(r"^event-(\d+)-.+\.json$")
+EVENT_RE = re.compile(r"^(?:event-(\d+)-.+|(\d+))\.json$")
 # domaines de noms réservés du store : jamais un identifiant de conversation
 RESERVED_IDS = {"", ".", "..", ".trash", ".tmp"}
 
@@ -166,8 +176,8 @@ def _redact_url(url) -> str:
     return re.sub(r"//[^/@\s]+@", "//***@", str(url or ""))
 
 
-def event_files(conv_dir: Path) -> list[Path]:
-    """Fichiers d'événements triés par **index numérique** (pas lexicographique)."""
+def event_files_with_seq(conv_dir: Path) -> list[tuple[int, str, Path]]:
+    """Fichiers d'événements triés par **index numérique** `(seq, filename, path)`."""
     events_dir = conv_dir / "events"
     if not events_dir.is_dir():
         return []
@@ -176,21 +186,48 @@ def event_files(conv_dir: Path) -> list[Path]:
         for path in events_dir.iterdir():
             match = EVENT_RE.match(path.name)
             if match and path.is_file():
-                found.append((int(match.group(1)), path.name, path))
+                seq_str = match.group(1) if match.group(1) is not None else match.group(2)
+                found.append((int(seq_str), path.name, path))
     except OSError:
         return []
     found.sort()
-    return [path for _, _, path in found]
+    return found
+
+
+def event_files(conv_dir: Path) -> list[Path]:
+    """Fichiers d'événements triés par **index numérique** (pas lexicographique)."""
+    return [path for _, _, path in event_files_with_seq(conv_dir)]
 
 
 def count_events(conv_dir: Path) -> int:
-    return len(event_files(conv_dir))
+    return len(event_files_with_seq(conv_dir))
 
 
 MAX_EVENT_LIMIT = 1000
 
 
-def read_events(conv_dir: Path, since: int = 0, limit: int = 200, tail: bool = False) -> dict:
+def read_conversation_events(conv_dir: Path, after_seq: int | None = None) -> tuple[list[dict], int, int]:
+    """Lit les événements d'une conversation avec filtrage différentiel optionnel `after_seq`."""
+    entries = event_files_with_seq(conv_dir)
+    total = len(entries)
+    last_seq = entries[-1][0] if entries else -1
+    events: list[dict] = []
+    for seq, _, path in entries:
+        if after_seq is not None and seq <= after_seq:
+            continue
+        ev = read_json(path, None)
+        if isinstance(ev, dict):
+            events.append(ev)
+    return events, total, last_seq
+
+
+def read_events(
+    conv_dir: Path,
+    since: int = 0,
+    limit: int = 200,
+    tail: bool = False,
+    after_seq: int | None = None,
+) -> dict:
     """Lecture incrémentale.
 
     `next` est le curseur **autoritatif** : il compte les fichiers réellement
@@ -200,25 +237,32 @@ def read_events(conv_dir: Path, since: int = 0, limit: int = 200, tail: bool = F
     """
     limit = max(1, min(int(limit or 200), MAX_EVENT_LIMIT))
     since = max(0, int(since or 0))
-    files = event_files(conv_dir)
-    total = len(files)
-    start = max(0, total - limit) if tail else min(since, total)
-    chunk = files[start : start + limit]
+    entries = event_files_with_seq(conv_dir)
+    total = len(entries)
+    if after_seq is not None:
+        filtered = [(seq, name, path) for seq, name, path in entries if seq > after_seq]
+        chunk_entries = filtered[:limit]
+        start = total - len(filtered)
+    else:
+        start = max(0, total - limit) if tail else min(since, total)
+        chunk_entries = entries[start : start + limit]
     events = []
     skipped = 0
-    for path in chunk:
+    for _, _, path in chunk_entries:
         ev = read_json(path, None)
         if isinstance(ev, dict):
             events.append(ev)
         else:
             skipped += 1
     meta = read_json(conv_dir / "meta.json", {}) or {}
+    last_seq = entries[-1][0] if entries else -1
     return {
         "start": start,
-        "next": start + len(chunk),
+        "next": start + len(chunk_entries),
         "total": total,
         "count": len(events),
         "skipped": skipped,
+        "last_seq": last_seq,
         "events": events,
         "meta": meta if isinstance(meta, dict) else {},
     }
@@ -1228,6 +1272,21 @@ def allowed_hosts() -> set[str]:
 
 
 ALLOWED_HOSTS: set[str] = set()
+_IDEMPOTENCY_LOCK = threading.Lock()
+_IDEMPOTENCY_CACHE: dict[tuple[str, str], dict] = {}
+MAX_IDEMPOTENCY_ENTRIES = 2048
+
+
+def _has_idempotency_event(conv_dir: Path | None, idem_key: str) -> bool:
+    if not conv_dir or not idem_key:
+        return False
+    for _, _, path in event_files_with_seq(conv_dir):
+        ev = read_json(path, None)
+        if isinstance(ev, dict) and (
+            ev.get("idempotency_key") == idem_key or ev.get("client_message_id") == idem_key
+        ):
+            return True
+    return False
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1246,7 +1305,7 @@ class Handler(BaseHTTPRequestHandler):
         # L'app est servie par ce même serveur : aucun en-tête CORS permissif
         # n'est nécessaire, et `*` laissait n'importe quelle page du LAN lire les
         # réponses (donc brute-forcer le code d'appairage en JavaScript).
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-MashFlow-Token")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-MashFlow-Token, X-Idempotency-Key")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
@@ -1499,11 +1558,20 @@ class Handler(BaseHTTPRequestHandler):
             if rest in ("", "/"):
                 if not conv_dir:
                     return self.send_error_json("conversation not found", 404)
+                after_seq_raw = q("after_seq", None)
+                after_seq = (
+                    int(after_seq_raw)
+                    if after_seq_raw is not None and str(after_seq_raw).strip() != ""
+                    else None
+                )
+                events_list, total_events, last_seq = read_conversation_events(conv_dir, after_seq=after_seq)
                 return self.send_json(
                     {
                         "id": conv_id,
                         "meta": read_json(conv_dir / "meta.json", {}),
-                        "events": count_events(conv_dir),
+                        "events": events_list,
+                        "event_count": total_events,
+                        "last_seq": last_seq,
                     }
                 )
             if rest == "/events":
@@ -1514,22 +1582,90 @@ class Handler(BaseHTTPRequestHandler):
                 since = int(q("since", 0) or 0)
                 limit = int(q("limit", 200) or 200)
                 tail = str(q("tail", "0") or "0") in ("1", "true", "yes")
-                return self.send_json(read_events(conv_dir, since=since, limit=limit, tail=tail))
+                after_seq_raw = q("after_seq", None)
+                after_seq = (
+                    int(after_seq_raw)
+                    if after_seq_raw is not None and str(after_seq_raw).strip() != ""
+                    else None
+                )
+                return self.send_json(
+                    read_events(conv_dir, since=since, limit=limit, tail=tail, after_seq=after_seq)
+                )
 
             if rest == "/messages" and method == "POST":
                 body = self.body_json()
                 text = str(body.get("text") or "")
                 if not text.strip():
                     raise ValueError("empty message")
+                idem_key = (
+                    self.headers.get("X-Idempotency-Key")
+                    or str(body.get("idempotency_key") or body.get("client_message_id") or "")
+                ).strip()
+                if idem_key:
+                    with _IDEMPOTENCY_LOCK:
+                        cached = _IDEMPOTENCY_CACHE.get((conv_id, idem_key))
+                        if cached is not None or _has_idempotency_event(conv_dir, idem_key):
+                            base_resp = cached or {"ok": True, "injected": False}
+                            return self.send_json(
+                                {**base_resp, "deduplicated": True, "idempotency_key": idem_key}
+                            )
+
                 win = focus_window()
-                if not win:
-                    return self.send_error_json("MashFlow window not found on the PC", 409)
-                time.sleep(0.12)
-                send_text(text)
-                if body.get("submit", True):
-                    time.sleep(0.05)
-                    send_key("Enter")
-                return self.send_json({"ok": True, "injected": True})
+                if win:
+                    time.sleep(0.12)
+                    send_text(text)
+                    if body.get("submit", True):
+                        time.sleep(0.05)
+                        send_key("Enter")
+                    resp = {"ok": True, "injected": True, "deduplicated": False}
+                    if idem_key:
+                        resp["idempotency_key"] = idem_key
+                        with _IDEMPOTENCY_LOCK:
+                            if len(_IDEMPOTENCY_CACHE) >= MAX_IDEMPOTENCY_ENTRIES:
+                                _IDEMPOTENCY_CACHE.pop(next(iter(_IDEMPOTENCY_CACHE)))
+                            _IDEMPOTENCY_CACHE[(conv_id, idem_key)] = resp
+                    return self.send_json(resp)
+
+                if conv_dir:
+                    with _IDEMPOTENCY_LOCK:
+                        if idem_key:
+                            cached = _IDEMPOTENCY_CACHE.get((conv_id, idem_key))
+                            if cached is not None or _has_idempotency_event(conv_dir, idem_key):
+                                base_resp = cached or {"ok": True, "injected": False}
+                                return self.send_json(
+                                    {**base_resp, "deduplicated": True, "idempotency_key": idem_key}
+                                )
+                        events_dir = conv_dir / "events"
+                        events_dir.mkdir(parents=True, exist_ok=True)
+                        existing = event_files_with_seq(conv_dir)
+                        next_seq = (existing[-1][0] + 1) if existing else 0
+                        ev_payload = {
+                            "kind": "MessageEvent",
+                            "source": "user",
+                            "llm_message": {
+                                "role": "user",
+                                "content": [{"type": "text", "text": text}],
+                            },
+                        }
+                        if idem_key:
+                            ev_payload["idempotency_key"] = idem_key
+                        ev_path = events_dir / f"event-{next_seq:05d}-{next_seq}.json"
+                        _atomic_write_json(ev_path, ev_payload)
+                        resp = {
+                            "ok": True,
+                            "injected": False,
+                            "queued": True,
+                            "deduplicated": False,
+                            "seq": next_seq,
+                        }
+                        if idem_key:
+                            resp["idempotency_key"] = idem_key
+                            if len(_IDEMPOTENCY_CACHE) >= MAX_IDEMPOTENCY_ENTRIES:
+                                _IDEMPOTENCY_CACHE.pop(next(iter(_IDEMPOTENCY_CACHE)))
+                            _IDEMPOTENCY_CACHE[(conv_id, idem_key)] = resp
+                        return self.send_json(resp)
+
+                return self.send_error_json("MashFlow window not found on the PC", 409)
 
             if rest in ("/pin", "/archive", "/delete") and method == "POST":
                 if not conv_dir:

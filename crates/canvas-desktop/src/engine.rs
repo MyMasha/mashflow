@@ -44,6 +44,55 @@ pub fn spawn(
     spawn_with_prefs(id, workspace, config, prefs, cancel, notify);
 }
 
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct RuntimeHealthSnapshot {
+    pub turns_completed: u64,
+    pub turns_failed: u64,
+    pub tool_calls_executed: u64,
+}
+
+pub struct RuntimeHealth {
+    turns_completed: std::sync::atomic::AtomicU64,
+    turns_failed: std::sync::atomic::AtomicU64,
+    tool_calls_executed: std::sync::atomic::AtomicU64,
+}
+
+impl RuntimeHealth {
+    pub const fn new() -> Self {
+        Self {
+            turns_completed: std::sync::atomic::AtomicU64::new(0),
+            turns_failed: std::sync::atomic::AtomicU64::new(0),
+            tool_calls_executed: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub fn record_turn_completed(&self) {
+        self.turns_completed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_turn_failed(&self) {
+        self.turns_failed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_tool_call(&self) {
+        self.tool_calls_executed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> RuntimeHealthSnapshot {
+        RuntimeHealthSnapshot {
+            turns_completed: self.turns_completed.load(Ordering::Relaxed),
+            turns_failed: self.turns_failed.load(Ordering::Relaxed),
+            tool_calls_executed: self.tool_calls_executed.load(Ordering::Relaxed),
+        }
+    }
+}
+
+pub static RUNTIME_HEALTH: RuntimeHealth = RuntimeHealth::new();
+
+pub fn runtime_health_snapshot() -> RuntimeHealthSnapshot {
+    RUNTIME_HEALTH.snapshot()
+}
+
 pub fn spawn_with_prefs(
     id: String,
     workspace: PathBuf,
@@ -57,7 +106,10 @@ pub fn spawn_with_prefs(
         store::set_status(&id, "running");
         notify(EngineMsg::Changed(id.clone()));
         let status = match agent_loop(&id, &workspace, &config, &prefs, &cancel, &notify) {
-            Ok(()) => "finished",
+            Ok(()) => {
+                RUNTIME_HEALTH.record_turn_completed();
+                "finished"
+            }
             Err(error) if error == "cancelled" => {
                 // If force_stop in the UI already handled cancellation (or started a new run), exit quietly.
                 if store::read_conversation(&id)
@@ -70,6 +122,7 @@ pub fn spawn_with_prefs(
                 return;
             }
             Err(error) => {
+                RUNTIME_HEALTH.record_turn_failed();
                 let _ = store::append_event(
                     &id,
                     json!({"kind": "AgentErrorEvent", "source": "agent", "error": error}),
@@ -82,6 +135,7 @@ pub fn spawn_with_prefs(
         notify(EngineMsg::Done(id));
     });
 }
+
 
 pub fn system_prompt(workspace: &Path) -> String {
     format!(
@@ -877,10 +931,11 @@ pub fn spawn_subagent_followup(
         let mut final_output = String::new();
         let mut had_err = false;
         let mut step = 0usize;
+        let mut sub_recent_calls: Vec<(String, String, bool)> = Vec::new();
+        let sub_director = store::load_director_state(&conv_id);
 
         loop {
             if cancel.load(Ordering::Relaxed) {
-                had_err = true;
                 final_output = "[Cancelled]".to_string();
                 record_subagent_event(
                     &sub_id,
@@ -893,6 +948,7 @@ pub fn spawn_subagent_followup(
                         timestamp: subagent_now_hm(),
                     }),
                 );
+                had_err = true;
                 break;
             }
             let mut streamed_text = String::new();
@@ -928,7 +984,7 @@ pub fn spawn_subagent_followup(
                             Some(SubagentChatEntry {
                                 kind: "error".to_string(),
                                 title: "Erreur LLM".to_string(),
-                                text: final_output.clone(),
+                                text: final_output,
                                 timestamp: subagent_now_hm(),
                             }),
                         );
@@ -986,7 +1042,6 @@ pub fn spawn_subagent_followup(
                         }),
                     );
                 }
-                final_output = comp.text;
                 break;
             }
             let tc_json: Vec<Value> = comp
@@ -1074,13 +1129,27 @@ pub fn spawn_subagent_followup(
                 notify(EngineMsg::Changed(sub_id.clone()));
                 notify(EngineMsg::Changed(conv_id.clone()));
 
-                let res = tools::execute_with_policy(
+                let res = if let Some(block_msg) = director_check_before_tool(
+                    &conv_id,
+                    &sub_director,
                     &tc.name,
                     &parsed,
-                    &workspace,
-                    &cancel,
-                    &policy,
-                );
+                    &sub_recent_calls,
+                ) {
+                    tools::ToolResult {
+                        text: block_msg,
+                        is_error: true,
+                    }
+                } else {
+                    tools::execute_with_policy(
+                        &tc.name,
+                        &parsed,
+                        &workspace,
+                        &cancel,
+                        &policy,
+                    )
+                };
+                sub_recent_calls.push((tc.name.clone(), parsed.to_string(), res.is_error));
                 record_subagent_event(
                     &sub_id,
                     Some("running"),
@@ -1108,9 +1177,6 @@ pub fn spawn_subagent_followup(
             compact_subagent_messages(&mut msgs);
             step += 1;
             if finished_now || step >= 20 {
-                if !finished_now && final_output.trim().is_empty() {
-                    final_output = comp.text.clone();
-                }
                 break;
             }
         }
@@ -1275,7 +1341,7 @@ pub fn adaptive_system_prompt(
 2. Edit: Use `edit_file`, `multi_edit`, `apply_patch`, or `write_file` (syntax & delimiter checks run automatically after each write; do not re-read files just to verify syntax).\n\
 3. Sub-Agents (`spawn_subagent`): Use only for genuinely parallel subtasks across distinct modules.\n\
 4. Memory & Extensions: `project_memory` (`MASHFLOW.md`), `create_extension` (Skill/MCP/Plugin), `ask_user_question` (2..5 `options` when ambiguous).\n\
-5. Execution & UI: `terminal` for build/test/git; `browser` for web UI (`$env:MASHFLOW_BROWSER_PATH` / `MashFlow.exe`, never `msedge.exe`).",
+5. Execution & UI: `terminal` for build/test/git (NEVER open an external terminal window via `Start-Process`/`start`/`cmd /c start`/`wt.exe`, and NEVER repeat the same compilation command with minor flag changes if no source file was edited in between); `browser` for web UI (`$env:MASHFLOW_BROWSER_PATH` / `MashFlow.exe`, never `msedge.exe`).",
         mode_system_prompt(&prefs.agent_mode),
         reasoning_effort_system_prompt(&prefs.reasoning_effort),
         dir = workspace.display(),
@@ -1336,7 +1402,7 @@ pub fn adaptive_system_prompt(
     out.push_str("\n\n<verification_and_security>");
     if prefs.restrict_to_workspace {
         out.push_str(&format!(
-            "\n- WORKSPACE SANDBOX: Stay strictly inside `{}`.",
+            "\n- WORKSPACE SANDBOX: Stay strictly inside `{}` and never spawn an external terminal outside the VM.",
             workspace.display()
         ));
     }
@@ -1344,7 +1410,7 @@ pub fn adaptive_system_prompt(
         out.push_str("\n- SAFETY: Never run destructive commands or hardcode secrets (automated 5,000+ rule SAST review runs before `finish`).");
     }
     if prefs.critic_enabled || force_critic || prefs.iterative_refinement {
-        out.push_str("\n- VERIFICATION: Run build/test checks after code edits and fix any failure before calling `finish`.");
+        out.push_str("\n- VERIFICATION: Run build/test checks once after code edits; do not re-run identical or slightly tweaked build commands without modifying code first.");
     }
     out.push_str("\n</verification_and_security>");
 
@@ -2578,10 +2644,113 @@ fn path_matches_forbidden(tp: &str, forbidden: &str) -> bool {
             || tp_norm.contains(&format!("/{f_norm}/")))
 }
 
+/// Normalizes a `terminal` command string into a canonical signature so minor variations
+/// (`-q`, `--quiet`, `--release`, `--workspace`, `--all-targets`, `2>&1`, `| head`, `cd ... &&`, timeout tweaks)
+/// produce the exact same signature for loop and redundant-build detection.
+pub fn normalize_terminal_command_signature(cmd: &str) -> String {
+    let mut s = cmd.trim().to_lowercase();
+    // Strip trailing pipes used only to truncate/format output (`| head`, `| tail`, `| select-object`, `| out-string`, `| more`)
+    for pipe_pat in [
+        "| select-object",
+        "| out-string",
+        "| measure-object",
+        "| head",
+        "| tail",
+        "| more",
+        "| cat",
+    ] {
+        if let Some(idx) = s.find(pipe_pat) {
+            s.truncate(idx);
+        }
+    }
+    // Strip leading `cd <dir> &&` or `set-location <dir>;`
+    loop {
+        let trimmed = s.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("cd ") {
+            if let Some(idx) = rest.find("&&").or_else(|| rest.find(';')) {
+                let sep_len = if rest[idx..].starts_with("&&") { 2 } else { 1 };
+                s = rest[idx + sep_len..].to_string();
+                continue;
+            }
+        }
+        if let Some(rest) = trimmed.strip_prefix("set-location ") {
+            if let Some(idx) = rest.find(';') {
+                s = rest[idx + 1..].to_string();
+                continue;
+            }
+        }
+        break;
+    }
+
+    let mut tokens = Vec::new();
+    let mut skip_next = false;
+    for raw_tok in s.split_whitespace() {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let tok = raw_tok.trim_matches(|c: char| c == ';' || c == '"' || c == '\'');
+        if tok.is_empty() {
+            continue;
+        }
+        // Ignore stderr/stdout redirections
+        if matches!(
+            tok,
+            "2>&1" | "2>nul" | "2>/dev/null" | ">/dev/null" | ">nul" | "1>&2"
+        ) {
+            continue;
+        }
+        // Ignore flags that take a value right after them (`-j 4`, `--jobs 4`, `--color never`, `--message-format short`)
+        if matches!(tok, "-j" | "--jobs" | "--color" | "--message-format") {
+            skip_next = true;
+            continue;
+        }
+        // Ignore cosmetic / build-mode flags that LLMs toggle when retrying a slow or failing build
+        if matches!(
+            tok,
+            "-q"
+                | "--quiet"
+                | "-v"
+                | "-vv"
+                | "--verbose"
+                | "--release"
+                | "--debug"
+                | "--workspace"
+                | "--all"
+                | "--all-targets"
+                | "--all-features"
+                | "--no-fail-fast"
+                | "--offline"
+                | "--locked"
+                | "--frozen"
+                | "--timings"
+                | "--silent"
+                | "--no-audit"
+                | "--no-fund"
+                | "--pretty"
+        ) || tok.starts_with("--color=")
+            || tok.starts_with("--message-format=")
+            || tok.starts_with("--jobs=")
+            || (tok.starts_with("-j") && tok[2..].chars().all(|c| c.is_ascii_digit()) && tok.len() > 2)
+        {
+            continue;
+        }
+        tokens.push(tok.to_string());
+    }
+    tokens.join(" ")
+}
+
+fn extract_terminal_cmd_from_args_json(args_json: &str) -> Option<String> {
+    serde_json::from_str::<Value>(args_json)
+        .ok()
+        .and_then(|v| v.get("command").and_then(Value::as_str).map(str::to_string))
+}
+
 /// 100% deterministic Pre-Execution Tool Guard script enforced by the Director:
-/// 1. Blocks edits/writes/patches/deletions to any file or folder in `director.forbidden_paths` (including `multi_edit.edits` and `terminal`).
-/// 2. Blocks prohibited tools/commands extracted from `director.prohibitions` (e.g., browser forbidden, app termination forbidden, `git push` forbidden).
-/// 3. Blocks repetitive action loops (2+ identical tool calls already executed, or 4 consecutive errors on the same tool).
+/// 1. Unconditionally blocks any attempt to spawn an external terminal window (`Start-Process`, `start`, `cmd /c start`, `wt.exe`, etc.) outside the hidden VM.
+/// 2. Blocks edits/writes/patches/deletions to any file or folder in `director.forbidden_paths` (including `multi_edit.edits` and `terminal`).
+/// 3. Blocks prohibited tools/commands extracted from `director.prohibitions` (e.g., browser forbidden, app termination forbidden, `git push` forbidden).
+/// 4. Blocks redundant build/compilation commands when no source file was edited since the last compilation, and blocks repetitive action loops.
 pub fn director_check_before_tool(
     id: &str,
     director: &store::DirectorState,
@@ -2589,6 +2758,22 @@ pub fn director_check_before_tool(
     args: &Value,
     recent_calls: &[(String, String, bool)],
 ) -> Option<String> {
+    // 0. Always block external terminal escapes (`Start-Process`, `start`, `cmd /c start`, `wt.exe`, etc.) even if Director is disabled
+    if tool_name == "terminal" {
+        let cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
+        if let Some(escape_pat) = tools::is_external_terminal_escape(cmd) {
+            let summary = format!(
+                "Blocage d'ouverture de terminal externe hors VM (`{escape_pat}`)"
+            );
+            store::record_director_intervention(id, "prohibition_blocked", &summary);
+            return Some(format!(
+                "[🛑 BLOQUÉ PAR LE SCRIPT DIRECTEUR — TERMINAL EXTERNE INTERDIT]\n\
+                La commande tente d'ouvrir un terminal réel en dehors de la VM MashFlow (`{escape_pat}`).\n\
+                Toutes les commandes doivent s'exécuter directement dans la VM intégrée via `terminal` (sans `Start-Process`, `start`, `cmd /c start` ni `wt.exe`)."
+            ));
+        }
+    }
+
     if !director.enabled {
         return None;
     }
@@ -2691,15 +2876,90 @@ pub fn director_check_before_tool(
             store::record_director_intervention(id, "prohibition_blocked", "Blocage `cargo clean`");
             return Some("[🛑 BLOQUÉ PAR LE SCRIPT DIRECTEUR]\n`cargo clean` est interdit par les consignes de cette conversation.".to_string());
         }
+
+        // 2b. Anti-duplicate compilation guard:
+        // If `cmd` is a compilation/build command (`cargo build`, `cargo check`, `npm run build`, `tsc`, etc.)
+        // and the same normalized build command (or a failing build of the same toolchain) was already executed
+        // since the last file modification (`write_file`, `edit_file`, `multi_edit`, `apply_patch`), block it immediately!
+        if tools::is_compilation_or_build_command(cmd) {
+            let norm_cmd = normalize_terminal_command_signature(cmd);
+            let cmd_tool_head = norm_cmd.split_whitespace().next().unwrap_or("");
+            for (prev_tool, prev_args, prev_err) in recent_calls.iter().rev() {
+                if matches!(
+                    prev_tool.as_str(),
+                    "write_file" | "edit_file" | "multi_edit" | "apply_patch"
+                ) {
+                    break;
+                }
+                if prev_tool == "terminal" {
+                    if let Some(prev_cmd) = extract_terminal_cmd_from_args_json(prev_args) {
+                        let prev_norm = normalize_terminal_command_signature(&prev_cmd);
+                        // If a non-build shell command ran (e.g. `cargo add`, `npm install`, `git checkout`), it may have changed dependencies/files
+                        if !tools::is_compilation_or_build_command(&prev_cmd) {
+                            let prev_low = prev_cmd.to_lowercase();
+                            if ["cargo add", "cargo remove", "npm i", "npm install", "pnpm add", "yarn add", "git checkout", "git stash", "git pull"]
+                                .iter()
+                                .any(|m| prev_low.contains(m))
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        let prev_tool_head = prev_norm.split_whitespace().next().unwrap_or("");
+                        let same_normalized = !norm_cmd.is_empty() && norm_cmd == prev_norm;
+                        let same_failing_toolchain = *prev_err
+                            && !cmd_tool_head.is_empty()
+                            && cmd_tool_head == prev_tool_head;
+                        if same_normalized || same_failing_toolchain {
+                            let summary = format!(
+                                "Compilation redondante bloquée sans modification de fichier : `{cmd}` (après `{prev_cmd}`)"
+                            );
+                            store::record_director_intervention(id, "loop_blocked", &summary);
+                            return Some(format!(
+                                "[🛑 BLOQUÉ PAR LE SCRIPT DIRECTEUR — COMPILATION REDONDANTE SANS MODIFICATION]\n\
+                                La commande de compilation `{cmd}` (ou `{prev_cmd}`) a déjà été exécutée alors qu'aucun fichier source n'a été modifié depuis (`edit_file`, `write_file`, `multi_edit`, `apply_patch`).\n\
+                                - Ne relance JAMAIS une compilation plusieurs fois avec peu ou pas de changement (`--release`, `-q`, `2>&1`, `timeout`, etc.).\n\
+                                - N'ouvre JAMAIS de terminal externe (`Start-Process` / `start`).\n\
+                                - Exploite le résultat déjà reçu et modifie le code source avec `edit_file` / `write_file` avant de recompiler, ou termine ta réponse si la compilation a réussi."
+                            ));
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    // 3. Detect stuck / repetitive loops (same tool + same arguments called 2+ times already)
+    // 3. Detect stuck / repetitive loops (same tool + same arguments or normalized terminal command called 2+ times consecutively, or 3+ times in the last 10 calls)
     if tool_name != "finish" {
         let args_compact = args.to_string();
+        let current_norm_cmd = if tool_name == "terminal" {
+            args.get("command")
+                .and_then(Value::as_str)
+                .map(normalize_terminal_command_signature)
+        } else {
+            None
+        };
+        let matches_call = |(n, a, _): &(String, String, bool)| -> bool {
+            if n != tool_name {
+                return false;
+            }
+            if a == &args_compact {
+                return true;
+            }
+            if let (Some(cur_sig), Some(prev_cmd)) =
+                (&current_norm_cmd, extract_terminal_cmd_from_args_json(a))
+            {
+                if !cur_sig.is_empty() && &normalize_terminal_command_signature(&prev_cmd) == cur_sig {
+                    return true;
+                }
+            }
+            false
+        };
+
         let identical_tail = recent_calls
             .iter()
             .rev()
-            .take_while(|(n, a, _)| n == tool_name && a == &args_compact)
+            .take_while(|entry| matches_call(entry))
             .count();
         if identical_tail >= 2 {
             let summary = format!(
@@ -2709,8 +2969,27 @@ pub fn director_check_before_tool(
             store::record_director_intervention(id, "loop_blocked", &summary);
             return Some(format!(
                 "[🛑 BLOQUÉ PAR LE SCRIPT DIRECTEUR — BOUCLE DÉTECTÉE]\n\
-                `{tool_name}` a déjà été appelé {} fois de suite avec les mêmes paramètres. Change immédiatement d'approche.",
+                `{tool_name}` a déjà été appelé {} fois de suite avec les mêmes paramètres (ou une commande quasi-identique). Change immédiatement d'approche.",
                 identical_tail + 1
+            ));
+        }
+
+        let window_occurrences = recent_calls
+            .iter()
+            .rev()
+            .take(10)
+            .filter(|entry| matches_call(entry))
+            .count();
+        if window_occurrences >= 3 {
+            let summary = format!(
+                "Boucle oscillante détectée : `{tool_name}` appelé {} fois dans les 10 dernières étapes",
+                window_occurrences + 1
+            );
+            store::record_director_intervention(id, "loop_blocked", &summary);
+            return Some(format!(
+                "[🛑 BLOQUÉ PAR LE SCRIPT DIRECTEUR — BOUCLE OSCILLANTE DÉTECTÉE]\n\
+                `{tool_name}` a été appelé {} fois avec les mêmes paramètres dans la fenêtre récente (oscillation A <-> B). Change immédiatement de stratégie.",
+                window_occurrences + 1
             ));
         }
 
@@ -2923,7 +3202,10 @@ fn resolve_tier_endpoint(
         ),
     };
 
-    if !prov.is_empty() && (prov == "ollama" || config.has_configured_key(prov)) {
+    if !prov.is_empty()
+        && !crate::providers::is_provider_circuit_open(prov)
+        && (prov == "ollama" || config.has_configured_key(prov))
+    {
         let base = config.base_url_for(prov);
         let key = config
             .api_key_for(prov)
@@ -2934,6 +3216,21 @@ fn resolve_tier_endpoint(
             custom_model.to_string()
         };
         return (base, key, model);
+    }
+
+    // Circuit-breaker failover: if the active provider's circuit is open, select the first healthy configured provider.
+    if crate::providers::is_provider_circuit_open(&config.active) {
+        for fallback in crate::providers::PROVIDERS {
+            if fallback.id != config.active
+                && !crate::providers::is_provider_circuit_open(fallback.id)
+                && config.has_configured_key(fallback.id)
+            {
+                let base = config.base_url_for(fallback.id);
+                let key = config.api_key_for(fallback.id).unwrap_or_default();
+                let model = config.model_for(fallback.id);
+                return (base, key, model);
+            }
+        }
     }
 
     (default_base, default_key, default_model)
@@ -3256,6 +3553,8 @@ fn execute_spawn_subagent(
                 let mut final_output = String::new();
                 let mut had_err = false;
                 let mut step = 0usize;
+                let mut sub_recent_calls: Vec<(String, String, bool)> = Vec::new();
+                let sub_director = store::load_director_state(conv_id);
 
                 loop {
                     if cancel.load(Ordering::Relaxed) {
@@ -3550,7 +3849,18 @@ fn execute_spawn_subagent(
                                 sub_policy.extra_folders.push(p);
                             }
                         }
-                        let res = if tc.name == "request_folder" {
+                        let res = if let Some(block_reason) = director_check_before_tool(
+                            conv_id,
+                            &sub_director,
+                            &tc.name,
+                            &parsed,
+                            &sub_recent_calls,
+                        ) {
+                            tools::ToolResult {
+                                text: block_reason,
+                                is_error: true,
+                            }
+                        } else if tc.name == "request_folder" {
                             execute_request_folder(
                                 conv_id,
                                 workspace,
@@ -3569,6 +3879,10 @@ fn execute_spawn_subagent(
                                 &sub_policy,
                             )
                         };
+                        sub_recent_calls.push((tc.name.clone(), parsed.to_string(), res.is_error));
+                        if sub_recent_calls.len() > 24 {
+                            sub_recent_calls.remove(0);
+                        }
                         let _ = store::append_event(
                             &sub_id,
                             json!({
@@ -3917,11 +4231,19 @@ fn agent_loop(
         let active_cfg = if is_mock_loopback {
             config.clone()
         } else {
-            let loaded = LlmConfig::load();
-            if loaded.api_key().is_some() || loaded.active == "ollama" {
-                loaded
+            let mut loaded = LlmConfig::load();
+            if loaded.api_key().is_none() && loaded.active != "ollama" {
+                loaded = config.clone();
+            }
+            let conv_model = store::read_conversation(id)
+                .and_then(|c| c.llm_model)
+                .filter(|m| !m.trim().is_empty());
+            if conv_model.is_some() {
+                loaded.with_conversation_model(conv_model.as_deref())
             } else {
-                config.clone()
+                loaded.active = config.active.clone();
+                loaded.entry_mut(&config.active).model = config.model();
+                loaded
             }
         };
 
@@ -3975,7 +4297,8 @@ fn agent_loop(
         }
         let (skills, mcp_tools, mcp_errors) = cached_extensions.as_ref().unwrap();
 
-        let mut events = store::load_events(id);
+        let events = store::load_events(id);
+
         let mut director = sync_director_state(id, &events, &active_cfg, &active_prefs);
         resolve_director_conflict_via_script(
             id,
@@ -4093,19 +4416,40 @@ fn agent_loop(
         inject_director_recency_anchor(&mut messages, &director);
         let mut streamed = String::new();
         let mut streamed_reasoning = String::new();
+        let mut pending_text_batch = String::new();
+        let mut pending_reason_batch = String::new();
+        let mut last_text_flush = std::time::Instant::now();
+        let mut last_reason_flush = std::time::Instant::now();
+        let served_provider_hint = crate::providers::provider_for_base_url(&base_url)
+            .unwrap_or(active_cfg.info().id);
         let completion = {
             let mut on_text = |chunk: &str| {
                 streamed.push_str(chunk);
-                notify(EngineMsg::Stream(id.to_string(), chunk.to_string()));
+                pending_text_batch.push_str(chunk);
+                if last_text_flush.elapsed() >= std::time::Duration::from_millis(16)
+                    || pending_text_batch.len() >= 512
+                {
+                    notify(EngineMsg::Stream(
+                        id.to_string(),
+                        std::mem::take(&mut pending_text_batch),
+                    ));
+                    last_text_flush = std::time::Instant::now();
+                }
             };
             let mut on_reasoning = |chunk: &str| {
                 streamed_reasoning.push_str(chunk);
-                notify(EngineMsg::Reasoning(
-                    id.to_string(),
-                    chunk.to_string(),
-                ));
+                pending_reason_batch.push_str(chunk);
+                if last_reason_flush.elapsed() >= std::time::Duration::from_millis(16)
+                    || pending_reason_batch.len() >= 512
+                {
+                    notify(EngineMsg::Reasoning(
+                        id.to_string(),
+                        std::mem::take(&mut pending_reason_batch),
+                    ));
+                    last_reason_flush = std::time::Instant::now();
+                }
             };
-            llm::complete_streaming_with_effort(
+            match llm::complete_streaming_with_effort(
                 &base_url,
                 &api_key,
                 &model,
@@ -4115,8 +4459,25 @@ fn agent_loop(
                 cancel,
                 &mut on_text,
                 &mut on_reasoning,
-            )?
+            ) {
+                Ok(c) => {
+                    crate::providers::record_provider_success(served_provider_hint);
+                    c
+                }
+                Err(e) => {
+                    if e != "cancelled" {
+                        crate::providers::record_provider_failure(served_provider_hint);
+                    }
+                    return Err(e);
+                }
+            }
         };
+        if !pending_text_batch.is_empty() {
+            notify(EngineMsg::Stream(id.to_string(), pending_text_batch));
+        }
+        if !pending_reason_batch.is_empty() {
+            notify(EngineMsg::Reasoning(id.to_string(), pending_reason_batch));
+        }
         if let Some(usage) = &completion.usage {
             // Price the call with the model the provider really served, not the requested
             // alias: selecting a model used to keep the old price row.
@@ -4125,9 +4486,7 @@ fn agent_loop(
                 .clone()
                 .filter(|name| !name.trim().is_empty())
                 .unwrap_or_else(|| model.clone());
-            let served_provider = crate::providers::provider_for_base_url(&base_url)
-                .unwrap_or(active_cfg.info().id);
-            store::add_usage_with_model(id, usage, &served_model, served_provider);
+            store::add_usage_with_model(id, usage, &served_model, served_provider_hint);
         }
         if cancel.load(Ordering::Relaxed) {
             return Err("cancelled".into());
@@ -4139,6 +4498,7 @@ fn agent_loop(
         if !streamed_reasoning.is_empty() {
             notify(EngineMsg::Reasoning(id.to_string(), String::new()));
         }
+
         if completion.tool_calls.is_empty() {
             if completion.text.trim().is_empty() {
                 return Err("The model returned an empty response.".into());
@@ -4897,6 +5257,96 @@ mod image_tests {
         let tasks_after = store::read_tasks(&conv.id);
         let _ = store::delete_conversation(&conv.id);
         assert_eq!(tasks_after[0].status, "done");
+    }
+
+    #[test]
+    fn director_blocks_external_terminals_and_redundant_compilations_without_file_edits() {
+        let conv = store::create_conversation("vm build guard test", None).unwrap();
+        let director = store::DirectorState::default();
+
+        // 1. External terminal escapes (`Start-Process`, `start cmd`, `cmd /c start`, `wt.exe`) are strictly blocked
+        for escape_cmd in [
+            "Start-Process powershell -ArgumentList 'cargo build'",
+            "start cmd /k cargo build",
+            "cmd /c start cargo run",
+            "wt.exe -d . cargo build",
+            "saps cargo -ArgumentList 'build'",
+        ] {
+            assert!(
+                tools::is_external_terminal_escape(escape_cmd).is_some(),
+                "must detect external terminal escape: {escape_cmd}"
+            );
+            let blocked = director_check_before_tool(
+                &conv.id,
+                &director,
+                "terminal",
+                &json!({"command": escape_cmd}),
+                &[],
+            );
+            assert!(
+                blocked.is_some(),
+                "director must block external terminal escape: {escape_cmd}"
+            );
+        }
+
+        // 2. Normalized build signatures collapse cosmetic flag tweaks (`--release`, `-q`, `2>&1`, `--workspace`, `| Select-Object`)
+        assert_eq!(
+            normalize_terminal_command_signature("cargo build"),
+            normalize_terminal_command_signature(
+                "cd crates/app && cargo build --release -q --workspace --color=never 2>&1 | Select-Object -First 30"
+            )
+        );
+
+        // 3. Repeating a build command (even with flag/timeout variations) without editing any file in between is blocked
+        let recent_without_edit = vec![
+            (
+                "terminal".to_string(),
+                "{\"command\":\"cargo build\",\"timeout\":180}".to_string(),
+                false,
+            ),
+            (
+                "read_file".to_string(),
+                "{\"path\":\"src/main.rs\"}".to_string(),
+                false,
+            ),
+        ];
+        let redundant_build = director_check_before_tool(
+            &conv.id,
+            &director,
+            "terminal",
+            &json!({"command": "cargo build --release -q 2>&1", "timeout": 300}),
+            &recent_without_edit,
+        );
+        assert!(
+            redundant_build.is_some(),
+            "must block repeated compilation with minor flag changes when no file was edited"
+        );
+
+        // 4. Once a source file is modified (`edit_file` / `write_file`), recompiling is allowed again
+        let recent_with_edit = vec![
+            (
+                "terminal".to_string(),
+                "{\"command\":\"cargo build\"}".to_string(),
+                true,
+            ),
+            (
+                "edit_file".to_string(),
+                "{\"path\":\"src/main.rs\",\"old_str\":\"a\",\"new_str\":\"b\"}".to_string(),
+                false,
+            ),
+        ];
+        let allowed_after_edit = director_check_before_tool(
+            &conv.id,
+            &director,
+            "terminal",
+            &json!({"command": "cargo build"}),
+            &recent_with_edit,
+        );
+        let _ = store::delete_conversation(&conv.id);
+        assert!(
+            allowed_after_edit.is_none(),
+            "must allow recompilation after a file modification"
+        );
     }
 }
 

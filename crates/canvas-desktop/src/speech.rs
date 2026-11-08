@@ -373,14 +373,19 @@ if ($res -and $res.Text) {{
     loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
+            let _ = child.wait();
             break;
         }
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) => std::thread::sleep(Duration::from_millis(40)),
-            Err(_) => break,
+            Err(_) => {
+                let _ = child.wait();
+                break;
+            }
         }
     }
+
 
     let _ = reader_handle.join();
     let text = latest.lock().map(|s| s.trim().to_string()).unwrap_or_default();

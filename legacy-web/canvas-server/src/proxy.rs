@@ -41,8 +41,9 @@ fn bad_gateway(message: &str) -> Response<Body> {
         .status(StatusCode::BAD_GATEWAY)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .body(Body::from(format!("Bad Gateway: {message}")))
-        .unwrap()
+        .unwrap_or_default()
 }
+
 
 const HOP_BY_HOP: &[&str] = &[
     "connection",

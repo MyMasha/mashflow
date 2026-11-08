@@ -1346,9 +1346,10 @@ impl DesktopApp {
                             .map(|c| Self::format_session_dt(&c.updated_at))
                             .unwrap_or_else(|| "—".to_string());
 
-                        let provider_label = self.llm.info().label.to_string();
-                        let active_model = self.llm.model();
-                        let active_provider = self.llm.info().id;
+                        let (active_prov_str, active_model) =
+                            self.active_conversation_provider_and_model();
+                        let active_provider = providers::provider(&active_prov_str).id;
+                        let provider_label = providers::provider(active_provider).label.to_string();
 
                         // Filter to user & assistant messages only (matching reference Context sheet)
                         let raw_messages: Vec<ChatEvent> = self

@@ -743,11 +743,11 @@ pub fn status(repo: &RepoConfig) -> Result<RepoStatus, String> {
             }
             continue;
         }
-        if line.len() < 4 {
+        let (Some(status_slice), Some(rest_slice)) = (line.get(..2), line.get(3..)) else {
             continue;
-        }
-        let status = line[..2].to_string();
-        let raw_path = line[3..].trim().to_string();
+        };
+        let status = status_slice.to_string();
+        let raw_path = rest_slice.trim().to_string();
         // Renames are reported as "old -> new": keep the destination.
         let path = raw_path
             .split(" -> ")
@@ -807,20 +807,15 @@ pub fn extract_diff_hunk_symbols(diff_text: &str) -> Vec<String> {
             break;
         }
         if line.starts_with("@@") {
-            if let Some((_, after)) = line.match_indices("@@").nth(1) {
-                let ctx = line[after.len() + line.find("@@").unwrap_or(0)..]
-                    .trim_start_matches('@')
-                    .trim();
-                let _ = after;
-                if let Some(pos) = line.rfind("@@") {
-                    let tail = line[pos + 2..].trim();
+            if let Some(pos) = line.rfind("@@") {
+                if pos > 0 {
+                    let tail = line.get(pos + 2..).unwrap_or("").trim();
                     if let Some(sym) = parse_symbol_token(tail) {
                         if !symbols.iter().any(|s| s == &sym) {
                             symbols.push(sym);
                         }
                     }
                 }
-                let _ = ctx;
             }
         } else if let Some(added) = line.strip_prefix('+') {
             if !added.starts_with("++") {
@@ -1290,7 +1285,7 @@ fn copy_project_files(src: &std::path::Path, dst: &std::path::Path) -> Result<us
     Ok(copied)
 }
 
-/// Opens an already-cloned GitHub repository on disk or clones it into `<USERPROFILE>/Documents/MashFlow-Projects/<repo>`.
+/// Opens an already-cloned GitHub repository on disk or clones it into `%APPDATA%\.MashFlow\projects\<repo>`.
 pub fn clone_or_open_repo(
     settings: &GitHubSettings,
     full_name: &str,
@@ -1320,15 +1315,11 @@ pub fn clone_or_open_repo_with_source(
         .cloned();
 
     let repo_short = full_name.split('/').nth(1).unwrap_or(full_name);
-    let base_dir = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .map(|p| p.join("Documents").join("MashFlow-Projects"))
-        .unwrap_or_else(|| store::data_dir().join("repos"));
+    let base_dir = store::projects_dir();
     let _ = fs::create_dir_all(&base_dir);
     let target_dir = existing_cfg
         .as_ref()
-        .map(|c| PathBuf::from(&c.local_path))
+        .map(|c| PathBuf::from(crate::model::normalize_workspace_path(&c.local_path)))
         .filter(|p| p.is_dir())
         .unwrap_or_else(|| base_dir.join(repo_short));
     let branch = if default_branch.trim().is_empty() {

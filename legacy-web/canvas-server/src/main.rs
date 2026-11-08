@@ -73,8 +73,9 @@ async fn handle(
                 Err(_) => Response::builder()
                     .status(StatusCode::BAD_REQUEST)
                     .body(Body::empty())
-                    .unwrap(),
+                    .unwrap_or_default(),
             };
+
         }
         let no_referrer = state
             .config

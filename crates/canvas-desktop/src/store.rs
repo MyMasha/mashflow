@@ -19,6 +19,32 @@ pub const DATA_DIR_NAME: &str = ".MashFlow";
 /// Folder name used by previous releases (kept for the one-time migration).
 pub const LEGACY_DATA_DIR_NAME: &str = ".MashNey";
 
+static CUSTOM_DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Allows Android/iOS FFI (`context.getFilesDir()`) or embedded hosts to inject the sandboxed app data directory (Improvement 33).
+pub fn set_custom_data_dir(path: PathBuf) {
+    let _ = CUSTOM_DATA_DIR.set(path);
+}
+
+/// Atomically writes text to `path` via a sibling `.tmp` file + `sync_all()` + `rename` (Improvement 72).
+pub fn atomic_write_str(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    {
+        use std::io::Write;
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        let _ = f.sync_all();
+    }
+    if fs::rename(&tmp, path).is_err() {
+        fs::write(path, content)?;
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(())
+}
+
 fn home_dir() -> PathBuf {
     std::env::var_os("APPDATA")
         .map(PathBuf::from)
@@ -26,15 +52,27 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Root of the local data folder.
+/// Root of the local data folder (`%APPDATA%\.MashFlow`).
 pub fn data_dir() -> PathBuf {
+    if let Some(custom) = CUSTOM_DATA_DIR.get() {
+        return custom.clone();
+    }
     home_dir().join(DATA_DIR_NAME)
+}
+
+/// Directory under `%APPDATA%\.MashFlow\projects` where cloned GitHub repositories
+/// and local MashFlow projects live so everything stays inside `.MashFlow`.
+pub fn projects_dir() -> PathBuf {
+    let dir = data_dir().join("projects");
+    let _ = fs::create_dir_all(&dir);
+    dir
 }
 
 /// Folder of the previous release, if it still exists.
 pub fn legacy_data_dir() -> PathBuf {
     home_dir().join(LEGACY_DATA_DIR_NAME)
 }
+
 
 /// Number of conversations recovered from the legacy folder during this launch.
 static MIGRATED_CONVERSATIONS: AtomicUsize = AtomicUsize::new(0);
@@ -62,9 +100,46 @@ const LEGACY_DIRS: &[&str] = &[
     "plugins",
     "extensions",
     "workspaces",
+    "projects",
 ];
 
-/// Merges the legacy `.MashNey` folder into `.MashFlow`.
+/// Migrates any repositories previously created under `<USERPROFILE>\Documents\MashFlow-Projects`
+/// into `%APPDATA%\.MashFlow\projects` and removes the old `MashFlow-Projects` folder once empty.
+fn migrate_documents_projects() {
+    let Some(old_root) = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .map(|p| p.join("Documents").join("MashFlow-Projects"))
+    else {
+        return;
+    };
+    if !old_root.is_dir() {
+        return;
+    }
+    let dest_root = data_dir().join("projects");
+    if fs::create_dir_all(&dest_root).is_err() {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(&old_root) {
+        for entry in entries.flatten() {
+            let from = entry.path();
+            let dest = dest_root.join(entry.file_name());
+            if from.is_dir() {
+                if !dest.exists() && fs::rename(&from, &dest).is_ok() {
+                    continue;
+                }
+                merge_dir(&from, &dest);
+                let _ = fs::remove_dir_all(&from);
+            } else if from.is_file() {
+                copy_file_if_missing(&from, &dest);
+                let _ = fs::remove_file(&from);
+            }
+        }
+    }
+    let _ = fs::remove_dir(&old_root);
+}
+
+/// Merges the legacy `.MashNey` folder into `.MashFlow` and migrates `Documents\MashFlow-Projects`.
 ///
 /// Deliberately **idempotent and merge-only**: it runs on every launch, never overwrites or
 /// deletes anything already present in the new folder, and tolerates locked files (the old
@@ -72,6 +147,7 @@ const LEGACY_DIRS: &[&str] = &[
 /// migrated once and bailed out as soon as `.MashFlow` existed, which made the whole
 /// conversation history disappear.
 fn migrate_legacy_data_dir() -> usize {
+    migrate_documents_projects();
     let target = data_dir();
     let legacy = legacy_data_dir();
     if !legacy.is_dir() {
@@ -406,7 +482,9 @@ fn conversation_from_meta(id: String, meta: &Value) -> Conversation {
             .or_else(|| str_field(meta, "created_at"))
             .unwrap_or_default()
             .to_string(),
-        llm_model: str_field(meta, "llm_model").map(str::to_string),
+        llm_model: str_field(meta, "llm_model")
+            .or_else(|| meta.get("usage").and_then(|u| str_field(u, "lastModel")))
+            .map(str::to_string),
         parent_id: str_field(meta, "parent_id").map(str::to_string),
         ..Default::default()
     }

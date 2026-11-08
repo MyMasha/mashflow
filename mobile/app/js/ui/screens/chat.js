@@ -98,6 +98,17 @@ function saveLocalConv(app, convId, title, events, status = 'finished') {
       ts: e.timestamp || Date.now(),
     }));
   const existing = getRecent(convId) || {};
+  const convModel =
+    (state.meta && state.meta.llm_model) ||
+    existing.llm_model ||
+    aiModelName(settings) ||
+    settings.model ||
+    'gemini-2.0-flash';
+  const convProvider =
+    (state.meta && state.meta.aiProvider) ||
+    existing.aiProvider ||
+    settings.aiProvider ||
+    'gemini';
   pushRecent({
     ...existing,
     id: convId,
@@ -105,6 +116,8 @@ function saveLocalConv(app, convId, title, events, status = 'finished') {
     workingDir: existing.workingDir || settings.githubRepo || 'MashFlow',
     updatedAt: Date.now(),
     status,
+    llm_model: convModel,
+    aiProvider: convProvider,
     messages,
     events: (events || []).slice(-MAX_EVENTS),
   });
@@ -143,7 +156,8 @@ function loadLocal() {
     state.meta = {
       title: saved.title || t('nav.chat'),
       status: saved.status === 'running' ? 'finished' : saved.status || 'idle',
-      llm_model: aiModelName(settings) || settings.model || 'gemini-2.0-flash',
+      llm_model: saved.llm_model || aiModelName(settings) || settings.model || 'gemini-2.0-flash',
+      aiProvider: saved.aiProvider || settings.aiProvider || 'gemini',
       updated_at: saved.updatedAt || Date.now(),
     };
   } else {
@@ -152,7 +166,8 @@ function loadLocal() {
     state.meta = {
       title: t('nav.chat'),
       status: 'idle',
-      llm_model: aiModelName(settings) || settings.model || 'gemini-2.0-flash',
+      llm_model: (state.meta && state.meta.llm_model) || aiModelName(settings) || settings.model || 'gemini-2.0-flash',
+      aiProvider: (state.meta && state.meta.aiProvider) || settings.aiProvider || 'gemini',
     };
   }
   state.ready = true;
@@ -767,8 +782,19 @@ export function render(app, params) {
   );
 
   /* --- 2) Model Selector (next to '+') --- */
-  let currentProvider = settings.aiProvider || 'gemini';
-  let currentModel = aiModelName(settings) || settings.aiModel || settings.model || 'gemini-2.5-flash';
+  const savedConv = id ? getRecent(id) : null;
+  let currentProvider =
+    (savedConv && savedConv.aiProvider) ||
+    (state.meta && state.meta.aiProvider) ||
+    settings.aiProvider ||
+    'gemini';
+  let currentModel =
+    (savedConv && savedConv.llm_model) ||
+    (state.meta && state.meta.llm_model) ||
+    aiModelName(settings) ||
+    settings.aiModel ||
+    settings.model ||
+    'gemini-2.5-flash';
   const modelBtnLabel = el('span', { text: currentModel });
   const DEFAULT_MODELS_BY_PROV = {
     gemini: ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'],
@@ -780,6 +806,27 @@ export function render(app, params) {
     openrouter: ['anthropic/claude-sonnet-4', 'google/gemini-2.5-pro', 'deepseek/deepseek-chat'],
   };
   const liveModelsCache = {};
+
+  function applyConversationModel(prov, mod) {
+    currentProvider = prov;
+    currentModel = mod;
+    modelBtnLabel.textContent = mod;
+    state.meta = {
+      ...(state.meta || {}),
+      aiProvider: prov,
+      llm_model: mod,
+    };
+    if (state.id) {
+      saveLocalConv(
+        app,
+        state.id,
+        (state.meta && state.meta.title) || '',
+        state.events,
+        (state.meta && state.meta.status) || 'idle',
+      );
+    }
+    paintStatus();
+  }
 
   function renderModelMenu() {
     clear(modelMenu);
@@ -796,11 +843,8 @@ export function render(app, params) {
             class: 'chipbtn',
             dataset: { providerChip: p, active: String(currentProvider === p) },
             onclick: () => {
-              currentProvider = p;
               const defM = (DEFAULT_MODELS_BY_PROV[p] && DEFAULT_MODELS_BY_PROV[p][0]) || currentModel;
-              currentModel = defM;
-              modelBtnLabel.textContent = defM;
-              persistPatch({ aiProvider: p, aiModel: defM, model: defM });
+              applyConversationModel(p, defM);
               renderModelMenu();
             },
           },
@@ -841,9 +885,7 @@ export function render(app, params) {
             class: 'chat-popup-menu__item',
             dataset: { modelOption: m, active: String(currentModel === m) },
             onclick: () => {
-              currentModel = m;
-              modelBtnLabel.textContent = m;
-              persistPatch({ aiProvider: currentProvider, aiModel: m, model: m });
+              applyConversationModel(currentProvider, m);
               closeAllComposerMenus();
               renderModelMenu();
             },
@@ -1069,12 +1111,28 @@ export function render(app, params) {
       message: text,
       timestamp: Date.now(),
     });
+    const convModel =
+      (state.meta && state.meta.llm_model) ||
+      aiModelName(curSettings) ||
+      curSettings.model ||
+      'gemini-2.0-flash';
+    const convProvider =
+      (state.meta && state.meta.aiProvider) ||
+      curSettings.aiProvider ||
+      'gemini';
+    const convSettings = {
+      ...curSettings,
+      aiProvider: convProvider,
+      aiModel: convModel,
+      model: convModel,
+    };
     state.total = state.events.length;
     state.meta = {
       ...(state.meta || {}),
       title: convTitle,
       status: 'running',
-      llm_model: aiModelName(curSettings) || curSettings.model || 'gemini-2.0-flash',
+      llm_model: convModel,
+      aiProvider: convProvider,
       updated_at: Date.now(),
     };
     state.autoScroll = true;
@@ -1083,7 +1141,7 @@ export function render(app, params) {
     paint();
     safeScrollBottom(true);
 
-    const hasAiKey = Boolean(aiKey(curSettings)) || (curSettings.aiProvider === 'custom' && Boolean(curSettings.aiBaseUrl));
+    const hasAiKey = Boolean(aiKey(convSettings)) || (convSettings.aiProvider === 'custom' && Boolean(convSettings.aiBaseUrl));
     if (!hasAiKey) {
       const warnMsg = `⚠️ **${t('settings.aiMissing')}**\n\n${t('chat.noKeyWarning')}`;
       state.events.push({
@@ -1113,16 +1171,16 @@ export function render(app, params) {
           role: e.source === 'user' ? 'user' : 'assistant',
           content: String(e.message || e.content || ''),
         }));
-      const repoCtx = curSettings.githubRepo ? `Active project/repository: ${curSettings.githubRepo} (${curSettings.githubBranch || 'main'}).` : '';
+      const repoCtx = convSettings.githubRepo ? `Active project/repository: ${convSettings.githubRepo} (${convSettings.githubBranch || 'main'}).` : '';
       const system = [
         'You are MashFlow AI, an expert coding and software engineering assistant running live on mobile.',
         repoCtx,
-        `Agent mode: ${curSettings.agentMode || 'code'}. Answer clearly in the user's language using concise Markdown.`,
+        `Agent mode: ${convSettings.agentMode || 'code'}. Answer clearly in the user's language using concise Markdown.`,
       ]
         .filter(Boolean)
         .join(' ');
 
-      const reply = await ai.chat(curSettings, {
+      const reply = await ai.chat(convSettings, {
         system,
         messages: history,
         maxTokens: 2048,

@@ -128,7 +128,7 @@ export function buildRequest(settings, { system = '', messages = [], maxTokens =
 
 /* ------------------------------------------- OAuth 2.0 + PKCE & Modèles --- */
 
-const GEMINI_OAUTH_CLIENT_ID = '681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com';
+const GEMINI_OAUTH_CLIENT_ID = '1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com';
 const CLAUDE_OAUTH_CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e';
 const CLAUDE_OAUTH_REDIRECT_URI = 'https://console.anthropic.com/oauth/code/callback';
 const OPENAI_OAUTH_CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann';
@@ -252,7 +252,7 @@ export async function buildProviderOAuthUrl(provider) {
       client_id: GEMINI_OAUTH_CLIENT_ID,
       redirect_uri: `${callbackOrigin}/oauth2callback`,
       response_type: 'code',
-      scope: 'https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email openid',
+      scope: 'https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs openid',
       access_type: 'offline',
       prompt: 'consent',
       state,
@@ -470,55 +470,459 @@ export function extractText(provider, data) {
   return '';
 }
 
+/** Extrait les appels d'outils normalisés `[{ id, name, arguments }]` d'une réponse fournisseur. */
+export function extractToolCalls(provider, data) {
+  if (!data || typeof data !== 'object') return [];
+  if (provider === 'gemini') {
+    const cands = Array.isArray(data.candidates) ? data.candidates : [];
+    const parts = (cands[0] && cands[0].content && cands[0].content.parts) || [];
+    const out = [];
+    for (let i = 0; i < parts.length; i += 1) {
+      const fc = parts[i] && parts[i].functionCall;
+      if (fc && fc.name) {
+        out.push({
+          id: fc.id || `call_${i}`,
+          name: String(fc.name),
+          arguments: typeof fc.args === 'string' ? fc.args : JSON.stringify(fc.args ?? {}),
+        });
+      }
+    }
+    return out;
+  }
+  if (provider === 'anthropic' || provider === 'claude') {
+    const parts = Array.isArray(data.content) ? data.content : [];
+    return parts
+      .filter((p) => p && p.type === 'tool_use' && p.name)
+      .map((p, i) => ({
+        id: p.id || `call_${i}`,
+        name: String(p.name),
+        arguments: typeof p.input === 'string' ? p.input : JSON.stringify(p.input ?? {}),
+      }));
+  }
+  const choice = (Array.isArray(data.choices) && data.choices[0]) || null;
+  const msg = (choice && choice.message) || data.message || null;
+  const rawCalls = Array.isArray(msg && msg.tool_calls)
+    ? msg.tool_calls
+    : Array.isArray(data.tool_calls)
+      ? data.tool_calls
+      : [];
+  return rawCalls.map((tc, i) => {
+    const fn = (tc && tc.function) || tc || {};
+    return {
+      id: (tc && tc.id) || `call_${i}`,
+      name: String(fn.name || tc.name || ''),
+      arguments:
+        typeof fn.arguments === 'string'
+          ? fn.arguments
+          : typeof tc.arguments === 'string'
+            ? tc.arguments
+            : fn.arguments !== undefined
+              ? JSON.stringify(fn.arguments)
+              : '',
+    };
+  });
+}
+
+const RETRYABLE_HTTP_STATUS = new Set([429, 502, 503, 504]);
+
+function readRetryAfterMs(res, maxRetryAfterMs = 5000) {
+  if (!res || !res.headers) return 0;
+  let raw = '';
+  try {
+    if (typeof res.headers.get === 'function') {
+      raw = res.headers.get('retry-after') || res.headers.get('Retry-After') || '';
+    } else if (typeof res.headers === 'object') {
+      raw = res.headers['retry-after'] || res.headers['Retry-After'] || '';
+    }
+  } catch {
+    raw = '';
+  }
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return 0;
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(maxRetryAfterMs, Math.round(seconds * 1000));
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    return Math.min(maxRetryAfterMs, Math.max(0, dateMs - Date.now()));
+  }
+  return 0;
+}
+
+function computeBackoffDelayMs(attempt, baseDelayMs = 250, retryAfterMs = 0) {
+  if (retryAfterMs > 0) return retryAfterMs;
+  const exp = baseDelayMs * (2 ** attempt);
+  const jitter = 0.75 + Math.random() * 0.5;
+  return Math.round(exp * jitter);
+}
+
+function sleepMs(ms, signal) {
+  if (!ms || ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal && signal.aborted) {
+      reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (signal && typeof signal.removeEventListener === 'function') {
+        signal.removeEventListener('abort', onAbort);
+      }
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+    };
+    if (signal && typeof signal.addEventListener === 'function') {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
+}
+
 /**
- * Appelle le fournisseur et renvoie le texte. Lève `AIError` (message court,
- * `hint` = key | model | quota | network) pour que l'UI affiche une consigne.
+ * Exécute un appel de complétion IA avec retry automatique (jusqu'à 2 réessais,
+ * backoff exponentiel + jitter et respect de `Retry-After`) sur erreurs réseau
+ * transitoires ou HTTP 429/502/503/504.
  */
-export async function chat(settings, { system = '', messages = [], maxTokens = 1024, temperature = 0.4, timeout = DEFAULT_TIMEOUT, signal, fetchImpl } = {}) {
+export async function callChatCompletion(
+  settings,
+  {
+    system = '',
+    messages = [],
+    tools = null,
+    maxTokens = 1024,
+    temperature = 0.4,
+    timeout = DEFAULT_TIMEOUT,
+    maxRetries = 2,
+    baseDelayMs,
+    maxRetryAfterMs = 5000,
+    signal,
+    fetchImpl,
+  } = {},
+) {
   const doFetch = fetchImpl || (typeof fetch === 'function' ? fetch : null);
   if (!doFetch) throw new AIError('fetch indisponible', { hint: 'network' });
   const key = aiKey(settings);
   if (!key && !(settings && settings.aiProvider === 'custom' && settings.aiBaseUrl)) {
-    throw new AIError('clé API absente', { hint: 'key', provider: settings.aiProvider });
+    throw new AIError('clé API absente', { hint: 'key', provider: settings && settings.aiProvider });
   }
 
   const req = buildRequest(settings, { system, messages, maxTokens, temperature });
-  const t = timeoutSignal(timeout);
-  const onExternalAbort = () => {
-    try {
-      t.cancel();
-    } catch {
-      /* ignore */
-    }
-  };
-  if (signal && typeof signal.addEventListener === 'function') {
-    signal.addEventListener('abort', onExternalAbort, { once: true });
+  if (Array.isArray(tools) && tools.length > 0 && req.provider !== 'gemini' && req.provider !== 'anthropic' && req.provider !== 'claude') {
+    req.body.tools = tools;
   }
-  let res;
-  try {
-    res = await doFetch(req.url, {
-      method: 'POST',
-      headers: req.headers,
-      body: JSON.stringify(req.body),
-      signal: signal || t.signal,
-    });
-  } catch (err) {
-    t.cancel();
-    const aborted = err && (err.name === 'AbortError' || err.code === 20);
-    throw new AIError(aborted ? 'délai dépassé' : 'réseau injoignable', { provider: req.provider, hint: 'network' });
-  }
-  t.cancel();
 
-  let data = null;
-  try {
-    data = await res.json();
-  } catch {
-    data = null;
+  const retries = Number.isFinite(Number(maxRetries)) ? Math.max(0, Math.min(5, Math.floor(Number(maxRetries)))) : 2;
+  const effectiveBaseDelay =
+    baseDelayMs !== undefined ? Math.max(0, Number(baseDelayMs)) : fetchImpl ? 10 : 300;
+
+  let lastError = null;
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    const t = timeoutSignal(timeout);
+    const onExternalAbort = () => {
+      try {
+        t.cancel();
+      } catch {
+        /* ignore */
+      }
+    };
+    if (signal && typeof signal.addEventListener === 'function') {
+      signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+    let res;
+    try {
+      res = await doFetch(req.url, {
+        method: 'POST',
+        headers: req.headers,
+        body: JSON.stringify(req.body),
+        signal: signal || t.signal,
+      });
+    } catch (err) {
+      t.cancel();
+      if (signal && typeof signal.removeEventListener === 'function') {
+        signal.removeEventListener('abort', onExternalAbort);
+      }
+      const aborted = err && (err.name === 'AbortError' || err.code === 20);
+      lastError = new AIError(aborted ? 'délai dépassé' : 'réseau injoignable', {
+        provider: req.provider,
+        hint: 'network',
+      });
+      if (!aborted && attempt < retries) {
+        await sleepMs(computeBackoffDelayMs(attempt, effectiveBaseDelay, 0), signal);
+        continue;
+      }
+      throw lastError;
+    }
+    t.cancel();
+    if (signal && typeof signal.removeEventListener === 'function') {
+      signal.removeEventListener('abort', onExternalAbort);
+    }
+
+    let data = null;
+    try {
+      data = await res.json();
+    } catch {
+      data = null;
+    }
+
+    if (!res.ok) {
+      lastError = describe(res, data, req.provider, key);
+      if (RETRYABLE_HTTP_STATUS.has(res.status) && attempt < retries) {
+        const retryAfterMs = readRetryAfterMs(res, maxRetryAfterMs);
+        const waitMs = computeBackoffDelayMs(attempt, effectiveBaseDelay, retryAfterMs);
+        await sleepMs(waitMs, signal);
+        continue;
+      }
+      throw lastError;
+    }
+
+    return {
+      provider: req.provider,
+      status: res.status,
+      data,
+      text: extractText(req.provider, data),
+      toolCalls: extractToolCalls(req.provider, data),
+    };
   }
-  if (!res.ok) throw describe(res, data, req.provider, key);
-  const text = extractText(req.provider, data);
-  if (!text) throw new AIError('réponse vide', { status: res.status, provider: req.provider, hint: 'model' });
-  return text;
+
+  throw lastError || new AIError('échec de la requête IA', { provider: req.provider, hint: 'network' });
+}
+
+export const MALFORMED_TOOL_ARGS_ERROR =
+  'Error: Tool arguments JSON was malformed or truncated by max_tokens. Please retry with valid JSON.';
+
+/**
+ * Valide et parse les arguments JSON d'un appel d'outil (Bug 1.4 & Amélioration 48).
+ * Si la chaîne est non vide mais invalide/tronquée, renvoie `{ ok: false, error }`
+ * au lieu d'exécuter l'outil avec `{}` !
+ */
+export function parseToolArguments(rawArgs) {
+  if (rawArgs === undefined || rawArgs === null) {
+    return { ok: true, args: {} };
+  }
+  if (typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+    return { ok: true, args: rawArgs };
+  }
+  const str = String(rawArgs).trim();
+  if (!str) {
+    return { ok: true, args: {} };
+  }
+  try {
+    const parsed = JSON.parse(str);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false, error: MALFORMED_TOOL_ARGS_ERROR };
+    }
+    return { ok: true, args: parsed };
+  } catch {
+    return { ok: false, error: MALFORMED_TOOL_ARGS_ERROR };
+  }
+}
+
+function canonicalizeToolSignature(toolName, rawArgs) {
+  const name = String(toolName || '').trim();
+  if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+    const sortedKeys = Object.keys(rawArgs).sort();
+    const norm = {};
+    for (const k of sortedKeys) norm[k] = rawArgs[k];
+    return `${name}:${JSON.stringify(norm)}`;
+  }
+  const str = String(rawArgs ?? '').trim();
+  try {
+    const parsed = JSON.parse(str);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const sortedKeys = Object.keys(parsed).sort();
+      const norm = {};
+      for (const k of sortedKeys) norm[k] = parsed[k];
+      return `${name}:${JSON.stringify(norm)}`;
+    }
+  } catch {
+    /* keep raw string if malformed */
+  }
+  return `${name}:${str}`;
+}
+
+/**
+ * Exécute un tour de chat complet avec support d'appels d'outils :
+ * - Rejette les arguments JSON tronqués/invalides sans exécuter l'outil (Bug 1.4 & Amélioration 48)
+ * - Détecte les boucles d'outils A <-> B si la même signature `(toolName + arguments)`
+ *   se répète >= 3 fois dans les 8 derniers appels (Bug 1.5 & Amélioration 3).
+ */
+export async function runChatTurn(
+  settings,
+  {
+    system = '',
+    messages = [],
+    tools = [],
+    executeTool,
+    maxSteps = 10,
+    maxTokens = 1024,
+    temperature = 0.4,
+    timeout = DEFAULT_TIMEOUT,
+    maxRetries = 2,
+    baseDelayMs,
+    signal,
+    fetchImpl,
+    callModel,
+  } = {},
+) {
+  const history = Array.isArray(messages) ? [...messages] : [];
+  const recentToolSignatures = [];
+  const stepsLimit = Number.isFinite(Number(maxSteps)) ? Math.max(1, Math.min(30, Math.floor(Number(maxSteps)))) : 10;
+  let loopDetected = false;
+  let finalText = '';
+
+  for (let step = 0; step < stepsLimit; step += 1) {
+    const response = callModel
+      ? await callModel({ settings, system, messages: history, tools, step })
+      : await callChatCompletion(settings, {
+          system,
+          messages: history,
+          tools,
+          maxTokens,
+          temperature,
+          timeout,
+          maxRetries,
+          baseDelayMs,
+          signal,
+          fetchImpl,
+        });
+
+    const text = typeof response.text === 'string' ? response.text : extractText(settings && settings.aiProvider, response.data || response);
+    const toolCalls = Array.isArray(response.toolCalls)
+      ? response.toolCalls
+      : extractToolCalls(settings && settings.aiProvider, response.data || response);
+
+    history.push({
+      role: 'assistant',
+      content: text || '',
+      ...(toolCalls.length ? { tool_calls: toolCalls } : {}),
+    });
+
+    if (!toolCalls.length) {
+      finalText = text || '';
+      return {
+        text: finalText,
+        messages: history,
+        steps: step + 1,
+        loopDetected: false,
+      };
+    }
+
+    for (let i = 0; i < toolCalls.length; i += 1) {
+      const tc = toolCalls[i] || {};
+      const toolName = String(tc.name || (tc.function && tc.function.name) || '');
+      const rawArgs = tc.arguments !== undefined ? tc.arguments : tc.function && tc.function.arguments;
+      const callId = tc.id || `call_${step}_${i}`;
+
+      // 1. Validation JSON stricte (Bug 1.4 & Amélioration 48)
+      const parsed = parseToolArguments(rawArgs);
+      if (!parsed.ok) {
+        history.push({
+          role: 'tool',
+          tool_call_id: callId,
+          name: toolName,
+          content: parsed.error,
+          isError: true,
+        });
+        continue;
+      }
+
+      // 2. Détecteur de boucles d'outils A <-> B (Bug 1.5 & Amélioration 3) :
+      //    même signature (toolName + arguments) >= 3 fois dans les 8 derniers appels
+      const sig = canonicalizeToolSignature(toolName, parsed.args);
+      recentToolSignatures.push(sig);
+      const window8 = recentToolSignatures.slice(-8);
+      const countInWindow = window8.filter((s) => s === sig).length;
+      if (countInWindow >= 3) {
+        loopDetected = true;
+        const loopWarning = `Error: Tool call loop detected (${toolName} called ${countInWindow} times with identical arguments within the last 8 tool calls). Stopping repetitive tool execution.`;
+        history.push({
+          role: 'tool',
+          tool_call_id: callId,
+          name: toolName,
+          content: loopWarning,
+          isError: true,
+        });
+        return {
+          text: finalText || loopWarning,
+          messages: history,
+          steps: step + 1,
+          loopDetected: true,
+        };
+      }
+
+      // 3. Exécution de l'outil avec des arguments JSON valides
+      let toolOutput = '';
+      let isError = false;
+      if (typeof executeTool === 'function') {
+        try {
+          const out = await executeTool(toolName, parsed.args, tc);
+          toolOutput = typeof out === 'string' ? out : JSON.stringify(out ?? {});
+        } catch (err) {
+          isError = true;
+          toolOutput = `Error: ${err && err.message ? err.message : String(err)}`;
+        }
+      } else {
+        isError = true;
+        toolOutput = `Error: Tool executor not configured for ${toolName}.`;
+      }
+
+      history.push({
+        role: 'tool',
+        tool_call_id: callId,
+        name: toolName,
+        content: toolOutput,
+        ...(isError ? { isError: true } : {}),
+      });
+    }
+  }
+
+  return {
+    text: finalText,
+    messages: history,
+    steps: stepsLimit,
+    loopDetected,
+  };
+}
+
+/**
+ * Appelle le fournisseur et renvoie le texte. Lève `AIError` (message court,
+ * `hint` = key | model | quota | network) pour que l'UI affiche une consigne.
+ */
+export async function chat(
+  settings,
+  {
+    system = '',
+    messages = [],
+    maxTokens = 1024,
+    temperature = 0.4,
+    timeout = DEFAULT_TIMEOUT,
+    maxRetries = 2,
+    baseDelayMs,
+    signal,
+    fetchImpl,
+  } = {},
+) {
+  const result = await callChatCompletion(settings, {
+    system,
+    messages,
+    maxTokens,
+    temperature,
+    timeout,
+    maxRetries,
+    baseDelayMs,
+    signal,
+    fetchImpl,
+  });
+  if (!result.text) {
+    throw new AIError('réponse vide', {
+      status: result.status,
+      provider: result.provider,
+      hint: 'model',
+    });
+  }
+  return result.text;
 }
 
 /**
