@@ -1,7 +1,7 @@
 //! Speech-to-Text engine powered by `Qwen/Qwen3-ASR-1.7B`
 //! (`https://huggingface.co/Qwen/Qwen3-ASR-1.7B`) with native Windows `winmm.dll`
-//! 16 kHz 16-bit mono PCM microphone capture, automatic gain normalization,
-//! silence detection, manual stop-and-transcribe, and multi-tier fallback.
+//! 16 kHz 16-bit mono PCM microphone capture, heap-pinned DMA buffers, automatic gain
+//! normalization, silence detection, manual stop-and-transcribe, and multi-tier fallback.
 
 use crate::providers::LlmConfig;
 use base64::Engine as _;
@@ -123,8 +123,53 @@ pub fn listen_streaming(
     )));
 }
 
+#[cfg(windows)]
+const NUM_RING_BUFS: usize = 8;
+#[cfg(windows)]
+const CHUNK_SAMPLES: usize = (SAMPLE_RATE_HZ as usize) / 10; // 1,600 samples = 100 ms
+#[cfg(windows)]
+const CHUNK_BYTES: usize = CHUNK_SAMPLES * 2; // 3,200 bytes
+
+/// Heap-pinned audio buffer and `WAVEHDR` so their addresses never move while owned by `winmm.dll`.
+#[cfg(windows)]
+struct PinnedWaveBuffer {
+    bytes: Box<[u8; CHUNK_BYTES]>,
+    header: Box<windows::Win32::Media::Audio::WAVEHDR>,
+    prepared: bool,
+}
+
+#[cfg(windows)]
+impl PinnedWaveBuffer {
+    fn new() -> Self {
+        let mut bytes = Box::new([0u8; CHUNK_BYTES]);
+        let mut header = Box::new(windows::Win32::Media::Audio::WAVEHDR::default());
+        header.lpData = windows::core::PSTR(bytes.as_mut_ptr());
+        header.dwBufferLength = CHUNK_BYTES as u32;
+        Self {
+            bytes,
+            header,
+            prepared: false,
+        }
+    }
+
+    fn header_ptr(&mut self) -> *mut windows::Win32::Media::Audio::WAVEHDR {
+        &mut *self.header as *mut windows::Win32::Media::Audio::WAVEHDR
+    }
+
+    fn reset_header(&mut self) {
+        self.header.lpData = windows::core::PSTR(self.bytes.as_mut_ptr());
+        self.header.dwBufferLength = CHUNK_BYTES as u32;
+        self.header.dwBytesRecorded = 0;
+        self.header.dwUser = 0;
+        self.header.dwFlags = 0;
+        self.header.dwLoops = 0;
+        self.header.lpNext = std::ptr::null_mut();
+        self.header.reserved = 0;
+    }
+}
+
 /// Records 16 kHz, 16-bit mono PCM audio from the default Windows microphone (`WAVE_MAPPER`)
-/// using `winmm.dll` (`windows::Win32::Media::Audio`).
+/// using `winmm.dll` (`windows::Win32::Media::Audio`) with heap-pinned `WAVEHDR` buffers.
 ///
 /// Recording stops automatically after ~2.3 seconds of silence following speech, or immediately
 /// when the user clicks the microphone button a second time (`stop_signal` = `true`).
@@ -166,31 +211,28 @@ fn record_microphone_pcm_16k(stop_signal: &Arc<AtomicBool>) -> Result<Vec<i16>, 
             ));
         }
 
-        // 8 ring buffers of 100 ms each (1,600 samples = 3,200 bytes per buffer)
-        const NUM_BUFS: usize = 8;
-        const CHUNK_SAMPLES: usize = (SAMPLE_RATE_HZ as usize) / 10; // 1600 samples = 100ms
-        const CHUNK_BYTES: usize = CHUNK_SAMPLES * 2; // 3200 bytes
-
-        let mut buffers: Vec<Vec<u8>> = (0..NUM_BUFS).map(|_| vec![0u8; CHUNK_BYTES]).collect();
-        let mut headers: Vec<WAVEHDR> = Vec::with_capacity(NUM_BUFS);
         let hdr_size = std::mem::size_of::<WAVEHDR>() as u32;
+        let mut ring: Vec<PinnedWaveBuffer> =
+            (0..NUM_RING_BUFS).map(|_| PinnedWaveBuffer::new()).collect();
 
-        for buf in &mut buffers {
-            let mut hdr = WAVEHDR::default();
-            hdr.lpData = windows::core::PSTR(buf.as_mut_ptr());
-            hdr.dwBufferLength = CHUNK_BYTES as u32;
-            let prep = waveInPrepareHeader(hwi, &mut hdr, hdr_size);
-            if prep == 0 {
-                let _ = waveInAddBuffer(hwi, &mut hdr, hdr_size);
+        for item in &mut ring {
+            item.reset_header();
+            let hdr_ptr = item.header_ptr();
+            if waveInPrepareHeader(hwi, hdr_ptr, hdr_size) == 0 {
+                item.prepared = true;
+                let _ = waveInAddBuffer(hwi, hdr_ptr, hdr_size);
             }
-            headers.push(hdr);
         }
 
         let start_res = waveInStart(hwi);
         if start_res != 0 {
             let _ = waveInReset(hwi);
-            for hdr in &mut headers {
-                let _ = waveInUnprepareHeader(hwi, hdr, hdr_size);
+            for item in &mut ring {
+                if item.prepared {
+                    let hdr_ptr = item.header_ptr();
+                    let _ = waveInUnprepareHeader(hwi, hdr_ptr, hdr_size);
+                    item.prepared = false;
+                }
             }
             let _ = waveInClose(hwi);
             return Err(format!(
@@ -206,8 +248,8 @@ fn record_microphone_pcm_16k(stop_signal: &Arc<AtomicBool>) -> Result<Vec<i16>, 
         let mut next_buf_idx: usize = 0;
 
         // Thresholds on 16-bit PCM amplitude (0..32767)
-        const SPEECH_START_PEAK: u32 = 360;
-        const SPEECH_CONTINUE_PEAK: u32 = 240;
+        const SPEECH_START_PEAK: u32 = 350;
+        const SPEECH_CONTINUE_PEAK: u32 = 230;
         // 23 chunks = 2.3 seconds of silence after speaking -> auto-finish & transcribe
         const END_SILENCE_CHUNKS: u32 = 23;
         // 100 chunks = 10 seconds of initial silence without speaking
@@ -221,21 +263,22 @@ fn record_microphone_pcm_16k(stop_signal: &Arc<AtomicBool>) -> Result<Vec<i16>, 
             }
 
             let mut processed_any = false;
-            for _ in 0..NUM_BUFS {
-                let flags = std::ptr::addr_of!(headers[next_buf_idx].dwFlags).read_unaligned();
+            for _ in 0..NUM_RING_BUFS {
+                let hdr_ptr = ring[next_buf_idx].header_ptr();
+                let flags = std::ptr::addr_of!((*hdr_ptr).dwFlags).read_unaligned();
+                std::sync::atomic::compiler_fence(Ordering::Acquire);
                 if (flags & WHDR_DONE) == 0 {
                     break;
                 }
                 processed_any = true;
 
                 let bytes_recorded =
-                    std::ptr::addr_of!(headers[next_buf_idx].dwBytesRecorded).read_unaligned()
-                        as usize;
+                    std::ptr::addr_of!((*hdr_ptr).dwBytesRecorded).read_unaligned() as usize;
                 let valid_bytes = bytes_recorded.min(CHUNK_BYTES) & !1;
                 let mut chunk_peak: u32 = 0;
 
                 if valid_bytes > 0 {
-                    let raw_slice = &buffers[next_buf_idx][..valid_bytes];
+                    let raw_slice = &ring[next_buf_idx].bytes[..valid_bytes];
                     for pair in raw_slice.chunks_exact(2) {
                         let sample = i16::from_le_bytes([pair[0], pair[1]]);
                         let amp = (sample as i32).unsigned_abs();
@@ -260,14 +303,20 @@ fn record_microphone_pcm_16k(stop_signal: &Arc<AtomicBool>) -> Result<Vec<i16>, 
                     silent_chunks_after_speech += 1;
                 }
 
-                // Re-queue this buffer if we are continuing to record
+                // Re-prepare and re-queue this heap-pinned buffer if recording continues
                 if !stop_signal.load(Ordering::Relaxed) {
-                    headers[next_buf_idx].dwBytesRecorded = 0;
-                    headers[next_buf_idx].dwFlags &= !WHDR_DONE;
-                    let _ = waveInAddBuffer(hwi, &mut headers[next_buf_idx], hdr_size);
+                    if ring[next_buf_idx].prepared {
+                        let _ = waveInUnprepareHeader(hwi, hdr_ptr, hdr_size);
+                        ring[next_buf_idx].prepared = false;
+                    }
+                    ring[next_buf_idx].reset_header();
+                    if waveInPrepareHeader(hwi, hdr_ptr, hdr_size) == 0 {
+                        ring[next_buf_idx].prepared = true;
+                        let _ = waveInAddBuffer(hwi, hdr_ptr, hdr_size);
+                    }
                 }
 
-                next_buf_idx = (next_buf_idx + 1) % NUM_BUFS;
+                next_buf_idx = (next_buf_idx + 1) % NUM_RING_BUFS;
             }
 
             if stop_signal.load(Ordering::Relaxed) {
@@ -288,27 +337,32 @@ fn record_microphone_pcm_16k(stop_signal: &Arc<AtomicBool>) -> Result<Vec<i16>, 
             }
         }
 
-        // Stop and flush any partially filled buffer so the last syllable is never cut off
+        // Stop and reset so winmm.dll returns all remaining queued buffers before we unprepare & drop them
         let _ = waveInStop(hwi);
         let _ = waveInReset(hwi);
 
-        for _ in 0..NUM_BUFS {
+        for _ in 0..NUM_RING_BUFS {
+            let hdr_ptr = ring[next_buf_idx].header_ptr();
             let bytes_recorded =
-                std::ptr::addr_of!(headers[next_buf_idx].dwBytesRecorded).read_unaligned() as usize;
+                std::ptr::addr_of!((*hdr_ptr).dwBytesRecorded).read_unaligned() as usize;
             let valid_bytes = bytes_recorded.min(CHUNK_BYTES) & !1;
             if valid_bytes > 0 {
-                let raw_slice = &buffers[next_buf_idx][..valid_bytes];
+                let raw_slice = &ring[next_buf_idx].bytes[..valid_bytes];
                 for pair in raw_slice.chunks_exact(2) {
                     let sample = i16::from_le_bytes([pair[0], pair[1]]);
                     pcm_samples.push(sample);
                 }
-                headers[next_buf_idx].dwBytesRecorded = 0;
+                ring[next_buf_idx].header.dwBytesRecorded = 0;
             }
-            next_buf_idx = (next_buf_idx + 1) % NUM_BUFS;
+            next_buf_idx = (next_buf_idx + 1) % NUM_RING_BUFS;
         }
 
-        for hdr in &mut headers {
-            let _ = waveInUnprepareHeader(hwi, hdr, hdr_size);
+        for item in &mut ring {
+            if item.prepared {
+                let hdr_ptr = item.header_ptr();
+                let _ = waveInUnprepareHeader(hwi, hdr_ptr, hdr_size);
+                item.prepared = false;
+            }
         }
         let _ = waveInClose(hwi);
 
@@ -443,7 +497,10 @@ pub fn build_multipart_wav_body(
 
 /// Extracts the final transcription string from a Gradio SSE (`text/event-stream`) payload
 /// returned by `Qwen/Qwen3-ASR` (`transcribe` or `asr_inference`).
-pub fn parse_gradio_sse_complete(sse_body: &str, text_index_priority: &[usize]) -> Result<String, String> {
+pub fn parse_gradio_sse_complete(
+    sse_body: &str,
+    text_index_priority: &[usize],
+) -> Result<String, String> {
     let mut current_event = String::new();
     let mut last_error: Option<String> = None;
 
@@ -470,7 +527,6 @@ pub fn parse_gradio_sse_complete(sse_body: &str, text_index_priority: &[usize]) 
                                 }
                             }
                         }
-                        // If all prioritized indices were empty strings, return empty Ok
                         return Ok(String::new());
                     } else if let Some(s) = val.as_str() {
                         return Ok(parse_qwen3_asr_text(s));
@@ -495,7 +551,7 @@ pub fn parse_gradio_sse_complete(sse_body: &str, text_index_priority: &[usize]) 
 /// 2. Official Hugging Face Space `Qwen/Qwen3-ASR` (`https://qwen-qwen3-asr.hf.space`).
 /// 3. Official Hugging Face Space `Qwen/Qwen3-ASR-Demo` (`https://qwen-qwen3-asr-demo.hf.space`).
 /// 4. Hugging Face Inference Router (`Qwen/Qwen3-ASR-1.7B`) or OpenRouter (`qwen/qwen3-asr-1.7b`).
-/// 5. Local `qwen_asr` Python runtime (`Qwen3ASRModel.from_pretrained("Qwen/Qwen3-ASR-1.7B")`).
+/// 5. Local `qwen_asr` Python runtime (`Qwen3ASRModel.from_pretrained("Qwen/Qwen3-ASR-1.7B")`) if `MASHFLOW_LOCAL_QWEN_ASR=1`.
 /// 6. Multimodal LLM fallback (configured Gemini / OpenAI / Groq in `LlmConfig`) when offline from HF.
 pub fn transcribe_with_qwen3_asr_1_7b(
     wav_bytes: &[u8],
@@ -503,8 +559,8 @@ pub fn transcribe_with_qwen3_asr_1_7b(
     llm: Option<&LlmConfig>,
 ) -> Result<String, String> {
     let client = reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(8))
-        .timeout(Duration::from_secs(38))
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(25))
         .user_agent("MashFlow-Desktop/1.0 (Qwen3-ASR-1.7B)")
         .build()
         .map_err(|e| e.to_string())?;
@@ -533,14 +589,14 @@ pub fn transcribe_with_qwen3_asr_1_7b(
     }
 
     // Tier 2: Official Hugging Face Space `Qwen/Qwen3-ASR` (https://qwen-qwen3-asr.hf.space)
-    // `transcribe(audio_upload, lang_dropdown="Auto", return_ts=False)` -> `[lang, text, ts, html]`
+    // `transcribe(audio_upload, lang_dropdown="Auto", return_ts=False)` -> `[lang, text, ts, html]` (text is at index 1)
     match transcribe_via_gradio_space(
         &client,
         QWEN3_ASR_SPACE_PRIMARY,
         "transcribe",
         wav_bytes,
         |file_data| json!({ "data": [file_data, "Auto", false] }),
-        &[1, 0],
+        &[1],
     ) {
         Ok(text) if !text.is_empty() => return Ok(text),
         Ok(_) => return Ok(String::new()),
@@ -548,14 +604,14 @@ pub fn transcribe_with_qwen3_asr_1_7b(
     }
 
     // Tier 3: Secondary Official Hugging Face Space `Qwen/Qwen3-ASR-Demo` (https://qwen-qwen3-asr-demo.hf.space)
-    // `asr_inference(audio_file, context="", language="auto", enable_itn=True)` -> `[text, lang]`
+    // `asr_inference(audio_file, context="", language="auto", enable_itn=True)` -> `[text, lang]` (text is at index 0)
     match transcribe_via_gradio_space(
         &client,
         QWEN3_ASR_SPACE_DEMO,
         "asr_inference",
         wav_bytes,
         |file_data| json!({ "data": [file_data, "", "auto", true] }),
-        &[0, 1],
+        &[0],
     ) {
         Ok(text) if !text.is_empty() => return Ok(text),
         Ok(_) => return Ok(String::new()),
@@ -590,12 +646,14 @@ pub fn transcribe_with_qwen3_asr_1_7b(
         }
     }
 
-    // Tier 5: Local Python `qwen_asr` (`Qwen/Qwen3-ASR-1.7B`) if installed on the user's PC
+    // Tier 5: Local Python `qwen_asr` (`Qwen/Qwen3-ASR-1.7B`) when opted in via `MASHFLOW_LOCAL_QWEN_ASR=1`
     #[cfg(windows)]
-    match transcribe_via_local_python_qwen3_asr(wav_bytes) {
-        Ok(text) if !text.is_empty() => return Ok(text),
-        Ok(_) => return Ok(String::new()),
-        Err(e) => errors.push(format!("local qwen_asr: {e}")),
+    if std::env::var("MASHFLOW_LOCAL_QWEN_ASR").as_deref() == Ok("1") {
+        match transcribe_via_local_python_qwen3_asr(wav_bytes) {
+            Ok(text) if !text.is_empty() => return Ok(text),
+            Ok(_) => return Ok(String::new()),
+            Err(e) => errors.push(format!("local qwen_asr: {e}")),
+        }
     }
 
     // Tier 6: Configured Multimodal Provider Fallback (Gemini / OpenAI / Groq) so dictation never fails offline from HF
@@ -632,7 +690,6 @@ fn transcribe_via_gradio_space(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     if hf_token.is_none() {
-        // Also check `~/.cache/huggingface/token` if the user logged in via `huggingface-cli login`
         if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
             let token_path = std::path::PathBuf::from(home)
                 .join(".cache")
@@ -1162,14 +1219,14 @@ data: null\n\
 event: complete\n\
 data: [\"French\", \"Utilise le modèle Qwen3-ASR-1.7B\", null, \"\"]\n\
 ";
-        let res = parse_gradio_sse_complete(primary_sse, &[1, 0]).unwrap();
+        let res = parse_gradio_sse_complete(primary_sse, &[1]).unwrap();
         assert_eq!(res, "Utilise le modèle Qwen3-ASR-1.7B");
 
         let demo_sse = "\
 event: complete\n\
 data: [\"language French<asr_text>Bonjour depuis Qwen3 ASR\", \"French\"]\n\
 ";
-        let res_demo = parse_gradio_sse_complete(demo_sse, &[0, 1]).unwrap();
+        let res_demo = parse_gradio_sse_complete(demo_sse, &[0]).unwrap();
         assert_eq!(res_demo, "Bonjour depuis Qwen3 ASR");
     }
 
