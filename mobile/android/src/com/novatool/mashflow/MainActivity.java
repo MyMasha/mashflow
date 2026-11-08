@@ -594,12 +594,12 @@ public class MainActivity extends Activity {
         /** Ajoute des fichiers .apk au partage (sans androidx : voir ApkProvider). */
         @JavascriptInterface
         public void installApk(String url, String version, String headersJson) {
-            downloadApk(url, version, headersJson, "");
+            MainActivity.this.downloadApk(url, version, headersJson, "");
         }
 
         @JavascriptInterface
         public void installApkWithHash(String url, String version, String headersJson, String expectedSha256) {
-            downloadApk(url, version, headersJson, expectedSha256);
+            MainActivity.this.downloadApk(url, version, headersJson, expectedSha256);
         }
 
         @JavascriptInterface
@@ -609,7 +609,7 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void downloadApkWithHash(final String urlStr, final String expectedSha256) {
-            downloadApk(urlStr, "", "", expectedSha256);
+            MainActivity.this.downloadApk(urlStr, "", "", expectedSha256);
         }
 
         /** Acquiert ou relâche un PARTIAL_WAKE_LOCK borné (max 10 min) pendant un tour d'agent. */
