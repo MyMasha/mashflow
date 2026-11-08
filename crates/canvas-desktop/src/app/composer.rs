@@ -49,7 +49,10 @@ impl DesktopApp {
             }
         };
         self.enhancing_target = Some(target.clone());
-        let llm = self.llm.clone();
+        let (prov_id, model_id) = self.active_conversation_provider_and_model();
+        let llm = self
+            .llm
+            .with_conversation_model(Some(&format!("{prov_id}:{model_id}")));
         let prefs = self.prefs.clone();
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
@@ -567,8 +570,14 @@ impl DesktopApp {
             (
                 "/effort",
                 active_effort,
-                "Régler l'effort de réflexion du modèle de 'none' (pas de réflexion) à 'max' (meilleure réflexion)",
+                "Régler l'effort de réflexion ou activer le Routeur Auto ('auto' : Speed -> Réflexion Max)",
                 true,
+            ),
+            (
+                "/enhance",
+                "✦ Améliorer",
+                "Améliorer, structurer et enrichir votre prompt avec le contexte du projet (/enhance [prompt])",
+                false,
             ),
             (
                 "/mode",
@@ -746,6 +755,20 @@ impl DesktopApp {
                     .map(|(_, _, badge, d)| format!("{badge} — {d}"))
                     .unwrap_or_else(|| resolved.to_string());
                 self.toast(format!("Effort de réflexion : {desc}"), false);
+                true
+            }
+            "/enhance" | "/ameliorer" | "/améliorer" => {
+                let target = if is_home {
+                    &mut self.composer
+                } else {
+                    &mut self.chat_input
+                };
+                if !rest_part.is_empty() {
+                    *target = rest_part.to_string();
+                } else {
+                    target.clear();
+                }
+                self.trigger_enhance_prompt(is_home);
                 true
             }
             "/mode" | "/modes" => {
@@ -1724,17 +1747,21 @@ impl DesktopApp {
     ) -> egui::Rect {
         let current_effort =
             crate::llm::normalize_reasoning_effort(&self.prefs.reasoning_effort);
+        let is_auto = current_effort == "auto";
         let effort_label_fr = match current_effort {
-            "none" | "minimal" | "low" => self.tr("Effort: Low", "Effort : Bas"),
+            "auto" => self.tr("Effort: Auto ⚡", "Effort : Auto ⚡"),
+            "none" => self.tr("Effort: Speed", "Effort : Speed"),
+            "minimal" | "low" => self.tr("Effort: Low", "Effort : Bas"),
             "medium" => self.tr("Effort: Medium", "Effort : Moyen"),
             "max" => self.tr("Effort: Max", "Effort : Max"),
             _ => self.tr("Effort: High", "Effort : Élevé"),
         };
         let is_open = self.effort_menu_open.is_some();
         let font = theme::semibold(12.0);
+        let text_col = if is_open || is_auto { GOLD } else { TEXT_SOFT };
         let gal = ui
             .painter()
-            .layout_no_wrap(effort_label_fr, font, TEXT_SOFT);
+            .layout_no_wrap(effort_label_fr, font, text_col);
         let pill_rect = egui::Rect::from_min_size(
             egui::pos2(left_x, center_y - 14.0),
             egui::vec2(gal.size().x + 34.0, 28.0),
@@ -1744,8 +1771,8 @@ impl DesktopApp {
             .interact(pill_rect, pill_id, egui::Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(self.tr(
-                "Reasoning effort level (Low · Medium · High · Max)",
-                "Niveau d'effort de réflexion (Bas · Moyen · Élevé · Max)",
+                "Reasoning effort & Auto Router (Auto: Speed -> Max · Speed · Low · Medium · High · Max)",
+                "Effort de réflexion & Routeur Auto (Auto : Speed → Max · Speed · Bas · Moyen · Élevé · Max)",
             ));
         let active_or_hover = resp.hovered() || is_open;
         ui.painter().rect_filled(
@@ -1764,6 +1791,8 @@ impl DesktopApp {
                 1.0,
                 if is_open {
                     GOLD
+                } else if is_auto {
+                    GOLD.gamma_multiply(0.45)
                 } else {
                     egui::Color32::from_rgb(0x2A, 0x2A, 0x27)
                 },
@@ -1776,14 +1805,14 @@ impl DesktopApp {
                 pill_rect.center().y - gal.size().y / 2.0,
             ),
             gal,
-            if is_open { GOLD } else { TEXT_SOFT },
+            text_col,
         );
         ui.painter().text(
             egui::pos2(pill_rect.right() - 11.0, pill_rect.center().y),
             egui::Align2::CENTER_CENTER,
             "▾",
             egui::FontId::proportional(10.0),
-            if is_open { GOLD } else { MUTED },
+            if is_open || is_auto { GOLD } else { MUTED },
         );
         if resp.clicked() {
             if self.effort_menu_open.is_some() {
@@ -1804,17 +1833,45 @@ impl DesktopApp {
             let popup_pos = egui::pos2(pill_rect.left(), pill_rect.top() - 8.0 + slide_y);
             let mut close_popup = false;
             let mut chosen_effort: Option<(&'static str, &'static str)> = None;
-            let active_4 = match current_effort {
-                "none" | "minimal" | "low" => "low",
+            let active_key = match current_effort {
+                "auto" => "auto",
+                "none" => "none",
+                "minimal" | "low" => "low",
                 "medium" => "medium",
                 "max" => "max",
                 _ => "high",
             };
-            let effort_items: [(&'static str, &'static str); 4] = [
-                ("low", "Bas (Rapide)"),
-                ("medium", "Moyen (Équilibré)"),
-                ("high", "Élevé (Recommandé)"),
-                ("max", "Max (Réflexion profonde)"),
+            let effort_items: [(&'static str, &'static str, &'static str); 6] = [
+                (
+                    "auto",
+                    "⚡ Routeur Auto (Speed → Max)",
+                    "Adapte toujours le meilleur niveau de Speed à Réflexion Max",
+                ),
+                (
+                    "none",
+                    "🚀 Speed (Sans réflexion)",
+                    "Réponse directe ultra-rapide sans délai de réflexion",
+                ),
+                (
+                    "low",
+                    "Bas (Rapide)",
+                    "Réflexion légère et concise",
+                ),
+                (
+                    "medium",
+                    "Moyen (Équilibré)",
+                    "Analyse équilibrée vitesse / profondeur",
+                ),
+                (
+                    "high",
+                    "Élevé (Approfondi)",
+                    "Raisonnement détaillé étape par étape",
+                ),
+                (
+                    "max",
+                    "Max (Réflexion profonde)",
+                    "Capacité de réflexion maximale pour l'architecture & le debug complexe",
+                ),
             ];
             let area = egui::Area::new(egui::Id::new(("effort-selector-popup", id_salt)))
                 .pivot(egui::Align2::LEFT_BOTTOM)
@@ -1829,20 +1886,20 @@ impl DesktopApp {
                         .corner_radius(10.0)
                         .inner_margin(10.0)
                         .show(pui, |pui| {
-                            pui.set_width(204.0);
+                            pui.set_width(276.0);
                             pui.label(
                                 egui::RichText::new(self.tr(
-                                    "Reasoning effort level",
-                                    "Niveau d'effort de réflexion",
+                                    "Reasoning effort & Auto Router",
+                                    "Effort de réflexion & Routeur Auto",
                                 ))
                                 .font(theme::semibold(11.0))
                                 .color(DIM),
                             );
                             pui.add_space(6.0);
-                            for (e_id, e_label) in effort_items {
-                                let is_sel = e_id == active_4;
+                            for (e_id, e_label, e_sub) in effort_items {
+                                let is_sel = e_id == active_key;
                                 let (r, r_resp) = pui.allocate_exact_size(
-                                    egui::vec2(204.0, 28.0),
+                                    egui::vec2(276.0, 38.0),
                                     egui::Sense::click(),
                                 );
                                 let r_resp =
@@ -1857,15 +1914,28 @@ impl DesktopApp {
                                     pui.painter().rect_filled(r, 6.0, SURFACE_RAISED);
                                 }
                                 pui.painter().text(
-                                    egui::pos2(r.left() + 10.0, r.center().y),
+                                    egui::pos2(r.left() + 10.0, r.top() + 12.0),
                                     egui::Align2::LEFT_CENTER,
                                     e_label,
-                                    if is_sel {
+                                    if is_sel || e_id == "auto" {
                                         theme::semibold(12.0)
                                     } else {
                                         egui::FontId::proportional(12.0)
                                     },
-                                    if is_sel { TEXT } else { TEXT_SOFT },
+                                    if is_sel {
+                                        TEXT
+                                    } else if e_id == "auto" {
+                                        GOLD
+                                    } else {
+                                        TEXT_SOFT
+                                    },
+                                );
+                                pui.painter().text(
+                                    egui::pos2(r.left() + 10.0, r.bottom() - 9.0),
+                                    egui::Align2::LEFT_CENTER,
+                                    e_sub,
+                                    egui::FontId::proportional(10.0),
+                                    DIM,
                                 );
                                 if is_sel {
                                     pui.painter().text(
@@ -1902,6 +1972,105 @@ impl DesktopApp {
             if close_popup {
                 self.effort_menu_open = None;
             }
+        }
+        pill_rect
+    }
+
+    pub(super) fn draw_prompt_enhancer_pill(
+        &mut self,
+        ui: &mut egui::Ui,
+        id_salt: &str,
+        is_home: bool,
+        left_x: f32,
+        center_y: f32,
+    ) -> egui::Rect {
+        let enhancing = self.is_enhancing(is_home);
+        let has_text = if is_home {
+            !self.composer.trim().is_empty()
+        } else {
+            !self.chat_input.trim().is_empty()
+        };
+        let label = if enhancing {
+            self.tr("Enhancing…", "Amélioration…")
+        } else {
+            self.tr("Enhance", "Améliorer")
+        };
+        let font = theme::semibold(12.0);
+        let text_col = if enhancing {
+            GOLD
+        } else if has_text {
+            TEXT_SOFT
+        } else {
+            MUTED
+        };
+        let gal = ui.painter().layout_no_wrap(label, font, text_col);
+        let pill_rect = egui::Rect::from_min_size(
+            egui::pos2(left_x, center_y - 14.0),
+            egui::vec2(gal.size().x + 34.0, 28.0),
+        );
+        let pill_id = egui::Id::new(id_salt);
+        let resp = ui
+            .interact(pill_rect, pill_id, egui::Sense::click())
+            .on_hover_cursor(if enhancing {
+                egui::CursorIcon::Progress
+            } else {
+                egui::CursorIcon::PointingHand
+            })
+            .on_hover_text(self.tr(
+                "Enhance & structure your prompt with project context (/enhance)",
+                "Améliorer et enrichir votre prompt avec le contexte du projet (/enhance)",
+            ));
+        let hovered = resp.hovered();
+        ui.painter().rect_filled(
+            pill_rect,
+            7.0,
+            if hovered || enhancing {
+                egui::Color32::from_rgb(0x24, 0x22, 0x1F)
+            } else {
+                egui::Color32::from_rgb(0x20, 0x20, 0x1E)
+            },
+        );
+        ui.painter().rect_stroke(
+            pill_rect,
+            7.0,
+            egui::Stroke::new(
+                1.0,
+                if enhancing || (hovered && has_text) {
+                    GOLD
+                } else {
+                    egui::Color32::from_rgb(0x2A, 0x2A, 0x27)
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        let icon_center = egui::pos2(pill_rect.left() + 13.0, pill_rect.center().y);
+        if enhancing {
+            theme::spinner(
+                ui.painter(),
+                icon_center,
+                5.5,
+                GOLD,
+                ui.input(|i| i.time),
+            );
+            ui.ctx().request_repaint();
+        } else {
+            theme::sparkle_icon(
+                ui.painter(),
+                icon_center,
+                11.0,
+                if hovered || has_text { GOLD } else { MUTED },
+            );
+        }
+        ui.painter().galley(
+            egui::pos2(
+                pill_rect.left() + 24.0,
+                pill_rect.center().y - gal.size().y / 2.0,
+            ),
+            gal,
+            if hovered && has_text { GOLD } else { text_col },
+        );
+        if resp.clicked() && !enhancing {
+            self.trigger_enhance_prompt(is_home);
         }
         pill_rect
     }

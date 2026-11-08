@@ -4,7 +4,7 @@
 ; ————————————————————————————————————————————————
 
 #define AppName "MashFlow"
-#define AppVersion "1.0.25"
+#define AppVersion "1.0.26"
 #define AppPublisher "MashFlow"
 #define AppExe "MashFlow.exe"
 #define AppURL "https://github.com/MyMasha/mashflow"

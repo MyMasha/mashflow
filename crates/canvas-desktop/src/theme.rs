@@ -1297,3 +1297,32 @@ pub fn provider_icon(
         }
     }
 }
+
+/// Crisp 4-point AI Sparkle / Magic Wand star icon (`✦`) for the Prompt Enhancer button.
+pub fn sparkle_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, color: egui::Color32) {
+    let s = size * 0.46;
+    let c = center + egui::vec2(-size * 0.06, size * 0.04);
+    let inner = s * 0.28;
+    let pts = vec![
+        c + egui::vec2(0.0, -s),
+        c + egui::vec2(inner, -inner),
+        c + egui::vec2(s, 0.0),
+        c + egui::vec2(inner, inner),
+        c + egui::vec2(0.0, s),
+        c + egui::vec2(-inner, inner),
+        c + egui::vec2(-s, 0.0),
+        c + egui::vec2(-inner, -inner),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        pts,
+        color,
+        egui::Stroke::new(0.8, color),
+    ));
+    // Secondary mini sparkle in top-right corner
+    let c2 = center + egui::vec2(size * 0.28, -size * 0.26);
+    let s2 = size * 0.18;
+    let stroke = egui::Stroke::new(1.2, color);
+    painter.line_segment([c2 + egui::vec2(0.0, -s2), c2 + egui::vec2(0.0, s2)], stroke);
+    painter.line_segment([c2 + egui::vec2(-s2, 0.0), c2 + egui::vec2(s2, 0.0)], stroke);
+}
+

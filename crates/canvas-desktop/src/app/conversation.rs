@@ -2484,6 +2484,13 @@ impl DesktopApp {
                     model_rect.right() + 8.0,
                     actions_rect.center().y,
                 );
+                let enhance_rect = self.draw_prompt_enhancer_pill(
+                    &mut actions,
+                    "chat-enhance-pill",
+                    false,
+                    effort_rect.right() + 8.0,
+                    actions_rect.center().y,
+                );
 
                 let can_send = (!self.chat_input.trim().is_empty()
                     || !self.current_images().is_empty())
@@ -2496,7 +2503,7 @@ impl DesktopApp {
                         GOLD,
                     );
                     let q_btn_rect = egui::Rect::from_min_size(
-                        egui::pos2(effort_rect.right() + 8.0, actions_rect.center().y - 12.0),
+                        egui::pos2(enhance_rect.right() + 8.0, actions_rect.center().y - 12.0),
                         egui::vec2(q_btn_gal.size().x + 16.0, 24.0),
                     );
                     let q_btn_resp = actions

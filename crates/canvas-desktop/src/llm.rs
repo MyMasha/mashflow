@@ -93,12 +93,13 @@ fn error_text(status: reqwest::StatusCode, body: &str) -> String {
 
 pub fn normalize_reasoning_effort(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "none" | "off" | "0" | "disabled" => "none",
+        "auto" | "router" | "routeur" | "smart" | "dynamic" => "auto",
+        "none" | "off" | "0" | "disabled" | "speed" | "fast" | "rapide" => "none",
         "low" | "minimal" | "light" => "low",
         "medium" | "med" | "balanced" | "normal" => "medium",
         "high" | "deep" => "high",
         "max" | "maximum" | "xhigh" | "best" => "max",
-        _ => "medium",
+        _ => "auto",
     }
 }
 
@@ -541,7 +542,12 @@ pub fn complete_streaming_with_effort(
 ) -> Result<Completion, String> {
     use std::io::Read;
 
-    let effort = normalize_reasoning_effort(reasoning_effort);
+    let normalized_effort = normalize_reasoning_effort(reasoning_effort);
+    let effort = if normalized_effort == "auto" {
+        crate::engine::route_reasoning_effort_from_messages(messages)
+    } else {
+        normalized_effort
+    };
     let want_reasoning = effort != "none";
     let client = shared_streaming_client()?;
     let base_lower = base_url.to_ascii_lowercase();
@@ -2880,7 +2886,10 @@ mod tests {
 
     #[test]
     fn normalizes_reasoning_efforts() {
+        assert_eq!(normalize_reasoning_effort("auto"), "auto");
+        assert_eq!(normalize_reasoning_effort("router"), "auto");
         assert_eq!(normalize_reasoning_effort("none"), "none");
+        assert_eq!(normalize_reasoning_effort("speed"), "none");
         assert_eq!(normalize_reasoning_effort("low"), "low");
         assert_eq!(normalize_reasoning_effort("medium"), "medium");
         assert_eq!(normalize_reasoning_effort("high"), "high");

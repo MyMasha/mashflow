@@ -3305,6 +3305,8 @@ impl DesktopApp {
                                     &self.prefs.reasoning_effort,
                                 );
                                 let effort_fr = match cur_effort {
+                                    "auto" => self.tr("Auto Router ⚡", "Routeur Auto ⚡"),
+                                    "none" => self.tr("Speed", "Speed"),
                                     "low" => self.tr("Low", "Bas"),
                                     "medium" => self.tr("Medium", "Moyen"),
                                     "max" => self.tr("Max", "Max"),
@@ -3313,8 +3315,8 @@ impl DesktopApp {
                                 let effort_display = format!(
                                     "{effort_fr}  ({})",
                                     self.tr(
-                                        "Low · Medium · High · Max",
-                                        "Bas · Moyen · Élevé · Max",
+                                        "Auto · Speed · Low · Medium · High · Max",
+                                        "Auto · Speed · Bas · Moyen · Élevé · Max",
                                     )
                                 );
                                 ui.painter().text(
@@ -3326,10 +3328,12 @@ impl DesktopApp {
                                 );
                                 if b2_resp.clicked() {
                                     let next = match cur_effort {
+                                        "auto" => "none",
+                                        "none" => "low",
                                         "low" => "medium",
                                         "medium" => "high",
                                         "high" => "max",
-                                        _ => "low",
+                                        _ => "auto",
                                     };
                                     self.prefs.reasoning_effort = next.to_string();
                                     self.save_prefs();

@@ -213,10 +213,17 @@ impl DesktopApp {
                 add_rect.right() + 8.0,
                 rect.center().y,
             );
-            let _effort_rect = self.draw_effort_selector_pill(
+            let effort_rect = self.draw_effort_selector_pill(
                 ui,
                 "home-effort-pill",
                 model_rect.right() + 8.0,
+                rect.center().y,
+            );
+            let _enhance_rect = self.draw_prompt_enhancer_pill(
+                ui,
+                "home-enhance-pill",
+                true,
+                effort_rect.right() + 8.0,
                 rect.center().y,
             );
 

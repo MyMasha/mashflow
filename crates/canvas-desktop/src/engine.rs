@@ -216,13 +216,19 @@ pub const AGENT_MODES: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// Available Reasoning Effort levels `(id, label, desc_en, desc_fr)` from `"none"` to `"max"`.
+/// Available Reasoning Effort levels `(id, label, desc_en, desc_fr)` from `"auto"` / `"none"` to `"max"`.
 pub const REASONING_EFFORTS: &[(&str, &str, &str, &str)] = &[
+    (
+        "auto",
+        "auto",
+        "Auto Router — dynamically adapts from Speed (none) to Max reasoning",
+        "Routeur Auto — adapte automatiquement de Speed (sans réflexion) à Réflexion Max",
+    ),
     (
         "none",
         "none",
-        "No reasoning — instant direct response",
-        "Pas de réflexion — réponse directe instantanée",
+        "Speed — no reasoning, instant direct response",
+        "Speed — sans réflexion, réponse directe instantanée",
     ),
     (
         "low",
@@ -250,9 +256,281 @@ pub const REASONING_EFFORTS: &[(&str, &str, &str, &str)] = &[
     ),
 ];
 
+/// Dynamically routes the optimal reasoning effort (`"none"` -> `"low"` -> `"medium"` -> `"high"` -> `"max"`)
+/// for a given user prompt and execution context when the Reasoning Router (`"auto"`) is active.
+pub fn route_reasoning_effort_for_prompt(
+    prompt: &str,
+    agent_mode: &str,
+    recent_error_count: usize,
+    action_count: usize,
+) -> &'static str {
+    let mode = agent_mode.trim().to_ascii_lowercase();
+    if mode == "fast" {
+        return if recent_error_count > 0 { "low" } else { "none" };
+    }
+    let trimmed = prompt.trim();
+    let lower = trimmed.to_lowercase();
+    let char_count = trimmed.chars().count();
+    let word_count = trimmed.split_whitespace().count();
+
+    // Explicit speed / instant request in the prompt
+    if lower.contains("sans réflexion")
+        || lower.contains("sans reflexion")
+        || lower.contains("réponse rapide")
+        || lower.contains("reponse rapide")
+        || lower.contains("quick answer")
+    {
+        return "none";
+    }
+
+    // Explicit max / deep reflection request in the prompt
+    if lower.contains("réflexion max")
+        || lower.contains("reflexion max")
+        || lower.contains("ultrathink")
+        || lower.contains("think deeply")
+        || lower.contains("analyse en profondeur")
+    {
+        return "max";
+    }
+
+    let mut score: i32 = 0;
+
+    // Agent mode influence
+    match mode.as_str() {
+        "architect" | "autonomous" => score += 3,
+        "debug" => score += 2,
+        _ => {}
+    }
+
+    // Error recovery escalation: if recent commands/tools failed, increase reasoning depth
+    if recent_error_count >= 2 {
+        score += 4;
+    } else if recent_error_count == 1 {
+        score += 2;
+    }
+
+    // Multi-step deep agent loop
+    if action_count >= 8 {
+        score += 2;
+    } else if action_count >= 4 {
+        score += 1;
+    }
+
+    // Prompt length & structure
+    if char_count > 1200 || word_count > 180 {
+        score += 3;
+    } else if char_count > 400 || word_count > 65 {
+        score += 2;
+    } else if char_count > 120 || word_count > 20 {
+        score += 1;
+    }
+
+    // Code blocks, stack traces, diffs, or multiple file references
+    if trimmed.contains("```")
+        || lower.contains("panicked at")
+        || lower.contains("traceback")
+        || lower.contains("error[e")
+        || lower.contains("exception")
+        || lower.contains("segfault")
+        || lower.contains("deadlock")
+    {
+        score += 2;
+    }
+
+    // High-complexity architectural / algorithmic / security / refactoring keywords
+    let max_keywords = [
+        "architecture",
+        "refactor",
+        "concurren",
+        "async",
+        "security",
+        "sécurité",
+        "vulnerability",
+        "optimis",
+        "performance",
+        "algorithm",
+        "migration",
+        "root cause",
+        "cause racine",
+        "race condition",
+        "multi-agent",
+        "compilateur",
+        "compiler",
+        "audit complet",
+        "full audit",
+        "système complet",
+    ];
+    let high_hits = max_keywords.iter().filter(|kw| lower.contains(**kw)).count();
+    if high_hits >= 2 {
+        score += 4;
+    } else if high_hits == 1 {
+        score += 2;
+    }
+
+    // Medium-complexity implementation / bugfix keywords
+    let coding_keywords = [
+        "implémente",
+        "implement",
+        "corrige",
+        "fix",
+        "bug",
+        "erreur",
+        "error",
+        "ajoute",
+        "add",
+        "modifie",
+        "update",
+        "test",
+        "cargo",
+        "npm",
+        "fonction",
+        "function",
+        "struct",
+        "class",
+        "api",
+        "routeur",
+        "router",
+        "ui",
+        "bouton",
+        "button",
+    ];
+    let code_hits = coding_keywords
+        .iter()
+        .filter(|kw| lower.contains(**kw))
+        .count();
+    if code_hits >= 3 {
+        score += 2;
+    } else if code_hits >= 1 {
+        score += 1;
+    }
+
+    // Simple greeting / trivial conversational query -> Speed ("none")
+    let trivial_greetings = [
+        "salut",
+        "bonjour",
+        "hello",
+        "hi",
+        "hey",
+        "merci",
+        "thanks",
+        "ok",
+        "oui",
+        "non",
+        "test",
+        "ça va",
+        "ca va",
+    ];
+    if score == 0
+        && word_count <= 8
+        && (trivial_greetings
+            .iter()
+            .any(|g| lower == *g || lower.starts_with(&format!("{g} ")))
+            || !trimmed.contains('?'))
+    {
+        return "none";
+    }
+
+    match score {
+        s if s <= 0 => "none",
+        1 => "low",
+        2..=3 => "medium",
+        4..=5 => "high",
+        _ => "max",
+    }
+}
+
+/// Inspects an OpenAI-formatted messages slice to dynamically choose the reasoning effort
+/// when `"auto"` is passed directly to `llm::complete_streaming_with_effort`.
+pub fn route_reasoning_effort_from_messages(messages: &[Value]) -> &'static str {
+    let mut last_user_prompt = "";
+    let mut recent_errors = 0usize;
+    let mut tool_steps = 0usize;
+    for msg in messages.iter().rev() {
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+        if role == "user" && last_user_prompt.is_empty() {
+            if let Some(s) = msg.get("content").and_then(Value::as_str) {
+                last_user_prompt = s;
+            }
+        } else if role == "tool" {
+            tool_steps += 1;
+            if tool_steps <= 4 {
+                if let Some(s) = msg.get("content").and_then(Value::as_str) {
+                    let lower = s.to_ascii_lowercase();
+                    if lower.contains("error")
+                        || lower.contains("failed")
+                        || lower.contains("exit code: 1")
+                    {
+                        recent_errors += 1;
+                    }
+                }
+            }
+        }
+    }
+    route_reasoning_effort_for_prompt(last_user_prompt, "code", recent_errors, tool_steps)
+}
+
+/// Resolves the active reasoning effort for an agent turn.
+/// If `configured_effort` is `"auto"`, dynamically routes between `"none"` (Speed),
+/// `"low"`, `"medium"`, `"high"`, and `"max"` (Max Reasoning) based on the conversation state.
+pub fn route_reasoning_effort(
+    configured_effort: &str,
+    events: &[Value],
+    agent_mode: &str,
+) -> &'static str {
+    let norm = crate::llm::normalize_reasoning_effort(configured_effort);
+    if norm != "auto" {
+        return norm;
+    }
+    let last_user = events
+        .iter()
+        .rev()
+        .find_map(|ev| {
+            if ev.get("kind").and_then(Value::as_str) == Some("MessageEvent")
+                && ev.get("source").and_then(Value::as_str) == Some("user")
+            {
+                ev.get("llm_message")
+                    .and_then(|m| m.get("content"))
+                    .map(message_text)
+                    .filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default();
+    let mut recent_errors = 0usize;
+    let mut action_count = 0usize;
+    for ev in events.iter().rev() {
+        let kind = ev.get("kind").and_then(Value::as_str).unwrap_or("");
+        if kind == "ActionEvent" {
+            action_count += 1;
+        } else if kind == "ObservationEvent" && action_count <= 4 {
+            let is_err = ev.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+            let content = ev.get("content").and_then(Value::as_str).unwrap_or("");
+            let lower = content.to_ascii_lowercase();
+            if is_err
+                || lower.contains("error[")
+                || lower.contains("failed")
+                || lower.contains("panicked at")
+            {
+                recent_errors += 1;
+            }
+        } else if kind == "MessageEvent"
+            && ev.get("source").and_then(Value::as_str) == Some("user")
+            && action_count > 0
+        {
+            break;
+        }
+    }
+    route_reasoning_effort_for_prompt(&last_user, agent_mode, recent_errors, action_count)
+}
+
 pub fn reasoning_effort_system_prompt(effort: &str) -> &'static str {
-    match crate::llm::normalize_reasoning_effort(effort) {
-        "none" => "<reasoning_effort level=\"none\">\nEffort: NONE. N'émets aucun bloc `<think>`. Appelle tes outils ou réponds directement.\n</reasoning_effort>",
+    let resolved = match crate::llm::normalize_reasoning_effort(effort) {
+        "auto" => "high",
+        other => other,
+    };
+    match resolved {
+        "none" => "<reasoning_effort level=\"none\">\nEffort: NONE (Speed). N'émets aucun bloc `<think>`. Appelle tes outils ou réponds directement sans préambule.\n</reasoning_effort>",
         "low" => "<reasoning_effort level=\"low\">\nEffort: LOW. Zéro `<think>` avant les outils d'exploration (`read_file`, `glob`, `grep`, `update_tasks`).\n</reasoning_effort>",
         "medium" => "<reasoning_effort level=\"medium\">\nEffort: MEDIUM. Pas de `<think>` avant les lectures routinières ; 1 à 2 phrases max uniquement pour l'architecture ou le debug (si pas de canal `reasoning_content` natif).\n</reasoning_effort>",
         "max" => "<reasoning_effort level=\"max\">\nEffort: MAX. Analyse cause racine, architecture et cas limites avant les étapes critiques (utilise `<think>...</think>` uniquement si le modèle n'a pas de `reasoning_content` natif).\n</reasoning_effort>",
@@ -1889,6 +2167,7 @@ pub fn prepare_crash_recovery(id: &str, prefs: &Prefs) -> Result<bool, String> {
 
 fn helper_endpoint_for(config: &LlmConfig, prefs: &Prefs) -> Option<(String, String, String)> {
     for candidate in [
+        (config.active.as_str(), ""),
         (
             prefs.router_classifier_provider.trim(),
             prefs.router_classifier_model.trim(),
@@ -1897,7 +2176,6 @@ fn helper_endpoint_for(config: &LlmConfig, prefs: &Prefs) -> Option<(String, Str
             prefs.router_fast_provider.trim(),
             prefs.router_fast_model.trim(),
         ),
-        (config.active.as_str(), ""),
     ] {
         let prov = candidate.0;
         if prov.is_empty() {
@@ -4376,12 +4654,27 @@ fn agent_loop(
 
         let route =
             resolve_adaptive_route(&active_cfg, &active_prefs, &events, skills, mcp_tools);
+        let routed_effort = route_reasoning_effort(
+            &active_prefs.reasoning_effort,
+            &events,
+            &active_prefs.agent_mode,
+        );
+        let effective_effort = if route.tier == "fast"
+            && !matches!(active_prefs.reasoning_effort.as_str(), "auto")
+            && !matches!(routed_effort, "none" | "low")
+        {
+            "low"
+        } else {
+            routed_effort
+        };
         let system = if let Some(ref s) = cached_system_prompt {
             s.clone()
         } else {
+            let mut turn_prefs = active_prefs.clone();
+            turn_prefs.reasoning_effort = effective_effort.to_string();
             let mut s = adaptive_system_prompt(
                 workspace,
-                &active_prefs,
+                &turn_prefs,
                 skills,
                 mcp_tools,
                 &route.activated_skills,
@@ -4394,15 +4687,10 @@ fn agent_loop(
                 s.push_str("\n\nSome MCP servers failed to start: ");
                 s.push_str(&mcp_errors.join("; "));
             }
-            cached_system_prompt = Some(s.clone());
+            if active_prefs.reasoning_effort != "auto" {
+                cached_system_prompt = Some(s.clone());
+            }
             s
-        };
-        let effective_effort = if route.tier == "fast"
-            && !matches!(active_prefs.reasoning_effort.as_str(), "none" | "low")
-        {
-            "low"
-        } else {
-            active_prefs.reasoning_effort.as_str()
         };
         let (base_url, api_key, model) = (route.base_url, route.api_key, route.model);
         let _ = (&route.tier, &route.reason);
@@ -5346,6 +5634,54 @@ mod image_tests {
         assert!(
             allowed_after_edit.is_none(),
             "must allow recompilation after a file modification"
+        );
+    }
+
+    #[test]
+    fn routes_reasoning_effort_from_speed_to_max() {
+        // 1. Trivial greeting or explicit fast request -> "none" (Speed)
+        assert_eq!(
+            route_reasoning_effort_for_prompt("salut ça va", "code", 0, 0),
+            "none"
+        );
+        assert_eq!(
+            route_reasoning_effort_for_prompt("Donne une réponse rapide sans réflexion", "code", 0, 0),
+            "none"
+        );
+        // 2. Simple single-item coding change -> "low"
+        assert_eq!(
+            route_reasoning_effort_for_prompt("ajoute un commentaire ici", "code", 0, 0),
+            "low"
+        );
+        // 3. Multi-keyword coding/UI task -> "medium"
+        assert_eq!(
+            route_reasoning_effort_for_prompt(
+                "ajoute un bouton dans l'ui et corrige la fonction associée",
+                "code",
+                0,
+                0
+            ),
+            "medium"
+        );
+        // 4. Complex bug with error recovery -> "high" or "max"
+        assert!(matches!(
+            route_reasoning_effort_for_prompt(
+                "corrige le bug de concurrence async dans l'architecture du routeur",
+                "debug",
+                1,
+                2
+            ),
+            "high" | "max"
+        ));
+        // 5. Explicit max or deep architectural audit with multiple errors -> "max"
+        assert_eq!(
+            route_reasoning_effort_for_prompt(
+                "Fais un audit complet de l'architecture, refactor la concurrence et corrige la race condition",
+                "architect",
+                2,
+                4
+            ),
+            "max"
         );
     }
 }

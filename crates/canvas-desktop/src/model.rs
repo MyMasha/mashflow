@@ -235,7 +235,7 @@ fn default_agent_mode() -> String {
     "code".into()
 }
 fn default_reasoning_effort() -> String {
-    "low".into()
+    "auto".into()
 }
 fn default_sidebar_max_days() -> u32 {
     5
