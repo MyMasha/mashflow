@@ -672,15 +672,15 @@ test('7. OAuth 2.0 + PKCE (comptes web Google/Claude/OpenAI/OpenRouter), /v1/mod
     assert.ok(cards.length >= 4, 'les cartes d’extensions sont affichées sur plusieurs colonnes');
     customizeMod.destroy();
 
-    // 5. Vérifier la séparation des versions Mobile (1.0.10) vs PC Desktop (1.0.24)
+    // 5. Vérifier la séparation des versions Mobile (1.0.10) vs PC Desktop (1.0.25)
     const updaterMod = await import('../app/js/lib/updater.js');
     assert.equal(updaterMod.FALLBACK_VERSION, '1.0.10', 'la version Mobile est gérée indépendamment');
-    assert.equal(updaterMod.DESKTOP_VERSION, '1.0.24', 'la version PC Desktop est séparée de la version Mobile');
+    assert.equal(updaterMod.DESKTOP_VERSION, '1.0.25', 'la version PC Desktop est séparée de la version Mobile');
     const mobVerBadge = settingsRoot.querySelector('[data-testid="settings-version-mobile"]');
     const pcVerBadge = settingsRoot.querySelector('[data-testid="settings-version-pc"]');
     assert.ok(mobVerBadge && pcVerBadge, 'les badges de version Mobile et PC sont affichés séparément');
     assert.match(mobVerBadge.textContent, /Mobile v1\.0\.10/);
-    assert.match(pcVerBadge.textContent, /PC v1\.0\.24/);
+    assert.match(pcVerBadge.textContent, /PC v1\.0\.25/);
 
     // 6. Vérifier que le sélecteur de projet est en bas du composer et que le bouton branche ouvre le menu des branches
     const chatMod = await import('../app/js/ui/screens/chat.js');
