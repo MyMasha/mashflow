@@ -4019,5 +4019,703 @@ impl DesktopApp {
             self.notifications_open = false;
         }
     }
+
+    pub(super) fn draw_live_ai_modal(&mut self, ctx: &egui::Context) {
+        if !self.live_mode_open {
+            return;
+        }
+
+        let mut close_modal = false;
+        let mut toggle_live = false;
+        let mut skip_current_step = false;
+        let mut replay_text: Option<String> = None;
+        let mut inject_prompt: Option<String> = None;
+
+        egui::Window::new("live-ai-mode-studio")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(
+                egui::Frame::NONE
+                    .fill(SURFACE)
+                    .stroke(egui::Stroke::new(1.2, BORDER_STRONG))
+                    .corner_radius(16.0)
+                    .inner_margin(20.0),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(680.0);
+
+                // ── 1. Header ──
+                ui.horizontal(|ui| {
+                    let dot_col = match self.live_phase {
+                        crate::speech::LiveVoicePhase::Listening => GREEN,
+                        crate::speech::LiveVoicePhase::Transcribing
+                        | crate::speech::LiveVoicePhase::Reasoning => GOLD,
+                        crate::speech::LiveVoicePhase::Speaking => {
+                            egui::Color32::from_rgb(0x58, 0xA6, 0xFF)
+                        }
+                        crate::speech::LiveVoicePhase::Idle => MUTED,
+                    };
+                    let (dot_r, _) =
+                        ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot_r.center(), 5.0, dot_col);
+                    ui.label(
+                        egui::RichText::new(self.tr(
+                            "Mode en Direct avec l'IA (Multi-Modèles)",
+                            "Mode en Direct avec l'IA (Multi-Modèles)",
+                        ))
+                        .font(theme::semibold(16.0))
+                        .color(TEXT),
+                    );
+
+                    let phase_badge = match self.live_phase {
+                        crate::speech::LiveVoicePhase::Idle => {
+                            self.tr("Ready", "Prêt")
+                        }
+                        crate::speech::LiveVoicePhase::Listening => {
+                            self.tr("🎙️ Listening…", "🎙️ Écoute en direct…")
+                        }
+                        crate::speech::LiveVoicePhase::Transcribing => {
+                            self.tr("⏳ Transcribing…", "⏳ Transcription STT…")
+                        }
+                        crate::speech::LiveVoicePhase::Reasoning => {
+                            self.tr("🧠 Reasoning…", "🧠 Raisonnement IA…")
+                        }
+                        crate::speech::LiveVoicePhase::Speaking => {
+                            self.tr("🔊 Speaking…", "🔊 Voix IA en direct…")
+                        }
+                    };
+                    ui.add_space(6.0);
+                    egui::Frame::NONE
+                        .fill(SURFACE_RAISED)
+                        .stroke(egui::Stroke::new(1.0, dot_col.gamma_multiply(0.65)))
+                        .corner_radius(10.0)
+                        .inner_margin(egui::Margin::symmetric(10, 3))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(phase_badge)
+                                    .font(theme::semibold(11.0))
+                                    .color(dot_col),
+                            );
+                        });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (x_rect, x_resp) =
+                            ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::click());
+                        let x_resp = x_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if x_resp.hovered() {
+                            ui.painter().rect_filled(x_rect, 6.0, SURFACE_RAISED);
+                        }
+                        theme::x(
+                            ui.painter(),
+                            x_rect.center(),
+                            8.5,
+                            if x_resp.hovered() { TEXT } else { MUTED },
+                        );
+                        if x_resp.clicked() {
+                            close_modal = true;
+                        }
+                    });
+                });
+
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(self.tr(
+                        "Choose your dedicated AI models for Voice (TTS), Text (STT), and Reasoning (LLM):",
+                        "Sélectionnez vos modèles dédiés pour la Voix (TTS), le Texte (STT) et le Raisonnement :",
+                    ))
+                    .size(12.0)
+                    .color(MUTED),
+                );
+                ui.add_space(10.0);
+
+                // ── 2. Three Multi-Model Selector Cards (Voix / Texte / Raisonnement) ──
+                let mut prefs_changed = false;
+                ui.columns(3, |cols| {
+                    // Column 0: Voix (TTS) — gradium/phonon-40m-multilingual & alternatives
+                    egui::Frame::NONE
+                        .fill(BASE)
+                        .stroke(egui::Stroke::new(1.0, BORDER))
+                        .corner_radius(10.0)
+                        .inner_margin(10.0)
+                        .show(&mut cols[0], |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("🔊 Voix (TTS)")
+                                        .font(theme::semibold(12.0))
+                                        .color(GOLD),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let cur_url = crate::speech::LIVE_VOICE_MODELS
+                                            .iter()
+                                            .find(|(id, _, _)| *id == self.prefs.live_voice_model)
+                                            .map(|(_, _, u)| *u)
+                                            .unwrap_or("https://huggingface.co/gradium/phonon-40m-multilingual");
+                                        if !cur_url.is_empty()
+                                            && ui
+                                                .small_button("↗ HF")
+                                                .on_hover_text(cur_url)
+                                                .clicked()
+                                        {
+                                            open_external_url(cur_url);
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(4.0);
+                            for &(m_id, m_label, _m_url) in crate::speech::LIVE_VOICE_MODELS {
+                                let selected = self.prefs.live_voice_model == m_id
+                                    || (self.prefs.live_voice_model.is_empty()
+                                        && m_id == "gradium/phonon-40m-multilingual");
+                                let btn = egui::Button::new(
+                                    egui::RichText::new(if selected {
+                                        format!("✓ {m_label}")
+                                    } else {
+                                        m_label.to_string()
+                                    })
+                                    .size(11.0)
+                                    .color(if selected { GOLD } else { TEXT_SOFT }),
+                                )
+                                .fill(if selected {
+                                    egui::Color32::from_rgb(0x26, 0x22, 0x1D)
+                                } else {
+                                    SURFACE_RAISED
+                                })
+                                .stroke(egui::Stroke::new(
+                                    1.0,
+                                    if selected { GOLD } else { BORDER },
+                                ))
+                                .corner_radius(6.0)
+                                .min_size(egui::vec2(ui.available_width(), 24.0));
+                                if ui.add(btn).on_hover_text(m_id).clicked() {
+                                    self.prefs.live_voice_model = m_id.to_string();
+                                    prefs_changed = true;
+                                }
+                            }
+                        });
+
+                    // Column 1: Texte (STT) — kyutai/stt-1b-en_fr & Qwen/Qwen3-ASR-1.7B
+                    egui::Frame::NONE
+                        .fill(BASE)
+                        .stroke(egui::Stroke::new(1.0, BORDER))
+                        .corner_radius(10.0)
+                        .inner_margin(10.0)
+                        .show(&mut cols[1], |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("🎙️ Texte (STT)")
+                                        .font(theme::semibold(12.0))
+                                        .color(GOLD),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let cur_url = crate::speech::LIVE_STT_MODELS
+                                            .iter()
+                                            .find(|(id, _, _)| *id == self.prefs.live_stt_model)
+                                            .map(|(_, _, u)| *u)
+                                            .unwrap_or("https://huggingface.co/kyutai/stt-1b-en_fr");
+                                        if !cur_url.is_empty()
+                                            && ui
+                                                .small_button("↗ HF")
+                                                .on_hover_text(cur_url)
+                                                .clicked()
+                                        {
+                                            open_external_url(cur_url);
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(4.0);
+                            for &(m_id, m_label, _m_url) in crate::speech::LIVE_STT_MODELS {
+                                let selected = self.prefs.live_stt_model == m_id
+                                    || (self.prefs.live_stt_model.is_empty()
+                                        && m_id == "kyutai/stt-1b-en_fr");
+                                let btn = egui::Button::new(
+                                    egui::RichText::new(if selected {
+                                        format!("✓ {m_label}")
+                                    } else {
+                                        m_label.to_string()
+                                    })
+                                    .size(11.0)
+                                    .color(if selected { GOLD } else { TEXT_SOFT }),
+                                )
+                                .fill(if selected {
+                                    egui::Color32::from_rgb(0x26, 0x22, 0x1D)
+                                } else {
+                                    SURFACE_RAISED
+                                })
+                                .stroke(egui::Stroke::new(
+                                    1.0,
+                                    if selected { GOLD } else { BORDER },
+                                ))
+                                .corner_radius(6.0)
+                                .min_size(egui::vec2(ui.available_width(), 24.0));
+                                if ui.add(btn).on_hover_text(m_id).clicked() {
+                                    self.prefs.live_stt_model = m_id.to_string();
+                                    prefs_changed = true;
+                                }
+                            }
+                        });
+
+                    // Column 2: Raisonnement (LLM) — LiquidAI/LFM3-1.7B & DeepSeek
+                    egui::Frame::NONE
+                        .fill(BASE)
+                        .stroke(egui::Stroke::new(1.0, BORDER))
+                        .corner_radius(10.0)
+                        .inner_margin(10.0)
+                        .show(&mut cols[2], |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("🧠 Raisonnement")
+                                        .font(theme::semibold(12.0))
+                                        .color(GOLD),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let cur_url = crate::speech::LIVE_REASONING_MODELS
+                                            .iter()
+                                            .find(|(id, _, _)| {
+                                                *id == self.prefs.live_reasoning_model
+                                            })
+                                            .map(|(_, _, u)| *u)
+                                            .unwrap_or("https://huggingface.co/LiquidAI/LFM3-1.7B");
+                                        if !cur_url.is_empty()
+                                            && ui
+                                                .small_button("↗ HF")
+                                                .on_hover_text(cur_url)
+                                                .clicked()
+                                        {
+                                            open_external_url(cur_url);
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(4.0);
+                            for &(m_id, m_label, _m_url) in crate::speech::LIVE_REASONING_MODELS {
+                                let selected = self.prefs.live_reasoning_model == m_id
+                                    || (self.prefs.live_reasoning_model.is_empty()
+                                        && m_id == "LiquidAI/LFM3-1.7B");
+                                let btn = egui::Button::new(
+                                    egui::RichText::new(if selected {
+                                        format!("✓ {m_label}")
+                                    } else {
+                                        m_label.to_string()
+                                    })
+                                    .size(11.0)
+                                    .color(if selected { GOLD } else { TEXT_SOFT }),
+                                )
+                                .fill(if selected {
+                                    egui::Color32::from_rgb(0x26, 0x22, 0x1D)
+                                } else {
+                                    SURFACE_RAISED
+                                })
+                                .stroke(egui::Stroke::new(
+                                    1.0,
+                                    if selected { GOLD } else { BORDER },
+                                ))
+                                .corner_radius(6.0)
+                                .min_size(egui::vec2(ui.available_width(), 24.0));
+                                if ui.add(btn).on_hover_text(m_id).clicked() {
+                                    self.prefs.live_reasoning_model = m_id.to_string();
+                                    prefs_changed = true;
+                                }
+                            }
+                        });
+                });
+                if prefs_changed {
+                    self.save_prefs();
+                }
+
+                ui.add_space(12.0);
+
+                // ── 3. Interactive Live Visualizer Orb + Session Controls ──
+                egui::Frame::NONE
+                    .fill(BASE)
+                    .stroke(egui::Stroke::new(1.0, BORDER))
+                    .corner_radius(12.0)
+                    .inner_margin(14.0)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            // Animated Audio Orb
+                            let (orb_rect, orb_resp) = ui.allocate_exact_size(
+                                egui::vec2(74.0, 74.0),
+                                egui::Sense::click(),
+                            );
+                            let orb_resp =
+                                orb_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let t = ui.input(|i| i.time) as f32;
+                            let pulse = (t * 4.2).sin() * 0.5 + 0.5;
+                            let level_boost = (self.live_audio_level * 18.0).clamp(0.0, 18.0);
+                            let orb_col = match self.live_phase {
+                                crate::speech::LiveVoicePhase::Listening => GREEN,
+                                crate::speech::LiveVoicePhase::Transcribing => GOLD,
+                                crate::speech::LiveVoicePhase::Reasoning => {
+                                    egui::Color32::from_rgb(0xC0, 0x84, 0xFC)
+                                }
+                                crate::speech::LiveVoicePhase::Speaking => {
+                                    egui::Color32::from_rgb(0x58, 0xA6, 0xFF)
+                                }
+                                crate::speech::LiveVoicePhase::Idle => GOLD,
+                            };
+                            if self.live_running {
+                                ui.painter().circle_filled(
+                                    orb_rect.center(),
+                                    24.0 + pulse * 6.0 + level_boost,
+                                    orb_col.gamma_multiply(0.16),
+                                );
+                                ui.painter().circle_stroke(
+                                    orb_rect.center(),
+                                    21.0 + pulse * 3.5 + level_boost * 0.6,
+                                    egui::Stroke::new(1.5, orb_col.gamma_multiply(0.45)),
+                                );
+                                ui.ctx().request_repaint();
+                            }
+                            ui.painter().circle_filled(
+                                orb_rect.center(),
+                                20.0,
+                                if self.live_running {
+                                    orb_col
+                                } else {
+                                    SURFACE_RAISED
+                                },
+                            );
+                            ui.painter().circle_stroke(
+                                orb_rect.center(),
+                                20.0,
+                                egui::Stroke::new(1.2, orb_col),
+                            );
+                            theme::mic(
+                                ui.painter(),
+                                orb_rect.center(),
+                                18.0,
+                                if self.live_running { BASE } else { orb_col },
+                            );
+                            if orb_resp.clicked() {
+                                toggle_live = true;
+                            }
+
+                            ui.add_space(10.0);
+                            ui.vertical(|ui| {
+                                let status_headline = match self.live_phase {
+                                    crate::speech::LiveVoicePhase::Idle => self.tr(
+                                        "Click 'Start Live' or press the microphone orb to talk in real time.",
+                                        "Cliquez sur « Démarrer le Direct » ou sur l'orbe micro pour dialoguer en direct.",
+                                    ),
+                                    crate::speech::LiveVoicePhase::Listening => self.tr(
+                                        "Speak naturally — silence auto-detects the end of your sentence.",
+                                        "Parlez naturellement — la fin de votre phrase est détectée automatiquement.",
+                                    ),
+                                    crate::speech::LiveVoicePhase::Transcribing => self.tr(
+                                        "Converting your voice into text via the selected STT model…",
+                                        "Conversion de votre voix en texte avec le modèle STT sélectionné…",
+                                    ),
+                                    crate::speech::LiveVoicePhase::Reasoning => self.tr(
+                                        "Thinking and generating response with the selected Reasoning model…",
+                                        "Réflexion et génération de la réponse avec le modèle de Raisonnement…",
+                                    ),
+                                    crate::speech::LiveVoicePhase::Speaking => self.tr(
+                                        "Synthesizing voice response via Phonon TTS / Windows Voice…",
+                                        "Synthèse vocale de la réponse avec Phonon TTS / Voix Système…",
+                                    ),
+                                };
+                                ui.label(
+                                    egui::RichText::new(status_headline)
+                                        .font(theme::semibold(12.5))
+                                        .color(TEXT),
+                                );
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    let start_label = if self.live_running {
+                                        self.tr("⏹ Stop Live Mode", "⏹ Arrêter le Direct")
+                                    } else {
+                                        self.tr("◉ Start Live Mode", "◉ Démarrer le Direct")
+                                    };
+                                    let main_btn = egui::Button::new(
+                                        egui::RichText::new(start_label)
+                                            .font(theme::semibold(12.0))
+                                            .color(if self.live_running { TEXT } else { BASE }),
+                                    )
+                                    .fill(if self.live_running { RED } else { GOLD })
+                                    .corner_radius(8.0)
+                                    .min_size(egui::vec2(156.0, 30.0));
+                                    if ui.add(main_btn).clicked() {
+                                        toggle_live = true;
+                                    }
+
+                                    if self.live_running
+                                        && matches!(
+                                            self.live_phase,
+                                            crate::speech::LiveVoicePhase::Listening
+                                                | crate::speech::LiveVoicePhase::Speaking
+                                        )
+                                    {
+                                        let skip_lbl = if self.live_phase
+                                            == crate::speech::LiveVoicePhase::Listening
+                                        {
+                                            self.tr(
+                                                "✓ Send speech now",
+                                                "✓ Envoyer la phrase maintenant",
+                                            )
+                                        } else {
+                                            self.tr("⏭ Skip voice", "⏭ Passer la lecture")
+                                        };
+                                        let skip_btn = egui::Button::new(
+                                            egui::RichText::new(skip_lbl)
+                                                .size(11.5)
+                                                .color(GOLD),
+                                        )
+                                        .fill(SURFACE_RAISED)
+                                        .stroke(egui::Stroke::new(1.0, GOLD))
+                                        .corner_radius(8.0)
+                                        .min_size(egui::vec2(140.0, 30.0));
+                                        if ui.add(skip_btn).clicked() {
+                                            skip_current_step = true;
+                                        }
+                                    }
+
+                                    let mut loop_enabled = self.prefs.live_continuous_loop;
+                                    if ui
+                                        .checkbox(
+                                            &mut loop_enabled,
+                                            self.tr("Continuous loop", "Boucle continue"),
+                                        )
+                                        .changed()
+                                    {
+                                        self.prefs.live_continuous_loop = loop_enabled;
+                                        self.save_prefs();
+                                    }
+
+                                    if !self.live_turns.is_empty()
+                                        && ui
+                                            .small_button(self.tr("🗑 Clear", "🗑 Effacer"))
+                                            .clicked()
+                                    {
+                                        self.live_turns.clear();
+                                    }
+                                });
+                            });
+                        });
+
+                        if let Some(ref err) = self.live_error {
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(format!("⚠ {err}"))
+                                    .size(11.5)
+                                    .color(RED),
+                            );
+                        }
+                    });
+
+                ui.add_space(10.0);
+
+                // ── 4. Live Conversation Transcript ──
+                egui::Frame::NONE
+                    .fill(BASE)
+                    .stroke(egui::Stroke::new(1.0, BORDER))
+                    .corner_radius(10.0)
+                    .inner_margin(12.0)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        egui::ScrollArea::vertical()
+                            .id_salt("live-ai-transcript-scroll")
+                            .max_height(210.0)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                if self.live_turns.is_empty() && self.live_pending_user.is_none() {
+                                    ui.label(
+                                        egui::RichText::new(self.tr(
+                                            "No live exchanges yet. Start Live Mode or type a message below to talk with Phonon 40M + Kyutai STT + LiquidAI LFM3-1.7B / DeepSeek.",
+                                            "Aucun échange en direct pour l'instant. Démarrez le Direct ou écrivez ci-dessous pour dialoguer avec Phonon 40M + Kyutai STT + LiquidAI LFM3-1.7B / DeepSeek.",
+                                        ))
+                                        .size(12.0)
+                                        .color(DIM),
+                                    );
+                                }
+                                for (idx, turn) in self.live_turns.iter().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "🎙️ Vous : {}",
+                                                turn.user_text
+                                            ))
+                                            .font(theme::semibold(12.0))
+                                            .color(TEXT),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .small_button(
+                                                        self.tr("↗ To Chat", "↗ Vers le chat"),
+                                                    )
+                                                    .on_hover_text(self.tr(
+                                                        "Insert into composer",
+                                                        "Insérer dans le prompt du chat",
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    inject_prompt = Some(turn.user_text.clone());
+                                                }
+                                            },
+                                        );
+                                    });
+                                    if !turn.reasoning.trim().is_empty() {
+                                        egui::CollapsingHeader::new(
+                                            egui::RichText::new(format!(
+                                                "🧠 Raisonnement ({})",
+                                                turn.model_used
+                                            ))
+                                            .size(11.0)
+                                            .color(MUTED),
+                                        )
+                                        .id_salt(("live-turn-think", idx))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(&turn.reasoning)
+                                                    .size(11.0)
+                                                    .color(DIM),
+                                            );
+                                        });
+                                    }
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "🔊 IA ({}) : {}",
+                                                turn.model_used, turn.reply
+                                            ))
+                                            .size(12.0)
+                                            .color(GOLD),
+                                        );
+                                        if ui
+                                            .small_button("🔊")
+                                            .on_hover_text(self.tr(
+                                                "Replay voice (TTS)",
+                                                "Réécouter la voix (TTS)",
+                                            ))
+                                            .clicked()
+                                        {
+                                            replay_text = Some(turn.reply.clone());
+                                        }
+                                    });
+                                    ui.add_space(6.0);
+                                    ui.separator();
+                                    ui.add_space(4.0);
+                                }
+                                if let Some(ref pending) = self.live_pending_user {
+                                    ui.label(
+                                        egui::RichText::new(format!("🎙️ Vous : {pending}"))
+                                            .font(theme::semibold(12.0))
+                                            .color(TEXT),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.add(egui::Spinner::new().size(12.0).color(GOLD));
+                                        ui.label(
+                                            egui::RichText::new(self.tr(
+                                                "AI is reasoning…",
+                                                "Raisonnement en cours…",
+                                            ))
+                                            .size(11.5)
+                                            .color(GOLD),
+                                        );
+                                    });
+                                }
+                            });
+                    });
+
+                ui.add_space(8.0);
+
+                // ── 5. Direct Text Input Bar (test Reasoning + Phonon TTS directly) ──
+                let mut trigger_send_text = false;
+                let direct_hint = self.tr(
+                    "Or type a message in Live Mode to hear LFM3-1.7B / DeepSeek reply out loud…",
+                    "Ou écrivez un message en direct pour entendre LFM3-1.7B / DeepSeek répondre à voix haute…",
+                );
+                let speak_btn_label = self.tr("Speak 🔊", "Parler 🔊");
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.live_text_input)
+                            .hint_text(egui::RichText::new(direct_hint).color(DIM))
+                            .desired_width(ui.available_width() - 96.0)
+                            .font(egui::FontId::proportional(13.0)),
+                    );
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        trigger_send_text = true;
+                    }
+                    let send_btn = egui::Button::new(
+                        egui::RichText::new(speak_btn_label)
+                            .font(theme::semibold(12.0))
+                            .color(BASE),
+                    )
+                    .fill(GOLD)
+                    .corner_radius(7.0)
+                    .min_size(egui::vec2(86.0, 28.0));
+                    if ui.add(send_btn).clicked() {
+                        trigger_send_text = true;
+                    }
+                });
+                if trigger_send_text {
+                    self.send_live_text_turn();
+                }
+            });
+
+        if toggle_live {
+            if self.live_running {
+                self.stop_live_session();
+            } else {
+                self.start_live_session();
+            }
+        }
+        if skip_current_step {
+            if self.live_phase == crate::speech::LiveVoicePhase::Listening {
+                self.live_skip_turn.store(true, Ordering::Relaxed);
+            } else {
+                self.stop_live_session();
+            }
+        }
+        if let Some(txt) = replay_text {
+            let voice_model = if self.prefs.live_voice_model.trim().is_empty() {
+                "gradium/phonon-40m-multilingual".to_string()
+            } else {
+                self.prefs.live_voice_model.trim().to_string()
+            };
+            let lang = self.tr("en", "fr");
+            let cancel = self.live_cancel.clone();
+            let skip = self.live_skip_turn.clone();
+            cancel.store(false, Ordering::Relaxed);
+            skip.store(false, Ordering::Relaxed);
+            std::thread::spawn(move || {
+                let _ = crate::speech::speak_with_phonon_or_fallback(
+                    &txt,
+                    &voice_model,
+                    &lang,
+                    &cancel,
+                    &skip,
+                );
+            });
+        }
+        if let Some(prompt) = inject_prompt {
+            if matches!(self.screen, Screen::Conversation(_)) {
+                self.chat_input = prompt;
+            } else {
+                self.composer = prompt;
+            }
+            self.toast(
+                self.tr(
+                    "Inserted into chat prompt.",
+                    "Phrase insérée dans le prompt du chat.",
+                ),
+                false,
+            );
+        }
+        if close_modal {
+            self.stop_live_session();
+            self.live_mode_open = false;
+        }
+    }
 }
 

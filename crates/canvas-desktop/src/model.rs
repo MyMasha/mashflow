@@ -243,6 +243,15 @@ fn default_sidebar_max_days() -> u32 {
 fn default_sidebar_max_projects() -> usize {
     12
 }
+fn default_live_voice_model() -> String {
+    "gradium/phonon-40m-multilingual".into()
+}
+fn default_live_stt_model() -> String {
+    "kyutai/stt-1b-en_fr".into()
+}
+fn default_live_reasoning_model() -> String {
+    "LiquidAI/LFM3-1.7B".into()
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -366,6 +375,18 @@ pub struct Prefs {
     /// Can be disabled in Settings -> Appearance to avoid anti-cheat kicks in games.
     #[serde(default = "default_true")]
     pub flowy_enabled: bool,
+    /// Selected TTS voice model in Live AI Mode (`gradium/phonon-40m-multilingual`, etc.).
+    #[serde(default = "default_live_voice_model")]
+    pub live_voice_model: String,
+    /// Selected STT transcription model in Live AI Mode (`kyutai/stt-1b-en_fr`, `Qwen/Qwen3-ASR-1.7B`, etc.).
+    #[serde(default = "default_live_stt_model")]
+    pub live_stt_model: String,
+    /// Selected Reasoning model in Live AI Mode (`LiquidAI/LFM3-1.7B`, `deepseek-chat`, `deepseek-reasoner`, `active`).
+    #[serde(default = "default_live_reasoning_model")]
+    pub live_reasoning_model: String,
+    /// Whether Live AI Mode automatically loops (`Listening` -> `Transcribing` -> `Reasoning` -> `Speaking` -> `Listening`).
+    #[serde(default = "default_true")]
+    pub live_continuous_loop: bool,
 }
 
 impl Default for Prefs {
@@ -429,6 +450,10 @@ impl Default for Prefs {
             sidebar_max_days: default_sidebar_max_days(),
             sidebar_max_projects: default_sidebar_max_projects(),
             flowy_enabled: true,
+            live_voice_model: default_live_voice_model(),
+            live_stt_model: default_live_stt_model(),
+            live_reasoning_model: default_live_reasoning_model(),
+            live_continuous_loop: true,
         }
     }
 }

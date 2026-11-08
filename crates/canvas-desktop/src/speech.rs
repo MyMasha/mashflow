@@ -1,15 +1,19 @@
-//! Speech-to-Text engine powered by `Qwen/Qwen3-ASR-1.7B`
-//! (`https://huggingface.co/Qwen/Qwen3-ASR-1.7B`) with native Windows `winmm.dll`
-//! 16 kHz 16-bit mono PCM microphone capture, heap-pinned DMA buffers, automatic gain
-//! normalization, silence detection, manual stop-and-transcribe, and multi-tier fallback.
+//! Speech-to-Text, Text-to-Speech, and Live AI Voice Studio engine powered by:
+//! - **Voix (TTS)**: `gradium/phonon-40m-multilingual` (`https://huggingface.co/gradium/phonon-40m-multilingual`),
+//!   `gradium/phonon-40m-fr`, `gradium/phonon-31m-en`, and Windows SAPI / Neural fallback.
+//! - **Texte (STT)**: `kyutai/stt-1b-en_fr` (`https://huggingface.co/kyutai/stt-1b-en_fr`),
+//!   `Qwen/Qwen3-ASR-1.7B` (`https://huggingface.co/Qwen/Qwen3-ASR-1.7B`), and `kyutai/stt-2.6b-en`.
+//! - **Raisonnement (LLM)**: `LiquidAI/LFM3-1.7B` (`https://huggingface.co/LiquidAI/LFM3-1.7B`),
+//!   `deepseek-chat`, `deepseek-reasoner`, and the active conversation model.
+//!
+//! Uses native Windows `winmm.dll` 16 kHz 16-bit mono PCM microphone capture with heap-pinned DMA
+//! buffers, automatic gain normalization, silence detection, and interruptible audio playback.
 
 use crate::providers::LlmConfig;
 use base64::Engine as _;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader};
-use std::sync::atomic::AtomicBool;
-#[cfg(windows)]
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,7 +24,7 @@ use std::process::{Command, Stdio};
 #[cfg(windows)]
 use std::sync::Mutex;
 
-/// Hugging Face model identifier for the speech-to-text engine.
+/// Hugging Face model identifier for `Qwen/Qwen3-ASR-1.7B`.
 pub const QWEN3_ASR_MODEL_ID: &str = "Qwen/Qwen3-ASR-1.7B";
 /// Hugging Face model card URL for `Qwen/Qwen3-ASR-1.7B`.
 pub const QWEN3_ASR_MODEL_URL: &str = "https://huggingface.co/Qwen/Qwen3-ASR-1.7B";
@@ -28,8 +32,128 @@ pub const QWEN3_ASR_MODEL_URL: &str = "https://huggingface.co/Qwen/Qwen3-ASR-1.7
 const QWEN3_ASR_SPACE_PRIMARY: &str = "https://qwen-qwen3-asr.hf.space";
 /// Secondary official Hugging Face Space running `Qwen/Qwen3-ASR-1.7B`.
 const QWEN3_ASR_SPACE_DEMO: &str = "https://qwen-qwen3-asr-demo.hf.space";
-/// Sample rate required by `Qwen/Qwen3-ASR-1.7B` (16,000 Hz mono PCM).
+
+/// Hugging Face model identifier for `kyutai/stt-1b-en_fr`.
+pub const KYUTAI_STT_MODEL_ID: &str = "kyutai/stt-1b-en_fr";
+/// Hugging Face model card URL for `kyutai/stt-1b-en_fr`.
+pub const KYUTAI_STT_MODEL_URL: &str = "https://huggingface.co/kyutai/stt-1b-en_fr";
+
+/// Hugging Face model identifier for `gradium/phonon-40m-multilingual`.
+pub const PHONON_VOICE_MODEL_ID: &str = "gradium/phonon-40m-multilingual";
+/// Hugging Face model card URL for `gradium/phonon-40m-multilingual`.
+pub const PHONON_VOICE_MODEL_URL: &str = "https://huggingface.co/gradium/phonon-40m-multilingual";
+
+/// Hugging Face model identifier for `LiquidAI/LFM3-1.7B`.
+pub const LFM3_REASONING_MODEL_ID: &str = "LiquidAI/LFM3-1.7B";
+/// Hugging Face model card URL for `LiquidAI/LFM3-1.7B`.
+pub const LFM3_REASONING_MODEL_URL: &str = "https://huggingface.co/LiquidAI/LFM3-1.7B";
+
+/// Sample rate required by `kyutai/stt-1b-en_fr` and `Qwen/Qwen3-ASR-1.7B` (16,000 Hz mono PCM).
 pub const SAMPLE_RATE_HZ: u32 = 16_000;
+
+/// Selectable **Voix (TTS)** models in Live AI Mode: `(id, label, hf_url)`.
+pub const LIVE_VOICE_MODELS: &[(&str, &str, &str)] = &[
+    (
+        "gradium/phonon-40m-multilingual",
+        "🔊 Phonon 40M Multilingual (Gradium)",
+        "https://huggingface.co/gradium/phonon-40m-multilingual",
+    ),
+    (
+        "gradium/phonon-40m-fr",
+        "🇫🇷 Phonon 40M Français (Gradium)",
+        "https://huggingface.co/gradium/phonon-40m-fr",
+    ),
+    (
+        "gradium/phonon-31m-en",
+        "🇬🇧 Phonon 31M English (Gradium)",
+        "https://huggingface.co/gradium/phonon-31m-en",
+    ),
+    (
+        "windows-sapi",
+        "🖥️ Voix Système Windows (Hors-ligne)",
+        "",
+    ),
+];
+
+/// Selectable **Texte (STT)** models in Live AI Mode: `(id, label, hf_url)`.
+pub const LIVE_STT_MODELS: &[(&str, &str, &str)] = &[
+    (
+        "kyutai/stt-1b-en_fr",
+        "🎙️ Kyutai STT 1B EN/FR (Streaming)",
+        "https://huggingface.co/kyutai/stt-1b-en_fr",
+    ),
+    (
+        "Qwen/Qwen3-ASR-1.7B",
+        "🌐 Qwen3-ASR 1.7B (52 langues)",
+        "https://huggingface.co/Qwen/Qwen3-ASR-1.7B",
+    ),
+    (
+        "kyutai/stt-2.6b-en",
+        "🎯 Kyutai STT 2.6B EN (Haute précision)",
+        "https://huggingface.co/kyutai/stt-2.6b-en",
+    ),
+];
+
+/// Selectable **Raisonnement (LLM)** models in Live AI Mode: `(id, label, hf_url)`.
+pub const LIVE_REASONING_MODELS: &[(&str, &str, &str)] = &[
+    (
+        "LiquidAI/LFM3-1.7B",
+        "💧 LiquidAI LFM3-1.7B (Tri-Hybride 256K)",
+        "https://huggingface.co/LiquidAI/LFM3-1.7B",
+    ),
+    (
+        "deepseek-chat",
+        "⚡ DeepSeek V3 / Chat (Direct rapide)",
+        "https://platform.deepseek.com",
+    ),
+    (
+        "deepseek-reasoner",
+        "🧠 DeepSeek R1 Reasoner (Réflexion profonde)",
+        "https://platform.deepseek.com",
+    ),
+    (
+        "active",
+        "🔄 Modèle actif de la conversation",
+        "",
+    ),
+];
+
+/// Current lifecycle phase of a Live AI Mode session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveVoicePhase {
+    Idle,
+    Listening,
+    Transcribing,
+    Reasoning,
+    Speaking,
+}
+
+/// Configuration snapshot passed when launching or running a Live AI Mode session.
+#[derive(Clone, Debug)]
+pub struct LiveVoiceConfig {
+    pub voice_model: String,
+    pub stt_model: String,
+    pub reasoning_model: String,
+    pub continuous_loop: bool,
+    pub lang: String,
+    pub llm: LlmConfig,
+    pub initial_history: Vec<(String, String)>,
+}
+
+/// Real-time events emitted by [`run_live_voice_session`] back to the UI thread.
+#[derive(Clone, Debug)]
+pub enum LiveVoiceEvent {
+    PhaseChanged(LiveVoicePhase),
+    AudioLevel(f32),
+    UserTranscript(String),
+    AssistantTurn {
+        reasoning: String,
+        reply: String,
+        model_used: String,
+    },
+    Error(String),
+    Stopped,
+}
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -38,17 +162,14 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub enum SpeechUpdate {
     /// Live partial text updated in real-time as the user speaks.
     Partial(String),
-    /// Emitted as soon as microphone capture finishes and `Qwen/Qwen3-ASR-1.7B` starts transcribing.
+    /// Emitted as soon as microphone capture finishes and the STT model starts transcribing.
     Transcribing,
     /// Final result when recognition completes or is stopped by the user.
     Finished(Result<String, String>),
 }
 
 /// Captures voice from the default microphone on Windows and transcribes it using
-/// `Qwen/Qwen3-ASR-1.7B` (`https://huggingface.co/Qwen/Qwen3-ASR-1.7B`).
-///
-/// Clicking the microphone button a second time sets `cancel` to `true`, which stops
-/// recording immediately and sends the captured audio to `Qwen/Qwen3-ASR-1.7B`.
+/// the default STT model (`Qwen/Qwen3-ASR-1.7B`).
 #[cfg(windows)]
 pub fn listen_streaming(
     cancel: Arc<AtomicBool>,
@@ -56,8 +177,25 @@ pub fn listen_streaming(
     llm: Option<LlmConfig>,
     on_update: impl Fn(SpeechUpdate) + Send + Sync + 'static,
 ) {
+    listen_streaming_with_model(cancel, QWEN3_ASR_MODEL_ID, lang, llm, on_update);
+}
+
+/// Captures voice from the default microphone on Windows and transcribes it using
+/// the specified `stt_model` (`kyutai/stt-1b-en_fr`, `Qwen/Qwen3-ASR-1.7B`, or `kyutai/stt-2.6b-en`).
+///
+/// Clicking the microphone button a second time sets `cancel` to `true`, which stops
+/// recording immediately and sends the captured audio to the STT engine.
+#[cfg(windows)]
+pub fn listen_streaming_with_model(
+    cancel: Arc<AtomicBool>,
+    stt_model: &str,
+    lang: &str,
+    llm: Option<LlmConfig>,
+    on_update: impl Fn(SpeechUpdate) + Send + Sync + 'static,
+) {
     let callback = Arc::new(on_update);
-    match record_microphone_pcm_16k(&cancel) {
+    let dummy_skip = Arc::new(AtomicBool::new(false));
+    match record_microphone_pcm_16k_with_level(&cancel, &dummy_skip, |_| {}) {
         Ok(mut samples) => {
             let max_peak = samples
                 .iter()
@@ -85,7 +223,7 @@ pub fn listen_streaming(
 
             callback(SpeechUpdate::Transcribing);
 
-            match transcribe_with_qwen3_asr_1_7b(&wav_bytes, lang, llm.as_ref()) {
+            match transcribe_audio_with_model(&wav_bytes, stt_model, lang, llm.as_ref()) {
                 Ok(text) if !text.trim().is_empty() => {
                     callback(SpeechUpdate::Finished(Ok(text.trim().to_string())));
                 }
@@ -114,6 +252,19 @@ pub fn listen_streaming(
 #[cfg(not(windows))]
 pub fn listen_streaming(
     _cancel: Arc<AtomicBool>,
+    _lang: &str,
+    _llm: Option<LlmConfig>,
+    on_update: impl Fn(SpeechUpdate) + Send + Sync + 'static,
+) {
+    on_update(SpeechUpdate::Finished(Err(
+        "speech recognition requires Windows".into(),
+    )));
+}
+
+#[cfg(not(windows))]
+pub fn listen_streaming_with_model(
+    _cancel: Arc<AtomicBool>,
+    _stt_model: &str,
     _lang: &str,
     _llm: Option<LlmConfig>,
     on_update: impl Fn(SpeechUpdate) + Send + Sync + 'static,
@@ -169,12 +320,14 @@ impl PinnedWaveBuffer {
 }
 
 /// Records 16 kHz, 16-bit mono PCM audio from the default Windows microphone (`WAVE_MAPPER`)
-/// using `winmm.dll` (`windows::Win32::Media::Audio`) with heap-pinned `WAVEHDR` buffers.
-///
-/// Recording stops automatically after ~2.3 seconds of silence following speech, or immediately
-/// when the user clicks the microphone button a second time (`stop_signal` = `true`).
+/// using `winmm.dll` (`windows::Win32::Media::Audio`) with heap-pinned `WAVEHDR` buffers,
+/// emitting normalized `0.0..=1.0` audio levels on every 100ms chunk.
 #[cfg(windows)]
-fn record_microphone_pcm_16k(stop_signal: &Arc<AtomicBool>) -> Result<Vec<i16>, String> {
+fn record_microphone_pcm_16k_with_level(
+    stop_signal: &Arc<AtomicBool>,
+    skip_turn_signal: &Arc<AtomicBool>,
+    mut on_level: impl FnMut(f32),
+) -> Result<Vec<i16>, String> {
     use windows::Win32::Media::Audio::{
         waveInAddBuffer, waveInClose, waveInGetNumDevs, waveInOpen, waveInPrepareHeader,
         waveInReset, waveInStart, waveInStop, waveInUnprepareHeader, CALLBACK_NULL, HWAVEIN,
@@ -248,17 +401,18 @@ fn record_microphone_pcm_16k(stop_signal: &Arc<AtomicBool>) -> Result<Vec<i16>, 
         let mut next_buf_idx: usize = 0;
 
         // Thresholds on 16-bit PCM amplitude (0..32767)
-        const SPEECH_START_PEAK: u32 = 350;
-        const SPEECH_CONTINUE_PEAK: u32 = 230;
-        // 23 chunks = 2.3 seconds of silence after speaking -> auto-finish & transcribe
-        const END_SILENCE_CHUNKS: u32 = 23;
+        const SPEECH_START_PEAK: u32 = 340;
+        const SPEECH_CONTINUE_PEAK: u32 = 220;
+        // 19 chunks = 1.9 seconds of silence after speaking -> auto-finish & transcribe
+        const END_SILENCE_CHUNKS: u32 = 19;
         // 100 chunks = 10 seconds of initial silence without speaking
         const INITIAL_SILENCE_CHUNKS: u32 = 100;
         // 600 chunks = 60 seconds maximum per utterance
         const MAX_RECORDING_CHUNKS: u32 = 600;
 
         loop {
-            if stop_signal.load(Ordering::Relaxed) {
+            if stop_signal.load(Ordering::Relaxed) || skip_turn_signal.swap(false, Ordering::Relaxed)
+            {
                 break;
             }
 
@@ -288,6 +442,8 @@ fn record_microphone_pcm_16k(stop_signal: &Arc<AtomicBool>) -> Result<Vec<i16>, 
                         pcm_samples.push(sample);
                     }
                 }
+
+                on_level((chunk_peak as f32 / 9_500.0).clamp(0.0, 1.0));
 
                 total_chunks += 1;
                 if !spoke {
@@ -319,7 +475,8 @@ fn record_microphone_pcm_16k(stop_signal: &Arc<AtomicBool>) -> Result<Vec<i16>, 
                 next_buf_idx = (next_buf_idx + 1) % NUM_RING_BUFS;
             }
 
-            if stop_signal.load(Ordering::Relaxed) {
+            if stop_signal.load(Ordering::Relaxed) || skip_turn_signal.swap(false, Ordering::Relaxed)
+            {
                 break;
             }
             if spoke && spoken_chunks >= 3 && silent_chunks_after_speech >= END_SILENCE_CHUNKS {
@@ -365,6 +522,7 @@ fn record_microphone_pcm_16k(stop_signal: &Arc<AtomicBool>) -> Result<Vec<i16>, 
             }
         }
         let _ = waveInClose(hwi);
+        on_level(0.0);
 
         Ok(pcm_samples)
     }
@@ -1174,6 +1332,969 @@ if ($res -and $res.Text) {{
     }
 }
 
+/// Dispatches 16 kHz mono WAV transcription to the user's selected STT model:
+/// - `kyutai/stt-1b-en_fr` (`https://huggingface.co/kyutai/stt-1b-en_fr`)
+/// - `kyutai/stt-2.6b-en` (`https://huggingface.co/kyutai/stt-2.6b-en`)
+/// - `Qwen/Qwen3-ASR-1.7B` (`https://huggingface.co/Qwen/Qwen3-ASR-1.7B`)
+pub fn transcribe_audio_with_model(
+    wav_bytes: &[u8],
+    stt_model: &str,
+    lang: &str,
+    llm: Option<&LlmConfig>,
+) -> Result<String, String> {
+    let normalized = stt_model.trim();
+    if normalized.eq_ignore_ascii_case("kyutai/stt-1b-en_fr")
+        || normalized.eq_ignore_ascii_case("kyutai/stt-2.6b-en")
+        || normalized.to_ascii_lowercase().contains("kyutai")
+    {
+        transcribe_with_kyutai_stt(wav_bytes, normalized, lang, llm)
+    } else {
+        transcribe_with_qwen3_asr_1_7b(wav_bytes, lang, llm)
+    }
+}
+
+/// Transcribes 16 kHz mono WAV audio using **`kyutai/stt-1b-en_fr`**
+/// (`https://huggingface.co/kyutai/stt-1b-en_fr` / `kyutai/stt-1b-en_fr-trfs`).
+///
+/// Pipeline tiers:
+/// 1. Custom or local Moshi / OpenAI-compatible STT server (`MASHFLOW_KYUTAI_STT_URL` or `KYUTAI_STT_URL`).
+/// 2. Hugging Face Inference Router (`kyutai/stt-1b-en_fr-trfs` and `kyutai/stt-1b-en_fr`).
+/// 3. Kyutai STT Gradio Spaces (`https://pgits-stt-gpu-service-moshi-v4.hf.space`, `https://vagrillo-streamingspeech.hf.space`).
+/// 4. Local Python `transformers` (`KyutaiSpeechToTextForConditionalGeneration.from_pretrained("kyutai/stt-1b-en_fr-trfs")`) if `MASHFLOW_LOCAL_KYUTAI_STT=1`.
+/// 5. Seamless fallback to `transcribe_with_qwen3_asr_1_7b` (`Qwen/Qwen3-ASR-1.7B` + multimodal LLM) so Live Mode never drops a turn.
+pub fn transcribe_with_kyutai_stt(
+    wav_bytes: &[u8],
+    model_id: &str,
+    lang: &str,
+    llm: Option<&LlmConfig>,
+) -> Result<String, String> {
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(25))
+        .user_agent("MashFlow-Desktop/1.0 (kyutai/stt-1b-en_fr)")
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let target_model = if model_id.trim().is_empty() {
+        KYUTAI_STT_MODEL_ID
+    } else {
+        model_id.trim()
+    };
+
+    // Tier 1: Custom or local Moshi / OpenAI-compatible server (`MASHFLOW_KYUTAI_STT_URL` / `KYUTAI_STT_URL`)
+    if let Ok(custom_url) =
+        std::env::var("MASHFLOW_KYUTAI_STT_URL").or_else(|_| std::env::var("KYUTAI_STT_URL"))
+    {
+        let trimmed = custom_url.trim();
+        if !trimmed.is_empty() {
+            if let Ok(text) = transcribe_via_openai_compatible_asr(
+                &client,
+                trimmed,
+                None,
+                target_model,
+                wav_bytes,
+                lang,
+            ) {
+                if !text.trim().is_empty() {
+                    return Ok(text.trim().to_string());
+                }
+            }
+        }
+    }
+
+    // Tier 2: Hugging Face Inference Router (`kyutai/stt-1b-en_fr-trfs` & `kyutai/stt-1b-en_fr`)
+    if let Some(hf_token) = resolve_hf_token() {
+        let trfs_repo = if target_model.ends_with("-trfs") {
+            target_model.to_string()
+        } else {
+            format!("{target_model}-trfs")
+        };
+        for repo in [trfs_repo.as_str(), target_model] {
+            let url = format!("https://router.huggingface.co/hf-inference/models/{repo}");
+            if let Ok(resp) = client
+                .post(&url)
+                .bearer_auth(&hf_token)
+                .header("Content-Type", "audio/wav")
+                .body(wav_bytes.to_vec())
+                .send()
+            {
+                if resp.status().is_success() {
+                    if let Ok(val) = resp.json::<Value>() {
+                        if let Some(text) = val
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .or_else(|| {
+                                val.as_array()
+                                    .and_then(|a| a.first())
+                                    .and_then(|o| o.get("text"))
+                                    .and_then(Value::as_str)
+                            })
+                        {
+                            let cleaned = parse_qwen3_asr_text(text);
+                            if !cleaned.is_empty() {
+                                return Ok(cleaned);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Tier 3: Kyutai STT Gradio Spaces
+    for (space_url, fn_name) in [
+        ("https://pgits-stt-gpu-service-moshi-v4.hf.space", "predict"),
+        ("https://vagrillo-streamingspeech.hf.space", "transcribe"),
+    ] {
+        if let Ok(text) = transcribe_via_gradio_space(
+            &client,
+            space_url,
+            fn_name,
+            wav_bytes,
+            |file_data| json!({ "data": [file_data] }),
+            &[0, 1],
+        ) {
+            if !text.trim().is_empty() {
+                return Ok(text.trim().to_string());
+            }
+        }
+    }
+
+    // Tier 4: Local Python `transformers` (`kyutai/stt-1b-en_fr-trfs`) when opted in via `MASHFLOW_LOCAL_KYUTAI_STT=1`
+    #[cfg(windows)]
+    if std::env::var("MASHFLOW_LOCAL_KYUTAI_STT").as_deref() == Ok("1") {
+        if let Ok(text) = transcribe_via_local_python_kyutai_stt(wav_bytes, target_model) {
+            if !text.trim().is_empty() {
+                return Ok(text.trim().to_string());
+            }
+        }
+    }
+
+    // Tier 5: Seamless fallback to `Qwen/Qwen3-ASR-1.7B` + multimodal LLM
+    transcribe_with_qwen3_asr_1_7b(wav_bytes, lang, llm)
+}
+
+#[cfg(windows)]
+fn transcribe_via_local_python_kyutai_stt(
+    wav_bytes: &[u8],
+    model_id: &str,
+) -> Result<String, String> {
+    let temp_wav = std::env::temp_dir().join(format!(
+        "mashflow_kyutai_stt_{}.wav",
+        std::process::id()
+    ));
+    std::fs::write(&temp_wav, wav_bytes).map_err(|e| e.to_string())?;
+    let wav_path_str = temp_wav.to_string_lossy().replace('\\', "/");
+    let trfs_id = if model_id.ends_with("-trfs") {
+        model_id.to_string()
+    } else {
+        format!("{model_id}-trfs")
+    };
+
+    let py_script = format!(
+        r#"
+import sys
+try:
+    import torch
+    import librosa
+    from transformers import KyutaiSpeechToTextProcessor, KyutaiSpeechToTextForConditionalGeneration
+except Exception:
+    sys.exit(2)
+
+device = "cuda:0" if torch.cuda.is_available() else "cpu"
+processor = KyutaiSpeechToTextProcessor.from_pretrained("{trfs_id}")
+model = KyutaiSpeechToTextForConditionalGeneration.from_pretrained("{trfs_id}", device_map=device)
+audio, _ = librosa.load("{wav_path_str}", sr=24000, mono=True)
+inputs = processor(audio).to(device)
+out_tokens = model.generate(**inputs)
+text = processor.batch_decode(out_tokens, skip_special_tokens=True)[0]
+print("KYUTAI_STT_OUT:" + str(text).strip(), flush=True)
+"#
+    );
+
+    let out = Command::new("python")
+        .args(["-c", &py_script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    let _ = std::fs::remove_file(&temp_wav);
+    let output = out.map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err("kyutai transformers non disponible".into());
+    }
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if let Some(rest) = line.strip_prefix("KYUTAI_STT_OUT:") {
+            let cleaned = parse_qwen3_asr_text(rest);
+            if !cleaned.is_empty() {
+                return Ok(cleaned);
+            }
+        }
+    }
+    Err("sortie kyutai vide".into())
+}
+
+fn resolve_hf_token() -> Option<String> {
+    if let Ok(tok) = std::env::var("HF_TOKEN").or_else(|_| std::env::var("HUGGINGFACE_API_KEY")) {
+        let trimmed = tok.trim().to_string();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        let token_path = std::path::PathBuf::from(home)
+            .join(".cache")
+            .join("huggingface")
+            .join("token");
+        if let Ok(tok) = std::fs::read_to_string(token_path) {
+            let trimmed = tok.trim().to_string();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+/// Splits `<think>...</think>` blocks (emitted by `LiquidAI/LFM3-1.7B` and `deepseek-reasoner`)
+/// from the final spoken answer so `<think>` traces are shown in the UI but never read aloud by TTS.
+pub fn split_think_and_spoken_reply(raw_text: &str, api_reasoning: &str) -> (String, String) {
+    let mut reasoning_parts: Vec<String> = Vec::new();
+    if !api_reasoning.trim().is_empty() {
+        reasoning_parts.push(api_reasoning.trim().to_string());
+    }
+
+    let mut remaining = raw_text.trim().to_string();
+    while let Some(start_idx) = remaining.find("<think>") {
+        let after_start = &remaining[start_idx + 7..];
+        if let Some(end_rel) = after_start.find("</think>") {
+            let thought = after_start[..end_rel].trim();
+            if !thought.is_empty() {
+                reasoning_parts.push(thought.to_string());
+            }
+            let before = remaining[..start_idx].trim_end();
+            let after = after_start[end_rel + 8..].trim_start();
+            remaining = if before.is_empty() {
+                after.to_string()
+            } else if after.is_empty() {
+                before.to_string()
+            } else {
+                format!("{before}\n{after}")
+            };
+        } else {
+            // Unclosed `<think>`: everything after `<think>` is reasoning
+            let thought = after_start.trim();
+            if !thought.is_empty() {
+                reasoning_parts.push(thought.to_string());
+            }
+            remaining = remaining[..start_idx].trim().to_string();
+            break;
+        }
+    }
+
+    let full_reasoning = reasoning_parts.join("\n\n");
+    let spoken = remaining.trim().to_string();
+    (full_reasoning, spoken)
+}
+
+/// Cleans Markdown symbols (`**`, `` ` ``, `#`, links, code fences) from an assistant reply
+/// so `gradium/phonon-40m-multilingual` and Windows SAPI pronounce natural sentences.
+pub fn clean_text_for_tts(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_code_block = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_code_block = !in_code_block;
+            continue;
+        }
+        if in_code_block {
+            continue;
+        }
+        let cleaned_line = trimmed
+            .trim_start_matches('#')
+            .trim_start_matches("- ")
+            .trim_start_matches("* ")
+            .trim_start_matches("> ")
+            .replace("**", "")
+            .replace("__", "")
+            .replace('`', "");
+        if !cleaned_line.trim().is_empty() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(cleaned_line.trim());
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Queries the selected Live Reasoning model (`LiquidAI/LFM3-1.7B`, `deepseek-chat`,
+/// `deepseek-reasoner`, or `active`) and returns `(reasoning_trace, spoken_reply, model_used)`.
+pub fn query_live_reasoning_model(
+    history: &[(String, String)],
+    user_text: &str,
+    reasoning_model: &str,
+    lang: &str,
+    llm: &LlmConfig,
+) -> Result<(String, String, String), String> {
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(40))
+        .user_agent("MashFlow-Desktop/1.0 (Live-AI-Mode)")
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let sys_prompt = if lang == "fr" {
+        "Tu es en Mode Direct Vocal temps réel dans MashFlow. Réponds en français de manière naturelle, fluide, claire et concise (2 à 4 phrases maximum sauf si l'utilisateur demande plus de détails), comme lors d'une vraie conversation orale. N'utilise pas de blocs de code ni de tableaux Markdown complexes car ta réponse est lue à voix haute par synthèse vocale."
+    } else {
+        "You are in MashFlow Real-Time Live Voice Mode. Reply naturally, clearly, and concisely (2 to 4 sentences unless asked for more detail), as in a real spoken conversation. Avoid markdown tables or code blocks because your answer is spoken aloud by TTS."
+    };
+
+    let mut messages = vec![json!({ "role": "system", "content": sys_prompt })];
+    for (u, a) in history.iter().rev().take(8).rev() {
+        messages.push(json!({ "role": "user", "content": u }));
+        messages.push(json!({ "role": "assistant", "content": a }));
+    }
+    messages.push(json!({ "role": "user", "content": user_text }));
+
+    let req_model = reasoning_model.trim();
+    let wants_lfm3 = req_model.is_empty()
+        || req_model.eq_ignore_ascii_case("LiquidAI/LFM3-1.7B")
+        || req_model.to_ascii_lowercase().contains("lfm3")
+        || req_model.to_ascii_lowercase().contains("liquid");
+    let wants_deepseek = req_model.eq_ignore_ascii_case("deepseek-chat")
+        || req_model.eq_ignore_ascii_case("deepseek-reasoner")
+        || req_model.to_ascii_lowercase().starts_with("deepseek");
+
+    // ── PATH A: `LiquidAI/LFM3-1.7B` (`https://huggingface.co/LiquidAI/LFM3-1.7B`) ──
+    if wants_lfm3 {
+        // 1. Custom / Local LFM3 vLLM / SGLang / llama.cpp endpoint (`MASHFLOW_LFM3_URL` or `LFM3_URL`)
+        if let Ok(custom_url) =
+            std::env::var("MASHFLOW_LFM3_URL").or_else(|_| std::env::var("LFM3_URL"))
+        {
+            if !custom_url.trim().is_empty() {
+                if let Ok((r, s)) = call_openai_chat_completions(
+                    &client,
+                    custom_url.trim(),
+                    None,
+                    LFM3_REASONING_MODEL_ID,
+                    &messages,
+                ) {
+                    return Ok((r, s, LFM3_REASONING_MODEL_ID.to_string()));
+                }
+            }
+        }
+
+        // 2. Local Ollama if `LiquidAI/LFM3-1.7B` or `lfm3` is served locally
+        for local_model in ["LiquidAI/LFM3-1.7B", "lfm3:1.7b", "lfm3"] {
+            if let Ok((r, s)) = call_openai_chat_completions(
+                &client,
+                "http://127.0.0.1:11434/v1",
+                Some("ollama"),
+                local_model,
+                &messages,
+            ) {
+                return Ok((r, s, LFM3_REASONING_MODEL_ID.to_string()));
+            }
+        }
+
+        // 3. Hugging Face Inference Router (`https://router.huggingface.co/v1/chat/completions`)
+        if let Some(hf_token) = resolve_hf_token() {
+            if let Ok((r, s)) = call_openai_chat_completions(
+                &client,
+                "https://router.huggingface.co/v1",
+                Some(&hf_token),
+                LFM3_REASONING_MODEL_ID,
+                &messages,
+            ) {
+                return Ok((r, s, LFM3_REASONING_MODEL_ID.to_string()));
+            }
+        }
+
+        // 4. OpenRouter (`liquid/lfm-3-1.7b:free`, `liquid/lfm-3-1.7b`, `liquid/lfm-7b`)
+        let or_key = llm
+            .api_key_for("openrouter")
+            .or_else(|| std::env::var("OPENROUTER_API_KEY").ok())
+            .filter(|k| !k.trim().is_empty());
+        if let Some(ref key) = or_key {
+            for or_model in [
+                "liquid/lfm-3-1.7b:free",
+                "liquid/lfm-3-1.7b",
+                "liquid/lfm-7b",
+            ] {
+                if let Ok((r, s)) = call_openai_chat_completions(
+                    &client,
+                    "https://openrouter.ai/api/v1",
+                    Some(key),
+                    or_model,
+                    &messages,
+                ) {
+                    return Ok((r, s, LFM3_REASONING_MODEL_ID.to_string()));
+                }
+            }
+        }
+
+        // 5. Fallback to DeepSeek (`deepseek-chat` / `deepseek-reasoner`) if DeepSeek key is configured
+        if let Some(ds_key) = llm.api_key_for("deepseek") {
+            let ds_base = llm.base_url_for("deepseek");
+            if let Ok((r, s)) = call_openai_chat_completions(
+                &client,
+                &ds_base,
+                Some(&ds_key),
+                "deepseek-chat",
+                &messages,
+            ) {
+                return Ok((r, s, "LiquidAI/LFM3-1.7B · DeepSeek".to_string()));
+            }
+        }
+    }
+
+    // ── PATH B: `deepseek-chat` or `deepseek-reasoner` ──
+    if wants_deepseek {
+        let ds_model = if req_model.eq_ignore_ascii_case("deepseek-reasoner") {
+            "deepseek-reasoner"
+        } else {
+            "deepseek-chat"
+        };
+        if let Some(ds_key) = llm.api_key_for("deepseek") {
+            let ds_base = llm.base_url_for("deepseek");
+            if let Ok((r, s)) =
+                call_openai_chat_completions(&client, &ds_base, Some(&ds_key), ds_model, &messages)
+            {
+                return Ok((r, s, ds_model.to_string()));
+            }
+        }
+        if let Some(or_key) = llm.api_key_for("openrouter") {
+            let or_model = if ds_model == "deepseek-reasoner" {
+                "deepseek/deepseek-r1"
+            } else {
+                "deepseek/deepseek-chat"
+            };
+            if let Ok((r, s)) = call_openai_chat_completions(
+                &client,
+                "https://openrouter.ai/api/v1",
+                Some(&or_key),
+                or_model,
+                &messages,
+            ) {
+                return Ok((r, s, ds_model.to_string()));
+            }
+        }
+    }
+
+    // ── PATH C: Active configured provider in `LlmConfig` (or any provider with an API key) ──
+    let mut candidate_providers = vec![llm.active.clone()];
+    for p in ["deepseek", "gemini", "claude", "chatgpt", "openrouter", "kimi", "mimo", "ollama"] {
+        if !candidate_providers.iter().any(|c| c == p) {
+            candidate_providers.push(p.to_string());
+        }
+    }
+
+    for prov_id in candidate_providers {
+        let Some(key) = llm.api_key_for(&prov_id) else {
+            continue;
+        };
+        let base_url = llm.base_url_for(&prov_id);
+        let model = llm.model_for(&prov_id);
+        let cancel = AtomicBool::new(false);
+        let mut streamed_reasoning = String::new();
+        if let Ok(res) = crate::llm::complete_streaming_with_effort(
+            &base_url,
+            &key,
+            &model,
+            &messages,
+            &[],
+            "low",
+            &cancel,
+            &mut |_| {},
+            &mut |r_delta| streamed_reasoning.push_str(r_delta),
+        ) {
+            let (think, spoken) = split_think_and_spoken_reply(&res.text, &streamed_reasoning);
+            if !spoken.is_empty() {
+                return Ok((think, spoken, model));
+            }
+        }
+    }
+
+    Err(
+        "Aucune clé API IA active ou serveur LiquidAI/LFM3-1.7B / DeepSeek configuré dans Paramètres -> Modèle."
+            .into(),
+    )
+}
+
+fn call_openai_chat_completions(
+    client: &reqwest::blocking::Client,
+    base_url: &str,
+    api_key: Option<&str>,
+    model: &str,
+    messages: &[Value],
+) -> Result<(String, String), String> {
+    let base = base_url.trim_end_matches('/');
+    let url = if base.ends_with("/chat/completions") {
+        base.to_string()
+    } else if base.ends_with("/v1") {
+        format!("{base}/chat/completions")
+    } else {
+        format!("{base}/v1/chat/completions")
+    };
+
+    let body = json!({
+        "model": model,
+        "messages": messages,
+        "temperature": 0.35,
+        "max_tokens": 512,
+    });
+
+    let mut req = client.post(&url).json(&body);
+    if let Some(k) = api_key.filter(|k| !k.trim().is_empty()) {
+        req = req.bearer_auth(k.trim());
+    }
+    let resp = req.send().map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    let val: Value = resp.json().map_err(|e| e.to_string())?;
+    let content = val
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let api_reasoning = val
+        .pointer("/choices/0/message/reasoning_content")
+        .or_else(|| val.pointer("/choices/0/message/reasoning"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+
+    let (reasoning, spoken) = split_think_and_spoken_reply(content, api_reasoning);
+    if spoken.is_empty() {
+        Err("réponse vide".into())
+    } else {
+        Ok((reasoning, spoken))
+    }
+}
+
+/// Speaks `text` out loud using **`gradium/phonon-40m-multilingual`**
+/// (`https://huggingface.co/gradium/phonon-40m-multilingual`), `gradium/phonon-40m-fr`,
+/// `gradium/phonon-31m-en`, or Windows SAPI (`windows-sapi`), with instant interruption
+/// when `stop_signal` or `skip_turn_signal` is triggered.
+pub fn speak_with_phonon_or_fallback(
+    text: &str,
+    voice_model: &str,
+    lang: &str,
+    stop_signal: &Arc<AtomicBool>,
+    skip_turn_signal: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    let clean = clean_text_for_tts(text);
+    if clean.is_empty() {
+        return Ok(());
+    }
+
+    let model_id = if voice_model.trim().is_empty() {
+        PHONON_VOICE_MODEL_ID
+    } else {
+        voice_model.trim()
+    };
+
+    // If user didn't explicitly pick `windows-sapi`, try Gradium Phonon 40M tiers first
+    if !model_id.eq_ignore_ascii_case("windows-sapi") {
+        if let Ok(wav_bytes) = synthesize_phonon_wav(&clean, model_id, lang) {
+            if wav_bytes.len() > 64 {
+                #[cfg(windows)]
+                {
+                    return play_wav_bytes_interruptible(&wav_bytes, stop_signal, skip_turn_signal);
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        speak_windows_sapi_interruptible(&clean, lang, stop_signal, skip_turn_signal)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (lang, stop_signal, skip_turn_signal);
+        Ok(())
+    }
+}
+
+fn synthesize_phonon_wav(text: &str, model_id: &str, lang: &str) -> Result<Vec<u8>, String> {
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(15))
+        .user_agent("MashFlow-Desktop/1.0 (gradium/phonon-40m-multilingual)")
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let effective_lang = if model_id.ends_with("-fr") {
+        "fr"
+    } else if model_id.ends_with("-en") {
+        "en"
+    } else if lang == "fr" {
+        "fr"
+    } else {
+        "en"
+    };
+
+    // Tier 1: Local or custom `ptts-openai-server` (`MASHFLOW_PHONON_URL` / `PHONON_TTS_URL` / `http://127.0.0.1:8880`)
+    let mut tts_urls: Vec<String> = Vec::new();
+    if let Ok(custom) =
+        std::env::var("MASHFLOW_PHONON_URL").or_else(|_| std::env::var("PHONON_TTS_URL"))
+    {
+        if !custom.trim().is_empty() {
+            tts_urls.push(custom.trim().to_string());
+        }
+    }
+    tts_urls.push("http://127.0.0.1:8880/v1/audio/speech".to_string());
+
+    for raw_url in tts_urls {
+        let base = raw_url.trim_end_matches('/');
+        let url = if base.ends_with("/audio/speech") {
+            base.to_string()
+        } else if base.ends_with("/v1") {
+            format!("{base}/audio/speech")
+        } else {
+            format!("{base}/v1/audio/speech")
+        };
+        let payload = json!({
+            "model": model_id,
+            "input": text,
+            "voice": effective_lang,
+            "response_format": "wav"
+        });
+        if let Ok(resp) = client.post(&url).json(&payload).send() {
+            if resp.status().is_success() {
+                if let Ok(bytes) = resp.bytes() {
+                    if bytes.len() > 64 && bytes.starts_with(b"RIFF") {
+                        return Ok(bytes.to_vec());
+                    }
+                }
+            }
+        }
+    }
+
+    // Tier 2: Local `ptts` CLI binary (`cargo install --git https://github.com/gradium-ai/phonon ptts`)
+    #[cfg(windows)]
+    {
+        let temp_wav = std::env::temp_dir().join(format!(
+            "mashflow_phonon_cli_{}.wav",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let hf_uri = format!("hf://{model_id}");
+        if let Ok(out) = Command::new("ptts")
+            .args([
+                "--model",
+                &hf_uri,
+                "--lang",
+                effective_lang,
+                "--quant",
+                "q8",
+                text,
+                "-o",
+                &temp_wav.to_string_lossy(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            if out.status.success() {
+                if let Ok(bytes) = std::fs::read(&temp_wav) {
+                    let _ = std::fs::remove_file(&temp_wav);
+                    if bytes.len() > 64 {
+                        return Ok(bytes);
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&temp_wav);
+    }
+
+    // Tier 3: Hugging Face Inference Router (`https://router.huggingface.co/hf-inference/models/gradium/phonon-40m-multilingual`)
+    if let Some(hf_token) = resolve_hf_token() {
+        let url = format!("https://router.huggingface.co/hf-inference/models/{model_id}");
+        if let Ok(resp) = client
+            .post(&url)
+            .bearer_auth(&hf_token)
+            .json(&json!({ "inputs": text }))
+            .send()
+        {
+            if resp.status().is_success() {
+                if let Ok(bytes) = resp.bytes() {
+                    if bytes.len() > 64 && bytes.starts_with(b"RIFF") {
+                        return Ok(bytes.to_vec());
+                    }
+                }
+            }
+        }
+    }
+
+    Err("Phonon local/HF non disponible, bascule SAPI".into())
+}
+
+#[cfg(windows)]
+fn play_wav_bytes_interruptible(
+    wav_bytes: &[u8],
+    stop_signal: &Arc<AtomicBool>,
+    skip_turn_signal: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    let temp_wav = std::env::temp_dir().join(format!(
+        "mashflow_live_out_{}.wav",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::write(&temp_wav, wav_bytes).map_err(|e| e.to_string())?;
+    let escaped_path = temp_wav.to_string_lossy().replace('\'', "''");
+    let ps_script = format!(
+        "$p = New-Object System.Media.SoundPlayer('{escaped_path}'); $p.PlaySync();"
+    );
+
+    let mut child = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+
+    loop {
+        if stop_signal.load(Ordering::Relaxed) || skip_turn_signal.swap(false, Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => std::thread::sleep(Duration::from_millis(30)),
+            Err(_) => {
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+
+    let _ = std::fs::remove_file(&temp_wav);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn speak_windows_sapi_interruptible(
+    text: &str,
+    lang: &str,
+    stop_signal: &Arc<AtomicBool>,
+    skip_turn_signal: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    let culture_pref = if lang == "fr" { "fr-FR" } else { "en-US" };
+    let temp_txt = std::env::temp_dir().join(format!(
+        "mashflow_tts_txt_{}.txt",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::write(&temp_txt, text.as_bytes()).map_err(|e| e.to_string())?;
+    let escaped_txt = temp_txt.to_string_lossy().replace('\'', "''");
+
+    let ps_script = format!(
+        r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Speech
+$synth = New-Object System.Speech.Synthesis.SpeechSynthesizer
+$synth.SetOutputToDefaultAudioDevice()
+$synth.Rate = 1
+$voices = $synth.GetInstalledVoices() | Where-Object {{ $_.Enabled -and $_.VoiceInfo.Culture.Name -like "{culture_pref}*" }}
+if ($voices) {{
+    $v = $voices | Select-Object -First 1
+    $synth.SelectVoice($v.VoiceInfo.Name)
+}}
+$content = [System.IO.File]::ReadAllText('{escaped_txt}', [System.Text.Encoding]::UTF8)
+$synth.Speak($content)
+"#
+    );
+
+    let mut child = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+
+    loop {
+        if stop_signal.load(Ordering::Relaxed) || skip_turn_signal.swap(false, Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => std::thread::sleep(Duration::from_millis(30)),
+            Err(_) => {
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+
+    let _ = std::fs::remove_file(&temp_txt);
+    Ok(())
+}
+
+/// Runs the continuous real-time **Mode en Direct avec l'IA** loop:
+/// `Listening` -> `Transcribing` (`kyutai/stt-1b-en_fr` / `Qwen/Qwen3-ASR-1.7B`) ->
+/// `Reasoning` (`LiquidAI/LFM3-1.7B` / `deepseek`) -> `Speaking` (`gradium/phonon-40m-multilingual`).
+pub fn run_live_voice_session(
+    config: LiveVoiceConfig,
+    stop_signal: Arc<AtomicBool>,
+    skip_turn_signal: Arc<AtomicBool>,
+    on_event: impl Fn(LiveVoiceEvent) + Send + Sync + 'static,
+) {
+    let emit = Arc::new(on_event);
+    let mut history = config.initial_history.clone();
+
+    #[cfg(not(windows))]
+    {
+        let _ = (&skip_turn_signal, &mut history);
+        emit(LiveVoiceEvent::Error(
+            "Le Mode en Direct vocal nécessite Windows.".into(),
+        ));
+        emit(LiveVoiceEvent::Stopped);
+        return;
+    }
+
+    #[cfg(windows)]
+    {
+        while !stop_signal.load(Ordering::Relaxed) {
+            skip_turn_signal.store(false, Ordering::Relaxed);
+            emit(LiveVoiceEvent::PhaseChanged(LiveVoicePhase::Listening));
+
+            let emit_lvl = emit.clone();
+            let samples_res = record_microphone_pcm_16k_with_level(
+                &stop_signal,
+                &skip_turn_signal,
+                move |lvl| {
+                    emit_lvl(LiveVoiceEvent::AudioLevel(lvl));
+                },
+            );
+
+            if stop_signal.load(Ordering::Relaxed) {
+                break;
+            }
+
+            let mut samples = match samples_res {
+                Ok(s) => s,
+                Err(err) => {
+                    emit(LiveVoiceEvent::Error(err));
+                    break;
+                }
+            };
+
+            let max_peak = samples
+                .iter()
+                .map(|&s| (s as i32).unsigned_abs())
+                .max()
+                .unwrap_or(0);
+
+            if samples.len() < (SAMPLE_RATE_HZ as usize / 5) || max_peak < 160 {
+                if !config.continuous_loop {
+                    emit(LiveVoiceEvent::Error(
+                        "Aucune parole détectée sur le microphone.".into(),
+                    ));
+                    break;
+                }
+                continue;
+            }
+
+            let trimmed = trim_silence_pcm(&samples, 110);
+            if !trimmed.is_empty() {
+                samples = trimmed;
+            }
+            normalize_pcm_samples(&mut samples);
+            let wav_bytes = encode_wav_16k_mono(&samples);
+
+            if stop_signal.load(Ordering::Relaxed) {
+                break;
+            }
+
+            // Phase 2: Transcribing with `kyutai/stt-1b-en_fr` or `Qwen/Qwen3-ASR-1.7B`
+            emit(LiveVoiceEvent::PhaseChanged(LiveVoicePhase::Transcribing));
+            let user_text = match transcribe_audio_with_model(
+                &wav_bytes,
+                &config.stt_model,
+                &config.lang,
+                Some(&config.llm),
+            ) {
+                Ok(t) if !t.trim().is_empty() => t.trim().to_string(),
+                Ok(_) => {
+                    if !config.continuous_loop {
+                        break;
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    emit(LiveVoiceEvent::Error(e));
+                    if !config.continuous_loop {
+                        break;
+                    }
+                    continue;
+                }
+            };
+
+            emit(LiveVoiceEvent::UserTranscript(user_text.clone()));
+
+            if stop_signal.load(Ordering::Relaxed) {
+                break;
+            }
+
+            // Phase 3: Reasoning with `LiquidAI/LFM3-1.7B` or `deepseek`
+            emit(LiveVoiceEvent::PhaseChanged(LiveVoicePhase::Reasoning));
+            let (reasoning, reply, model_used) = match query_live_reasoning_model(
+                &history,
+                &user_text,
+                &config.reasoning_model,
+                &config.lang,
+                &config.llm,
+            ) {
+                Ok(res) => res,
+                Err(e) => {
+                    emit(LiveVoiceEvent::Error(e));
+                    break;
+                }
+            };
+
+            history.push((user_text, reply.clone()));
+            emit(LiveVoiceEvent::AssistantTurn {
+                reasoning,
+                reply: reply.clone(),
+                model_used,
+            });
+
+            if stop_signal.load(Ordering::Relaxed) {
+                break;
+            }
+
+            // Phase 4: Speaking with `gradium/phonon-40m-multilingual` (or Windows SAPI fallback)
+            skip_turn_signal.store(false, Ordering::Relaxed);
+            emit(LiveVoiceEvent::PhaseChanged(LiveVoicePhase::Speaking));
+            let _ = speak_with_phonon_or_fallback(
+                &reply,
+                &config.voice_model,
+                &config.lang,
+                &stop_signal,
+                &skip_turn_signal,
+            );
+
+            if !config.continuous_loop {
+                break;
+            }
+        }
+
+        emit(LiveVoiceEvent::PhaseChanged(LiveVoicePhase::Idle));
+        emit(LiveVoiceEvent::Stopped);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1236,5 +2357,37 @@ data: [\"language French<asr_text>Bonjour depuis Qwen3 ASR\", \"French\"]\n\
         normalize_pcm_samples(&mut samples);
         let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap();
         assert!(peak >= 12_000, "expected boosted peak, got {peak}");
+    }
+
+    #[test]
+    fn live_mode_catalogs_include_phonon_kyutai_lfm3_and_deepseek() {
+        assert_eq!(LIVE_VOICE_MODELS[0].0, "gradium/phonon-40m-multilingual");
+        assert!(LIVE_VOICE_MODELS.len() >= 3);
+        assert_eq!(LIVE_STT_MODELS[0].0, "kyutai/stt-1b-en_fr");
+        assert!(LIVE_STT_MODELS.iter().any(|m| m.0 == "Qwen/Qwen3-ASR-1.7B"));
+        assert_eq!(LIVE_REASONING_MODELS[0].0, "LiquidAI/LFM3-1.7B");
+        assert!(LIVE_REASONING_MODELS.iter().any(|m| m.0 == "deepseek-chat"));
+        assert!(LIVE_REASONING_MODELS
+            .iter()
+            .any(|m| m.0 == "deepseek-reasoner"));
+    }
+
+    #[test]
+    fn splits_think_tags_and_cleans_tts_text() {
+        let raw = "<think>Analyse de la question de l'utilisateur sur Rust.</think>\nVoici **la réponse** directe pour votre projet `MashFlow`.";
+        let (think, spoken) = split_think_and_spoken_reply(raw, "");
+        assert_eq!(
+            think,
+            "Analyse de la question de l'utilisateur sur Rust."
+        );
+        assert_eq!(
+            spoken,
+            "Voici **la réponse** directe pour votre projet `MashFlow`."
+        );
+        let tts_ready = clean_text_for_tts(&spoken);
+        assert_eq!(
+            tts_ready,
+            "Voici la réponse directe pour votre projet MashFlow."
+        );
     }
 }

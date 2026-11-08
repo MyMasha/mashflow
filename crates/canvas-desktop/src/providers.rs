@@ -1358,6 +1358,8 @@ pub fn popular_models(id: &str) -> &'static [&'static str] {
             "deepseek/deepseek-v4.1",
             "deepseek/deepseek-chat",
             "deepseek/deepseek-r1",
+            "LiquidAI/LFM3-1.7B",
+            "liquid/lfm-3-1.7b:free",
             "anthropic/claude-opus-4-6",
             "anthropic/claude-sonnet-4-6",
             "google/gemini-3.1-pro-preview",
@@ -1417,6 +1419,7 @@ pub fn popular_models(id: &str) -> &'static [&'static str] {
             "claude-opus-5-5",
         ],
         "ollama" => &[
+            "LiquidAI/LFM3-1.7B",
             "qwen2.5-coder:14b",
             "qwen2.5-coder:7b",
             "deepseek-r1:14b",

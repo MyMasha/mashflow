@@ -580,6 +580,12 @@ impl DesktopApp {
                 false,
             ),
             (
+                "/direct",
+                "◉ Mode en Direct",
+                "Ouvrir le Mode en Direct avec l'IA (Voix: Phonon 40M · Texte: Kyutai STT 1B · Raisonnement: LFM3 1.7B / DeepSeek)",
+                false,
+            ),
+            (
                 "/voice",
                 "🎤 Dictée vocale",
                 "Parler au microphone pour transformer votre voix en phrase en direct (/voice)",
@@ -775,6 +781,11 @@ impl DesktopApp {
                     target.clear();
                 }
                 self.trigger_enhance_prompt(is_home);
+                true
+            }
+            "/direct" | "/live" | "/en-direct" => {
+                clear_input(self);
+                self.open_live_mode(true);
                 true
             }
             "/voice" | "/mic" | "/dictee" | "/dictée" => {
@@ -2094,19 +2105,24 @@ impl DesktopApp {
         center: egui::Pos2,
     ) -> egui::Rect {
         let is_active = self.listening && self.listening_home == is_home;
+        let stt_name = if self.prefs.live_stt_model.trim().is_empty() {
+            "kyutai/stt-1b-en_fr"
+        } else {
+            self.prefs.live_stt_model.trim()
+        };
         let mic_rect = egui::Rect::from_center_size(center, egui::vec2(30.0, 30.0));
         let resp = ui
             .interact(mic_rect, egui::Id::new(id_salt), egui::Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(if is_active {
                 self.tr(
-                    "Listening (Qwen/Qwen3-ASR-1.7B)… Speak now (click to transcribe)",
-                    "Écoute en cours (Qwen/Qwen3-ASR-1.7B)… Parlez maintenant (cliquez pour transcrire)",
+                    &format!("Listening ({stt_name})… Speak now (click to transcribe)"),
+                    &format!("Écoute en cours ({stt_name})… Parlez maintenant (cliquez pour transcrire)"),
                 )
             } else {
                 self.tr(
-                    "Voice dictation (Qwen/Qwen3-ASR-1.7B) — Speak to turn your voice into text",
-                    "Dictée vocale (Qwen/Qwen3-ASR-1.7B) — Parler pour transformer votre voix en phrase",
+                    &format!("Voice dictation ({stt_name}) — Speak to turn your voice into text"),
+                    &format!("Dictée vocale ({stt_name}) — Parler pour transformer votre voix en phrase"),
                 )
             });
         let hover_t = theme::animate_hover(
@@ -2154,6 +2170,105 @@ impl DesktopApp {
             self.toggle_speech(is_home);
         }
         mic_rect
+    }
+
+    pub(super) fn draw_live_mode_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        id_salt: &str,
+        right_x: f32,
+        center_y: f32,
+    ) -> egui::Rect {
+        let is_live = self.live_running || self.live_mode_open;
+        let label = self.tr("Direct", "Direct");
+        let font = theme::semibold(11.5);
+        let text_col = if self.live_running {
+            RED
+        } else if is_live {
+            GOLD
+        } else {
+            TEXT_SOFT
+        };
+        let gal = ui.painter().layout_no_wrap(label, font, text_col);
+        let pill_w = gal.size().x + 28.0;
+        let pill_rect = egui::Rect::from_min_size(
+            egui::pos2(right_x - pill_w, center_y - 14.0),
+            egui::vec2(pill_w, 28.0),
+        );
+        let resp = ui
+            .interact(pill_rect, egui::Id::new(id_salt), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(self.tr(
+                "Live AI Mode (/direct) — Voice: gradium/phonon-40m-multilingual · Text: kyutai/stt-1b-en_fr · Reasoning: LiquidAI/LFM3-1.7B or DeepSeek",
+                "Mode en Direct avec l'IA (/direct) — Voix: gradium/phonon-40m-multilingual · Texte: kyutai/stt-1b-en_fr · Raisonnement: LiquidAI/LFM3-1.7B ou DeepSeek",
+            ));
+        let hover_t = theme::animate_hover(
+            ui.ctx(),
+            egui::Id::new(("live-btn-hover", id_salt)),
+            resp.hovered() || is_live,
+        );
+        let bg = if self.live_running {
+            egui::Color32::from_rgb(0x2B, 0x16, 0x15)
+        } else {
+            theme::lerp_color(
+                egui::Color32::from_rgb(0x20, 0x20, 0x1E),
+                egui::Color32::from_rgb(0x26, 0x23, 0x1F),
+                hover_t,
+            )
+        };
+        let border = if self.live_running {
+            RED
+        } else {
+            theme::lerp_color(
+                egui::Color32::from_rgb(0x2A, 0x2A, 0x27),
+                GOLD,
+                hover_t,
+            )
+        };
+        ui.painter().rect_filled(pill_rect, 14.0, bg);
+        ui.painter().rect_stroke(
+            pill_rect,
+            14.0,
+            egui::Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+        let dot_center = egui::pos2(pill_rect.left() + 11.5, pill_rect.center().y);
+        if self.live_running {
+            let t = ui.input(|i| i.time) as f32;
+            let pulse = (t * 5.0).sin() * 0.5 + 0.5;
+            ui.painter().circle_filled(
+                dot_center,
+                4.5 + pulse * 2.5,
+                RED.gamma_multiply(0.28),
+            );
+            ui.painter().circle_filled(dot_center, 4.0, RED);
+            ui.ctx().request_repaint();
+        } else {
+            let dot_col = theme::lerp_color(GOLD.gamma_multiply(0.85), GOLD, hover_t);
+            ui.painter().circle_stroke(dot_center, 4.2, egui::Stroke::new(1.2, dot_col));
+            ui.painter().circle_filled(dot_center, 2.2, dot_col);
+        }
+        let fg = if resp.hovered() && !self.live_running {
+            GOLD
+        } else {
+            text_col
+        };
+        ui.painter().galley(
+            egui::pos2(
+                pill_rect.left() + 20.0,
+                pill_rect.center().y - gal.size().y / 2.0,
+            ),
+            gal,
+            fg,
+        );
+        if resp.clicked() {
+            if self.live_mode_open {
+                self.live_mode_open = false;
+            } else {
+                self.open_live_mode(false);
+            }
+        }
+        pill_rect
     }
 
     pub(super) fn draw_mode_selector_pill(

@@ -303,9 +303,18 @@ pub(super) struct NotificationItem {
 }
 
 
+#[derive(Clone, Debug)]
+pub(super) struct LiveTurn {
+    pub user_text: String,
+    pub reasoning: String,
+    pub reply: String,
+    pub model_used: String,
+}
+
 enum Msg {
     Engine(EngineMsg),
     Speech(crate::speech::SpeechUpdate),
+    LiveVoice(crate::speech::LiveVoiceEvent),
     Git(Vec<(String, String)>),
     GitDiff(String, String),
     ConnectionTest(Result<u128, String>),
@@ -465,6 +474,17 @@ pub struct DesktopApp {
     listening_home: bool,
     speech_cancel: Arc<AtomicBool>,
     speech_base_text: String,
+    /// Live AI Mode ("Mode en Direct avec l'IA") studio state.
+    live_mode_open: bool,
+    live_running: bool,
+    live_phase: crate::speech::LiveVoicePhase,
+    live_audio_level: f32,
+    live_cancel: Arc<AtomicBool>,
+    live_skip_turn: Arc<AtomicBool>,
+    live_turns: Vec<LiveTurn>,
+    live_pending_user: Option<String>,
+    live_error: Option<String>,
+    live_text_input: String,
     context_open: bool,
     right_panel_tab: RightPanelTab,
     left_sidebar_width: f32,
@@ -872,6 +892,16 @@ impl DesktopApp {
             listening_home: false,
             speech_cancel: Arc::new(AtomicBool::new(false)),
             speech_base_text: String::new(),
+            live_mode_open: std::env::var("AGENT_CANVAS_OPEN_SCREEN").as_deref() == Ok("live"),
+            live_running: false,
+            live_phase: crate::speech::LiveVoicePhase::Idle,
+            live_audio_level: 0.0,
+            live_cancel: Arc::new(AtomicBool::new(false)),
+            live_skip_turn: Arc::new(AtomicBool::new(false)),
+            live_turns: Vec::new(),
+            live_pending_user: None,
+            live_error: None,
+            live_text_input: String::new(),
             // Closed by default: the side panel is opened by the user, or automatically
             // when the AI really uses the browser (see `take_auto_focus_request`).
             context_open: right_panel_open,
@@ -2934,19 +2964,202 @@ impl DesktopApp {
         self.speech_cancel = cancel.clone();
         let lang = self.tr("en", "fr");
         let llm_cfg = self.llm.clone();
+        let stt_model = if self.prefs.live_stt_model.trim().is_empty() {
+            "kyutai/stt-1b-en_fr".to_string()
+        } else {
+            self.prefs.live_stt_model.trim().to_string()
+        };
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         self.toast(
             self.tr(
-                "🎙️ Listening (Qwen3-ASR-1.7B)... Speak now (click Mic again to transcribe).",
-                "🎙️ Écoute en cours (Qwen3-ASR-1.7B)... Parlez maintenant (cliquez sur le micro pour transcrire).",
+                &format!("🎙️ Listening ({stt_model})... Speak now (click Mic again to transcribe)."),
+                &format!("🎙️ Écoute en cours ({stt_model})... Parlez maintenant (cliquez sur le micro pour transcrire)."),
             ),
             false,
         );
         std::thread::spawn(move || {
-            crate::speech::listen_streaming(cancel, &lang, Some(llm_cfg), move |update| {
-                deliver(&tx, &ctx, Msg::Speech(update));
+            crate::speech::listen_streaming_with_model(
+                cancel,
+                &stt_model,
+                &lang,
+                Some(llm_cfg),
+                move |update| {
+                    deliver(&tx, &ctx, Msg::Speech(update));
+                },
+            );
+        });
+    }
+
+    pub(super) fn open_live_mode(&mut self, auto_start: bool) {
+        self.live_mode_open = true;
+        if auto_start && !self.live_running {
+            self.start_live_session();
+        }
+    }
+
+    pub(super) fn start_live_session(&mut self) {
+        if self.live_running {
+            return;
+        }
+        if self.listening {
+            self.speech_cancel.store(true, Ordering::Relaxed);
+            self.listening = false;
+        }
+        self.live_running = true;
+        self.live_error = None;
+        self.live_phase = crate::speech::LiveVoicePhase::Listening;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let skip = Arc::new(AtomicBool::new(false));
+        self.live_cancel = cancel.clone();
+        self.live_skip_turn = skip.clone();
+
+        let history: Vec<(String, String)> = self
+            .live_turns
+            .iter()
+            .map(|t| (t.user_text.clone(), t.reply.clone()))
+            .collect();
+        let cfg = crate::speech::LiveVoiceConfig {
+            voice_model: if self.prefs.live_voice_model.trim().is_empty() {
+                "gradium/phonon-40m-multilingual".to_string()
+            } else {
+                self.prefs.live_voice_model.trim().to_string()
+            },
+            stt_model: if self.prefs.live_stt_model.trim().is_empty() {
+                "kyutai/stt-1b-en_fr".to_string()
+            } else {
+                self.prefs.live_stt_model.trim().to_string()
+            },
+            reasoning_model: if self.prefs.live_reasoning_model.trim().is_empty() {
+                "LiquidAI/LFM3-1.7B".to_string()
+            } else {
+                self.prefs.live_reasoning_model.trim().to_string()
+            },
+            continuous_loop: self.prefs.live_continuous_loop,
+            lang: self.tr("en", "fr"),
+            llm: self.llm.clone(),
+            initial_history: history,
+        };
+
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+
+        std::thread::spawn(move || {
+            crate::speech::run_live_voice_session(cfg, cancel, skip, move |event| {
+                deliver(&tx, &ctx, Msg::LiveVoice(event));
             });
+        });
+    }
+
+    pub(super) fn stop_live_session(&mut self) {
+        self.live_cancel.store(true, Ordering::Relaxed);
+        self.live_skip_turn.store(true, Ordering::Relaxed);
+        self.live_running = false;
+        self.live_phase = crate::speech::LiveVoicePhase::Idle;
+        self.live_audio_level = 0.0;
+    }
+
+    pub(super) fn send_live_text_turn(&mut self) {
+        let user_text = self.live_text_input.trim().to_string();
+        if user_text.is_empty() {
+            return;
+        }
+        self.live_text_input.clear();
+        if self.live_running {
+            self.stop_live_session();
+        }
+        self.live_running = true;
+        self.live_error = None;
+        self.live_pending_user = Some(user_text.clone());
+        self.live_phase = crate::speech::LiveVoicePhase::Reasoning;
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let skip = Arc::new(AtomicBool::new(false));
+        self.live_cancel = cancel.clone();
+        self.live_skip_turn = skip.clone();
+
+        let voice_model = if self.prefs.live_voice_model.trim().is_empty() {
+            "gradium/phonon-40m-multilingual".to_string()
+        } else {
+            self.prefs.live_voice_model.trim().to_string()
+        };
+        let reasoning_model = if self.prefs.live_reasoning_model.trim().is_empty() {
+            "LiquidAI/LFM3-1.7B".to_string()
+        } else {
+            self.prefs.live_reasoning_model.trim().to_string()
+        };
+        let lang = self.tr("en", "fr");
+        let history: Vec<(String, String)> = self
+            .live_turns
+            .iter()
+            .map(|t| (t.user_text.clone(), t.reply.clone()))
+            .collect();
+        let llm_cfg = self.llm.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+
+        std::thread::spawn(move || {
+            deliver(
+                &tx,
+                &ctx,
+                Msg::LiveVoice(crate::speech::LiveVoiceEvent::UserTranscript(
+                    user_text.clone(),
+                )),
+            );
+            deliver(
+                &tx,
+                &ctx,
+                Msg::LiveVoice(crate::speech::LiveVoiceEvent::PhaseChanged(
+                    crate::speech::LiveVoicePhase::Reasoning,
+                )),
+            );
+            match crate::speech::query_live_reasoning_model(
+                &history,
+                &user_text,
+                &reasoning_model,
+                &lang,
+                &llm_cfg,
+            ) {
+                Ok((reasoning, reply, model_used)) => {
+                    deliver(
+                        &tx,
+                        &ctx,
+                        Msg::LiveVoice(crate::speech::LiveVoiceEvent::AssistantTurn {
+                            reasoning,
+                            reply: reply.clone(),
+                            model_used,
+                        }),
+                    );
+                    if !cancel.load(Ordering::Relaxed) {
+                        deliver(
+                            &tx,
+                            &ctx,
+                            Msg::LiveVoice(crate::speech::LiveVoiceEvent::PhaseChanged(
+                                crate::speech::LiveVoicePhase::Speaking,
+                            )),
+                        );
+                        let _ = crate::speech::speak_with_phonon_or_fallback(
+                            &reply,
+                            &voice_model,
+                            &lang,
+                            &cancel,
+                            &skip,
+                        );
+                    }
+                    deliver(
+                        &tx,
+                        &ctx,
+                        Msg::LiveVoice(crate::speech::LiveVoiceEvent::Stopped),
+                    );
+                }
+                Err(err) => {
+                    deliver(
+                        &tx,
+                        &ctx,
+                        Msg::LiveVoice(crate::speech::LiveVoiceEvent::Error(err)),
+                    );
+                }
+            }
         });
     }
 
@@ -4197,10 +4410,15 @@ try {{ \
                         }
                     }
                     crate::speech::SpeechUpdate::Transcribing => {
+                        let stt_name = if self.prefs.live_stt_model.trim().is_empty() {
+                            "kyutai/stt-1b-en_fr"
+                        } else {
+                            self.prefs.live_stt_model.trim()
+                        };
                         self.toast(
                             self.tr(
-                                "⏳ Transcribing voice with Qwen/Qwen3-ASR-1.7B…",
-                                "⏳ Transcription vocale avec Qwen/Qwen3-ASR-1.7B en cours…",
+                                &format!("⏳ Transcribing voice with {stt_name}…"),
+                                &format!("⏳ Transcription vocale avec {stt_name} en cours…"),
                             ),
                             false,
                         );
@@ -4227,10 +4445,15 @@ try {{ \
                                         self.set_draft(&curr, combined);
                                     }
                                 }
+                                let stt_name = if self.prefs.live_stt_model.trim().is_empty() {
+                                    "kyutai/stt-1b-en_fr"
+                                } else {
+                                    self.prefs.live_stt_model.trim()
+                                };
                                 self.toast(
                                     self.tr(
-                                        "✓ Voice transcribed (Qwen/Qwen3-ASR-1.7B).",
-                                        "✓ Voix transcrite (Qwen/Qwen3-ASR-1.7B).",
+                                        &format!("✓ Voice transcribed ({stt_name})."),
+                                        &format!("✓ Voix transcrite ({stt_name})."),
                                     ),
                                     false,
                                 );
@@ -4253,6 +4476,50 @@ try {{ \
                                 }
                             }
                         }
+                    }
+                },
+                Msg::LiveVoice(ev) => match ev {
+                    crate::speech::LiveVoiceEvent::PhaseChanged(phase) => {
+                        self.live_phase = phase;
+                        if phase == crate::speech::LiveVoicePhase::Idle {
+                            self.live_audio_level = 0.0;
+                        }
+                    }
+                    crate::speech::LiveVoiceEvent::AudioLevel(level) => {
+                        self.live_audio_level = level;
+                    }
+                    crate::speech::LiveVoiceEvent::UserTranscript(user_text) => {
+                        self.live_pending_user = Some(user_text);
+                    }
+                    crate::speech::LiveVoiceEvent::AssistantTurn {
+                        reasoning,
+                        reply,
+                        model_used,
+                    } => {
+                        let user_text = self
+                            .live_pending_user
+                            .take()
+                            .unwrap_or_else(|| "…".to_string());
+                        self.live_turns.push(LiveTurn {
+                            user_text,
+                            reasoning,
+                            reply,
+                            model_used,
+                        });
+                        if self.live_turns.len() > 40 {
+                            self.live_turns.remove(0);
+                        }
+                    }
+                    crate::speech::LiveVoiceEvent::Error(err) => {
+                        self.live_error = Some(err);
+                        self.live_running = false;
+                        self.live_phase = crate::speech::LiveVoicePhase::Idle;
+                        self.live_audio_level = 0.0;
+                    }
+                    crate::speech::LiveVoiceEvent::Stopped => {
+                        self.live_running = false;
+                        self.live_phase = crate::speech::LiveVoicePhase::Idle;
+                        self.live_audio_level = 0.0;
                     }
                 },
                 Msg::Git(files) => {
@@ -5544,6 +5811,7 @@ impl eframe::App for DesktopApp {
         self.draw_branch_selector_menu(&ctx);
         self.draw_github_connect_modal(&ctx);
         self.draw_dialogs(&ctx);
+        self.draw_live_ai_modal(&ctx);
         self.draw_folder_path_dialog(&ctx);
         // Collects the background Explorer picker (never blocks the frame).
         self.poll_folder_picker(&ctx);
@@ -5672,7 +5940,7 @@ impl eframe::App for DesktopApp {
         if !self.engines.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
-        if self.listening {
+        if self.listening || self.live_running || self.live_mode_open {
             ctx.request_repaint_after(Duration::from_millis(40));
         }
         self.apply_resize_cursor(&ctx);
@@ -5704,6 +5972,8 @@ impl Drop for DesktopApp {
         // Keep the prompt being typed (never sent) across restarts.
         self.stash_current_draft();
         store::save_chat_drafts(&self.chat_drafts);
+        self.live_cancel.store(true, Ordering::Relaxed);
+        self.speech_cancel.store(true, Ordering::Relaxed);
         crate::browser::shutdown();
         for (id, cancel) in &self.engines {
             if self.prefs.auto_resume_interrupted {

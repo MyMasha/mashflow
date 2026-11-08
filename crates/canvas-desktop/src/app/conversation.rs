@@ -2534,16 +2534,22 @@ impl DesktopApp {
                     }
                 }
 
-                // ── Right controls: Voice Dictation (`🎤`) + Circular Terracotta `#D97757` `↑` Send / Stop button ──
+                // ── Right controls: Live Mode (`◉ Direct`) + Voice Dictation (`🎤`) + Circular Terracotta `#D97757` `↑` Send / Stop button ──
                 let send_rect = egui::Rect::from_center_size(
                     egui::pos2(actions_rect.right() - 15.0, actions_rect.center().y),
                     egui::vec2(30.0, 30.0),
                 );
-                let _mic_rect = self.draw_voice_dictation_button(
+                let mic_rect = self.draw_voice_dictation_button(
                     &mut actions,
                     "chat-mic-btn",
                     false,
                     egui::pos2(send_rect.left() - 22.0, actions_rect.center().y),
+                );
+                let _live_rect = self.draw_live_mode_button(
+                    &mut actions,
+                    "chat-live-btn",
+                    mic_rect.left() - 6.0,
+                    actions_rect.center().y,
                 );
                 if running && !self.chat_input.trim_start().starts_with('/') {
                     let stop_resp = actions
