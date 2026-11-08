@@ -227,10 +227,16 @@ impl DesktopApp {
                 rect.center().y,
             );
 
-            // ── Right control: Circular Terracotta `#D97757` `↑` Send button ──
+            // ── Right controls: Voice Dictation (`🎤`) + Circular Terracotta `#D97757` `↑` Send button ──
             let send_rect = egui::Rect::from_center_size(
                 egui::pos2(rect.right() - 15.0, rect.center().y),
                 egui::vec2(30.0, 30.0),
+            );
+            let _mic_rect = self.draw_voice_dictation_button(
+                ui,
+                "home-mic-btn",
+                true,
+                egui::pos2(send_rect.left() - 22.0, rect.center().y),
             );
             if self.is_creating {
                 theme::spinner(

@@ -2918,7 +2918,7 @@ impl DesktopApp {
         }
     }
 
-    fn toggle_speech(&mut self, is_home: bool) {
+    pub(super) fn toggle_speech(&mut self, is_home: bool) {
         if self.listening {
             self.speech_cancel.store(true, Ordering::Relaxed);
             return;
@@ -4186,9 +4186,13 @@ try {{ \
                             format!("{} {}", self.speech_base_text, partial)
                         };
                         if self.listening_home {
-                            self.composer = combined;
+                            self.composer = combined.clone();
+                            self.set_draft(HOME_DRAFT_KEY, combined);
                         } else {
-                            self.chat_input = combined;
+                            self.chat_input = combined.clone();
+                            if let Screen::Conversation(curr) = self.screen.clone() {
+                                self.set_draft(&curr, combined);
+                            }
                         }
                     }
                     crate::speech::SpeechUpdate::Finished(result) => {
@@ -4205,9 +4209,13 @@ try {{ \
                                     format!("{} {}", self.speech_base_text, text)
                                 };
                                 if self.listening_home {
-                                    self.composer = combined;
+                                    self.composer = combined.clone();
+                                    self.set_draft(HOME_DRAFT_KEY, combined);
                                 } else {
-                                    self.chat_input = combined;
+                                    self.chat_input = combined.clone();
+                                    if let Screen::Conversation(curr) = self.screen.clone() {
+                                        self.set_draft(&curr, combined);
+                                    }
                                 }
                             }
                             Err(error) => {

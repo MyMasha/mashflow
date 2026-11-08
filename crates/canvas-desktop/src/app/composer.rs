@@ -580,6 +580,12 @@ impl DesktopApp {
                 false,
             ),
             (
+                "/voice",
+                "🎤 Dictée vocale",
+                "Parler au microphone pour transformer votre voix en phrase en direct (/voice)",
+                false,
+            ),
+            (
                 "/mode",
                 active_mode_badge,
                 "Changer le mode de l'agent et son System Prompt dédié (code, architect, debug, autonomous, fast)",
@@ -769,6 +775,11 @@ impl DesktopApp {
                     target.clear();
                 }
                 self.trigger_enhance_prompt(is_home);
+                true
+            }
+            "/voice" | "/mic" | "/dictee" | "/dictée" => {
+                clear_input(self);
+                self.toggle_speech(is_home);
                 true
             }
             "/mode" | "/modes" => {
@@ -2073,6 +2084,76 @@ impl DesktopApp {
             self.trigger_enhance_prompt(is_home);
         }
         pill_rect
+    }
+
+    pub(super) fn draw_voice_dictation_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        id_salt: &str,
+        is_home: bool,
+        center: egui::Pos2,
+    ) -> egui::Rect {
+        let is_active = self.listening && self.listening_home == is_home;
+        let mic_rect = egui::Rect::from_center_size(center, egui::vec2(30.0, 30.0));
+        let resp = ui
+            .interact(mic_rect, egui::Id::new(id_salt), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(if is_active {
+                self.tr(
+                    "Listening… Speak now (click to stop dictation)",
+                    "Écoute en cours… Parlez maintenant (cliquez pour arrêter la dictée)",
+                )
+            } else {
+                self.tr(
+                    "Voice dictation — Speak to turn your voice into text",
+                    "Dictée vocale — Parler pour transformer votre voix en phrase",
+                )
+            });
+        let hover_t = theme::animate_hover(
+            ui.ctx(),
+            egui::Id::new(("mic-hover", id_salt)),
+            resp.hovered(),
+        );
+        if is_active {
+            let t = ui.input(|i| i.time) as f32;
+            let pulse = (t * 4.5).sin() * 0.5 + 0.5;
+            let pulse_radius = 15.0 + pulse * 3.5;
+            ui.painter().circle_filled(
+                mic_rect.center(),
+                pulse_radius,
+                RED.gamma_multiply(0.18 + (1.0 - pulse) * 0.14),
+            );
+            ui.painter().circle_filled(mic_rect.center(), 15.0, RED);
+            ui.painter().rect_filled(
+                egui::Rect::from_center_size(mic_rect.center(), egui::vec2(8.5, 8.5)),
+                2.0,
+                BASE,
+            );
+            ui.ctx().request_repaint();
+        } else {
+            let bg = theme::lerp_color(
+                egui::Color32::from_rgb(0x20, 0x20, 0x1E),
+                egui::Color32::from_rgb(0x28, 0x26, 0x23),
+                hover_t,
+            );
+            let border = theme::lerp_color(
+                egui::Color32::from_rgb(0x2A, 0x2A, 0x27),
+                GOLD,
+                hover_t,
+            );
+            let icon_col = theme::lerp_color(TEXT_SOFT, GOLD, hover_t);
+            ui.painter().circle_filled(mic_rect.center(), 15.0, bg);
+            ui.painter().circle_stroke(
+                mic_rect.center(),
+                15.0,
+                egui::Stroke::new(1.0, border),
+            );
+            theme::mic(ui.painter(), mic_rect.center(), 15.0, icon_col);
+        }
+        if resp.clicked() {
+            self.toggle_speech(is_home);
+        }
+        mic_rect
     }
 
     pub(super) fn draw_mode_selector_pill(
