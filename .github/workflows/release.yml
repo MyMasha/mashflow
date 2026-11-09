@@ -242,4 +242,20 @@ jobs:
             gh release edit "$TAG" --draft=false --latest || true
           fi
 
+          # Publier aussi l'APK Mobile sur le tag v${MOBILE_VER} pour les appareils qui cherchent /releases/tags/v${MOBILE_VER}
+          MOB_TAG="v${MOBILE_VER}"
+          if [ "$MOB_TAG" != "$TAG" ]; then
+            if ! gh release view "$MOB_TAG" >/dev/null 2>&1; then
+              gh release create "$MOB_TAG" \
+                "$APK_FILE" \
+                "$ZIP_FILE" \
+                --title "MashFlow Mobile v${MOBILE_VER} ( & PC v${PC_VER} )" \
+                --notes "APK Mobile Android v${MOBILE_VER} signé avec le certificat officiel MashFlow (\`$(basename "$APK_FILE")\`)."
+            else
+              gh release delete-asset "$MOB_TAG" "MashFlow-Mobile-1.0.10.apk" -y 2>/dev/null || true
+              gh release delete-asset "$MOB_TAG" "MashFlow-Mobile-1.0.10.zip" -y 2>/dev/null || true
+              gh release upload "$MOB_TAG" "$APK_FILE" "$ZIP_FILE" --clobber
+            fi
+          fi
+
           gh release view "$TAG" --json url,tagName,assets

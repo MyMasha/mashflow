@@ -6,5 +6,5 @@
 /.main-wt
 *.keystore
 *.jks
-mobile/android/debug.keystore
+!mobile/android/debug.keystore
 
