@@ -68,6 +68,38 @@ function describe(res, body, provider, secret = '') {
   return new AIError(redact(message, secret).slice(0, 300), { status: res ? res.status : 0, provider, hint });
 }
 
+/**
+ * Routage automatique du niveau d'effort (Auto ⚡ par défaut).
+ * Si l'utilisateur a verrouillé un niveau dans Settings (`low`, `medium`, `high`, `max`),
+ * on le respecte. En mode `auto`, on analyse la complexité de la demande pour choisir
+ * automatiquement entre rapidité (`low`/`medium`) et réflexion approfondie (`high`/`max`).
+ */
+export function resolveEffort(settings = {}, messages = []) {
+  const configured = String(settings.reasoningEffort || settings.effort || 'auto').toLowerCase();
+  if (configured && configured !== 'auto') {
+    if (['none', 'low', 'medium', 'high', 'max'].includes(configured)) return configured;
+  }
+  const list = Array.isArray(messages) ? messages : [];
+  let lastUserText = '';
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const m = list[i];
+    if (m && m.role !== 'assistant' && typeof m.content === 'string' && m.content.trim()) {
+      lastUserText = m.content.trim();
+      break;
+    }
+  }
+  if (!lastUserText) return 'medium';
+  const len = lastUserText.length;
+  const hasCodeOrTrace = /```|Traceback|Error:|Exception|\bfunction\b|\bclass\b|\bimpl\b|\basync\b/i.test(lastUserText);
+  const hasDeepKeywords = /\b(architecture|refactor\w*|optimis\w*|debug\w*|corrige\w*|analyse\w*|pourquoi|étape par étape|step by step|security|sécurité|performance|complex\w*)\b/i.test(
+    lastUserText,
+  );
+  if (len > 700 || (hasCodeOrTrace && hasDeepKeywords && len > 260)) return 'max';
+  if (len > 220 || hasCodeOrTrace || hasDeepKeywords) return 'high';
+  if (len < 35) return 'low';
+  return 'medium';
+}
+
 /** Construit la requête HTTP du fournisseur. Exporté pour les tests. */
 export function buildRequest(settings, { system = '', messages = [], maxTokens = 1024, temperature = 0.4 } = {}) {
   const provider = String(settings.aiProvider || 'gemini');

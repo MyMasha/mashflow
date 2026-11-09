@@ -511,11 +511,13 @@ test('5. Logo sans contour blanc (adaptive-icon #000000) et indexation recherche
   assert.match(adaptive, /@drawable\/ic_launcher_foreground/);
 });
 
-test('6. Nouvelle UI (v1.0.7) : sélecteur de projet This PC & GitHub sur la base + bouton "+" dépliable à gauche du modèle + niveau d’effort à droite du modèle', async () => {
+test('6. Nouvelle UI épurée (v1.0.11) : composer désencombré sans bouton Effort, routage Auto par défaut (modifiable dans Settings) et bouton Nouveau chat dans la barre de statut du haut', async () => {
   const { window, restore } = mountDom();
   try {
     const stateMod = await import('../app/js/lib/state.js');
+    const aiMod = await import('../app/js/lib/ai.js');
     const chatMod = await import('../app/js/ui/screens/chat.js');
+    const settingsMod = await import('../app/js/ui/screens/settings.js');
 
     window.localStorage.clear();
     const settings = {
@@ -524,8 +526,20 @@ test('6. Nouvelle UI (v1.0.7) : sélecteur de projet This PC & GitHub sur la bas
       githubRepo: 'MyMasha/mashflow',
       githubBranch: 'main',
       aiModel: 'gemini-2.5-flash',
-      reasoningEffort: 'high',
     };
+    assert.equal(settings.reasoningEffort, 'auto', 'le niveau d’effort est en routage automatique par défaut');
+
+    // Routage automatique de l'effort selon la complexité du message
+    assert.equal(aiMod.resolveEffort(settings, [{ role: 'user', content: 'Salut !' }]), 'low');
+    assert.equal(
+      aiMod.resolveEffort(settings, [{ role: 'user', content: 'Peux-tu me donner un exemple de composant bouton en CSS ?' }]),
+      'medium',
+    );
+    assert.equal(
+      aiMod.resolveEffort(settings, [{ role: 'user', content: 'Analyse l’architecture et corrige le bug dans ce code :\n```js\nfunction test() {}\n```' }]),
+      'high',
+    );
+
     const savedPatches = [];
     const app = {
       mode: 'github',
@@ -533,6 +547,10 @@ test('6. Nouvelle UI (v1.0.7) : sélecteur de projet This PC & GitHub sur la bas
       conversations: [],
       settings,
       saveSettings(next) {
+        savedPatches.push(next);
+        Object.assign(app.settings, next);
+      },
+      setSettings(next) {
         savedPatches.push(next);
         Object.assign(app.settings, next);
       },
@@ -560,19 +578,31 @@ test('6. Nouvelle UI (v1.0.7) : sélecteur de projet This PC & GitHub sur la bas
     assert.equal(projMenu.hidden, true, 'sélectionner un dossier referme le menu');
     assert.equal(app.settings.workingDir, '~/Desktop/MashFlow-Mobile');
 
-    // 2. Dans le composer : [+] à gauche du modèle, [Modèle] au centre, [Effort] à droite du modèle
+    // 2. Dans le composer : [+] à gauche du modèle, [Modèle], AUCUN bouton Effort ni Nouveau chat dans la barre de saisie
     const row = root.querySelector('.composer__row');
     const plusBtn = row.querySelector('[data-testid="chat-plus-btn"]');
     const modelBtn = row.querySelector('[data-testid="chat-model-btn"]');
-    const effortBtn = row.querySelector('[data-testid="chat-effort-btn"]');
-    assert.ok(plusBtn && modelBtn && effortBtn, 'boutons +, Modèle et Effort présents dans la barre du composer');
+    const effortBtnInRow = row.querySelector('[data-testid="chat-effort-btn"]');
+    const newBtnInRow = row.querySelector('[data-testid="chat-new-btn"]');
+    const enhanceBtn = row.querySelector('[data-testid="chat-enhance-btn"]');
+    const voiceBtn = row.querySelector('[data-testid="chat-voice-btn"]');
+
+    assert.ok(plusBtn && modelBtn && enhanceBtn && voiceBtn, 'boutons +, Modèle, Améliorer et Dictée vocale présents dans le composer');
+    assert.equal(effortBtnInRow, null, 'le bouton Effort a été retiré du composer pour désencombrer l’interface');
+    assert.equal(newBtnInRow, null, 'le bouton Nouveau chat a été retiré de la barre de saisie du bas');
+
+    // Le bouton Nouveau chat et le badge Effort Auto sont dans la barre de statut du haut (.chat-statusline)
+    const statusLine = root.querySelector('.chat-statusline');
+    const newBtnTop = statusLine.querySelector('[data-testid="chat-new-btn"]');
+    const effortBadgeTop = statusLine.querySelector('[data-testid="chat-effort-routing-badge"]');
+    assert.ok(newBtnTop, 'le bouton Nouveau chat est placé clairement dans la barre supérieure de la conversation');
+    assert.ok(effortBadgeTop, 'le badge de routage d’effort est affiché dans la barre supérieure');
+    assert.match(effortBadgeTop.textContent, /Auto/i);
 
     const rowChildren = row.children;
     const plusIdx = rowChildren.indexOf(plusBtn);
     const modelIdx = rowChildren.indexOf(modelBtn);
-    const effortIdx = rowChildren.indexOf(effortBtn);
     assert.ok(plusIdx < modelIdx, 'le bouton "+" est placé à gauche du modèle');
-    assert.ok(modelIdx < effortIdx, 'le sélecteur de niveau d’effort est placé à droite du modèle');
 
     // 3. Vue dépliée du menu "+" (fichier, dossier, url, image)
     const plusMenu = root.querySelector('[data-testid="chat-plus-menu"]');
@@ -582,18 +612,18 @@ test('6. Nouvelle UI (v1.0.7) : sélecteur de projet This PC & GitHub sur la bas
     const plusKinds = plusMenu.querySelectorAll('[data-plus-kind]').map((n) => n.dataset.plusKind);
     assert.deepEqual(plusKinds, ['file', 'folder', 'url', 'image'], 'les 4 entrées (fichier, dossier, url, image) sont présentes');
 
-    // 4. Sélecteur de niveau d'effort à droite du modèle
-    const effortMenu = root.querySelector('[data-testid="chat-effort-menu"]');
-    assert.match(effortBtn.textContent, /Effort : Élevé/);
-    effortBtn.dispatchEvent(new window.Event('click'));
-    assert.equal(plusMenu.hidden, true, 'ouvrir le menu Effort referme le menu "+"');
-    assert.equal(effortMenu.hidden, false, 'le menu Effort est déplié');
+    // 4. Modification de l'effort uniquement dans Settings
+    const settingsRoot = settingsMod.render(app);
+    const effortGrid = settingsRoot.querySelector('[data-testid="settings-effort-grid"]');
+    assert.ok(effortGrid, 'la grille de réglage de l’effort est disponible dans Settings');
+    const autoBtn = effortGrid.querySelector('[data-effort="auto"]');
+    const maxBtn = effortGrid.querySelector('[data-effort="max"]');
+    assert.ok(autoBtn && maxBtn, 'options Auto et Max présentes dans Settings');
+    assert.equal(autoBtn.dataset.active, 'true', 'Auto est sélectionné par défaut dans Settings');
 
-    const maxBtn = effortMenu.querySelector('[data-effort="max"]');
-    assert.ok(maxBtn, 'option Max présente dans le menu Effort');
     maxBtn.dispatchEvent(new window.Event('click'));
-    assert.equal(app.settings.reasoningEffort, 'max', 'le niveau d’effort est sauvegardé');
-    assert.match(effortBtn.textContent, /Effort : Max/, 'le libellé du bouton Effort est mis à jour');
+    assert.equal(app.settings.reasoningEffort, 'max', 'l’utilisateur peut modifier l’effort dans Settings');
+    assert.equal(aiMod.resolveEffort(app.settings, [{ role: 'user', content: 'Salut' }]), 'max', 'l’effort verrouillé dans Settings prend le dessus sur le routage auto');
 
     chatMod.destroy();
   } finally {
@@ -672,15 +702,15 @@ test('7. OAuth 2.0 + PKCE (comptes web Google/Claude/OpenAI/OpenRouter), /v1/mod
     assert.ok(cards.length >= 4, 'les cartes d’extensions sont affichées sur plusieurs colonnes');
     customizeMod.destroy();
 
-    // 5. Vérifier la séparation des versions Mobile (1.0.10) vs PC Desktop (1.0.29)
+    // 5. Vérifier la séparation des versions Mobile (1.0.11) vs PC Desktop (1.0.32)
     const updaterMod = await import('../app/js/lib/updater.js');
-    assert.equal(updaterMod.FALLBACK_VERSION, '1.0.10', 'la version Mobile est gérée indépendamment');
-    assert.equal(updaterMod.DESKTOP_VERSION, '1.0.29', 'la version PC Desktop est séparée de la version Mobile');
+    assert.equal(updaterMod.FALLBACK_VERSION, '1.0.11', 'la version Mobile est gérée indépendamment');
+    assert.equal(updaterMod.DESKTOP_VERSION, '1.0.32', 'la version PC Desktop est séparée de la version Mobile');
     const mobVerBadge = settingsRoot.querySelector('[data-testid="settings-version-mobile"]');
     const pcVerBadge = settingsRoot.querySelector('[data-testid="settings-version-pc"]');
     assert.ok(mobVerBadge && pcVerBadge, 'les badges de version Mobile et PC sont affichés séparément');
-    assert.match(mobVerBadge.textContent, /Mobile v1\.0\.10/);
-    assert.match(pcVerBadge.textContent, /PC v1\.0\.29/);
+    assert.match(mobVerBadge.textContent, /Mobile v1\.0\.11/);
+    assert.match(pcVerBadge.textContent, /PC v1\.0\.32/);
 
     // 6. Vérifier que le sélecteur de projet est en bas du composer et que le bouton branche ouvre le menu des branches
     const chatMod = await import('../app/js/ui/screens/chat.js');

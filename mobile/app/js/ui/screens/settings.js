@@ -22,7 +22,7 @@ import { canInstallApk, openInstallPermission, copyText, readClipboardText, appV
 
 const { t, LANGUAGES } = i18n;
 
-const EFFORTS = ['none', 'low', 'medium', 'high', 'max'];
+const EFFORTS = ['auto', 'none', 'low', 'medium', 'high', 'max'];
 const AGENT_MODES = ['code', 'architect', 'debug', 'autonomous', 'fast'];
 
 const PROVIDER_SHORT = {
@@ -682,12 +682,18 @@ function aiRows(app, silent, s, heroBadge) {
   });
 
   const effortOptions = [
+    ['auto', 'Auto ⚡'],
     ['low', 'Bas'],
     ['medium', 'Moyen'],
     ['high', 'Élevé'],
     ['max', 'Max'],
   ];
-  let currentEffort = s.reasoningEffort || (EFFORTS.includes(s.effort) && s.effort !== 'none' ? s.effort : 'high');
+  let currentEffort = s.reasoningEffort || 'auto';
+  const effortHint = el('div', {
+    class: 'field__hint dim',
+    style: { marginTop: '4px' },
+    dataset: { testid: 'settings-effort-hint' },
+  });
   const effortGrid = el('div', { class: 'provider-grid', dataset: { testid: 'settings-effort-grid' } });
   const paintEffortGrid = () => {
     clear(effortGrid);
@@ -709,6 +715,10 @@ function aiRows(app, silent, s, heroBadge) {
         ),
       );
     }
+    effortHint.textContent =
+      currentEffort === 'auto'
+        ? 'Routage automatique actif : adapte la réflexion (Bas → Max) selon la complexité de ta demande.'
+        : `Effort verrouillé sur « ${effortOptions.find(([k]) => k === currentEffort)?.[1] || currentEffort} » (désactive le routage auto).`;
   };
   paintEffortGrid();
 
@@ -722,7 +732,7 @@ function aiRows(app, silent, s, heroBadge) {
       modelChips,
       el('div', { class: 'row', style: { gap: '6px', alignItems: 'center' } }, fetchModelsBtn, testBtn),
     ),
-    field(t('settings.effort'), effortGrid),
+    field(t('settings.effort'), el('div', { class: 'col', style: { gap: '4px' } }, effortGrid, effortHint)),
     status,
     moreDrawer('Options avancées (Modèle, URL)', [
       field(t('settings.aiProvider'), providerSelect),

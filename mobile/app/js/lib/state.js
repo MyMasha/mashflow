@@ -78,7 +78,8 @@ export function defaultSettings() {
     // --- agent preferences (mirrors the desktop composer pills) ---
     model: '',
     provider: '',
-    effort: 'medium',           // none | low | medium | high | max
+    effort: 'medium',           // auto | none | low | medium | high | max
+    reasoningEffort: 'auto',    // routage automatique par défaut (modifiable dans Settings)
     agentMode: 'code',          // code | architect | debug | autonomous | fast
 
     // --- shell ---
@@ -229,7 +230,7 @@ function sameSettings(a, b) {
   }
 }
 
-const EFFORTS = ['none', 'low', 'medium', 'high', 'max'];
+export const EFFORTS = ['auto', 'none', 'low', 'medium', 'high', 'max'];
 const AGENT_MODES = ['code', 'architect', 'debug', 'autonomous', 'fast'];
 const THEMES = ['dark', 'light'];
 const LANGS = ['fr', 'en'];
@@ -279,6 +280,7 @@ export function sanitizeSettings(input) {
     model: str(s.model),
     provider: str(s.provider),
     effort: oneOf(s.effort, EFFORTS, 'medium'),
+    reasoningEffort: oneOf(s.reasoningEffort, EFFORTS, 'auto'),
     agentMode: oneOf(s.agentMode, AGENT_MODES, 'code'),
     aiProvider: oneOf(s.aiProvider, AI_PROVIDERS, 'gemini'),
     aiApiKey: str(s.aiApiKey).trim(),

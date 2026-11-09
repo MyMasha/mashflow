@@ -590,6 +590,7 @@ export function render(app, params) {
     sendBtn: null,
     stopBtn: null,
     enhanceBtn: null,
+    newChatBtn: null,
   };
 
   /* ------------------------------------------------------------- composer --- */
@@ -635,26 +636,102 @@ export function render(app, params) {
   const enhanceBtn = el(
     'button',
     {
-      class: 'iconbtn iconbtn--sm',
+      type: 'button',
+      class: 'chipbtn chat-enhance-btn',
+      dataset: { testid: 'chat-enhance-btn' },
       title: t('composer.enhance'),
       'aria-label': t('composer.enhance'),
       onclick: () => enhance(),
     },
-    iconEl('sparkles', 16),
+    iconEl('sparkles', 14),
+    el('span', { class: 'composer-btn-label', text: 'Améliorer' }),
   );
 
+  let speechRec = null;
+  let isListening = false;
+  const voiceBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'iconbtn iconbtn--sm chat-voice-btn',
+      dataset: { testid: 'chat-voice-btn', listening: 'false' },
+      title: t('composer.voice'),
+      'aria-label': t('composer.voice'),
+      onclick: () => toggleVoiceDictation(),
+    },
+    iconEl('mic', 16),
+  );
+
+  function toggleVoiceDictation() {
+    const SR =
+      typeof window !== 'undefined' && (window.SpeechRecognition || window.webkitSpeechRecognition);
+    if (!SR) {
+      toast(t('home.voiceUnavailable'), 'info', 2800);
+      return;
+    }
+    if (isListening && speechRec) {
+      try {
+        speechRec.stop();
+      } catch {
+        /* ignore */
+      }
+      isListening = false;
+      voiceBtn.dataset.listening = 'false';
+      return;
+    }
+    try {
+      const rec = new SR();
+      rec.lang = (settings.language || 'fr') === 'en' ? 'en-US' : 'fr-FR';
+      rec.interimResults = false;
+      rec.maxAlternatives = 1;
+      rec.onresult = (ev) => {
+        const transcript = ev.results?.[0]?.[0]?.transcript || '';
+        if (transcript.trim()) {
+          input.value = input.value.trim() ? `${input.value.trim()} ${transcript.trim()}` : transcript.trim();
+          autosize();
+          input.focus();
+        }
+      };
+      rec.onerror = (ev) => {
+        const code = (ev && ev.error) || 'error';
+        if (code === 'not-allowed' || code === 'service-not-allowed') toast(t('home.voiceDenied'), 'error', 3200);
+        else if (code === 'no-speech') toast(t('home.voiceNoSpeech'), 'info', 2200);
+        else toast(t('home.voiceError', { code }), 'error', 2600);
+      };
+      rec.onend = () => {
+        isListening = false;
+        voiceBtn.dataset.listening = 'false';
+      };
+      speechRec = rec;
+      isListening = true;
+      voiceBtn.dataset.listening = 'true';
+      toast(t('home.voiceListening'), 'info', 2000);
+      rec.start();
+    } catch {
+      isListening = false;
+      voiceBtn.dataset.listening = 'false';
+      toast(t('home.voiceUnavailable'), 'info', 2600);
+    }
+  }
+
+  /* Bouton « Nouveau chat » déplacé dans la barre d'en-tête de la conversation (statusLine)
+   * pour ne plus surcharger la barre de saisie du bas ni être confondu avec le bouton « + » (Joindre). */
   const newChatBtn = el(
     'button',
     {
-      class: 'chipbtn',
-      title: t('chat.newConv'),
+      type: 'button',
+      class: 'chipbtn chat-new-btn',
+      dataset: { testid: 'chat-new-btn' },
+      title: 'Démarrer une nouvelle conversation vide',
       'aria-label': t('chat.newConv'),
       onclick: () => {
         app.currentId = '';
         state.id = '';
+        state.statusSig = '';
         loadLocal();
         if (location.hash !== '#/chat') app.navigate('#/chat');
         input.focus();
+        toast(tk('chat.newStarted', 'Nouvelle conversation prête', 'New conversation ready'), 'ok', 1500);
       },
     },
     iconEl('plus', 13),
@@ -683,11 +760,6 @@ export function render(app, params) {
     hidden: true,
     dataset: { testid: 'chat-plus-menu' },
   });
-  const effortMenu = el('div', {
-    class: 'chat-popup-menu chat-effort-menu hidden',
-    hidden: true,
-    dataset: { testid: 'chat-effort-menu' },
-  });
   const modelMenu = el('div', {
     class: 'chat-popup-menu chat-model-menu hidden',
     hidden: true,
@@ -695,7 +767,7 @@ export function render(app, params) {
   });
 
   function closeAllComposerMenus(except = null) {
-    for (const m of [plusMenu, effortMenu, modelMenu]) {
+    for (const m of [plusMenu, modelMenu]) {
       if (m !== except) setMenuHidden(m, true);
     }
   }
@@ -708,7 +780,7 @@ export function render(app, params) {
   }
 
   append(plusMenu, [
-    el('div', { class: 'chat-popup-menu__title', text: 'Ajouter au contexte (+)' }),
+    el('div', { class: 'chat-popup-menu__title', text: 'Joindre au message (+)' }),
     el(
       'button',
       {
@@ -770,8 +842,8 @@ export function render(app, params) {
       type: 'button',
       class: 'chipbtn chat-plus-btn',
       dataset: { testid: 'chat-plus-btn' },
-      title: 'Ajouter un fichier, dossier ou URL (+)',
-      'aria-label': 'Ajouter un fichier, dossier ou URL (+)',
+      title: 'Joindre un fichier, dossier, image ou URL (+)',
+      'aria-label': 'Joindre un fichier, dossier, image ou URL (+)',
       onclick: () => {
         const willOpen = Boolean(plusMenu.hidden);
         closeAllComposerMenus(plusMenu);
@@ -832,6 +904,8 @@ export function render(app, params) {
     clear(modelMenu);
     const provModels = liveModelsCache[currentProvider] || DEFAULT_MODELS_BY_PROV[currentProvider] || ['gemini-2.5-flash', 'gemini-2.5-pro', 'gpt-4o', 'claude-3-7-sonnet'];
     const authInfo = ai.providerAuthInfo(currentProvider);
+    const activeEffortPref = (app && app.settings && app.settings.reasoningEffort) || settings.reasoningEffort || 'auto';
+    const effortSummary = activeEffortPref === 'auto' ? 'Auto ⚡ (Routage)' : activeEffortPref;
     const provBar = el(
       'div',
       { class: 'row', style: { gap: '4px', flexWrap: 'wrap', padding: '4px 6px' } },
@@ -918,13 +992,14 @@ export function render(app, params) {
         {
           type: 'button',
           class: 'chat-popup-menu__item',
+          dataset: { testid: 'chat-settings-effort-link' },
           onclick: () => {
             closeAllComposerMenus();
             app.navigate('#/settings');
           },
         },
         iconEl('settings', 14),
-        el('span', { text: 'Configurer le modèle & la clé API…' }),
+        el('span', { text: `Réglages IA & Effort (${effortSummary})…` }),
       ),
     ]);
   }
@@ -947,67 +1022,11 @@ export function render(app, params) {
     el('span', { text: '▾' }),
   );
 
-  /* --- 3) Effort Level Selector (to the right of the model) --- */
-  const EFFORT_LEVELS = [
-    { id: 'low', label: 'Bas' },
-    { id: 'medium', label: 'Moyen' },
-    { id: 'high', label: 'Élevé' },
-    { id: 'max', label: 'Max' },
-  ];
-  let currentEffort = settings.reasoningEffort || 'high';
-  const effortLabelFor = (id) => {
-    const found = EFFORT_LEVELS.find((e) => e.id === id) || EFFORT_LEVELS[2];
-    return `Effort : ${found.label} ▾`;
-  };
-  const effortBtnLabel = el('span', { text: effortLabelFor(currentEffort) });
-
-  function renderEffortMenu() {
-    clear(effortMenu);
-    append(effortMenu, [
-      el('div', { class: 'chat-popup-menu__title', text: "Niveau d'effort" }),
-      ...EFFORT_LEVELS.map((ef) =>
-        el(
-          'button',
-          {
-            type: 'button',
-            class: 'chat-popup-menu__item',
-            dataset: { effort: ef.id, active: String(currentEffort === ef.id) },
-            onclick: () => {
-              currentEffort = ef.id;
-              effortBtnLabel.textContent = effortLabelFor(ef.id);
-              persistPatch({ reasoningEffort: ef.id, effort: ef.id });
-              closeAllComposerMenus();
-              renderEffortMenu();
-            },
-          },
-          el('span', { text: ef.label }),
-          currentEffort === ef.id ? el('span', { class: 'chat-popup-menu__check', text: '✓' }) : null,
-        ),
-      ),
-    ]);
-  }
-  renderEffortMenu();
-
-  const effortBtn = el(
-    'button',
-    {
-      type: 'button',
-      class: 'chipbtn chat-effort-btn',
-      dataset: { testid: 'chat-effort-btn' },
-      title: "Régler le niveau d'effort",
-      onclick: () => {
-        const willOpen = Boolean(effortMenu.hidden);
-        closeAllComposerMenus(effortMenu);
-        setMenuHidden(effortMenu, !willOpen);
-      },
-    },
-    effortBtnLabel,
-  );
-
   state.nodes.input = input;
   state.nodes.sendBtn = sendBtn;
   state.nodes.stopBtn = stopBtn;
   state.nodes.enhanceBtn = enhanceBtn;
+  state.nodes.newChatBtn = newChatBtn;
 
   const composer = el(
     'div',
@@ -1015,17 +1034,15 @@ export function render(app, params) {
     hiddenFileInput,
     plusMenu,
     modelMenu,
-    effortMenu,
     input,
     el(
       'div',
       { class: 'composer__row' },
       plusBtn,
       modelBtn,
-      effortBtn,
-      newChatBtn,
       el('div', { class: 'spacer' }),
       enhanceBtn,
+      voiceBtn,
       stopBtn,
       sendBtn,
     ),
@@ -1171,11 +1188,14 @@ export function render(app, params) {
           role: e.source === 'user' ? 'user' : 'assistant',
           content: String(e.message || e.content || ''),
         }));
+      const routedEffort = ai.resolveEffort(convSettings, history);
+      const tokenBudgetByEffort = { none: 1024, low: 1024, medium: 2048, high: 4096, max: 8192 };
+      const maxTokens = tokenBudgetByEffort[routedEffort] || 2048;
       const repoCtx = convSettings.githubRepo ? `Active project/repository: ${convSettings.githubRepo} (${convSettings.githubBranch || 'main'}).` : '';
       const system = [
         'You are MashFlow AI, an expert coding and software engineering assistant running live on mobile.',
         repoCtx,
-        `Agent mode: ${convSettings.agentMode || 'code'}. Answer clearly in the user's language using concise Markdown.`,
+        `Agent mode: ${convSettings.agentMode || 'code'}. Reasoning effort: ${routedEffort}. Answer clearly in the user's language using concise Markdown.`,
       ]
         .filter(Boolean)
         .join(' ');
@@ -1183,7 +1203,7 @@ export function render(app, params) {
       const reply = await ai.chat(convSettings, {
         system,
         messages: history,
-        maxTokens: 2048,
+        maxTokens,
         signal: ctrl ? ctrl.signal : undefined,
       });
       if (gen !== state.gen) return;
@@ -1679,9 +1699,10 @@ function paintStatus(statusLine = state.nodes && state.nodes.statusLine) {
   const running = status === 'running';
   const updated = meta.updated_at || meta.updatedAt || '';
   const when = updated ? relTime(updated) : '';
+  const curEffort = (state.app && state.app.settings && state.app.settings.reasoningEffort) || 'auto';
   // signature : rien n'a bougé -> on ne reconstruit pas la ligne (et on ne casse
   // pas l'animation du point à chaque poll)
-  const sig = [status, meta.llm_model || '', state.total, when, state.error].join('|');
+  const sig = [status, meta.llm_model || '', curEffort, state.total, when, state.error].join('|');
   if (sig === state.statusSig && statusLine.firstChild) {
     setRunButtons(running);
     return;
@@ -1700,12 +1721,29 @@ function paintStatus(statusLine = state.nodes && state.nodes.statusLine) {
             : '';
 
   const dotClass = status === 'error' ? 'error' : running || status === 'finished' ? 'ok' : 'idle';
-  statusLine.appendChild(el('span', { class: `dot dot--${dotClass}${running ? ' dot--pulse' : ''}` }));
-  if (label) statusLine.appendChild(el('span', { text: label }));
-  if (meta.llm_model) statusLine.appendChild(el('span', { class: 'dim', text: meta.llm_model }));
-  if (state.total) statusLine.appendChild(el('span', { class: 'dim', text: `${state.total} ev.` }));
-  if (when) statusLine.appendChild(el('span', { class: 'dim', text: when }));
-  if (state.error) statusLine.appendChild(el('span', { style: { color: 'var(--danger)' }, text: state.error }));
+  const leftGroup = el(
+    'div',
+    { class: 'chat-statusline__info' },
+    el('span', { class: `dot dot--${dotClass}${running ? ' dot--pulse' : ''}` }),
+  );
+  if (label) leftGroup.appendChild(el('span', { text: label }));
+  if (meta.llm_model) leftGroup.appendChild(el('span', { class: 'dim', text: meta.llm_model }));
+  leftGroup.appendChild(
+    el('span', {
+      class: 'chat-effort-badge',
+      dataset: { testid: 'chat-effort-routing-badge', effort: curEffort },
+      title: "Effort de raisonnement (modifiable dans Réglages)",
+      text: curEffort === 'auto' ? '⚡ Auto' : `⚡ ${curEffort}`,
+    }),
+  );
+  if (state.total) leftGroup.appendChild(el('span', { class: 'dim', text: `${state.total} ev.` }));
+  if (when) leftGroup.appendChild(el('span', { class: 'dim', text: when }));
+  if (state.error) leftGroup.appendChild(el('span', { style: { color: 'var(--danger)' }, text: state.error }));
+
+  statusLine.appendChild(leftGroup);
+  if (state.nodes.newChatBtn) {
+    statusLine.appendChild(state.nodes.newChatBtn);
+  }
 
   setRunButtons(running);
 }
