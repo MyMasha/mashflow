@@ -729,4 +729,289 @@ test('7. OAuth 2.0 + PKCE (comptes web Google/Claude/OpenAI/OpenRouter), /v1/mod
   }
 });
 
+test('8. Catégorie 7 (61–70) : Intégration Git & GitHub (commit IA #61, branches #62, rerun CI #63, diagnostic CI #64, PRs #65, issue->agent #66, graphe commits #67, stash #68, conflits #69, dépôts favoris #70)', async () => {
+  const apiCalls = [];
+  const jsonResp = (status, data) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: () => 'application/json' },
+    json: async () => data,
+    text: async () => JSON.stringify(data),
+  });
+  const { window, restore } = mountDom(async (url, init = {}) => {
+    const u = String(url);
+    apiCalls.push({ url: u, method: init.method || 'GET', body: init.body ? JSON.parse(init.body) : null });
+    if (u.endsWith('/git/ref/heads/main')) {
+      return jsonResp(200, { object: { sha: 'abc1234567890' } });
+    }
+    if (u.endsWith('/git/refs') && init.method === 'POST') {
+      return jsonResp(201, { ref: 'refs/heads/feat/test', object: { sha: 'abc1234567890' } });
+    }
+    if (u.includes('/actions/runs/99/rerun')) {
+      return jsonResp(201, { ok: true });
+    }
+    if (u.includes('/actions/runs/99/jobs')) {
+      return jsonResp(200, {
+        jobs: [
+          {
+            id: 1,
+            name: 'build-apk',
+            status: 'completed',
+            conclusion: 'failure',
+            html_url: 'https://github.com/MyMasha/mashflow/runs/1',
+            steps: [
+              { name: 'Checkout', status: 'completed', conclusion: 'success' },
+              { name: 'Sign APK', status: 'completed', conclusion: 'failure' },
+            ],
+          },
+        ],
+      });
+    }
+    if (u.includes('/pulls/42/merge') && init.method === 'PUT') {
+      return jsonResp(200, { merged: true, sha: 'mergedsha123', message: 'Pull Request successfully merged' });
+    }
+    if (u.includes('/pulls') && (!init.method || init.method === 'GET')) {
+      return jsonResp(200, [
+        { number: 42, title: 'feat: mobile OTA', state: 'open', head: { ref: 'mobile' }, base: { ref: 'main' }, user: { login: 'MyMasha' } },
+      ]);
+    }
+    if (u.includes('/pulls') && init.method === 'POST') {
+      return jsonResp(201, { number: 43, title: 'feat: new PR', html_url: 'https://github.com/MyMasha/mashflow/pull/43', state: 'open' });
+    }
+    return jsonResp(200, {});
+  });
+
+  try {
+    const ghMod = await import('../app/js/lib/github-client.js');
+    const aiMod = await import('../app/js/lib/ai.js');
+    const stateMod = await import('../app/js/lib/state.js');
+    const ghScreen = await import('../app/js/ui/screens/github.js');
+
+    // #61: Génération de message de commit par IA (et fallback conventionnel)
+    const msg = await aiMod.generateCommitMessage(
+      { aiApiKey: '' },
+      { path: 'mobile/app/js/main.js', oldContent: 'const a = 1;\n', newContent: 'const a = 1;\nconst b = 2;\n' },
+    );
+    assert.match(msg, /^(feat|chore)\(main(\.js)?\):/, 'génère un message Conventional Commits pertinent (#61)');
+
+    const gh = new ghMod.GitHubClient({ token: 'ghp_test123', fetchImpl: window.fetch });
+
+    // #62: Création de branche à la volée
+    const branchRes = await gh.createBranch('MyMasha/mashflow', { newBranch: 'feat/test', fromBranch: 'main' });
+    assert.equal(branchRes.branch, 'feat/test');
+    assert.equal(branchRes.sha, 'abc1234567890');
+
+    // #63: Relance d'un workflow échoué en 1 tap
+    const rerunRes = await gh.rerunWorkflow('MyMasha/mashflow', 99, { failedOnly: true });
+    assert.ok(rerunRes !== undefined);
+    assert.ok(apiCalls.some((c) => c.url.includes('/actions/runs/99/rerun-failed-jobs') && c.method === 'POST'));
+
+    // #64: Diagnostic IA des échecs CI
+    const diag = await gh.failedRunSummary('MyMasha/mashflow', 99);
+    assert.equal(diag.failedJobs.length, 1);
+    assert.match(diag.summary, /build-apk/);
+    assert.match(diag.summary, /Sign APK/);
+
+    // #65: Pull Requests (liste, création, fusion)
+    const prs = await gh.pulls('MyMasha/mashflow');
+    assert.equal(prs.length, 1);
+    assert.equal(prs[0].number, 42);
+    const createdPr = await gh.createPullRequest('MyMasha/mashflow', { title: 'feat: new PR', head: 'mobile', base: 'main' });
+    assert.equal(createdPr.number, 43);
+    const mergedPr = await gh.mergePullRequest('MyMasha/mashflow', 42, { mergeMethod: 'squash' });
+    assert.equal(mergedPr.merged, true);
+
+    // #67: Graphe de l'historique des commits
+    const graph = ghMod.formatCommitGraph([
+      { sha: '1111111deadbeef', message: 'Merge pull request #1\n\ndetails', parents: ['aaa', 'bbb'] },
+      { sha: '2222222deadbeef', message: 'feat: initial commit', parents: ['aaa'] },
+    ]);
+    assert.equal(graph[0].isMerge, true);
+    assert.equal(graph[0].graphGlyph, '◆─╮');
+    assert.equal(graph[1].graphGlyph, '├─');
+
+    // #68: Git Stash / Stash Pop
+    const pushed = stateMod.pushStashItem({ message: 'WIP: test stash' });
+    assert.equal(pushed.message, 'WIP: test stash');
+    assert.equal(stateMod.loadStashStack().length, 1);
+    const popped = stateMod.popStashItem();
+    assert.equal(popped.message, 'WIP: test stash');
+    assert.equal(stateMod.loadStashStack().length, 0);
+
+    // #69: Détection et résolution de conflits Git
+    const conflicted = [
+      'line 1',
+      '<<<<<<< HEAD',
+      'const mode = "pc";',
+      '=======',
+      'const mode = "github";',
+      '>>>>>>> mobile',
+      'line 2',
+    ].join('\n');
+    const blocks = ghMod.detectMergeConflicts(conflicted);
+    assert.equal(blocks.length, 1);
+    assert.equal(blocks[0].currentLabel, 'HEAD');
+    assert.equal(blocks[0].incomingLabel, 'mobile');
+    const resolvedCurrent = ghMod.resolveConflictBlock(conflicted, 0, 'current');
+    assert.ok(resolvedCurrent.includes('const mode = "pc";') && !resolvedCurrent.includes('<<<<<<<'));
+    const resolvedIncoming = ghMod.resolveConflictBlock(conflicted, 0, 'incoming');
+    assert.ok(resolvedIncoming.includes('const mode = "github";') && !resolvedIncoming.includes('>>>>>>>'));
+
+    // #70: Multi-Dépôts Favoris (Switch Rapide)
+    let settings = stateMod.defaultSettings();
+    const s1 = stateMod.toggleFavoriteRepo({ ...settings, favoriteRepos: [] }, 'MyMasha/mashflow');
+    assert.deepEqual(s1.favoriteRepos, ['MyMasha/mashflow']);
+    const s2 = stateMod.toggleFavoriteRepo(s1, 'MyMasha/mashflow-mobile');
+    assert.deepEqual(s2.favoriteRepos, ['MyMasha/mashflow-mobile', 'MyMasha/mashflow']);
+
+    const app = {
+      mode: 'github',
+      gh,
+      settings: { ...s2, githubToken: 'ghp_test123', githubRepo: 'MyMasha/mashflow' },
+      setSettings(patch) {
+        Object.assign(this.settings, patch);
+      },
+      navigate: () => {},
+    };
+    const root = ghScreen.render(app, new URLSearchParams('tab=pulls'));
+    assert.ok(root.querySelector('[data-testid="gh-fav-repos"]'), 'barre des dépôts favoris rendue (#70)');
+    assert.ok(root.querySelector('[data-action="create-branch"]'), 'bouton de création de branche rendu (#62)');
+    assert.ok(root.querySelector('[data-tab="pulls"]'), 'onglet PRs rendu (#65)');
+    await new Promise((r) => setTimeout(r, 15));
+    ghScreen.destroy();
+  } finally {
+    restore();
+  }
+});
+
+test('9. Catégorie 9 & 10 (81–100) : Sécurité HMAC (#81), Anti-Leak Secrets (#82), Mode Local Air-Gapped (#83), Backup Chiffré AES-256 (#84), Brouillons (#89), Crash Reporter (#90), Virtual Windowing (#91), OTA & SHA-256 (#92-#94), IndexedDB (#96), Onboarding (#100)', async () => {
+  const { window, restore } = mountDom();
+  try {
+    const stateMod = await import('../app/js/lib/state.js');
+    const aiMod = await import('../app/js/lib/ai.js');
+    const pcMod = await import('../app/js/lib/pc-client.js');
+    const updaterMod = await import('../app/js/lib/updater.js');
+    const chatMod = await import('../app/js/ui/screens/chat.js');
+    const settingsMod = await import('../app/js/ui/screens/settings.js');
+
+    // #81: Signature HMAC-SHA256 déterministe sur PcClient (64 chars hex, parité bridge.py)
+    const sig = pcMod.computeBridgeHmac('424242', '1700000000', 'POST', '/api/pc/prompt');
+    assert.equal(sig.length, 64, 'signature HMAC-SHA256 de 64 caractères hex (#81)');
+    const client = new pcMod.PcClient({ baseUrl: 'http://127.0.0.1:8788', token: '424242' });
+    const hdrs = client.headers({}, { method: 'POST', path: '/api/pc/prompt' });
+    assert.ok(hdrs['X-MashFlow-Timestamp'], 'en-tête X-MashFlow-Timestamp présent');
+    assert.equal(hdrs['X-MashFlow-Signature'].length, 64, 'en-tête X-MashFlow-Signature présent');
+
+    // #82: Masquage automatique des secrets avant envoi aux LLM
+    const rawPrompt = 'Voici ma clé sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 et ghp_1234567890abcdefghijklmnopqrstuvwx !';
+    const redacted = aiMod.redactSecretsFromText(rawPrompt);
+    assert.ok(!redacted.includes('sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456'), 'clé OpenAI masquée (#82)');
+    assert.ok(!redacted.includes('ghp_1234567890abcdefghijklmnopqrstuvwx'), 'PAT GitHub masqué (#82)');
+    assert.match(redacted, /\[REDACTED_API_KEY\]/);
+    assert.match(redacted, /\[REDACTED_GITHUB_TOKEN\]/);
+
+    // #83: Mode 100 % Local / Air-Gapped bloque les endpoints cloud externes
+    assert.equal(aiMod.isLocalEndpoint('http://127.0.0.1:11434/v1'), true);
+    assert.equal(aiMod.isLocalEndpoint('http://192.168.1.25:8080/v1'), true);
+    assert.equal(aiMod.isLocalEndpoint('https://api.openai.com/v1'), false);
+    assert.throws(
+      () =>
+        aiMod.buildRequest(
+          { aiProvider: 'openai', aiApiKey: 'sk-test12345', localOnlyMode: true },
+          { messages: [{ role: 'user', content: 'test' }] },
+        ),
+      /Mode 100\s?% Local/i,
+      'bloque tout appel sortant vers un cloud public quand localOnlyMode est actif (#83)',
+    );
+
+    // #84: Export / Import Chiffré AES-256 des Réglages & Clés
+    const secretSettings = {
+      ...stateMod.defaultSettings(),
+      aiApiKey: 'AIzaSySecretKeyTest999',
+      githubToken: 'ghp_secretToken999',
+    };
+    const encryptedBlob = await stateMod.exportEncryptedBackup(secretSettings, 'MonMotDePasseFort!');
+    assert.ok(!encryptedBlob.includes('AIzaSySecretKeyTest999'), 'la clé IA n’apparaît pas en clair dans la sauvegarde chiffrée');
+    await assert.rejects(
+      () => stateMod.importEncryptedBackup(encryptedBlob, 'MauvaisMotDePasse'),
+      /Mot de passe incorrect/i,
+      'un mauvais mot de passe refuse le déchiffrement',
+    );
+    const restored = await stateMod.importEncryptedBackup(encryptedBlob, 'MonMotDePasseFort!');
+    assert.equal(restored.aiApiKey, 'AIzaSySecretKeyTest999', 'déchiffre et restaure la clé IA avec le bon mot de passe (#84)');
+    assert.equal(restored.githubToken, 'ghp_secretToken999');
+
+    // #89: Persistance instantanée des brouillons par conversation
+    stateMod.saveDraft('conv-42', 'Mon brouillon important');
+    assert.equal(stateMod.loadDraft('conv-42'), 'Mon brouillon important');
+    stateMod.clearDraft('conv-42');
+    assert.equal(stateMod.loadDraft('conv-42'), '');
+
+    // #90: Journal d'erreurs local (Crash Reporter)
+    stateMod.clearErrorLogs();
+    stateMod.logAppError({ source: 'test', message: 'Boom test error' });
+    const logs = stateMod.getErrorLogs();
+    assert.equal(logs.length, 1);
+    assert.equal(logs[0].message, 'Boom test error');
+
+    // #92, #93, #94: OTA Hot-Reload, Release Notes & vérification SHA-256
+    const apkPick = await updaterMod.findApk('MyMasha/mashflow', '1.0.17', {
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          tag_name: 'v1.0.17',
+          body: '### Nouveautés v1.0.17\n- Correctif signature APK',
+          published_at: '2026-11-09T02:00:00Z',
+          assets: [
+            {
+              name: 'MashFlow-Mobile-1.0.17.apk',
+              url: 'https://api.github.com/repos/MyMasha/mashflow/releases/assets/1',
+              browser_download_url: 'https://example.com/MashFlow-Mobile-1.0.17.apk',
+              size: 123456,
+              digest: 'sha256:fad02009f34f3ab12a304894c0025201ba482afa0ca0073bf3b732585aaedd80',
+            },
+          ],
+        }),
+      }),
+    });
+    assert.equal(apkPick.sha256, 'fad02009f34f3ab12a304894c0025201ba482afa0ca0073bf3b732585aaedd80');
+    assert.match(apkPick.releaseNotes, /Nouveautés v1\.0\.17/);
+    const validHash = await updaterMod.verifySha256Hex('mashflow-test', '0000000000000000000000000000000000000000000000000000000000000000');
+    assert.equal(validHash.ok, false, 'détecte une empreinte SHA-256 non concordante (#94)');
+
+    // #91 & #100: Onboarding interactif et rendu Settings Doctor (#88)
+    const app = {
+      mode: 'github',
+      currentId: 'conv-draft-test',
+      conversations: [],
+      settings: { ...stateMod.defaultSettings(), onboardingCompleted: false },
+      setSettings(patch) {
+        Object.assign(this.settings, patch);
+      },
+      saveSettings(patch) {
+        Object.assign(this.settings, patch);
+      },
+      navigate: () => {},
+      refreshConversations: async () => {},
+    };
+    stateMod.saveDraft('conv-draft-test', 'Brouillon pré-rempli');
+    const chatRoot = chatMod.render(app, new URLSearchParams('id=conv-draft-test'));
+    assert.ok(chatRoot.querySelector('[data-testid="chat-onboarding-card"]'), 'carte Onboarding 3 étapes affichée (#100)');
+    const composerInput = chatRoot.querySelector('.composer__input');
+    assert.equal(composerInput.value, 'Brouillon pré-rempli', 'le brouillon sauvegardé est restauré à l’ouverture (#89)');
+    chatMod.destroy();
+
+    const settingsRoot = settingsMod.render(app);
+    assert.ok(settingsRoot.querySelector('[data-testid="settings-ota-hotreload"]'), 'bouton OTA Web présent (#92)');
+    assert.ok(settingsRoot.querySelector('[data-testid="settings-doctor-btn"]'), 'bouton Diagnostic Santé Doctor présent (#88)');
+    assert.ok(settingsRoot.querySelector('[data-testid="settings-backup-enc-export"]'), 'bouton export chiffré AES-256 présent (#84)');
+    assert.ok(settingsRoot.querySelector('[data-testid="settings-pin-lock"]'), 'champ Code PIN présent (#86)');
+    assert.ok(settingsRoot.querySelector('[data-testid="settings-error-logs"]'), 'journal d’erreurs local présent (#90)');
+  } finally {
+    restore();
+  }
+});
+
+
 

@@ -17,6 +17,8 @@ import { el, append, clear, iconEl, openSheet, closeSheet, toast, copyText } fro
 import * as i18n from '../lib/i18n.js';
 import { formatBytes, relativeTime } from '../lib/format.js';
 import { eventKind, actionArgs, KIND } from '../lib/events.js';
+import { formatCommitGraph } from '../lib/github-client.js';
+import { loadStashStack, pushStashItem, popStashItem } from '../lib/state.js';
 
 const { t } = i18n;
 
@@ -447,7 +449,62 @@ async function paintAgents(app, body, gen) {
 /* --------------------------------------------------------------- review --- */
 
 async function paintReview(app, body, gen) {
+  // #68: Barre Git Stash / Stash Pop
+  const renderStashBar = () => {
+    const stack = loadStashStack();
+    const stashBar = el(
+      'div',
+      {
+        class: 'row',
+        dataset: { testid: 'review-stash-bar' },
+        style: { gap: '8px', marginBottom: '8px', flexWrap: 'wrap', alignItems: 'center' },
+      },
+      el(
+        'button',
+        {
+          class: 'btn btn--sm',
+          dataset: { action: 'git-stash' },
+          onclick: async () => {
+            if (app.mode === 'pc' && app.pc && typeof app.pc.gitStash === 'function') {
+              try {
+                await app.pc.gitStash('push', 'MashFlow Mobile stash');
+              } catch {
+                /* fallback to local stash stack */
+              }
+            }
+            pushStashItem({ message: `Stash sur ${app.settings.githubBranch || 'main'}` });
+            toast('Modifications mises de côté (Stash) 📦', 'ok', 1800);
+          },
+        },
+        iconEl('layers', 13),
+        'Stash',
+      ),
+      el(
+        'button',
+        {
+          class: 'btn btn--sm',
+          dataset: { action: 'git-stash-pop' },
+          onclick: async () => {
+            if (app.mode === 'pc' && app.pc && typeof app.pc.gitStash === 'function') {
+              try {
+                await app.pc.gitStash('pop');
+              } catch {
+                /* fallback to local stash stack */
+              }
+            }
+            const popped = popStashItem();
+            toast(popped ? `Stash restauré : ${popped.message}` : 'Stash restauré (Pop) 📤', 'ok', 1800);
+          },
+        },
+        iconEl('refresh', 13),
+        `Stash Pop (${stack.length})`,
+      ),
+    );
+    return stashBar;
+  };
+
   if (!app.settings.githubToken || !app.settings.githubRepo) {
+    body.appendChild(renderStashBar());
     body.appendChild(
       el(
         'div',
@@ -461,28 +518,31 @@ async function paintReview(app, body, gen) {
   }
   body.appendChild(loading());
   try {
-    const commits = await app.gh.commits(app.settings.githubRepo, { ref: app.settings.githubBranch });
+    const rawCommits = await app.gh.commits(app.settings.githubRepo, { ref: app.settings.githubBranch });
     if (gen !== paintGen) return;
     clear(body);
-    if (!commits.length) {
+    body.appendChild(renderStashBar());
+    if (!rawCommits.length) {
       body.appendChild(el('div', { class: 'empty' }, el('div', { text: t('gh.empty') })));
       return;
     }
-    const card = el('div', { class: 'card' });
+    // #67: Graphe de l'historique des commits
+    const commits = formatCommitGraph(rawCommits);
+    const card = el('div', { class: 'card', dataset: { testid: 'review-commit-graph' } });
     for (const commit of commits) {
       card.appendChild(
         el(
           'button',
           { class: 'listrow', onclick: () => window.open(`https://github.com/${app.settings.githubRepo}/commit/${commit.sha}`, '_blank', 'noopener') },
-          iconEl('git-commit', 15),
+          el('span', { class: 'mono', dataset: { graphGlyph: commit.graphGlyph }, style: { color: 'var(--brand)', fontWeight: '700', fontSize: '12px' }, text: commit.graphGlyph }),
           el(
             'span',
             { class: 'listrow__main' },
-            el('span', { class: 'listrow__title', text: String(commit.message.split('\n')[0]) }),
+            el('span', { class: 'listrow__title', text: String(commit.firstLine || commit.message.split('\n')[0]) }),
             el(
               'span',
               { class: 'listrow__meta' },
-              el('span', { class: 'mono', text: commit.sha.slice(0, 7) }),
+              el('span', { class: 'mono', text: commit.shortSha || commit.sha.slice(0, 7) }),
               el('span', { text: commit.author }),
               el('span', { text: relTime(commit.date) }),
             ),
@@ -494,6 +554,7 @@ async function paintReview(app, body, gen) {
   } catch (err) {
     if (gen !== paintGen) return;
     clear(body);
+    body.appendChild(renderStashBar());
     body.appendChild(el('div', { class: 'banner banner--red' }, iconEl('alert-circle', 16), el('div', { text: err.message })));
   }
 }

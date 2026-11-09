@@ -14,7 +14,9 @@ import { el, clear, iconEl, toast, openSheet, closeSheet, copyText } from '../do
 import { t } from '../../lib/i18n.js';
 import * as i18n from '../../lib/i18n.js';
 import { relativeTime, formatBytes, basename, truncate } from '../../lib/format.js';
-import { parseRepo, runState } from '../../lib/github-client.js';
+import { parseRepo, runState, detectMergeConflicts, resolveConflictBlock } from '../../lib/github-client.js';
+import { generateCommitMessage } from '../../lib/ai.js';
+import { toggleFavoriteRepo, pushRecent } from '../../lib/state.js';
 
 /** Horodatage relatif localisé : i18n.js expose relTime(), on retombe sur
  *  format.js si la version installée du module ne l’exporte pas encore. */
@@ -71,17 +73,68 @@ export function render(app, params) {
     return root;
   }
 
+  // #70: Multi-Dépôts Favoris (Switch Rapide)
+  const favBar = el('div', {
+    class: 'row',
+    dataset: { testid: 'gh-fav-repos' },
+    style: { gap: '6px', flexWrap: 'wrap', marginBottom: '8px' },
+  });
+  const paintFavBar = () => {
+    clear(favBar);
+    const favs = Array.isArray(app.settings.favoriteRepos) ? app.settings.favoriteRepos : [];
+    for (const fav of favs) {
+      const active = fav.toLowerCase() === (ui.repo || '').toLowerCase();
+      favBar.appendChild(
+        el(
+          'button',
+          {
+            class: `pill ${active ? 'pill--brand' : ''}`,
+            dataset: { favRepo: fav },
+            onclick: () => {
+              ui.repo = fav;
+              repoInput.value = fav;
+              ui.path = '';
+              ui.tree = null;
+              app.setSettings({ githubRepo: fav }, { silent: true, rerender: false });
+              paintFavBar();
+              paint();
+            },
+          },
+          iconEl('star', 11),
+          el('span', { class: 'pill__txt', text: fav }),
+        ),
+      );
+    }
+  };
+
   // repo + branch header
   const repoInput = el('input', { class: 'input', value: ui.repo, placeholder: 'owner/repo' });
   repoInput.addEventListener('change', () => {
     ui.repo = repoInput.value.trim();
     ui.path = '';
     ui.tree = null;
-    // rerender:false — on persiste sans reconstruire l’écran, c’est paint() qui repeint
     app.setSettings({ githubRepo: ui.repo }, { silent: true, rerender: false });
+    paintFavBar();
     paint();
   });
-  const branchInput = el('input', { class: 'input', value: ui.branch, placeholder: 'main', style: { maxWidth: '38%' } });
+  const favToggleBtn = el(
+    'button',
+    {
+      class: 'btn btn--sm',
+      dataset: { action: 'toggle-fav-repo' },
+      title: 'Ajouter/retirer des dépôts favoris',
+      onclick: () => {
+        if (!ui.repo) return;
+        const nextFavs = toggleFavoriteRepo(app.settings, ui.repo);
+        app.setSettings({ favoriteRepos: nextFavs }, { silent: true, rerender: false });
+        paintFavBar();
+        toast(nextFavs.includes(ui.repo) ? 'Dépôt ajouté aux favoris ⭐' : 'Dépôt retiré des favoris', 'ok', 1600);
+      },
+    },
+    iconEl('star', 14),
+  );
+
+  const branchInput = el('input', { class: 'input', value: ui.branch, placeholder: 'main', style: { maxWidth: '34%' } });
   branchInput.addEventListener('change', () => {
     ui.branch = branchInput.value.trim() || 'main';
     ui.path = '';
@@ -89,20 +142,69 @@ export function render(app, params) {
     app.setSettings({ githubBranch: ui.branch }, { silent: true, rerender: false });
     paint();
   });
+
+  // #62: Création de branche à la volée
+  const newBranchBtn = el(
+    'button',
+    {
+      class: 'btn btn--sm',
+      dataset: { action: 'create-branch' },
+      title: 'Créer une nouvelle branche depuis la branche active',
+      onclick: () => {
+        const sheetBody = el('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } });
+        const nameInput = el('input', { class: 'input', placeholder: 'feat/ma-branche', value: '' });
+        const fromHint = el('div', { class: 'field__hint', text: `Depuis : ${ui.branch || 'main'}` });
+        const submitBtn = el(
+          'button',
+          { class: 'btn btn--primary btn--block', dataset: { action: 'confirm-create-branch' } },
+          iconEl('git-branch', 14),
+          'Créer la branche',
+        );
+        submitBtn.addEventListener('click', async () => {
+          const targetName = nameInput.value.trim();
+          if (!targetName || submitBtn.disabled) return;
+          submitBtn.disabled = true;
+          try {
+            await app.gh.createBranch(ui.repo, { newBranch: targetName, fromBranch: ui.branch || 'main' });
+            ui.branch = targetName;
+            branchInput.value = targetName;
+            app.setSettings({ githubBranch: targetName }, { silent: true, rerender: false });
+            closeSheet();
+            toast(`Branche ${targetName} créée`, 'ok', 2000);
+            paint();
+          } catch (err) {
+            toast(`${t('common.error')}: ${err.message}`, 'error', 3600);
+          } finally {
+            submitBtn.disabled = false;
+          }
+        });
+        sheetBody.appendChild(fromHint);
+        sheetBody.appendChild(nameInput);
+        sheetBody.appendChild(submitBtn);
+        openSheet('Nouvelle branche Git', sheetBody);
+      },
+    },
+    iconEl('plus', 13),
+    iconEl('git-branch', 13),
+  );
+
+  paintFavBar();
+  root.appendChild(favBar);
   root.appendChild(
     el(
       'div',
-      { class: 'row', style: { gap: '8px' } },
-      el('div', { class: 'field', style: { flex: '1 1 auto' } }, el('span', { class: 'field__label', text: t('settings.githubRepo') }), repoInput),
-      el('div', { class: 'field' }, el('span', { class: 'field__label', text: t('gh.branch') }), branchInput),
+      { class: 'row', style: { gap: '6px', alignItems: 'flex-end' } },
+      el('div', { class: 'field', style: { flex: '1 1 auto' } }, el('span', { class: 'field__label', text: t('settings.githubRepo') }), el('div', { class: 'row', style: { gap: '4px' } }, repoInput, favToggleBtn)),
+      el('div', { class: 'field' }, el('span', { class: 'field__label', text: t('gh.branch') }), el('div', { class: 'row', style: { gap: '4px' } }, branchInput, newBranchBtn)),
     ),
   );
 
-  // tabs
+  // tabs (#65 adds Pull Requests)
   const tabs = [
     ['tasks', t('gh.tasks'), 'zap'],
     ['runs', t('gh.runs'), 'activity'],
     ['files', t('gh.files'), 'file-code'],
+    ['pulls', 'PRs', 'git-branch'],
     ['repos', t('gh.repos'), 'repo'],
     ['issues', t('gh.issues'), 'info'],
   ];
@@ -140,6 +242,7 @@ export function render(app, params) {
     }
     if (ui.tab === 'repos') return paintRepos(app, host);
     if (ui.tab === 'files') return paintFiles(app, host, paint);
+    if (ui.tab === 'pulls') return paintPulls(app, host);
     if (ui.tab === 'tasks') return paintTasks(app, host);
     if (ui.tab === 'runs') return paintRuns(app, host);
     return paintIssues(app, host);
@@ -301,19 +404,81 @@ function paintFiles(app, host, repaint) {
  *     le contenu (committer un contenu vide détruirait le fichier).
  */
 function openFile(app, file, repaint) {
-  const state = { sha: file.sha, loaded: false, saving: false, blocked: false };
+  const state = { sha: file.sha, loaded: false, saving: false, blocked: false, originalContent: '' };
 
   const body = el('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } });
   const info = el('div', { class: 'field__hint', text: `${file.path} · ${formatBytes(file.size)}` });
   const notice = el('div', { class: 'gh-file__notice' });
+  const conflictBar = el('div', { dataset: { testid: 'gh-conflict-bar' } });
   const editor = el('textarea', { class: 'code-editor', spellcheck: 'false', disabled: true, value: t('common.loading') });
-  const msg = el('input', { class: 'input', value: `mashflow: update ${basename(file.path)}` });
+  const msg = el('input', { class: 'input', value: `mashflow: update ${basename(file.path)}`, style: { flex: '1 1 auto' } });
+  const aiMsgBtn = el(
+    'button',
+    {
+      class: 'btn btn--sm',
+      dataset: { action: 'ai-commit-msg' },
+      title: 'Générer le message de commit par IA (#61)',
+      onclick: async () => {
+        if (aiMsgBtn.disabled) return;
+        aiMsgBtn.disabled = true;
+        try {
+          const generated = await generateCommitMessage(app.settings, {
+            path: file.path,
+            oldContent: state.originalContent,
+            newContent: editor.value,
+          });
+          if (generated) msg.value = generated;
+          toast('Message de commit généré ✨', 'ok', 1600);
+        } catch (err) {
+          toast(`${t('common.error')}: ${err.message}`, 'error', 2800);
+        } finally {
+          aiMsgBtn.disabled = false;
+        }
+      },
+    },
+    iconEl('sparkles', 13),
+    'Message IA',
+  );
   const saveBtn = el('button', { class: 'btn btn--primary btn--block', dataset: { action: 'save-file' }, disabled: true }, iconEl('git-commit', 15), t('gh.saveFile'));
+
+  // #69: Détection et résolution assistée des conflits Git
+  const refreshConflicts = () => {
+    clear(conflictBar);
+    const conflicts = detectMergeConflicts(editor.value);
+    if (!conflicts.length) return;
+    const applyResolution = (strategy) => {
+      editor.value = resolveConflictBlock(editor.value, 0, strategy);
+      refreshConflicts();
+    };
+    conflictBar.appendChild(
+      el(
+        'div',
+        { class: 'banner banner--gold', style: { flexDirection: 'column', alignItems: 'stretch', gap: '6px' } },
+        el('div', { style: { fontWeight: '600', fontSize: '12px' }, text: `⚠️ ${conflicts.length} conflit(s) de fusion détecté(s)` }),
+        el(
+          'div',
+          { class: 'row', style: { gap: '6px', flexWrap: 'wrap' } },
+          el('button', { class: 'btn btn--sm', dataset: { conflictResolve: 'current' }, onclick: () => applyResolution('current') }, 'Accepter Current'),
+          el('button', { class: 'btn btn--sm', dataset: { conflictResolve: 'incoming' }, onclick: () => applyResolution('incoming') }, 'Accepter Incoming'),
+          el('button', { class: 'btn btn--sm', dataset: { conflictResolve: 'both' }, onclick: () => applyResolution('both') }, 'Garder les deux'),
+        ),
+      ),
+    );
+  };
+  editor.addEventListener('input', refreshConflicts);
 
   body.appendChild(info);
   body.appendChild(notice);
+  body.appendChild(conflictBar);
   body.appendChild(editor);
-  body.appendChild(el('div', { class: 'field' }, el('span', { class: 'field__label', text: t('gh.commitMsg') }), msg));
+  body.appendChild(
+    el(
+      'div',
+      { class: 'field' },
+      el('span', { class: 'field__label', text: t('gh.commitMsg') }),
+      el('div', { class: 'row', style: { gap: '6px' } }, msg, aiMsgBtn),
+    ),
+  );
   body.appendChild(saveBtn);
   openSheet(truncate(file.path, 34), body);
 
@@ -384,9 +549,11 @@ function openFile(app, file, repaint) {
         }
         state.sha = data.sha || state.sha;
         state.loaded = true;
+        state.originalContent = data.content;
         editor.value = data.content;
         editor.disabled = false;
         saveBtn.disabled = false;
+        refreshConflicts();
       })
       .catch((err) => (err && err.status === 413 ? blockedBy(err) : recover(err)));
   }
@@ -658,16 +825,165 @@ function openRun(app, run) {
       reportBody.appendChild(el('div', { class: 'dim', text: t('gh.empty') }));
     });
 
+  // #63: Relance de workflow & #64: Diagnostic IA des échecs CI
   body.appendChild(
     el(
       'div',
-      { class: 'row', style: { gap: '8px' } },
+      { class: 'row', style: { gap: '8px', flexWrap: 'wrap' } },
       el('button', { class: 'btn', onclick: () => window.open(run.url, '_blank', 'noopener') }, iconEl('globe', 15), 'GitHub'),
+      el(
+        'button',
+        {
+          class: 'btn',
+          dataset: { action: 'rerun-workflow' },
+          onclick: () =>
+            app.gh
+              .rerunWorkflow(ui.repo, run.id, { failedOnly: st.tone === 'red' })
+              .then(() => toast('Workflow relancé 🔄', 'ok', 1800))
+              .catch((e) => toast(`${t('common.error')}: ${e.message}`, 'error', 3000)),
+        },
+        iconEl('refresh', 14),
+        'Relancer',
+      ),
+      el(
+        'button',
+        {
+          class: 'btn',
+          dataset: { action: 'diagnose-ci' },
+          onclick: async () => {
+            try {
+              const diag = await app.gh.failedRunSummary(ui.repo, run.id);
+              const id = `local-${Date.now()}`;
+              pushRecent({
+                id,
+                title: `Diagnostic CI #${run.id}`,
+                source: 'local',
+                updatedAt: new Date().toISOString(),
+                messages: [
+                  {
+                    role: 'user',
+                    text: `Analyse cet échec CI GitHub Actions sur ${ui.repo} (${run.branch}) et propose un correctif :\n\n${diag.summary}`,
+                    at: new Date().toISOString(),
+                  },
+                ],
+              });
+              closeSheet();
+              app.navigate(`#/c/${encodeURIComponent(id)}`);
+            } catch (err) {
+              toast(`${t('common.error')}: ${err.message}`, 'error', 3000);
+            }
+          },
+        },
+        iconEl('sparkles', 14),
+        'Diagnostic IA',
+      ),
       el('button', { class: 'btn btn--danger', onclick: () => app.gh.cancelRun(ui.repo, run.id).then(() => toast(tr('gh.cancelled', 'Exécution annulée'), 'ok', 1400)).catch((e) => toast(`${t('common.error')}: ${e.message}`, 'error', 3000)) }, t('composer.stop')),
     ),
   );
 
   openSheet(truncate(run.title || run.name || `run #${run.id}`, 30), body);
+}
+
+/* ---------------------------------------------------------------- pulls --- */
+
+function paintPulls(app, host) {
+  clear(host);
+  const box = el('div');
+  host.appendChild(box);
+  const newPrBtn = el(
+    'button',
+    { class: 'btn btn--block', dataset: { action: 'new-pr' }, style: { marginTop: '8px' } },
+    iconEl('plus', 15),
+    'Nouvelle Pull Request',
+  );
+  host.appendChild(newPrBtn);
+
+  newPrBtn.addEventListener('click', () => {
+    const body = el('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } });
+    const title = el('input', { class: 'input', placeholder: 'Titre de la Pull Request', value: `feat: merge ${ui.branch}` });
+    const head = el('input', { class: 'input', placeholder: 'Branche source (head)', value: ui.branch || 'main' });
+    const base = el('input', { class: 'input', placeholder: 'Branche cible (base)', value: 'main' });
+    const desc = el('textarea', { class: 'textarea', rows: '3', placeholder: 'Description…' });
+    const submit = el('button', { class: 'btn btn--primary btn--block', dataset: { action: 'create-pr' } }, 'Créer la PR');
+    submit.addEventListener('click', async () => {
+      if (!title.value.trim() || submit.disabled) return;
+      submit.disabled = true;
+      try {
+        await app.gh.createPullRequest(ui.repo, {
+          title: title.value.trim(),
+          head: head.value.trim(),
+          base: base.value.trim() || 'main',
+          body: desc.value,
+        });
+        toast('Pull Request créée sur GitHub', 'ok', 1800);
+        closeSheet();
+        paintPulls(app, host);
+      } catch (err) {
+        toast(`${t('common.error')}: ${err.message}`, 'error', 3600);
+      } finally {
+        submit.disabled = false;
+      }
+    });
+    body.appendChild(title);
+    body.appendChild(head);
+    body.appendChild(base);
+    body.appendChild(desc);
+    body.appendChild(submit);
+    openSheet('Nouvelle Pull Request', body);
+  });
+
+  box.appendChild(el('div', { class: 'empty' }, iconEl('loading', 18), el('div', { text: t('common.loading') })));
+  app.gh
+    .pulls(ui.repo, { state: 'open' })
+    .then((prs) => {
+      clear(box);
+      if (!prs.length) {
+        box.appendChild(el('div', { class: 'empty' }, iconEl('git-branch', 20), el('div', { text: 'Aucune Pull Request ouverte' })));
+        return;
+      }
+      const card = el('div', { class: 'card' });
+      for (const pr of prs) {
+        const mergeBtn = el(
+          'button',
+          {
+            class: 'btn btn--sm btn--primary',
+            dataset: { action: 'merge-pr', pr: String(pr.number) },
+            onclick: async (ev) => {
+              ev.stopPropagation();
+              mergeBtn.disabled = true;
+              try {
+                await app.gh.mergePullRequest(ui.repo, pr.number, { mergeMethod: 'squash' });
+                toast(`PR #${pr.number} fusionnée 🎉`, 'ok', 2000);
+                paintPulls(app, host);
+              } catch (err) {
+                toast(`${t('common.error')}: ${err.message}`, 'error', 3600);
+                mergeBtn.disabled = false;
+              }
+            },
+          },
+          'Fusionner',
+        );
+        card.appendChild(
+          el(
+            'div',
+            { class: 'listrow prcard' },
+            iconEl('git-branch', 15),
+            el(
+              'span',
+              { class: 'listrow__main' },
+              el('span', { class: 'listrow__title', text: `#${pr.number} ${pr.title}` }),
+              el('span', { class: 'listrow__meta' }, el('span', { text: `${pr.head} → ${pr.base}` }), el('span', { text: pr.user || '' })),
+            ),
+            mergeBtn,
+          ),
+        );
+      }
+      box.appendChild(card);
+    })
+    .catch((err) => {
+      clear(box);
+      box.appendChild(errorBox(err, () => paintPulls(app, host)));
+    });
 }
 
 /* --------------------------------------------------------------- issues --- */
@@ -729,12 +1045,42 @@ function paintIssues(app, host) {
       }
       const card = el('div', { class: 'card' });
       for (const issue of issues) {
+        // #66: Conversion d'une Issue en Tâche Agent en 1 Tap
+        const solveBtn = el(
+          'button',
+          {
+            class: 'btn btn--sm',
+            dataset: { action: 'solve-issue', issue: String(issue.number) },
+            title: 'Résoudre cette issue avec l’IA (#66)',
+            onclick: (ev) => {
+              ev.stopPropagation();
+              const id = `local-${Date.now()}`;
+              pushRecent({
+                id,
+                title: `Issue #${issue.number}: ${issue.title}`,
+                source: 'local',
+                updatedAt: new Date().toISOString(),
+                messages: [
+                  {
+                    role: 'user',
+                    text: `Résous l'issue GitHub #${issue.number} sur ${ui.repo} :\nTitre : ${issue.title}\n\n${issue.body || ''}`,
+                    at: new Date().toISOString(),
+                  },
+                ],
+              });
+              app.navigate(`#/c/${encodeURIComponent(id)}`);
+            },
+          },
+          iconEl('zap', 12),
+          'Résoudre',
+        );
         card.appendChild(
           el(
             'div',
             { class: 'listrow issuecard' },
             iconEl('info', 15),
             el('span', { class: 'listrow__main' }, el('span', { class: 'listrow__title', text: `#${issue.number} ${issue.title}` }), el('span', { class: 'listrow__meta' }, el('span', { text: issue.user || '' }), el('span', { text: relTime(issue.createdAt) }))),
+            solveBtn,
             el('span', { class: `pill ${issue.state === 'open' ? 'pill--green' : ''}` }, el('span', { class: 'pill__txt', text: issue.state })),
           ),
         );

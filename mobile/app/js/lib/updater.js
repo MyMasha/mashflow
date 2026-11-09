@@ -178,6 +178,9 @@ export async function findApk(repo, version, { token, branch = 'main', fetchImpl
           headers: { Accept: 'application/octet-stream', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
           fileName,
           sha256,
+          size: Number(hit.size) || 0,
+          releaseNotes: String((data && data.body) || '').trim(),
+          publishedAt: String((data && data.published_at) || ''),
         };
       }
     } catch {
@@ -203,6 +206,9 @@ export async function findApk(repo, version, { token, branch = 'main', fetchImpl
         fileName: hit.name,
         rawUrl: hit.download_url || '',
         sha256: '',
+        size: Number(hit.size) || 0,
+        releaseNotes: '',
+        publishedAt: '',
       };
     }
   }
@@ -211,7 +217,7 @@ export async function findApk(repo, version, { token, branch = 'main', fetchImpl
 
 /**
  * Contrôle complet. Ne lève jamais : renvoie
- *   `{ ok, local, remote, updateAvailable, file, apk, reason }`
+ *   `{ ok, local, remote, updateAvailable, file, apk, releaseNotes, reason }`
  * ou `{ ok:false, local, error, hint }`.
  *
  * `hint` : 'token' (jeton manquant/invalide) | 'repo' | 'network' | 'none'.
@@ -280,7 +286,71 @@ export async function checkForUpdate(settings, { fetchImpl, timeout = 15000 } = 
       apk = null;
     }
   }
-  return { ok: true, local, remote, updateAvailable, file, apk, branch, repo: `${repo.owner}/${repo.repo}` };
+  const releaseNotes = (apk && apk.releaseNotes) || '';
+  return {
+    ok: true,
+    local,
+    remote,
+    updateAvailable,
+    file,
+    apk,
+    releaseNotes,
+    branch,
+    repo: `${repo.owner}/${repo.repo}`,
+  };
+}
+
+/** #94 Vérifie l'intégrité SHA-256 d'un buffer ou d'une chaîne contre une empreinte hex attendue. */
+export async function verifySha256Hex(payload, expectedHex) {
+  const expected = String(expectedHex || '').trim().toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(expected)) {
+    return { ok: false, computed: '', expected, reason: 'invalid-expected-hash' };
+  }
+  let bytes = null;
+  if (payload instanceof Uint8Array) bytes = payload;
+  else if (payload instanceof ArrayBuffer) bytes = new Uint8Array(payload);
+  else bytes = new TextEncoder().encode(String(payload == null ? '' : payload));
+
+  if (typeof crypto !== 'undefined' && crypto.subtle && typeof crypto.subtle.digest === 'function') {
+    const hashBuf = await crypto.subtle.digest('SHA-256', bytes);
+    const computed = Array.from(new Uint8Array(hashBuf))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+    return { ok: computed === expected, computed, expected };
+  }
+  return { ok: false, computed: '', expected, reason: 'crypto-unavailable' };
+}
+
+/**
+ * #92 Mise à jour « Hot-Reload » du bundle JS/CSS (OTA instantanée) :
+ * Vide les caches Service Worker obsolètes, vérifie la dernière version sur GitHub
+ * et déclenche le rafraîchissement à chaud des assets web sans réinstaller l'APK.
+ */
+export async function hotReloadWebBundle(settings = {}, { fetchImpl, reload = false } = {}) {
+  let cacheCleared = 0;
+  if (typeof caches !== 'undefined' && caches && typeof caches.keys === 'function') {
+    try {
+      const keys = await caches.keys();
+      for (const k of keys) {
+        await caches.delete(k);
+        cacheCleared += 1;
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  const token = (settings && settings.githubToken) || defaultUpdateToken();
+  const check = await checkForUpdate({ ...settings, githubToken: token }, { fetchImpl }).catch(() => null);
+  if (reload && typeof location !== 'undefined' && typeof location.reload === 'function') {
+    location.reload();
+  }
+  return {
+    ok: true,
+    cacheCleared,
+    local: localVersion(),
+    remote: (check && check.remote) || localVersion(),
+    releaseNotes: (check && check.releaseNotes) || '',
+  };
 }
 
 /** Faut-il lancer le contrôle automatique ? (24 h) */

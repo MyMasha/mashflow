@@ -26,10 +26,11 @@ import * as i18nNS from '../../lib/i18n.js';
 import { renderMarkdown, relativeTime } from '../../lib/format.js';
 import { toViewItems, eventKind, KIND } from '../../lib/events.js';
 import * as ai from '../../lib/ai.js';
-import { aiKey, aiModelName, getRecent, pushRecent } from '../../lib/state.js';
+import { aiKey, aiModelName, getRecent, pushRecent, saveDraft, loadDraft, clearDraft } from '../../lib/state.js';
 
 const PAGE = 200; // événements par requête
 const POLL_MS = 2000; // cadence du poll
+const VIRTUAL_WINDOW_SIZE = 60; // #91: fenêtre virtualisée par défaut pour fluidité 60 fps
 const MAX_NODES = 300; // items maximum dans le DOM (au-delà on libère les plus anciens)
 const MAX_EVENTS = 1200; // événements maximum en mémoire (sinon paint() devient O(n²))
 const COMPOSER_MAX_DVH = 32; // hauteur max du textarea, alignée sur le CSS (32dvh)
@@ -525,12 +526,50 @@ export function render(app, params) {
     { icon: 'git-branch', title: 'Revue Git & PR', prompt: 'Vérifie les derniers changements et prépare un résumé.' },
   ];
 
+  // #100: Onboarding Interactif en 3 Étapes (Clé IA -> Dépôt/PC -> Premier Prompt)
+  const onboardingCard = !settings.onboardingCompleted
+    ? el(
+        'div',
+        {
+          class: 'card',
+          dataset: { testid: 'chat-onboarding-card' },
+          style: { width: '100%', maxWidth: '420px', marginTop: '8px', padding: '10px 12px', textAlign: 'left' },
+        },
+        el(
+          'div',
+          { class: 'row row--between', style: { marginBottom: '6px' } },
+          el('strong', { style: { fontSize: '12.5px' }, text: '🚀 Démarrage rapide en 3 étapes' }),
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn--ghost btn--sm',
+              dataset: { testid: 'chat-onboarding-dismiss' },
+              onclick: () => {
+                persistPatch({ onboardingCompleted: true });
+                onboardingCard.remove();
+              },
+            },
+            'Fermer ✓',
+          ),
+        ),
+        el(
+          'div',
+          { class: 'col', style: { gap: '4px', fontSize: '12px' } },
+          el('div', { text: `${hasKey ? '✅' : '1️⃣'} 1. Configure ta clé IA ou connecte-toi en OAuth (Réglages › IA)` }),
+          el('div', { text: `${settings.githubRepo || app.mode === 'pc' ? '✅' : '2️⃣'} 2. Choisis ton dépôt GitHub ou connecte le pont PC` }),
+          el('div', { text: '3️⃣ 3. Envoie un message ou utilise le Mode Vocal Live !' }),
+        ),
+      )
+    : null;
+
   const emptyNode = el(
     'div',
     { class: 'empty chat-welcome' },
     el('img', { class: 'home__logo', src: 'assets/favicon.svg', alt: '', width: '40', height: '40' }),
     el('div', { class: 'empty__title', text: t('home.title') }),
     el('div', { class: 'empty__sub', text: t('chat.empty') }),
+    onboardingCard,
     el(
       'div',
       { class: 'pc-quick-grid', dataset: { testid: 'pc-quick-grid' } },
@@ -543,6 +582,7 @@ export function render(app, params) {
             onclick: () => {
               if (state.nodes && state.nodes.input) {
                 state.nodes.input.value = q.prompt;
+                saveDraft(state.id || 'global', q.prompt);
                 state.nodes.input.focus();
               }
             },
@@ -1055,7 +1095,17 @@ export function render(app, params) {
   root.appendChild(dock);
   root.appendChild(jump);
 
-  input.addEventListener('input', autosize);
+  // #89 : Restauration automatique du brouillon par conversation
+  const initialDraft = loadDraft(state.id || 'global');
+  if (initialDraft && !input.value) {
+    input.value = initialDraft;
+    autosize();
+  }
+
+  input.addEventListener('input', () => {
+    autosize();
+    saveDraft(state.id || 'global', input.value);
+  });
   input.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.altKey) {
       e.preventDefault();
@@ -1089,6 +1139,7 @@ export function render(app, params) {
     const gen = state.gen;
     state.sending = true;
     input.value = '';
+    clearDraft(state.id || 'global');
     autosize();
 
     // 1) Conversation PC existante

@@ -19,6 +19,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 BRIDGE = ROOT / "bridge" / "bridge.py"
 APP = ROOT / "app"
+if str(ROOT / "bridge") not in sys.path:
+    sys.path.insert(0, str(ROOT / "bridge"))
+import bridge
 
 
 def free_port() -> int:
@@ -379,6 +382,35 @@ class AuthTest(unittest.TestCase):
     def test_static_stays_public(self):
         status, payload, _ = http(f"{self.base}/")
         self.assertEqual(status, 200)
+
+    def test_hmac_signature_and_security_helpers(self):
+        # #81: HMAC signature verification
+        ts = str(int(time.time()))
+        sig = bridge.compute_bridge_hmac("424242", ts, "GET", "/api/conversations")
+        self.assertTrue(bridge.verify_hmac_signature("424242", ts, "GET", "/api/conversations", sig))
+        self.assertFalse(bridge.verify_hmac_signature("424242", ts, "GET", "/api/conversations", "00" * 32))
+        self.assertFalse(bridge.verify_hmac_signature("424242", "1000", "GET", "/api/conversations", sig))
+
+        status, _, _ = http(
+            f"{self.base}/api/conversations",
+            headers={
+                "X-MashFlow-Token": "424242",
+                "X-MashFlow-Timestamp": ts,
+                "X-MashFlow-Signature": sig,
+            },
+        )
+        self.assertEqual(status, 200)
+
+        # #85: Anti-Path-Traversal workspace confinement
+        with self.assertRaises(PermissionError):
+            bridge.ensure_within_workspace(self.tmp, "../../etc/passwd")
+
+        # #87: Purge temp audio files
+        audio_tmp = Path(self.tmp) / "mashflow_tts_test123.wav"
+        audio_tmp.write_bytes(b"RIFF")
+        removed = bridge.purge_temp_audio_files(max_age_seconds=0.0, temp_dir=Path(self.tmp))
+        self.assertEqual(removed, 1)
+        self.assertFalse(audio_tmp.exists())
 
 
 class SelfTest(unittest.TestCase):

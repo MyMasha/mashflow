@@ -88,6 +88,17 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - name: Run Mobile & Bridge Automated Tests (#98)
+        run: |
+          node --test \
+            mobile/tests/lib.test.mjs \
+            mobile/tests/features.test.mjs \
+            mobile/tests/pwa.audit.test.mjs \
+            mobile/tests/redesign.test.mjs \
+            mobile/tests/regressions.test.mjs \
+            mobile/tests/test_agent.mjs
+          python3 -m unittest discover -s mobile/tests -p "test_*.py"
+
       - name: Build Android APK & Upload Release Assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -183,15 +194,8 @@ jobs:
           "$ZIPALIGN" -p -f 4 "$BUILD_DIR/unsigned.apk" "$BUILD_DIR/aligned.apk"
 
           if [ ! -f mobile/android/debug.keystore ]; then
-            keytool -genkeypair -v \
-              -keystore mobile/android/debug.keystore \
-              -alias mashflow \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -storepass mashflow \
-              -keypass mashflow \
-              -dname "CN=MashFlow,O=MyMasha,C=FR"
+            echo "ERREUR (#99): mobile/android/debug.keystore est introuvable ! Refus de générer un keystore aléatoire." >&2
+            exit 1
           fi
 
           mkdir -p mobile/release
@@ -204,7 +208,13 @@ jobs:
             --min-sdk-version 24 \
             --out "$APK_FILE" \
             "$BUILD_DIR/aligned.apk"
-          "$APKSIGNER" verify --print-certs "$APK_FILE"
+          CERT_OUT=$("$APKSIGNER" verify --print-certs "$APK_FILE")
+          echo "$CERT_OUT"
+          EXPECTED_SHA256="fad02009f34f3ab12a304894c0025201ba482afa0ca0073bf3b732585aaedd80"
+          if ! echo "$CERT_OUT" | grep -qi "$EXPECTED_SHA256"; then
+            echo "ERREUR (#99): Empreinte SHA-256 du certificat APK invalide !" >&2
+            exit 1
+          fi
 
           EXE_FILE="release/desktop/MashFlow-Setup-${PC_VER}.exe"
           if [ ! -f "$EXE_FILE" ]; then

@@ -17,6 +17,7 @@ import {
   resolveBridgeUrl,
   MODES,
   loadRecent,
+  logAppError,
 } from './lib/state.js';
 import { PcClient, probeBridge } from './lib/pc-client.js';
 import { GitHubClient, parseRepo } from './lib/github-client.js';
@@ -215,6 +216,7 @@ export function route({ force = false } = {}) {
     node = entry.mod.render(app, params);
   } catch (err) {
     console.error(err);
+    logAppError({ source: `route:${name}`, message: err && err.message ? err.message : String(err), stack: err && err.stack ? err.stack : '' });
     node = el(
       'div',
       { class: 'screen--pad' },
@@ -656,6 +658,23 @@ function wireShell() {
   window.addEventListener('offline', () => {
     app.online = false;
     domToast(t('common.offline'), 'error', 3000);
+  });
+
+  // #90: Journal d'erreurs local (Crash Reporter)
+  window.addEventListener('error', (ev) => {
+    logAppError({
+      source: 'window.error',
+      message: (ev && ev.message) || 'Runtime error',
+      stack: (ev && ev.error && ev.error.stack) || '',
+    });
+  });
+  window.addEventListener('unhandledrejection', (ev) => {
+    const reason = ev && ev.reason;
+    logAppError({
+      source: 'unhandledrejection',
+      message: (reason && reason.message) || String(reason || 'Unhandled promise rejection'),
+      stack: (reason && reason.stack) || '',
+    });
   });
 
   wireKeyboardInset();

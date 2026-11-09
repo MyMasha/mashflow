@@ -14,6 +14,10 @@ import {
   AI_DEFAULT_MODELS,
   exportSettings,
   importSettings,
+  exportEncryptedBackup,
+  importEncryptedBackup,
+  getErrorLogs,
+  clearErrorLogs,
   aiModelName,
 } from '../../lib/state.js';
 import * as ai from '../../lib/ai.js';
@@ -103,7 +107,35 @@ export function render(app) {
   );
 
   const updateStatus = el('div', { class: 'field__hint', style: { marginTop: '6px' }, hidden: true });
+  const changelogBox = el('pre', {
+    class: 'code-block mono',
+    dataset: { testid: 'settings-update-changelog' },
+    style: { marginTop: '6px', maxHeight: '110px', overflowY: 'auto', fontSize: '11px', whiteSpace: 'pre-wrap' },
+    hidden: true,
+  });
+  const shaBadge = el('div', {
+    class: 'field__hint mono',
+    dataset: { testid: 'settings-update-sha256' },
+    style: { marginTop: '4px', fontSize: '11px' },
+    hidden: true,
+  });
   const installBtn = el('button', { class: 'btn btn--primary btn--sm', type: 'button', hidden: true });
+  const hotReloadBtn = el(
+    'button',
+    {
+      class: 'btn btn--ghost btn--sm',
+      type: 'button',
+      dataset: { testid: 'settings-ota-hotreload' },
+      onclick: async () => {
+        hotReloadBtn.disabled = true;
+        const r = await updater.hotReloadWebBundle();
+        hotReloadBtn.disabled = false;
+        if (r && r.ok) toast('Bundle web rechargé à chaud (OTA)', 'ok', 2000);
+      },
+    },
+    iconEl('zap', 12),
+    el('span', { text: 'OTA Web' }),
+  );
   let latestUpdate = null;
 
   const pendingUpdate = typeof document !== 'undefined' ? document.documentElement.dataset.update || '' : '';
@@ -118,11 +150,25 @@ export function render(app) {
     if (!res.ok) {
       updateStatus.textContent = t('settings.updateError', { error: res.error || '?' });
       installBtn.hidden = true;
+      changelogBox.hidden = true;
+      shaBadge.hidden = true;
       return;
     }
     updateStatus.textContent = res.updateAvailable
       ? t('settings.updateAvailable', { remote: res.remote, local: res.local })
       : t('settings.updateNone', { version: res.local });
+    if (res.releaseNotes) {
+      changelogBox.hidden = false;
+      changelogBox.textContent = res.releaseNotes;
+    } else {
+      changelogBox.hidden = true;
+    }
+    if (res.sha256) {
+      shaBadge.hidden = false;
+      shaBadge.textContent = `SHA-256 : ${res.sha256.slice(0, 16)}…`;
+    } else {
+      shaBadge.hidden = true;
+    }
     if (!res.updateAvailable) {
       installBtn.hidden = true;
       latestUpdate = null;
@@ -182,9 +228,11 @@ export function render(app) {
       'div',
       { class: 'row', style: { justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
       el('div', { class: 'row', style: { gap: '6px', alignItems: 'center', flexWrap: 'wrap' } }, aiBadge, verBadge, pcVerBadge),
-      el('div', { class: 'row', style: { gap: '6px', alignItems: 'center' } }, checkBtn, installBtn),
+      el('div', { class: 'row', style: { gap: '6px', alignItems: 'center' } }, hotReloadBtn, checkBtn, installBtn),
     ),
     updateStatus,
+    shaBadge,
+    changelogBox,
   );
   root.appendChild(hero);
 
@@ -744,6 +792,8 @@ function aiRows(app, silent, s, heroBadge) {
         ),
       ),
       switchRow(t('settings.aiEnhance'), s.aiEnhance !== false, (v) => silent({ aiEnhance: v })),
+      switchRow('Masquage auto des secrets (Anti-Leak #82)', s.secretRedaction !== false, (v) => silent({ secretRedaction: v })),
+      switchRow('Mode 100 % Local / Air-Gapped (#83)', Boolean(s.localOnlyMode), (v) => silent({ localOnlyMode: v })),
     ]),
   ];
 }
@@ -755,6 +805,9 @@ function normalizeKey(value) {
 /* ------------------------------------------------------------ sauvegarde --- */
 
 function backupRows(app) {
+  const s = app.settings;
+  const silent = (patch) => app.setSettings(patch, { silent: true });
+
   const exportBtn = el('button', {
     class: 'btn btn--sm',
     type: 'button',
@@ -789,6 +842,54 @@ function backupRows(app) {
     },
   });
 
+  // #84: Export / Import Chiffré AES-GCM 256 bits
+  const encPassInput = input('', 'Mot de passe de chiffrement (AES-256)…', () => {}, { type: 'password' });
+  const encExportBtn = el(
+    'button',
+    {
+      class: 'btn btn--sm',
+      type: 'button',
+      dataset: { testid: 'settings-backup-enc-export' },
+      onclick: async () => {
+        const pass = encPassInput.value.trim() || 'mashflow-default-key';
+        try {
+          const payload = await exportEncryptedBackup(app.settings, pass);
+          copyText(payload);
+          toast('Sauvegarde chiffrée AES-256 copiée 🔐', 'ok', 2200);
+        } catch (err) {
+          toast(`Erreur export chiffré : ${err.message}`, 'error', 3000);
+        }
+      },
+    },
+    iconEl('lock', 12),
+    el('span', { text: 'Exporter chiffré' }),
+  );
+
+  const encImportBtn = el(
+    'button',
+    {
+      class: 'btn btn--sm',
+      type: 'button',
+      dataset: { testid: 'settings-backup-enc-import' },
+      onclick: async () => {
+        const pass = encPassInput.value.trim() || 'mashflow-default-key';
+        let clip = readClipboardText() || '';
+        if (!clip && typeof navigator !== 'undefined' && navigator.clipboard) {
+          clip = await navigator.clipboard.readText().catch(() => '');
+        }
+        const restored = await importEncryptedBackup(clip, pass);
+        if (!restored) {
+          toast('Sauvegarde chiffrée invalide ou mot de passe erroné', 'error', 3200);
+          return;
+        }
+        app.setSettings(restored, { silent: true, rerender: 'route' });
+        toast('Sauvegarde chiffrée restaurée 🔓', 'ok', 2400);
+      },
+    },
+    iconEl('key', 12),
+    el('span', { text: 'Importer chiffré' }),
+  );
+
   const resetBtn = el('button', {
     class: 'btn btn--danger btn--sm',
     type: 'button',
@@ -799,11 +900,79 @@ function backupRows(app) {
     },
   });
 
+  // #86: Verrouillage par Code PIN
+  const pinInput = input(s.appLockPin || '', 'Code PIN optionnel (4-8 chiffres)', (v) => silent({ appLockPin: v.replace(/[^\d]/g, '').slice(0, 8) }), {
+    type: 'password',
+    inputmode: 'numeric',
+  });
+  pinInput.dataset.testid = 'settings-pin-lock';
+
+  // #88: Tableau de Bord Santé (Doctor)
+  const doctorCard = el('div', {
+    class: 'field__hint',
+    dataset: { testid: 'settings-doctor-card' },
+    text: 'Appuie sur Diagnostic Santé pour vérifier IA, GitHub, Pont PC et Stockage.',
+  });
+  const doctorBtn = el(
+    'button',
+    {
+      class: 'btn btn--sm',
+      type: 'button',
+      dataset: { testid: 'settings-doctor-btn' },
+      onclick: async () => {
+        doctorBtn.disabled = true;
+        const aiOk = Boolean(String(app.settings.aiApiKey || '').trim());
+        const ghOk = Boolean(String(app.settings.githubToken || '').trim());
+        const pcOk = app.mode === 'pc' && Boolean(app.pc);
+        let storageUsedKb = 0;
+        try {
+          if (typeof localStorage !== 'undefined') {
+            for (let i = 0; i < localStorage.length; i++) {
+              const k = localStorage.key(i);
+              storageUsedKb += ((localStorage.getItem(k) || '').length * 2) / 1024;
+            }
+          }
+        } catch {
+          /* ignore */
+        }
+        doctorCard.textContent = `🩺 Santé : IA ${aiOk ? '✅' : '⚠️'} · GitHub ${ghOk ? '✅' : '⚠️'} · Pont PC ${pcOk ? '✅' : '⏸️'} · Stockage ${storageUsedKb.toFixed(1)} Ko`;
+        doctorBtn.disabled = false;
+      },
+    },
+    iconEl('activity', 13),
+    el('span', { text: 'Diagnostic Santé (Doctor)' }),
+  );
+
+  // #90: Journal d'erreurs local (Crash Reporter)
+  const logsPre = el('pre', {
+    class: 'tool__out',
+    dataset: { testid: 'settings-error-logs' },
+    style: { maxHeight: '110px', fontSize: '11px' },
+  });
+  const refreshLogs = () => {
+    const entries = getErrorLogs();
+    logsPre.textContent = entries.length
+      ? entries.map((e) => `[${new Date(e.ts).toISOString()}] ${e.source}: ${e.message}`).join('\n')
+      : 'Aucune erreur enregistrée.';
+  };
+  refreshLogs();
+
   return [
     field(
       t('settings.backup'),
-      el('div', { class: 'row', style: { gap: '6px', flexWrap: 'wrap' } }, exportBtn, importBtn, resetBtn),
+      el('div', { class: 'row', style: { gap: '6px', flexWrap: 'wrap' } }, exportBtn, importBtn, encExportBtn, encImportBtn, resetBtn),
     ),
+    field('Mot de passe sauvegarde chiffrée (#84) & Code PIN (#86)', el('div', { class: 'settings-grid-2' }, encPassInput, pinInput)),
+    field('Diagnostic Santé (#88)', el('div', { class: 'col', style: { gap: '6px' } }, doctorBtn, doctorCard)),
+    moreDrawer('Journal d’erreurs local (#90)', [
+      logsPre,
+      el(
+        'div',
+        { class: 'row', style: { gap: '6px' } },
+        el('button', { class: 'btn btn--sm', type: 'button', onclick: () => { copyText(logsPre.textContent); toast('Journal copié', 'ok', 1400); } }, 'Copier les logs'),
+        el('button', { class: 'btn btn--sm', type: 'button', onclick: () => { clearErrorLogs(); refreshLogs(); toast('Journal vidé', 'ok', 1400); } }, 'Vider'),
+      ),
+    ]),
   ];
 }
 

@@ -100,18 +100,74 @@ export function resolveEffort(settings = {}, messages = []) {
   return 'medium';
 }
 
+/**
+ * #82 Masque automatiquement les secrets et clés API (`sk-...`, `ghp_...`, `github_pat_...`,
+ * `AIza...`, `hf_...`, variables `.env`) dans un texte avant tout envoi vers un LLM externe.
+ */
+export function redactSecretsFromText(text, extraSecrets = []) {
+  let out = String(text == null ? '' : text);
+  if (!out) return '';
+  for (const s of Array.isArray(extraSecrets) ? extraSecrets : []) {
+    const clean = String(s || '').trim();
+    if (clean.length >= 6) out = out.split(clean).join('[REDACTED_SECRET]');
+  }
+  out = out
+    .replace(/\b(sk-[A-Za-z0-9_-]{14,})\b/g, '[REDACTED_API_KEY]')
+    .replace(/\b(ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|gho_[A-Za-z0-9]{16,})\b/g, '[REDACTED_GITHUB_TOKEN]')
+    .replace(/\b(AIza[0-9A-Za-z_-]{25,})\b/g, '[REDACTED_GEMINI_KEY]')
+    .replace(/\b(hf_[A-Za-z0-9]{16,})\b/g, '[REDACTED_HF_TOKEN]')
+    .replace(/\b([A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD)[A-Z0-9_]*\s*=\s*)(['"]?)([^\s'"#]{8,})\2/gi, '$1$2[REDACTED_ENV]$2');
+  return out;
+}
+
+/**
+ * #83 Vérifie si une URL d'endpoint IA pointe vers une machine locale ou du LAN
+ * (`localhost`, `127.0.0.1`, `.local`, `192.168.*`, `10.*`, `172.16-31.*`).
+ */
+export function isLocalEndpoint(urlStr) {
+  const raw = String(urlStr || '').trim();
+  if (!raw) return false;
+  try {
+    const u = new URL(raw.startsWith('http') ? raw : `http://${raw}`);
+    const h = String(u.hostname || '').toLowerCase();
+    if (h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]' || h.endsWith('.local')) return true;
+    if (/^192\.168\.\d+\.\d+$/.test(h)) return true;
+    if (/^10\.\d+\.\d+\.\d+$/.test(h)) return true;
+    if (/^172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+$/.test(h)) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 /** Construit la requête HTTP du fournisseur. Exporté pour les tests. */
 export function buildRequest(settings, { system = '', messages = [], maxTokens = 1024, temperature = 0.4 } = {}) {
-  const provider = String(settings.aiProvider || 'gemini');
-  const base = aiEndpoint(settings);
-  const model = aiModelName(settings);
-  const key = aiKey(settings);
-  const turns = (Array.isArray(messages) ? messages : [])
-    .filter((m) => m && typeof m.content === 'string' && m.content.trim())
-    .map((m) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content }));
+  const s = settings || {};
+  const provider = String(s.aiProvider || 'gemini');
+  const base = aiEndpoint(s);
+  const model = aiModelName(s);
+  const key = aiKey(s);
 
   if (!base) throw new AIError('endpoint manquant', { provider, hint: 'base' });
   if (!model) throw new AIError('modèle manquant', { provider, hint: 'model' });
+
+  // #83 Mode 100 % Local (Air-Gapped) : bloque tout appel vers une API cloud externe
+  if (s.localOnlyMode === true && !isLocalEndpoint(base)) {
+    throw new AIError('Mode 100% Local (Air-Gapped) actif : appel cloud externe bloqué', {
+      provider,
+      hint: 'privacy',
+    });
+  }
+
+  // #82 Masquage automatique des secrets avant envoi vers le cloud (sauf si désactivé explicitement)
+  const shouldRedact = s.secretRedaction !== false && !isLocalEndpoint(base);
+  const extraSecrets = [s.aiApiKey, s.githubToken, s.bridgeToken].filter(Boolean);
+  const sanitizeContent = (txt) => (shouldRedact ? redactSecretsFromText(txt, extraSecrets) : txt);
+  const safeSystem = system ? sanitizeContent(system) : '';
+
+  const turns = (Array.isArray(messages) ? messages : [])
+    .filter((m) => m && typeof m.content === 'string' && m.content.trim())
+    .map((m) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: sanitizeContent(m.content) }));
 
   if (provider === 'gemini') {
     const url = `${base}/models/${encodeURIComponent(model)}:generateContent`;
@@ -119,7 +175,7 @@ export function buildRequest(settings, { system = '', messages = [], maxTokens =
       contents: turns.map((t) => ({ role: t.role === 'assistant' ? 'model' : 'user', parts: [{ text: t.content }] })),
       generationConfig: { maxOutputTokens: maxTokens, temperature },
     };
-    if (system) body.systemInstruction = { parts: [{ text: system }] };
+    if (safeSystem) body.systemInstruction = { parts: [{ text: safeSystem }] };
     const headers = key.startsWith('ya29.')
       ? { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` }
       : { 'Content-Type': 'application/json', 'x-goog-api-key': key };
@@ -140,7 +196,7 @@ export function buildRequest(settings, { system = '', messages = [], maxTokens =
         // autorise l'appel direct depuis un WebView sans proxy
         'anthropic-dangerous-direct-browser-access': 'true',
       },
-      body: { model, max_tokens: maxTokens, temperature, ...(system ? { system } : {}), messages: turns },
+      body: { model, max_tokens: maxTokens, temperature, ...(safeSystem ? { system: safeSystem } : {}), messages: turns },
     };
   }
 
@@ -153,7 +209,7 @@ export function buildRequest(settings, { system = '', messages = [], maxTokens =
       model,
       max_tokens: maxTokens,
       temperature,
-      messages: [...(system ? [{ role: 'system', content: system }] : []), ...turns],
+      messages: [...(safeSystem ? [{ role: 'system', content: safeSystem }] : []), ...turns],
     },
   };
 }
@@ -1031,4 +1087,53 @@ export function localEnhance(draft) {
     '',
     'Attendu : un résumé des fichiers modifiés, puis la liste des vérifications lancées.',
   ].join('\n');
+}
+
+/**
+ * #61 Génère automatiquement un message de commit Conventional Commits par IA
+ * à partir d'un fichier modifié ou d'un diff, avec repli local heuristique.
+ */
+export async function generateCommitMessage(
+  settings = {},
+  { path = '', oldContent = '', newContent = '', diff = '', fetchImpl, timeout = 12000 } = {},
+) {
+  const fileName = String(path || 'changes').split('/').filter(Boolean).pop() || 'changes';
+  const scope = fileName.replace(/\.[a-z0-9]+$/i, '').toLowerCase() || 'mobile';
+  const snippet = String(diff || newContent || '').slice(0, 1800);
+  const heuristic = () => {
+    if (/\.md$/i.test(fileName)) return `docs(${scope}): update ${fileName}`;
+    if (/test/i.test(fileName)) return `test(${scope}): update ${fileName} assertions`;
+    if (/\bfix\b|\berror\b|\bbug\b|\bcatch\b/i.test(snippet)) return `fix(${scope}): resolve issue in ${fileName}`;
+    if (oldContent && newContent && newContent.length > oldContent.length + 80) {
+      return `feat(${scope}): enhance ${fileName}`;
+    }
+    return `chore(${scope}): update ${fileName}`;
+  };
+
+  if (!aiKey(settings) && !(settings.aiProvider === 'custom' && settings.aiBaseUrl)) {
+    return heuristic();
+  }
+  try {
+    const out = await chat(settings, {
+      system:
+        'Generate a single-line Conventional Commit message (e.g. feat(scope): summary or fix(scope): summary) under 72 characters. Output ONLY the commit message line, no quotes, no markdown.',
+      messages: [
+        {
+          role: 'user',
+          content: `File: ${path || fileName}\nChanges:\n${snippet.slice(0, 1200)}`,
+        },
+      ],
+      maxTokens: 64,
+      temperature: 0.2,
+      timeout,
+      fetchImpl,
+    });
+    const firstLine = String(out || '')
+      .split(/\r?\n/)[0]
+      .replace(/^[`"']+|[`"']+$/g, '')
+      .trim();
+    return firstLine || heuristic();
+  } catch {
+    return heuristic();
+  }
 }

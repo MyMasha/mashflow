@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import base64
 import ctypes
+import hashlib
 import hmac
 import io
 import json
@@ -38,6 +39,7 @@ import re
 import secrets
 import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -325,6 +327,38 @@ def _confine(root: Path, rel: str) -> Path:
         if _is_secret_name(part):
             raise PermissionError("this file looks like a secret and is not served")
     return target
+
+
+def ensure_within_workspace(root: Path, candidate: str | Path) -> Path:
+    """#87: Sandbox strict d'accès fichiers — vérifie qu'un chemin reste sous `root`."""
+    return _confine(root, str(candidate or ""))
+
+
+def purge_temp_audio_files(
+    directory: Path | None = None,
+    max_age_sec: float = 0.0,
+    *,
+    temp_dir: Path | None = None,
+    max_age_seconds: float | None = None,
+) -> int:
+    """#85: Purge automatique des fichiers audio temporaires (STT/TTS)."""
+    import tempfile
+    target_dir = temp_dir if temp_dir is not None else directory
+    age_limit = max_age_seconds if max_age_seconds is not None else max_age_sec
+    base = Path(target_dir) if target_dir else Path(tempfile.gettempdir())
+    if not base.is_dir():
+        return 0
+    now = time.time()
+    removed = 0
+    for pattern in ("mashflow_tts_*", "mashflow_stt_*", "phonon_*", "kyutai_*"):
+        for item in base.glob(pattern):
+            try:
+                if age_limit <= 0 or (now - item.stat().st_mtime) >= age_limit:
+                    item.unlink(missing_ok=True)
+                    removed += 1
+            except Exception:
+                pass
+    return removed
 
 
 def list_dir(root: Path, rel: str = "", limit: int = 400, offset: int = 0) -> dict:
@@ -1289,6 +1323,45 @@ def _has_idempotency_event(conv_dir: Path | None, idem_key: str) -> bool:
     return False
 
 
+def compute_bridge_hmac(
+    token: str,
+    timestamp: str | int,
+    method: str = "GET",
+    path: str = "/",
+) -> str:
+    """#81: Signature déterministe HMAC-SHA256 des requêtes Bridge PC (parité avec computeBridgeHmac JS)."""
+    clean_method = str(method or "GET").upper()
+    clean_path = str(path or "/")
+    if not clean_path.startswith("/"):
+        clean_path = "/" + clean_path
+    msg = f"{timestamp}:{clean_method}:{clean_path}".encode("utf-8")
+    key = str(token or "").encode("utf-8")
+    return hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+
+def verify_hmac_signature(
+    token: str,
+    timestamp_str: str | int | None,
+    method: str = "GET",
+    path: str = "/",
+    signature: str | None = None,
+    max_skew_seconds: float = 300.0,
+) -> bool:
+    """#81: Vérifie l'en-tête X-MashFlow-Signature et la fraîcheur de X-MashFlow-Timestamp."""
+    if not signature or timestamp_str is None or timestamp_str == "":
+        return False
+    try:
+        ts_val = float(timestamp_str)
+    except ValueError:
+        return False
+    # Support both Unix seconds and Unix milliseconds
+    ts_sec = ts_val / 1000.0 if ts_val > 10_000_000_000 else ts_val
+    if abs(time.time() - ts_sec) > max_skew_seconds:
+        return False
+    expected = compute_bridge_hmac(token, str(timestamp_str), method, path)
+    return hmac.compare_digest(signature.strip().lower(), expected.lower())
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = f"MashFlowBridge/{APP_VERSION}"
     protocol_version = "HTTP/1.1"
@@ -1305,7 +1378,10 @@ class Handler(BaseHTTPRequestHandler):
         # L'app est servie par ce même serveur : aucun en-tête CORS permissif
         # n'est nécessaire, et `*` laissait n'importe quelle page du LAN lire les
         # réponses (donc brute-forcer le code d'appairage en JavaScript).
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-MashFlow-Token, X-Idempotency-Key")
+        self.send_header(
+            "Access-Control-Allow-Headers",
+            "Content-Type, X-MashFlow-Token, X-Idempotency-Key, X-MashFlow-Timestamp, X-MashFlow-Signature",
+        )
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
@@ -1377,6 +1453,13 @@ class Handler(BaseHTTPRequestHandler):
             provided = (query.get("token") or [None])[0]
         client_ip = self.client_address[0] if getattr(self, "client_address", None) else ""
         ok = bool(STATE and STATE.check(provided, client_ip=client_ip))
+        if ok:
+            sig = self.headers.get("X-MashFlow-Signature")
+            ts = self.headers.get("X-MashFlow-Timestamp")
+            if sig and ts and STATE and STATE.token:
+                req_path = path or self.path.split("?", 1)[0]
+                if not verify_hmac_signature(STATE.token, ts, method, req_path, sig):
+                    ok = False
         if not ok:
             # corps non consommé : on ferme plutôt que de désynchroniser le keep-alive
             self.close_connection = True
@@ -1723,6 +1806,30 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/config":
             return self.send_json(config_snapshot())
+
+        if path == "/api/git/stash" and method == "POST":
+            body = self.body_json()
+            action = str(body.get("action") or "push").strip().lower()
+            message = str(body.get("message") or "MashFlow Mobile stash").strip()
+            cwd = ROOT.parent.parent
+            if action == "pop":
+                cmd = ["git", "stash", "pop"]
+            elif action == "list":
+                cmd = ["git", "stash", "list"]
+            else:
+                cmd = ["git", "stash", "push", "-m", message]
+            try:
+                proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, timeout=8)
+                return self.send_json(
+                    {
+                        "ok": proc.returncode == 0,
+                        "action": action,
+                        "stdout": (proc.stdout or "").strip(),
+                        "stderr": (proc.stderr or "").strip(),
+                    }
+                )
+            except Exception as exc:
+                return self.send_json({"ok": False, "action": action, "error": str(exc)}, 500)
 
         return self.send_error_json(f"unknown route {path}", 404)
 

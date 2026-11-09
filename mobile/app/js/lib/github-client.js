@@ -158,6 +158,40 @@ export class GitHubClient {
     );
   }
 
+  /** #62 Crée une nouvelle branche Git sur GitHub à partir d'une branche existante ou d'un SHA. */
+  async createBranch(full, { newBranch, fromBranch = 'main', sha } = {}) {
+    const r = requireRepo(full);
+    const cleanBranch = String(newBranch || '').trim().replace(/^refs\/heads\//, '');
+    if (!cleanBranch) throw new GitHubError('branch name required', 400);
+    let baseSha = sha;
+    if (!baseSha) {
+      try {
+        const refData = await this.request(`/repos/${r.owner}/${r.repo}/git/ref/heads/${encodeURIComponent(fromBranch)}`);
+        baseSha = refData && refData.object && refData.object.sha;
+      } catch {
+        /* fallback to branches list */
+      }
+    }
+    if (!baseSha) {
+      const list = await this.branches(full);
+      const found = list.find((b) => b.name === fromBranch) || list[0];
+      baseSha = found && found.sha;
+    }
+    if (!baseSha) throw new GitHubError(`base branch "${fromBranch}" SHA not found`, 404);
+    const created = await this.request(`/repos/${r.owner}/${r.repo}/git/refs`, {
+      method: 'POST',
+      body: {
+        ref: `refs/heads/${cleanBranch}`,
+        sha: baseSha,
+      },
+    });
+    return {
+      branch: cleanBranch,
+      ref: (created && created.ref) || `refs/heads/${cleanBranch}`,
+      sha: (created && created.object && created.object.sha) || baseSha,
+    };
+  }
+
   /* --------------------------------------------------------------- files */
 
   async tree(full, ref) {
@@ -226,8 +260,8 @@ export class GitHubClient {
     });
   }
 
-  /** Latest commits on a branch (used as the "Git changes" review list). */
-  commits(full, { ref, perPage = 20 } = {}) {
+  /** #67 Latest commits on a branch (used as the "Git changes" review list & graph). */
+  commits(full, { ref, perPage = 30 } = {}) {
     const r = requireRepo(full);
     return this.request(`/repos/${r.owner}/${r.repo}/commits`, { params: { sha: ref, per_page: perPage } }).then(
       (list) =>
@@ -236,6 +270,8 @@ export class GitHubClient {
           message: (c.commit && c.commit.message) || '',
           author: (c.commit && c.commit.author && c.commit.author.name) || '',
           date: (c.commit && c.commit.author && c.commit.author.date) || '',
+          parents: Array.isArray(c.parents) ? c.parents.map((p) => p && p.sha).filter(Boolean) : [],
+          htmlUrl: c.html_url || '',
         })),
     );
   }
@@ -329,6 +365,28 @@ export class GitHubClient {
     return this.request(`/repos/${r.owner}/${r.repo}/actions/runs/${id}/cancel`, { method: 'POST' });
   }
 
+  /** #63 Relance un workflow GitHub Actions (ou uniquement les jobs en échec). */
+  rerunWorkflow(full, id, { failedOnly = false } = {}) {
+    const r = requireRepo(full);
+    const suffix = failedOnly ? 'rerun-failed-jobs' : 'rerun';
+    return this.request(`/repos/${r.owner}/${r.repo}/actions/runs/${id}/${suffix}`, { method: 'POST' });
+  }
+
+  /** #64 Extrait un diagnostic structuré d'un run GitHub Actions en échec pour l'IA. */
+  async failedRunSummary(full, runId) {
+    const jobs = await this.workflowJobs(full, runId);
+    const failedJobs = (jobs || []).filter((j) => j.conclusion === 'failure' || j.conclusion === 'timed_out' || j.conclusion === 'cancelled');
+    const lines = [];
+    for (const j of failedJobs.length ? failedJobs : jobs || []) {
+      const badSteps = (j.steps || []).filter((s) => s.conclusion === 'failure' || s.conclusion === 'timed_out');
+      const stepList = badSteps.length ? badSteps.map((s) => `${s.name} (${s.conclusion})`).join(', ') : 'aucune étape échouée isolée';
+      lines.push(`- Job "${j.name}" [${j.conclusion || j.status}] : ${stepList}`);
+    }
+    const summaryText = lines.length ? lines.join('\n') : 'Aucun détail d’échec trouvé.';
+    const promptForAi = `Analyse cet échec CI GitHub Actions sur ${full} (run #${runId}) et propose le correctif précis :\n${summaryText}`;
+    return { runId, failedCount: failedJobs.length, failedJobs, summary: summaryText, summaryText, promptForAi };
+  }
+
   /** Last N lines of the agent log, published by the workflow as an artifact
    *  replacement: the workflow commits `.mashflow/last-run.md` on the branch. */
   async agentReport(full, branch) {
@@ -341,6 +399,46 @@ export class GitHubClient {
     }
   }
 
+  /* --------------------------------------------------- #65 pull requests */
+
+  pulls(full, { state = 'open', perPage = 20 } = {}) {
+    const r = requireRepo(full);
+    return this.request(`/repos/${r.owner}/${r.repo}/pulls`, { params: { state, per_page: perPage } }).then(
+      (list) =>
+        (list || []).map((pr) => ({
+          number: pr.number,
+          title: pr.title || '',
+          state: pr.state || 'open',
+          draft: Boolean(pr.draft),
+          head: (pr.head && pr.head.ref) || '',
+          base: (pr.base && pr.base.ref) || '',
+          user: (pr.user && pr.user.login) || '',
+          createdAt: pr.created_at || '',
+          url: pr.html_url || '',
+        })),
+    );
+  }
+
+  createPullRequest(full, { title, body = '', head, base = 'main', draft = false }) {
+    const r = requireRepo(full);
+    if (!title || !head) throw new GitHubError('PR title and head branch are required', 400);
+    return this.request(`/repos/${r.owner}/${r.repo}/pulls`, {
+      method: 'POST',
+      body: { title, body, head, base, draft: Boolean(draft) },
+    });
+  }
+
+  mergePullRequest(full, number, { mergeMethod = 'squash', commitTitle = '' } = {}) {
+    const r = requireRepo(full);
+    return this.request(`/repos/${r.owner}/${r.repo}/pulls/${number}/merge`, {
+      method: 'PUT',
+      body: {
+        merge_method: mergeMethod,
+        ...(commitTitle ? { commit_title: commitTitle } : {}),
+      },
+    });
+  }
+
   /* -------------------------------------------------------------- issues */
 
   issues(full, { state = 'open', perPage = 20, labels } = {}) {
@@ -349,7 +447,14 @@ export class GitHubClient {
       (list) =>
         (list || [])
           .filter((i) => !i.pull_request)
-          .map((i) => ({ number: i.number, title: i.title, state: i.state, createdAt: i.created_at, user: i.user && i.user.login })),
+          .map((i) => ({
+            number: i.number,
+            title: i.title,
+            body: i.body || '',
+            state: i.state,
+            createdAt: i.created_at,
+            user: i.user && i.user.login,
+          })),
     );
   }
 
@@ -418,4 +523,60 @@ export function runState(run) {
   if (conclusion === 'success') return { label: 'Success', tone: 'green', dot: 'ok', done: true };
   if (conclusion === 'cancelled') return { label: 'Cancelled', tone: 'muted', dot: 'idle', done: true };
   return { label: conclusion ? conclusion.replace(/_/g, ' ') : 'Failed', tone: 'red', dot: 'error', done: true };
+}
+
+/** #67 Décore une liste de commits avec un graphe ASCII compact (`●`, `├─`, `│`). */
+export function formatCommitGraph(commits) {
+  const list = Array.isArray(commits) ? commits : [];
+  return list.map((c, idx) => {
+    const isMerge = Array.isArray(c.parents) && c.parents.length > 1;
+    const node = isMerge ? '◆─╮' : idx === 0 ? '●' : '├─';
+    return {
+      ...c,
+      shortSha: String(c.sha || '').slice(0, 7),
+      title: String((c.message || '').split('\n')[0]),
+      graphGlyph: node,
+      isMerge,
+    };
+  });
+}
+
+/** #69 Détecte les blocs de conflits Git (`<<<<<<<`, `=======`, `>>>>>>>`) dans un texte. */
+export function detectMergeConflicts(content) {
+  const text = String(content == null ? '' : content);
+  const re = /<<<<<<<([^\r\n]*)\r?\n([\s\S]*?)\r?\n=======\r?\n([\s\S]*?)\r?\n>>>>>>>([^\r\n]*)/g;
+  const blocks = [];
+  let match = null;
+  let idx = 0;
+  while ((match = re.exec(text)) !== null) {
+    blocks.push({
+      index: idx,
+      currentLabel: (match[1] || 'HEAD').trim(),
+      currentText: match[2],
+      incomingText: match[3],
+      incomingLabel: (match[4] || 'incoming').trim(),
+      raw: match[0],
+    });
+    idx += 1;
+  }
+  return blocks;
+}
+
+/**
+ * #69 Résout un bloc de conflit de merge (ou tous les blocs) selon la stratégie :
+ * `'current'` (HEAD), `'incoming'`, ou `'both'`.
+ */
+export function resolveConflictBlock(content, blockIndex = 0, strategy = 'current') {
+  const text = String(content == null ? '' : content);
+  const re = /<<<<<<<([^\r\n]*)\r?\n([\s\S]*?)\r?\n=======\r?\n([\s\S]*?)\r?\n>>>>>>>([^\r\n]*)/g;
+  let currentIdx = -1;
+  return text.replace(re, (fullMatch, _cLabel, curBody, incBody) => {
+    currentIdx += 1;
+    if (blockIndex !== -1 && blockIndex !== 'all' && currentIdx !== blockIndex) {
+      return fullMatch;
+    }
+    if (strategy === 'incoming') return incBody;
+    if (strategy === 'both') return `${curBody}\n${incBody}`;
+    return curBody;
+  });
 }
