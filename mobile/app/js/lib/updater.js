@@ -26,7 +26,7 @@ const GH_API = 'https://api.github.com';
 export const DEFAULT_REPO = 'MyMasha/mashflow';
 
 /** Version connue du bundle web Mobile (indépendante de la version PC Desktop, gardée en phase avec AndroidManifest). */
-export const FALLBACK_VERSION = '1.0.11';
+export const FALLBACK_VERSION = '1.0.17';
 
 /** Version actuelle de l'application PC Desktop (séparée de la version Mobile). */
 export const DESKTOP_VERSION = '1.0.32';
@@ -160,13 +160,14 @@ export async function findApk(repo, version, { token, branch = 'main', fetchImpl
   const enc = encodeURIComponent;
   const wanted = normalize(version);
 
-  // 1. release GitHub taguée
-  for (const tag of [`v${wanted}`, wanted]) {
+  // 1. release GitHub taguée (ou release latest si l'APK porte la version voulue)
+  for (const relPath of [`tags/${enc(`v${wanted}`)}`, `tags/${enc(wanted)}`, 'latest']) {
     try {
-      const data = await getJson(`${GH_API}/repos/${r.owner}/${r.repo}/releases/tags/${enc(tag)}`, { token, fetchImpl });
+      const data = await getJson(`${GH_API}/repos/${r.owner}/${r.repo}/releases/${relPath}`, { token, fetchImpl });
       const assets = (data && Array.isArray(data.assets) ? data.assets : []).filter((a) => /\.apk$/i.test(a.name || ''));
       const hit =
-        assets.find((a) => String(a.name || '').toLowerCase().includes(wanted)) || assets[0];
+        assets.find((a) => String(a.name || '').toLowerCase().includes(wanted)) ||
+        (relPath !== 'latest' ? assets[0] : null);
       if (hit && hit.url) {
         const fileName = hit.name || `MashFlow-Mobile-${wanted}.apk`;
         const sha256 =
