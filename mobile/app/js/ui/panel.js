@@ -31,8 +31,8 @@ const relTime = (ts) =>
 
 /** Jeton de peinture courant (voir l'en-tête). */
 let paintGen = 0;
-/** Scrim local de la feuille (ui/dom.js ne le gère pas). */
-let sheetScrim = null;
+/** Indique si le panneau possède actuellement #sheet. */
+let panelOpen = false;
 /** Timers du panneau, vidés à la fermeture et dans `destroy()`. */
 const timers = new Set();
 
@@ -48,25 +48,6 @@ function later(fn, ms) {
 function clearTimers() {
   for (const id of timers) clearTimeout(id);
   timers.clear();
-}
-
-function showScrim() {
-  removeScrim();
-  if (typeof document === 'undefined' || !document.body) return;
-  sheetScrim = el('div', {
-    class: 'scrim',
-    id: 'sheet-scrim',
-    dataset: { open: 'true' },
-    'aria-hidden': 'true',
-    onclick: () => closeSheet(),
-  });
-  document.body.appendChild(sheetScrim);
-}
-
-function removeScrim() {
-  if (!sheetScrim) return;
-  sheetScrim.remove();
-  sheetScrim = null;
 }
 
 export function openPanel(app, initial = 'context') {
@@ -108,9 +89,9 @@ export function openPanel(app, initial = 'context') {
 
   /** Fermeture de la feuille : on annule le travail en cours (et les timers). */
   const onClose = () => {
+    panelOpen = false;
     paintGen += 1;
     clearTimers();
-    removeScrim();
     dir = '';
   };
 
@@ -136,7 +117,7 @@ export function openPanel(app, initial = 'context') {
   paint();
   const sheet = openSheet(t('panel.title'), root, { onClose });
   if (sheet) {
-    showScrim();
+    panelOpen = true;
     // sur un téléphone l'onglet actif peut être hors écran : on l'amène au centre
     later(() => {
       const btn = seg.querySelector('[aria-pressed="true"]');
@@ -150,7 +131,37 @@ export function openPanel(app, initial = 'context') {
 export function destroy() {
   paintGen += 1;
   clearTimers();
-  removeScrim();
+  if (panelOpen) {
+    panelOpen = false;
+    closeSheet();
+  }
+}
+
+function errorBanner(err, onRetry) {
+  return el(
+    'div',
+    { class: 'banner banner--red' },
+    iconEl('alert-circle', 16),
+    el(
+      'div',
+      { style: { flex: '1', minWidth: 0 } },
+      el('div', { text: err && err.message ? err.message : String(err) }),
+      typeof onRetry === 'function'
+        ? el(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn--sm',
+              dataset: { action: 'panel-retry' },
+              style: { marginTop: '8px' },
+              onclick: () => onRetry(),
+            },
+            iconEl('refresh', 13),
+            t('common.retry'),
+          )
+        : null,
+    ),
+  );
 }
 
 /* -------------------------------------------------------------- contexte --- */
@@ -233,7 +244,7 @@ async function paintContext(app, body, gen) {
   } catch (err) {
     if (gen !== paintGen) return;
     clear(body);
-    body.appendChild(el('div', { class: 'banner banner--red' }, iconEl('alert-circle', 16), el('div', { text: err.message })));
+    body.appendChild(errorBanner(err, () => { clear(body); paintContext(app, body, gen); }));
   }
 }
 
@@ -291,7 +302,7 @@ async function paintFiles(app, body, gen, dir, nav) {
   } catch (err) {
     if (gen !== paintGen) return;
     clear(body);
-    body.appendChild(el('div', { class: 'banner banner--red' }, iconEl('alert-circle', 16), el('div', { text: err.message })));
+    body.appendChild(errorBanner(err, () => { clear(body); paintFiles(app, body, gen, dir, nav); }));
   }
 }
 
@@ -336,7 +347,7 @@ async function openFileView(app, body, back, path) {
   } catch (err) {
     if (gen !== paintGen) return;
     clear(host);
-    host.appendChild(el('div', { class: 'banner banner--red' }, iconEl('alert-circle', 16), el('div', { text: err.message })));
+    host.appendChild(errorBanner(err, () => openFileView(app, body, back, path)));
   }
 }
 
@@ -386,7 +397,7 @@ async function paintTerminal(app, body, gen) {
   } catch (err) {
     if (gen !== paintGen) return;
     clear(body);
-    body.appendChild(el('div', { class: 'banner banner--red' }, iconEl('alert-circle', 16), el('div', { text: err.message })));
+    body.appendChild(errorBanner(err, () => { clear(body); paintTerminal(app, body, gen); }));
   }
 }
 
@@ -442,7 +453,7 @@ async function paintAgents(app, body, gen) {
   } catch (err) {
     if (gen !== paintGen) return;
     clear(body);
-    body.appendChild(el('div', { class: 'banner banner--red' }, iconEl('alert-circle', 16), el('div', { text: err.message })));
+    body.appendChild(errorBanner(err, () => { clear(body); paintAgents(app, body, gen); }));
   }
 }
 
@@ -451,56 +462,84 @@ async function paintAgents(app, body, gen) {
 async function paintReview(app, body, gen) {
   // #68: Barre Git Stash / Stash Pop
   const renderStashBar = () => {
-    const stack = loadStashStack();
-    const stashBar = el(
+    const popLabel = el('span');
+    let stashBusy = false;
+
+    const stashBtn = el(
+      'button',
+      {
+        type: 'button',
+        class: 'btn btn--sm',
+        dataset: { action: 'git-stash' },
+      },
+      iconEl('layers', 13),
+      'Stash',
+    );
+    const popBtn = el(
+      'button',
+      {
+        type: 'button',
+        class: 'btn btn--sm',
+        dataset: { action: 'git-stash-pop' },
+      },
+      iconEl('refresh', 13),
+      popLabel,
+    );
+
+    const syncStashUi = () => {
+      const count = loadStashStack().length;
+      popLabel.textContent = `Stash Pop (${count})`;
+      stashBtn.disabled = stashBusy;
+      popBtn.disabled = stashBusy || count === 0;
+    };
+    syncStashUi();
+
+    stashBtn.addEventListener('click', async () => {
+      if (stashBusy || stashBtn.disabled) return;
+      stashBusy = true;
+      syncStashUi();
+      try {
+        if (app.mode === 'pc' && app.pc && typeof app.pc.gitStash === 'function') {
+          await app.pc.gitStash('push', 'MashFlow Mobile stash');
+        }
+        pushStashItem({ message: `Stash sur ${app.settings.githubBranch || 'main'}` });
+        toast('Modifications mises de côté (Stash) 📦', 'ok', 1800);
+      } catch (err) {
+        toast(`${t('common.error')}: ${err && err.message ? err.message : err}`, 'error', 3400);
+      } finally {
+        stashBusy = false;
+        syncStashUi();
+      }
+    });
+
+    popBtn.addEventListener('click', async () => {
+      if (stashBusy || popBtn.disabled) return;
+      stashBusy = true;
+      syncStashUi();
+      try {
+        if (app.mode === 'pc' && app.pc && typeof app.pc.gitStash === 'function') {
+          await app.pc.gitStash('pop');
+        }
+        const popped = popStashItem();
+        toast(popped ? `Stash restauré : ${popped.message}` : 'Stash restauré (Pop) 📤', 'ok', 1800);
+      } catch (err) {
+        toast(`${t('common.error')}: ${err && err.message ? err.message : err}`, 'error', 3400);
+      } finally {
+        stashBusy = false;
+        syncStashUi();
+      }
+    });
+
+    return el(
       'div',
       {
         class: 'row',
         dataset: { testid: 'review-stash-bar' },
         style: { gap: '8px', marginBottom: '8px', flexWrap: 'wrap', alignItems: 'center' },
       },
-      el(
-        'button',
-        {
-          class: 'btn btn--sm',
-          dataset: { action: 'git-stash' },
-          onclick: async () => {
-            if (app.mode === 'pc' && app.pc && typeof app.pc.gitStash === 'function') {
-              try {
-                await app.pc.gitStash('push', 'MashFlow Mobile stash');
-              } catch {
-                /* fallback to local stash stack */
-              }
-            }
-            pushStashItem({ message: `Stash sur ${app.settings.githubBranch || 'main'}` });
-            toast('Modifications mises de côté (Stash) 📦', 'ok', 1800);
-          },
-        },
-        iconEl('layers', 13),
-        'Stash',
-      ),
-      el(
-        'button',
-        {
-          class: 'btn btn--sm',
-          dataset: { action: 'git-stash-pop' },
-          onclick: async () => {
-            if (app.mode === 'pc' && app.pc && typeof app.pc.gitStash === 'function') {
-              try {
-                await app.pc.gitStash('pop');
-              } catch {
-                /* fallback to local stash stack */
-              }
-            }
-            const popped = popStashItem();
-            toast(popped ? `Stash restauré : ${popped.message}` : 'Stash restauré (Pop) 📤', 'ok', 1800);
-          },
-        },
-        iconEl('refresh', 13),
-        `Stash Pop (${stack.length})`,
-      ),
+      stashBtn,
+      popBtn,
     );
-    return stashBar;
   };
 
   if (!app.settings.githubToken || !app.settings.githubRepo) {
@@ -555,7 +594,7 @@ async function paintReview(app, body, gen) {
     if (gen !== paintGen) return;
     clear(body);
     body.appendChild(renderStashBar());
-    body.appendChild(el('div', { class: 'banner banner--red' }, iconEl('alert-circle', 16), el('div', { text: err.message })));
+    body.appendChild(errorBanner(err, () => { clear(body); paintReview(app, body, gen); }));
   }
 }
 

@@ -302,6 +302,8 @@ button { cursor: pointer; -webkit-tap-highlight-color: transparent; }
   z-index: 40;
 }
 .scrim[data-open="true"] { opacity: 1; pointer-events: auto; }
+.scrim[data-for="sheet"] { z-index: 49; }
+.scrim[data-for="palette"] { z-index: 54; }
 
 .drawer {
   position: fixed;
@@ -822,9 +824,20 @@ html[data-update] .tabbar__item[data-tab="settings"]::after {
   font-size: var(--text-sm);
   color: var(--foreground);
   box-shadow: 0 10px 24px rgba(0, 0, 0, .45);
-  display: flex; gap: 8px; align-items: flex-start;
+  display: flex; gap: 8px; align-items: center;
+  pointer-events: auto;
+  cursor: pointer;
   animation: toastin var(--t-med) var(--ease);
 }
+.toast__msg { flex: 1 1 auto; min-width: 0; }
+.toast__close {
+  flex: 0 0 auto;
+  width: 28px; height: 28px;
+  border-radius: var(--radius-sm);
+  display: inline-flex; align-items: center; justify-content: center;
+  color: var(--text-dim);
+}
+.toast__close:hover { background: var(--interactive-hover-low); color: var(--foreground); }
 .toast--error { border-color: color-mix(in srgb, var(--danger) 55%, transparent); }
 .toast--ok { border-color: color-mix(in srgb, var(--success) 45%, transparent); }
 @keyframes toastin { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
@@ -938,8 +951,9 @@ progress { accent-color: var(--primary); }
 
 /* WCAG 2.5.8 (AA, 24px) is not enough on a phone: every primary control is
  * raised to the 44x44 CSS-px guidance (Apple HIG / Material). Scoped to
- * `pointer: coarse` so the desktop layout keeps its 4px-density. */
-@media (pointer: coarse) {
+ * `pointer: coarse` OR narrow viewports (< 860px) so touch and small screens
+ * always receive >= 44px hitboxes. */
+@media (pointer: coarse), (max-width: 859px) {
   :root {
     /* the dock grows with the 44px composer row (measured 112px, rounded up) */
     --dock-h: 124px;
@@ -959,6 +973,9 @@ progress { accent-color: var(--primary); }
   .tray-chip { height: 44px; padding: 0 var(--sp-2); }
   .project-pill { height: 44px; }
   .pill { height: 32px; }
+  button.pill { min-height: 44px; min-width: 44px; height: auto; padding: 0 var(--sp-3); }
+  .settings-more > summary { min-height: 44px; padding: 10px 0; }
+  .toast__close { width: 44px; height: 44px; }
   /* flex rows must not shrink the hit target back under 44px */
   .iconbtn, .iconbtn--sm, .sendbtn, .jumpbtn { flex: 0 0 auto; }
   .chipbtn, .tray-chip, .project-pill, .btn { min-width: 44px; }
@@ -976,7 +993,21 @@ progress { accent-color: var(--primary); }
   .switch::before { content: ''; position: absolute; inset: -8px 0; }
   .switch::after { width: 22px; height: 22px; }
   .switch[aria-checked="true"]::after { transform: translateX(20px); }
-  input[type="checkbox"], input[type="radio"] { width: 22px; height: 22px; }
+  input[type="checkbox"], input[type="radio"] {
+    min-width: 44px;
+    min-height: 44px;
+    padding: 11px;
+    box-sizing: border-box;
+    cursor: pointer;
+  }
+  label:has(input[type="checkbox"]),
+  label:has(input[type="radio"]) {
+    min-height: 44px;
+    min-width: 44px;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
 
   /* 15px inputs trigger iOS zoom-on-focus once user-scalable=no is gone */
   .input, .textarea, .select, .searchbar input, .palette__input input,
@@ -990,7 +1021,8 @@ progress { accent-color: var(--primary); }
   /* no tab bar beside the drawer: the floating controls sit above the dock */
   :root { --dock-offset: calc(var(--dock-h) + var(--safe-bottom)); }
   .drawer { transform: none; visibility: visible; border-right: 1px solid var(--border-subtle); }
-  .scrim { display: none; }
+  .scrim[data-for="drawer"] { display: none; }
+  .project-sidebar { bottom: var(--safe-bottom); }
   #app { padding-left: calc(var(--sidebar-w) + var(--safe-left)); }
   .appbar { padding-left: calc(var(--sp-3) + var(--safe-left)); }
   .tabbar { display: none; }
@@ -1468,7 +1500,7 @@ html:not([data-theme="light"]) .composer {
   color: var(--stone-muted, var(--text-dim));
 }
 
-@media (pointer: coarse) {
+@media (pointer: coarse), (max-width: 859px) {
   .chat-plus-btn {
     width: 44px;
     height: 44px;
@@ -1651,6 +1683,43 @@ html:not([data-theme="light"]) .composer {
   border-color: color-mix(in srgb, var(--clay, var(--primary)) 45%, var(--border));
   color: var(--stone-text, var(--foreground));
   font-weight: 600;
+}
+
+.chat-popup-menu__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 2px 4px 2px 8px;
+}
+
+/* ----------------------------------------------------- PIN Lock Overlay --- */
+.pin-lock {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--sp-4);
+  background: color-mix(in srgb, var(--background) 92%, rgba(0, 0, 0, 0.85));
+  backdrop-filter: blur(10px);
+}
+.pin-lock__card {
+  width: min(92vw, 340px);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  padding: var(--sp-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  box-shadow: 0 20px 48px rgba(0, 0, 0, 0.55);
+}
+.pin-lock__error {
+  color: var(--danger);
+  font-size: var(--text-xs);
+  min-height: 16px;
 }
 
 

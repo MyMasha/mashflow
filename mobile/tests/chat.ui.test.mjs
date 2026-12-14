@@ -392,7 +392,7 @@ test('(e) le bouton Stop est visible pendant un run et remplace Envoyer', async 
 
 /* ------------------------------------------------------------------ (f) --- */
 
-test('(f) le DOM est plafonné sur 800 événements et le repaint reste incrémental', async (t) => {
+test('(f) le DOM est plafonné sur 800 événements (VIRTUAL_WINDOW_SIZE=60) et le repaint reste incrémental', async (t) => {
   const { document, restore } = await bootDom();
   t.after(restore);
   const chat = await import('../app/js/ui/screens/chat.js');
@@ -410,9 +410,9 @@ test('(f) le DOM est plafonné sur 800 événements et le repaint reste incréme
   await wait(30);
 
   const bubbles = [...document.querySelectorAll('#screen .bubble--user')];
-  assert.equal(bubbles.length, 300, 'seuls les 300 derniers items sont dans le DOM');
+  assert.equal(bubbles.length, 60, 'seuls les 60 derniers items (VIRTUAL_WINDOW_SIZE) sont dans le DOM');
   assert.ok(/message 799/.test(bubbles[bubbles.length - 1].textContent), 'le dernier message est rendu');
-  assert.ok(/message 500/.test(bubbles[0].textContent), 'la fenêtre démarre à l’item 500');
+  assert.ok(/message 740/.test(bubbles[0].textContent), 'la fenêtre démarre à l’item 740');
 
   // un événement de plus : le plus ancien sort, les autres nœuds sont réutilisés
   const keeper = bubbles[bubbles.length - 1];
@@ -420,10 +420,10 @@ test('(f) le DOM est plafonné sur 800 événements et le repaint reste incréme
   st.events = st.events.concat([userEvent('message 800', 'ev-800')]);
   chat.__paint();
   const after = [...document.querySelectorAll('#screen .bubble--user')];
-  assert.equal(after.length, 300, 'la fenêtre reste plafonnée');
+  assert.equal(after.length, 60, 'la fenêtre reste plafonnée à VIRTUAL_WINDOW_SIZE');
   assert.ok(after.includes(keeper), 'les nœuds existants ne sont pas recréés');
   assert.ok(/message 800/.test(after[after.length - 1].textContent), 'le nouveau message est ajouté');
-  assert.ok(!/message 500/.test(document.querySelector('#screen .thread').textContent), 'l’item 500 est libéré');
+  assert.ok(!/message 740/.test(document.querySelector('#screen .thread').textContent), 'l’item 740 est libéré');
 });
 
 /* ------------------------------------------------------------------ (g) --- */
@@ -434,4 +434,125 @@ test('(g) le shell démarre toujours (parité avec dom.test.mjs)', async (t) => 
   const mod = await loadMain(window);
   assert.equal(mod.app.mode, 'github', 'sans bridge l’app retombe en mode GitHub');
   assert.ok(document.getElementById('screen'), '#screen existe');
+});
+
+/* ------------------------------------------------------------------ (h) --- */
+
+test('(h) erreur fatale de chargement : affiche errorNode sans ReferenceError (UI-CODE-03)', async (t) => {
+  const { document, restore } = await bootDom();
+  t.after(restore);
+  const chat = await import('../app/js/ui/screens/chat.js');
+  t.after(() => chat.destroy());
+
+  const pc = {
+    events: async () => {
+      throw new Error('bridge 503 indisponible');
+    },
+    key: async () => ({ ok: true }),
+    sendMessage: async () => ({ ok: true }),
+  };
+
+  mount(document, chat.render(fakeApp(pc), new URLSearchParams('id=conv-err')));
+  await wait(40);
+
+  const st = chat.__state();
+  assert.match(st.fatalError, /bridge 503/);
+  const errNode = st.nodes.errorNode;
+  assert.equal(errNode.classList.contains('hidden'), false, 'la carte d’erreur fatale est visible');
+  assert.match(st.nodes.errorText.textContent, /bridge 503/, 'le texte d’erreur est rempli sans ReferenceError');
+});
+
+/* ------------------------------------------------------------------ (i) --- */
+
+test('(i) contrôleur unifié des 4 menus, restauration send(), copie assistant et inputs +', async (t) => {
+  const { window, document, restore } = await bootDom();
+  t.after(restore);
+  const chat = await import('../app/js/ui/screens/chat.js');
+  t.after(() => chat.destroy());
+
+  let failSend = true;
+  const pc = {
+    events: async () =>
+      okResponse([assistantEvent('Réponse assistant testable', { id: 'ev-a1' })], {
+        meta: { execution_status: 'finished' },
+      }),
+    key: async () => ({ ok: true }),
+    sendMessage: async () => {
+      if (failSend) throw new Error('network down');
+      return { ok: true };
+    },
+  };
+
+  const node = chat.render(fakeApp(pc), new URLSearchParams('id=conv-ui'));
+  mount(document, node);
+  await wait(40);
+
+  // Bouton Copier présent sur chaque message Assistant
+  const copyAssistant = node.querySelector('[data-action="copy-assistant"]');
+  assert.ok(copyAssistant, 'bouton Copier présent sur les messages Assistant');
+
+  // 4 menus unifiés : un seul ouvert à la fois, aria-expanded synchronisé
+  const projBtn = node.querySelector('[data-testid="project-selector-btn"]');
+  const projMenu = node.querySelector('[data-testid="project-selector-menu"]');
+  const plusBtn = node.querySelector('[data-testid="chat-plus-btn"]');
+  const plusMenu = node.querySelector('[data-testid="chat-plus-menu"]');
+  const modelBtn = node.querySelector('[data-testid="chat-model-btn"]');
+  const modelMenu = node.querySelector('[data-testid="chat-model-menu"]');
+
+  assert.equal(projBtn.getAttribute('aria-haspopup'), 'menu');
+  assert.equal(projBtn.getAttribute('aria-expanded'), 'false');
+
+  projBtn.click();
+  assert.equal(projMenu.hidden, false);
+  assert.equal(projBtn.getAttribute('aria-expanded'), 'true');
+
+  // Ouvrir plusMenu referme automatiquement projectMenu
+  plusBtn.click();
+  assert.equal(plusMenu.hidden, false);
+  assert.equal(projMenu.hidden, true, 'un seul menu ouvert à la fois');
+  assert.equal(projBtn.getAttribute('aria-expanded'), 'false');
+  assert.equal(plusBtn.getAttribute('aria-expanded'), 'true');
+
+  // Clic extérieur (pointerdown) referme le menu
+  document.body.dispatchEvent(new window.Event('pointerdown', { bubbles: true }));
+  assert.equal(plusMenu.hidden, true, 'clic extérieur referme le menu');
+  assert.equal(plusBtn.getAttribute('aria-expanded'), 'false');
+
+  // Escape referme le menu et onBack() referme le menu
+  modelBtn.click();
+  assert.equal(modelMenu.hidden, false);
+  assert.equal(chat.onBack(), true, 'onBack() ferme le menu ouvert');
+  assert.equal(modelMenu.hidden, true);
+  assert.equal(chat.onBack(), false, 'onBack() renvoie false si aucun menu ouvert');
+
+  modelBtn.click();
+  document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  assert.equal(modelMenu.hidden, true, 'Escape ferme le menu actif');
+
+  // Menu + : ne pré-remplit pas de texte avant sélection, et input image accepte image/*
+  const input = node.querySelector('.composer__input');
+  const sendBtn = node.querySelector('.sendbtn:not(.sendbtn--stop)');
+  assert.equal(sendBtn.disabled, true, 'sendBtn désactivé tant que le champ est vide');
+
+  plusBtn.click();
+  const imgInput = node.querySelector('[data-testid="chat-image-input"]');
+  assert.ok(imgInput && imgInput.getAttribute('accept') === 'image/*', 'input image avec accept=image/*');
+  plusMenu.querySelector('[data-plus-kind="file"]').click();
+  assert.equal(input.value, '', 'cliquer Joindre un fichier ne pollue pas input.value avant sélection');
+
+  // send() : restaure le texte si échec non mis en file hors-ligne
+  input.value = 'Mon prompt important';
+  input.dispatchEvent(new window.Event('input', { bubbles: true }));
+  assert.equal(sendBtn.disabled, false, 'sendBtn réactivé dès qu’un texte est saisi');
+  sendBtn.click();
+  await wait(40);
+  assert.equal(input.value, 'Mon prompt important', 'texte restauré après échec non hors-ligne');
+  assert.equal(sendBtn.disabled, false);
+
+  // Bouton Nouveau chat : appelle reset() (arrête le timer, incrémente state.gen)
+  const genBefore = chat.__state().gen;
+  node.querySelector('[data-testid="chat-new-btn"]').click();
+  assert.ok(chat.__state().gen > genBefore, 'newChatBtn incrémente state.gen via reset()');
+  assert.equal(chat.__state().timer, null, 'newChatBtn coupe le timer de poll');
+  assert.equal(chat.__state().id, '');
 });

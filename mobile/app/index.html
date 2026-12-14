@@ -56,8 +56,8 @@
 </div>
 
 <!-- desktop sidebar -> off-canvas drawer -->
-<div class="scrim" id="scrim" data-open="false"></div>
-<aside class="drawer" id="drawer" data-open="false" aria-label="Navigation">
+<div class="scrim" id="scrim" data-open="false" data-for="drawer" aria-hidden="true"></div>
+<aside class="drawer" id="drawer" data-open="false" role="dialog" aria-modal="true" aria-label="Navigation" tabindex="-1">
   <div class="drawer__head">
     <div class="drawer__logo"><img src="assets/favicon.svg" alt="" width="28" height="28" /></div>
     <div class="drawer__name">MashFlow</div>
@@ -69,7 +69,7 @@
 </aside>
 
 <!-- command palette (Ctrl+K on desktop) -->
-<div class="palette" id="palette" data-open="false" role="dialog" aria-modal="true" aria-label="Command menu">
+<div class="palette" id="palette" data-open="false" role="dialog" aria-modal="true" aria-label="Command menu" tabindex="-1">
   <div class="palette__input">
     <span id="palette-ico"></span>
     <input id="palette-input" placeholder="Search actions, pages, and settings..." autocomplete="off" spellcheck="false" />
@@ -79,7 +79,7 @@
 </div>
 
 <!-- bottom sheet: right-hand panels (Context / Files / Terminal / Agents / Review) -->
-<div class="sheet" id="sheet" data-open="false" role="dialog" aria-modal="true" aria-label="Panneau">
+<div class="sheet" id="sheet" data-open="false" role="dialog" aria-modal="true" aria-label="Panneau" tabindex="-1">
   <div class="sheet__grab"></div>
   <div class="sheet__head">
     <h2 id="sheet-title">Panneau</h2>

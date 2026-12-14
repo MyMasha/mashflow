@@ -7,9 +7,10 @@
  *           mashflow-agent workflow running on GitHub Actions.
  */
 
-import { iconEl, el, clear, append, toast as domToast, openSheet, closeSheet, qs } from './ui/dom.js';
+import { iconEl, el, clear, append, toast as domToast, openSheet, closeSheet, qs, syncAppInert, focusFirstIn } from './ui/dom.js';
 import { iconSVG } from './lib/icons.js';
 import { t, setLanguage, relTime } from './lib/i18n.js';
+import { debounce } from './lib/format.js';
 import {
   loadSettings,
   saveSettings as persistSettings,
@@ -37,6 +38,7 @@ import { openPanel, destroy as destroyPanel } from './ui/panel.js';
 /* ------------------------------------------------------------------ app --- */
 
 const bootState = { started: false };
+let connectGen = 0;
 
 export const app = {
   settings: loadSettings(),
@@ -76,6 +78,10 @@ export const app = {
     return app.settings;
   },
 
+  updateSettings(patch, opts = { silent: true }) {
+    return app.setSettings(patch, opts);
+  },
+
   rebuildClients() {
     const s = app.settings;
     app.gh = new GitHubClient({ token: s.githubToken || '' });
@@ -85,26 +91,40 @@ export const app = {
   },
 
   async connect({ quiet = false } = {}) {
-    const s = app.settings;
-    if (s.mode === MODES.GITHUB) {
+    const myGen = ++connectGen;
+    const modeBtn = qs('#btn-mode');
+    if (modeBtn) modeBtn.disabled = true;
+    try {
+      const s = app.settings;
+      if (s.mode === MODES.GITHUB) {
+        if (app.pc && typeof app.pc.destroy === 'function') app.pc.destroy();
+        app.pc = null;
+        app.pcHealth = null;
+        setMode('github');
+        return false;
+      }
+      const base = resolveBridgeUrl(s);
+      const probe = await probeBridge(base, s.bridgeToken);
+      if (myGen !== connectGen) return false;
+      if (probe) {
+        if (app.pc && typeof app.pc.destroy === 'function') app.pc.destroy();
+        app.pc = new PcClient({ baseUrl: base, token: s.bridgeToken || '' });
+        app.pcHealth = probe.health;
+        setMode('pc');
+        await refreshConversations({ quiet: true }).catch(() => {});
+        if (myGen !== connectGen) return false;
+        if (!quiet) domToast(`${t('common.pcOnline')} — ${probe.health.host || base}`, 'ok', 2600);
+        return true;
+      }
+      if (app.pc && typeof app.pc.destroy === 'function') app.pc.destroy();
+      app.pc = null;
+      app.pcHealth = null;
       setMode('github');
+      if (!quiet) domToast(t('common.pcOffline'), 'error', 3000);
       return false;
+    } finally {
+      if (modeBtn && myGen === connectGen) modeBtn.disabled = false;
     }
-    const base = resolveBridgeUrl(s);
-    const probe = await probeBridge(base, s.bridgeToken);
-    if (probe) {
-      app.pc = new PcClient({ baseUrl: base, token: s.bridgeToken || '' });
-      app.pcHealth = probe.health;
-      setMode('pc');
-      await refreshConversations({ quiet: true }).catch(() => {});
-      if (!quiet) domToast(`${t('common.pcOnline')} — ${probe.health.host || base}`, 'ok', 2600);
-      return true;
-    }
-    app.pc = null;
-    app.pcHealth = null;
-    setMode('github');
-    if (!quiet) domToast(t('common.pcOffline'), 'error', 3000);
-    return false;
   },
 
   navigate(hash) {
@@ -167,9 +187,14 @@ const SCREENS = {
 
 function parseHash() {
   const raw = (location.hash || '#/home').replace(/^#\/?/, '');
-  const [name, query] = raw.split('?');
+  const [pathPart, query] = raw.split('?');
   const params = new URLSearchParams(query || '');
-  return { name: name || 'home', params };
+  if (pathPart && pathPart.startsWith('c/')) {
+    const cid = decodeURIComponent(pathPart.slice(2));
+    if (cid && !params.get('id')) params.set('id', cid);
+    return { name: 'chat', params };
+  }
+  return { name: pathPart || 'home', params };
 }
 
 export function route({ force = false } = {}) {
@@ -450,16 +475,49 @@ function renderDrawer() {
 
 /* ---------------------------------------------------------------- drawer --- */
 
+let drawerPrevFocus = null;
+
 export function openDrawer() {
-  qs('#drawer').dataset.open = 'true';
-  qs('#scrim').dataset.open = 'true';
-  qs('#btn-drawer').setAttribute('aria-expanded', 'true');
+  const drawer = qs('#drawer');
+  const scrim = qs('#scrim');
+  const btn = qs('#btn-drawer');
+  if (!drawer) return;
+  if (drawer.dataset.open !== 'true') {
+    drawerPrevFocus = typeof document !== 'undefined' ? document.activeElement || null : null;
+  }
+  drawer.setAttribute('role', 'dialog');
+  drawer.setAttribute('aria-modal', 'true');
+  drawer.dataset.open = 'true';
+  if (scrim) {
+    scrim.dataset.for = 'drawer';
+    scrim.dataset.open = 'true';
+  }
+  if (btn) btn.setAttribute('aria-expanded', 'true');
+  syncAppInert();
+  focusFirstIn(drawer);
 }
 
 export function closeDrawer() {
-  qs('#drawer').dataset.open = 'false';
-  qs('#scrim').dataset.open = 'false';
-  qs('#btn-drawer').setAttribute('aria-expanded', 'false');
+  const drawer = qs('#drawer');
+  const scrim = qs('#scrim');
+  const btn = qs('#btn-drawer');
+  if (!drawer) return;
+  const wasOpen = drawer.dataset.open === 'true';
+  drawer.dataset.open = 'false';
+  if (scrim && (!scrim.dataset.for || scrim.dataset.for === 'drawer')) {
+    scrim.dataset.open = 'false';
+  }
+  if (btn) btn.setAttribute('aria-expanded', 'false');
+  const prev = drawerPrevFocus;
+  drawerPrevFocus = null;
+  syncAppInert();
+  if (wasOpen && prev && typeof prev.focus === 'function' && prev.isConnected !== false) {
+    try {
+      prev.focus({ preventScroll: true });
+    } catch {
+      /* ignore */
+    }
+  }
 }
 
 /* --------------------------------------------------------------- palette --- */
@@ -474,15 +532,16 @@ const PALETTE_ACTIONS = () => {
   }
   const convActions = [...convMap.values()].slice(0, 40).map((c) => {
     const msgText = Array.isArray(c.messages) ? c.messages.map((m) => m.content || '').join(' ') : '';
+    const label = c.workingDir ? `${c.title || t('history.task')} (${c.workingDir})` : c.title || t('history.task');
     return {
       group: t('nav.project'),
       icon: 'message-square',
-      label: c.workingDir ? `${c.title || t('history.task')} (${c.workingDir})` : c.title || t('history.task'),
-      keywords: `${c.title || ''} ${c.workingDir || ''} ${c.preview || ''} ${msgText}`.toLowerCase(),
+      label,
+      searchText: `${label} ${t('nav.project')} ${c.title || ''} ${c.workingDir || ''} ${c.preview || ''} ${msgText}`.toLowerCase(),
       run: () => app.navigate(`#/chat?id=${encodeURIComponent(c.id)}`),
     };
   });
-  return [
+  const baseActions = [
     { group: t('nav.chat'), icon: 'message-square', label: t('nav.new'), run: () => { app.currentId = ''; app.navigate('#/chat'); } },
     { group: t('nav.project'), icon: 'folder', label: t('nav.project') + ' — ' + t('history.title'), run: () => app.navigate('#/history') },
     { group: t('nav.project'), icon: 'monitor', label: t('live.title'), run: () => app.navigate('#/live') },
@@ -497,19 +556,44 @@ const PALETTE_ACTIONS = () => {
     { group: t('nav.settings'), icon: 'users', label: t('panel.agents'), run: () => openPanel(app, 'agents') },
     { group: t('nav.settings'), icon: 'git-commit', label: t('panel.review'), run: () => openPanel(app, 'review') },
   ];
+  return baseActions.map((a) => ({
+    ...a,
+    searchText: a.searchText || `${a.label || ''} ${a.group || ''}`.toLowerCase(),
+  }));
 };
 
 let paletteIndex = 0;
 let paletteItems = [];
+let paletteIndexCache = [];
+let palettePrevFocus = null;
+let paletteDebouncedRender = null;
+
+function showPaletteScrim() {
+  removePaletteScrim();
+  if (typeof document === 'undefined' || !document.body) return;
+  const scrim = el('div', {
+    class: 'scrim',
+    id: 'palette-scrim',
+    dataset: { open: 'true', for: 'palette' },
+    'aria-hidden': 'true',
+    onclick: () => closePalette(),
+  });
+  document.body.appendChild(scrim);
+}
+
+function removePaletteScrim() {
+  if (typeof document === 'undefined') return;
+  const existing = document.getElementById('palette-scrim');
+  if (existing) existing.remove();
+}
 
 function renderPalette(query = '') {
   const list = qs('#palette-list');
   if (!list) return;
   clear(list);
   const q = query.trim().toLowerCase();
-  paletteItems = PALETTE_ACTIONS().filter(
-    (a) => !q || a.label.toLowerCase().includes(q) || a.group.toLowerCase().includes(q) || (a.keywords && a.keywords.includes(q)),
-  );
+  const source = paletteIndexCache.length ? paletteIndexCache : PALETTE_ACTIONS();
+  paletteItems = source.filter((a) => !q || a.searchText.includes(q));
   paletteIndex = 0;
   if (!paletteItems.length) {
     list.appendChild(
@@ -562,18 +646,182 @@ function runPalette(i) {
 export function openPalette() {
   const node = qs('#palette');
   if (!node) return;
+  if (node.dataset.open !== 'true') {
+    palettePrevFocus = typeof document !== 'undefined' ? document.activeElement || null : null;
+  }
+  node.setAttribute('role', 'dialog');
+  node.setAttribute('aria-modal', 'true');
   node.dataset.open = 'true';
+  paletteIndexCache = PALETTE_ACTIONS();
+  showPaletteScrim();
+  syncAppInert();
   const input = qs('#palette-input');
   if (input) {
     input.value = '';
-    setTimeout(() => input.focus(), 30);
+    try {
+      input.focus({ preventScroll: true });
+    } catch {
+      /* ignore */
+    }
+    setTimeout(() => {
+      if (node.dataset.open === 'true') {
+        try {
+          input.focus({ preventScroll: true });
+        } catch {
+          /* ignore */
+        }
+      }
+    }, 30);
+  } else {
+    focusFirstIn(node);
   }
   renderPalette('');
 }
 
 export function closePalette() {
   const node = qs('#palette');
-  if (node) node.dataset.open = 'false';
+  if (!node) return;
+  const wasOpen = node.dataset.open === 'true';
+  node.dataset.open = 'false';
+  if (paletteDebouncedRender && typeof paletteDebouncedRender.cancel === 'function') {
+    paletteDebouncedRender.cancel();
+  }
+  removePaletteScrim();
+  const prev = palettePrevFocus;
+  palettePrevFocus = null;
+  syncAppInert();
+  if (wasOpen && prev && typeof prev.focus === 'function' && prev.isConnected !== false) {
+    try {
+      prev.focus({ preventScroll: true });
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+/* --------------------------------------------------------------- PIN lock --- */
+
+let pinLocked = false;
+
+export function isAppLocked() {
+  return Boolean(pinLocked && document.getElementById('pin-lock')?.dataset.open === 'true');
+}
+
+export function showPinLock() {
+  const configuredPin = String((app.settings && app.settings.appLockPin) || '').trim();
+  if (!configuredPin || typeof document === 'undefined' || !document.body) return false;
+  let overlay = document.getElementById('pin-lock');
+  if (overlay && overlay.dataset.open === 'true') return true;
+  if (overlay) overlay.remove();
+
+  pinLocked = true;
+  const prevFocus = document.activeElement || null;
+  const errorBox = el('div', { class: 'pin-lock__error', dataset: { testid: 'pin-lock-error' }, role: 'alert' });
+  const pinInput = el('input', {
+    class: 'input',
+    type: 'password',
+    inputmode: 'numeric',
+    autocomplete: 'off',
+    maxlength: '8',
+    placeholder: 'Code PIN',
+    'aria-label': 'Code PIN',
+    dataset: { testid: 'pin-lock-input' },
+  });
+
+  const attemptUnlock = () => {
+    const expected = String((app.settings && app.settings.appLockPin) || '').trim();
+    if (!expected || pinInput.value.trim() === expected) {
+      pinLocked = false;
+      overlay.dataset.open = 'false';
+      overlay.remove();
+      syncAppInert();
+      if (prevFocus && typeof prevFocus.focus === 'function' && prevFocus.isConnected !== false) {
+        try {
+          prevFocus.focus({ preventScroll: true });
+        } catch {
+          /* ignore */
+        }
+      }
+      return true;
+    }
+    errorBox.textContent = 'Code PIN incorrect. Réessaie.';
+    pinInput.value = '';
+    try {
+      pinInput.focus();
+    } catch {
+      /* ignore */
+    }
+    return false;
+  };
+
+  pinInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      attemptUnlock();
+    }
+  });
+
+  const unlockBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--primary btn--block',
+      dataset: { testid: 'pin-lock-submit' },
+      onclick: () => attemptUnlock(),
+    },
+    iconEl('lock', 15),
+    el('span', { text: 'Déverrouiller' }),
+  );
+
+  overlay = el(
+    'div',
+    {
+      id: 'pin-lock',
+      class: 'pin-lock',
+      role: 'dialog',
+      'aria-modal': 'true',
+      'aria-label': 'Verrouillage par code PIN',
+      dataset: { open: 'true', testid: 'pin-lock-overlay' },
+      tabindex: '-1',
+    },
+    el(
+      'div',
+      { class: 'pin-lock__card' },
+      el(
+        'div',
+        { class: 'row', style: { gap: '8px', alignItems: 'center' } },
+        iconEl('lock', 20),
+        el('strong', { style: { fontSize: 'var(--text-lg)' }, text: 'MashFlow verrouillé' }),
+      ),
+      el('div', { class: 'dim', style: { fontSize: 'var(--text-sm)' }, text: 'Saisis ton code PIN pour accéder à l’application.' }),
+      pinInput,
+      errorBox,
+      unlockBtn,
+    ),
+  );
+
+  document.body.appendChild(overlay);
+  syncAppInert();
+  focusFirstIn(overlay);
+  return true;
+}
+
+function wirePinLockVisibility() {
+  if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+  let wasHidden = false;
+  document.addEventListener('visibilitychange', () => {
+    const hasPin = Boolean(String((app.settings && app.settings.appLockPin) || '').trim());
+    if (!hasPin) {
+      wasHidden = false;
+      return;
+    }
+    if (document.hidden) {
+      wasHidden = true;
+    } else if (wasHidden) {
+      wasHidden = false;
+      showPinLock();
+    }
+  });
 }
 
 /* ------------------------------------------------------------------ boot --- */
@@ -599,7 +847,11 @@ function wireShell() {
 
   qs('#btn-palette')?.addEventListener('click', openPalette);
   qs('#palette-close')?.addEventListener('click', closePalette);
-  qs('#sheet-close')?.addEventListener('click', closeSheet);
+  const sheetClose = qs('#sheet-close');
+  if (sheetClose && !sheetClose._sheetWired) {
+    sheetClose._sheetWired = true;
+    sheetClose.addEventListener('click', closeSheet);
+  }
   // un seul gestionnaire pour le fond : il ferme tiroir, feuille et palette
   qs('#scrim')?.addEventListener('click', () => {
     closeDrawer();
@@ -608,15 +860,18 @@ function wireShell() {
   });
 
   qs('#btn-mode')?.addEventListener('click', async () => {
+    const modeBtn = qs('#btn-mode');
+    if (modeBtn && modeBtn.disabled) return;
     // cycle auto -> pc -> github -> auto (un mode forcé n'était jamais réversible)
     const order = [MODES.AUTO, MODES.PC, MODES.GITHUB];
     const idx = Math.max(0, order.indexOf(app.settings.mode));
     const next = order[(idx + 1) % order.length];
     app.settings = persistSettings({ ...app.settings, mode: next });
-    const ok = await app.connect({ quiet: true });
+    const prevMode = app.mode;
+    const ok = await app.connect({ quiet: true }).catch(() => false);
     const label = { auto: t('settings.modeAuto'), pc: t('settings.modePc'), github: t('settings.modeGithub') }[next] || next;
     domToast(`${label} — ${ok ? t('common.pcOnline') : t('common.githubMode')}`, ok ? 'ok' : 'info', 2400);
-    route({ force: true });
+    if (app.mode !== prevMode) route({ force: true });
   });
 
   qs('#btn-panel')?.addEventListener('click', () => openPanel(app, 'context'));
@@ -624,7 +879,8 @@ function wireShell() {
   const paletteInput = qs('#palette-input');
   if (paletteInput) {
     paletteInput.setAttribute('placeholder', t('palette.placeholder'));
-    paletteInput.addEventListener('input', (e) => renderPalette(e.target.value));
+    paletteDebouncedRender = debounce((val) => renderPalette(val), 120);
+    paletteInput.addEventListener('input', (e) => paletteDebouncedRender(e.target.value));
     paletteInput.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') closePalette();
       else if (e.key === 'ArrowDown') {
@@ -641,6 +897,7 @@ function wireShell() {
   }
 
   document.addEventListener('keydown', (e) => {
+    if (isAppLocked()) return;
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       openPalette();
@@ -653,7 +910,12 @@ function wireShell() {
 
   window.addEventListener('online', () => {
     app.online = true;
-    app.connect({ quiet: true }).then(() => route({ force: true }));
+    const prevMode = app.mode;
+    app.connect({ quiet: true })
+      .then(() => {
+        if (app.mode !== prevMode) route({ force: true });
+      })
+      .catch(() => {});
   });
   window.addEventListener('offline', () => {
     app.online = false;
@@ -679,6 +941,7 @@ function wireShell() {
 
   wireKeyboardInset();
   wireBackButton();
+  wirePinLockVisibility();
   startHeartbeat();
 }
 
@@ -708,13 +971,14 @@ function wireKeyboardInset() {
 }
 
 /**
- * Bouton retour Android : referme d'abord la palette, la feuille ou le tiroir
- * (l'app quittait brutalement alors qu'un panneau était ouvert). Exposé à la
- * WebView via `window.mashflowBack()`.
+ * Bouton retour Android : referme d'abord la palette, la feuille, le tiroir ou
+ * un menu/sidebar d'écran actif (l'app quittait brutalement alors qu'un panneau
+ * était ouvert). Exposé à la WebView via `window.mashflowBack()`.
  */
 function wireBackButton() {
   if (typeof window === 'undefined') return;
   window.mashflowBack = () => {
+    if (isAppLocked()) return true;
     const paletteOpen = qs('#palette')?.dataset.open === 'true';
     const sheetOpen = qs('#sheet')?.dataset.open === 'true';
     const drawerOpen = qs('#drawer')?.dataset.open === 'true';
@@ -728,6 +992,9 @@ function wireBackButton() {
     }
     if (drawerOpen) {
       closeDrawer();
+      return true;
+    }
+    if (app.screen && typeof app.screen.onBack === 'function' && app.screen.onBack()) {
       return true;
     }
     return false;
@@ -745,10 +1012,11 @@ function startHeartbeat() {
   let delay = 20_000;
   const tick = async () => {
     if (app.mode !== 'pc' && app.online && app.settings.mode !== MODES.GITHUB) {
+      const prevMode = app.mode;
       const ok = await app.connect({ quiet: true }).catch(() => false);
       if (ok) {
         delay = 20_000;
-        route({ force: true });
+        if (app.mode !== prevMode) route({ force: true });
       } else {
         delay = Math.min(delay * 1.6, 120_000);
       }
@@ -848,10 +1116,17 @@ async function boot() {
     }
   });
 
-  renderShell();
   route({ force: true });
-  await app.connect({ quiet: true });
-  route({ force: true });
+  showPinLock();
+
+  // Connexion PC non bloquante : ne reconstruit l'écran que si le mode change
+  const initialMode = app.mode;
+  app.connect({ quiet: true })
+    .then(() => {
+      if (app.mode !== initialMode) route({ force: true });
+    })
+    .catch(() => {});
+
   autoCheckUpdate();
 }
 

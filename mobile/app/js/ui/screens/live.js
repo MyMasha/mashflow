@@ -60,6 +60,8 @@ const live = {
   ageChip: null,
   windowChip: null,
   releaseGesture: null, // posé par wireInput() : relâche le bouton du PC
+  cachedRect: null, // cache DOMRect du canvas (mis à jour sur resize / ResizeObserver)
+  rectCleanup: null,
   // --- métriques ---
   frames: 0,
   fails: 0,
@@ -186,6 +188,15 @@ export function render(app, params) {
 
 export function destroy() {
   stop();
+  if (typeof live.rectCleanup === 'function') {
+    try {
+      live.rectCleanup();
+    } catch {
+      /* ignore */
+    }
+  }
+  live.rectCleanup = null;
+  live.cachedRect = null;
   live.stage = null;
   live.canvas = null;
   live.ctx = null;
@@ -521,12 +532,51 @@ function wireInput(app, canvas) {
   const points = new Map(); // pointerId -> { x, y } (positions normalisées)
   let scrollY = null;
 
-  const rectOf = () => {
+  const readRect = () => {
     try {
-      return canvas.getBoundingClientRect();
+      return canvas && typeof canvas.getBoundingClientRect === 'function' ? canvas.getBoundingClientRect() : null;
     } catch {
       return null;
     }
+  };
+
+  const invalidateRect = () => {
+    live.cachedRect = null;
+  };
+
+  if (typeof live.rectCleanup === 'function') {
+    try {
+      live.rectCleanup();
+    } catch {
+      /* ignore */
+    }
+  }
+  let ro = null;
+  if (typeof ResizeObserver === 'function') {
+    try {
+      ro = new ResizeObserver(invalidateRect);
+      ro.observe(canvas);
+    } catch {
+      ro = null;
+    }
+  }
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('resize', invalidateRect, { passive: true });
+    window.addEventListener('orientationchange', invalidateRect, { passive: true });
+  }
+  live.rectCleanup = () => {
+    if (ro && typeof ro.disconnect === 'function') ro.disconnect();
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('resize', invalidateRect);
+      window.removeEventListener('orientationchange', invalidateRect);
+    }
+  };
+
+  const rectOf = () => {
+    if (!live.cachedRect || !live.cachedRect.width || !live.cachedRect.height) {
+      live.cachedRect = readRect();
+    }
+    return live.cachedRect;
   };
 
   const norm = (ev) => {
@@ -737,6 +787,27 @@ function safeCall(fn) {
 }
 
 function offlineState(app) {
+  const retryBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn btn--primary',
+      dataset: { action: 'live-retry-offline' },
+      onclick: async () => {
+        if (retryBtn.disabled) return;
+        retryBtn.disabled = true;
+        try {
+          await app.connect({ quiet: false });
+          app.navigate('#/live');
+        } catch (err) {
+          toast(`${t('common.error')}: ${err && err.message ? err.message : err}`, 'error', 3000);
+        } finally {
+          retryBtn.disabled = false;
+        }
+      },
+    },
+    t('live.retry'),
+  );
   return el(
     'div',
     { class: 'screen--pad', style: { flex: '1 1 auto' } },
@@ -749,7 +820,7 @@ function offlineState(app) {
       el(
         'div',
         { class: 'row', style: { gap: '8px', marginTop: '12px' } },
-        el('button', { class: 'btn btn--primary', onclick: () => app.connect({ quiet: false }).then(() => app.navigate('#/live')) }, t('live.retry')),
+        retryBtn,
         el('button', { class: 'btn', onclick: () => app.navigate('#/github') }, iconEl('github', 15), t('gh.title')),
       ),
     ),
@@ -786,22 +857,33 @@ function keyboardSheet(app) {
     ['Delete', 'Del'],
   ];
 
+  const sendBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn--primary', dataset: { action: 'live-kb-send' } },
+    iconEl('send', 15),
+    t('live.send'),
+  );
+
   const send = async () => {
     const text = input.value;
-    if (!text) return;
+    if (!text || sendBtn.disabled) return;
+    sendBtn.disabled = true;
     try {
       await app.pc.text(text);
       input.value = '';
     } catch (err) {
-      toast(`${t('common.error')}: ${err.message}`, 'error', 3000);
+      toast(`${t('common.error')}: ${err && err.message ? err.message : err}`, 'error', 3000);
+    } finally {
+      sendBtn.disabled = false;
     }
   };
+  sendBtn.addEventListener('click', send);
 
   body.appendChild(
     el(
       'div',
       { class: 'row', style: { gap: '6px', flexWrap: 'wrap' } },
-      el('button', { class: 'btn btn--primary', onclick: send }, iconEl('send', 15), t('live.send')),
+      sendBtn,
       ...specials.map(([key, label]) => el('button', { class: 'btn btn--sm', onclick: () => app.pc.key(key).catch(() => {}) }, label)),
     ),
   );

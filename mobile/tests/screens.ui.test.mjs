@@ -398,3 +398,169 @@ test('(f) réglages : persistance muette, claviers adaptés, langue = seul re-re
   assert.equal(calls.at(-1).opts.silent, true);
   assert.equal(calls.at(-1).opts.rerender, 'route', 'la langue demande un re-render complet');
 });
+
+test('(g) customize : persiste les extensions désactivées entre deux rendus', async (t) => {
+  const { document, restore } = await bootDom();
+  t.after(restore);
+  const customize = await import('../app/js/ui/screens/customize.js');
+  t.after(() => customize.destroy());
+
+  const app = {
+    mode: 'github',
+    settings: { language: 'fr', disabledExtensions: [] },
+    updateSettings(patch) {
+      Object.assign(app.settings, patch);
+    },
+  };
+  const host = document.getElementById('screen');
+  host.replaceChildren(customize.render(app));
+  const firstSwitch = host.querySelector('.ext-card .switch');
+  assert.equal(firstSwitch.getAttribute('aria-checked'), 'true');
+  click(firstSwitch);
+  assert.equal(app.settings.disabledExtensions.length, 1, 'extension désactivée persistée dans app.settings');
+
+  // Re-rendu complet : l’état désactivé est conservé
+  host.replaceChildren(customize.render(app));
+  const afterSwitch = host.querySelector('.ext-card .switch');
+  assert.equal(afterSwitch.getAttribute('aria-checked'), 'false', 'l’état désactivé survit au re-rendu');
+});
+
+test('(h) history : sidebar dialog avec ×, Escape, onBack() et bouton × Effacer dans la recherche', async (t) => {
+  const { window, document, restore } = await bootDom();
+  t.after(restore);
+  const history = await import('../app/js/ui/screens/history.js');
+  t.after(() => history.destroy());
+
+  const host = document.getElementById('screen');
+  const app = { mode: 'github', settings: { language: 'fr' }, conversations: [], currentId: '', navigate: () => {} };
+  host.replaceChildren(history.render(app));
+
+  const sidebar = host.querySelector('.project-sidebar');
+  assert.equal(sidebar.getAttribute('role'), 'dialog');
+  assert.equal(sidebar.getAttribute('aria-modal'), 'true');
+  assert.ok(sidebar.querySelector('[data-action="close-sidebar"]'), 'bouton × présent dans la sidebar');
+
+  history.setSidebarOpen(true);
+  assert.equal(history.isSidebarOpen(), true);
+  document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  assert.equal(history.isSidebarOpen(), false, 'Escape ferme la sidebar Projets');
+
+  history.setSidebarOpen(true);
+  assert.equal(history.onBack(), true, 'onBack() ferme la sidebar');
+  assert.equal(history.isSidebarOpen(), false);
+
+  const search = host.querySelector('.searchbar input');
+  const clearBtn = host.querySelector('[data-action="clear-search"]');
+  assert.equal(clearBtn.hidden, true);
+  search.value = 'abc';
+  fire(search, 'input');
+  assert.equal(clearBtn.hidden, false);
+  click(clearBtn);
+  assert.equal(search.value, '', 'le bouton × vide la recherche');
+  assert.equal(clearBtn.hidden, true);
+});
+
+test('(i) panel : erreurs avec bouton Réessayer et Stash/Pop propagent les erreurs + désactivent Pop à vide', async (t) => {
+  const { document, restore } = await bootDom();
+  t.after(restore);
+  const panel = await import('../app/js/ui/panel.js');
+  t.after(() => panel.destroy());
+
+  let stashShouldFail = true;
+  const app = {
+    mode: 'pc',
+    currentId: 'conv-1',
+    settings: { language: 'fr', githubBranch: 'main', githubToken: '', githubRepo: '' },
+    pc: {
+      events: async () => {
+        throw new Error('bridge error 500');
+      },
+      gitStash: async () => {
+        if (stashShouldFail) throw new Error('git stash failed');
+        return { ok: true };
+      },
+    },
+  };
+
+  panel.openPanel(app, 'context');
+  await wait(30);
+  const body = document.getElementById('sheet-body');
+  assert.ok(body.querySelector('[data-action="panel-retry"]'), 'bouton Réessayer présent dans l’état d’erreur');
+
+  // Bascule vers Revue : Stash Pop désactivé à vide, erreur bridge remontée (toast--error)
+  const reviewBtn = [...document.querySelectorAll('#sheet .segmented button')].find((b) => b.dataset.tab === 'review');
+  reviewBtn.click();
+  await wait(30);
+  const stashBtn = body.querySelector('[data-action="git-stash"]');
+  const popBtn = body.querySelector('[data-action="git-stash-pop"]');
+  assert.equal(popBtn.disabled, true, 'Stash Pop désactivé quand la pile est vide');
+
+  stashBtn.click();
+  await wait(30);
+  const toasts = document.getElementById('toasts');
+  assert.ok(toasts.querySelector('.toast--error'), 'erreur bridge Stash remontée en toast d’erreur (pas de faux succès)');
+  assert.equal(popBtn.disabled, true, 'pile toujours vide après échec');
+
+  stashShouldFail = false;
+  stashBtn.click();
+  await wait(30);
+  assert.equal(popBtn.disabled, false, 'Stash Pop réactivé après Stash réussi');
+  assert.match(popBtn.textContent, /\(1\)/, 'compteur Stash Pop mis à jour');
+});
+
+test('(j) settings : pastille PC dynamique, confirmation Reset (+ githubOrgToken) et toast presse-papiers vide', async (t) => {
+  const { document, restore } = await bootDom();
+  t.after(restore);
+  const settings = await import('../app/js/ui/screens/settings.js');
+
+  const patches = [];
+  const app = {
+    mode: 'github',
+    pcHealth: { host: 'my-pc' },
+    settings: {
+      mode: 'auto', bridgeUrl: 'http://127.0.0.1:8788', bridgeToken: '123456',
+      githubToken: 'ghp_x', githubOrgToken: 'github_pat_org', githubRepo: 'o/r', githubBranch: 'main',
+      aiApiKey: 'sk-test', aiProvider: 'openai', theme: 'dark', language: 'fr',
+      streamFps: 6, streamQuality: 60, streamScale: 70, effort: 'medium', agentMode: 'code',
+    },
+    navigate: () => {},
+    async connect() {
+      app.mode = 'pc';
+      return true;
+    },
+    setSettings(patch) {
+      patches.push(patch);
+      Object.assign(app.settings, patch);
+    },
+  };
+
+  const host = document.getElementById('screen');
+  host.replaceChildren(settings.render(app));
+
+  // Pastille PC dynamique
+  const pcStatus = host.querySelector('[data-testid="settings-pc-status"]');
+  assert.ok(!pcStatus.classList.contains('pill--green'));
+  host.querySelector('[data-action="test-pc"]').click();
+  await wait(30);
+  assert.ok(pcStatus.classList.contains('pill--green'), 'pastille PC mise à jour en vert après test réussi');
+
+  // Reset avec confirmation + githubOrgToken vidé
+  host.querySelector('[data-testid="settings-backup-reset"]').click();
+  const sheet = document.getElementById('sheet');
+  assert.equal(sheet.dataset.open, 'true', 'confirmation demandée avant reset');
+  assert.equal(app.settings.githubOrgToken, 'github_pat_org', 'rien effacé avant confirmation');
+  sheet.querySelector('[data-action="confirm-ok"]').click();
+  await wait(20);
+  assert.equal(app.settings.githubOrgToken, '', 'githubOrgToken inclus dans la réinitialisation');
+  assert.equal(app.settings.aiApiKey, '');
+});
+
+test('(k) app.css : hitboxes >= 44px sur (pointer: coarse), (max-width: 859px) et scrim desktop limité au drawer', async () => {
+  const css = await fs.readFile(path.join(APP, 'css', 'app.css'), 'utf8');
+  assert.match(css, /@media\s*\(pointer:\s*coarse\)\s*,\s*\(max-width:\s*859px\)/, 'hitboxes étendues à (max-width: 859px)');
+  assert.match(css, /button\.pill\s*\{[^}]*min-height:\s*44px/, 'button.pill couvert en >= 44px');
+  assert.match(css, /\.settings-more\s*>\s*summary\s*\{[^}]*min-height:\s*44px/, '.settings-more > summary couvert en >= 44px');
+  assert.match(css, /input\[type="checkbox"\][^}]*min-height:\s*44px/, 'checkbox/radio couverts en >= 44px');
+  assert.match(css, /\.scrim\[data-for="drawer"\]\s*\{\s*display:\s*none;\s*\}/, 'scrim desktop limité au drawer uniquement');
+  assert.ok(!/@media\s*\(min-width:\s*860px\)[\s\S]*?\.scrim\s*\{\s*display:\s*none;\s*\}/.test(css), 'ne jamais masquer tous les .scrim sur desktop');
+});
