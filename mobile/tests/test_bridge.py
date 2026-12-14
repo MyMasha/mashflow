@@ -3,6 +3,7 @@
 Run: python -m unittest discover -s tests -p "test_*.py" -v
 """
 
+import gzip
 import json
 import os
 import shutil
@@ -10,6 +11,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -119,11 +121,12 @@ class BridgeTest(unittest.TestCase):
         deadline = time.time() + 25
         while time.time() < deadline:
             try:
-                status, payload, _ = http(f"{cls.base}/api/health", timeout=2)
+                status, _, _ = http(f"{cls.base}/api/health", timeout=1)
                 if status == 200:
                     break
             except Exception:
-                time.sleep(0.25)
+                pass
+            time.sleep(0.05)
         else:  # pragma: no cover
             out, err = cls.proc.communicate(timeout=5)
             raise RuntimeError(f"bridge did not start\n{out}\n{err}")
@@ -331,6 +334,161 @@ class BridgeTest(unittest.TestCase):
                     Path("C:/Users/Test/AppData/Roaming") / ".MashFlow",
                 )
 
+    def test_concurrent_messages_and_delete_no_zombie(self):
+        cid = "zombie-race-test-1"
+        conv = self.tmp / "dev_conversations" / cid
+        (conv / "events").mkdir(parents=True)
+        (conv / "meta.json").write_text(
+            json.dumps({"title": "Race", "created_at": "2026-11-04T10:00:00", "updated_at": "2026-11-04T10:00:00"}),
+            encoding="utf-8",
+        )
+        barrier = threading.Barrier(7)
+        statuses: list[int] = []
+        lock = threading.Lock()
+
+        def send_msg(idx: int):
+            barrier.wait()
+            st, _, _ = http(
+                f"{self.base}/api/conversations/{cid}/messages",
+                method="POST",
+                body={"text": f"hello {idx}"},
+            )
+            with lock:
+                statuses.append(st)
+
+        def delete_conv():
+            barrier.wait()
+            st, _, _ = http(f"{self.base}/api/conversations/{cid}/delete", method="POST", body={})
+            with lock:
+                statuses.append(st)
+
+        threads = [threading.Thread(target=send_msg, args=(i,)) for i in range(6)]
+        threads.append(threading.Thread(target=delete_conv))
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertTrue(all(s in (200, 404) for s in statuses), f"unexpected statuses: {statuses}")
+        self.assertFalse(conv.exists(), "zombie conversation directory was resurrected after delete!")
+
+    def test_workspace_string_on_files_no_500(self):
+        cid = "ws-string-conv"
+        conv = self.tmp / "dev_conversations" / cid
+        (conv / "events").mkdir(parents=True)
+        ws_dir = self.tmp / "workspace"
+        (conv / "meta.json").write_text(
+            json.dumps({"title": "String WS", "workspace": str(ws_dir)}),
+            encoding="utf-8",
+        )
+        try:
+            status, payload, _ = http(f"{self.base}/api/conversations/{cid}/files?path=")
+            self.assertEqual(status, 200)
+            names = [e["name"] for e in payload["entries"]]
+            self.assertIn("hello.txt", names)
+            self.assertIsNone(bridge.workspace_of(["not", "a", "dict"]))
+            self.assertIsNone(bridge.workspace_of({"workspace": 42}))
+        finally:
+            shutil.rmtree(conv, ignore_errors=True)
+
+    def test_pointer_and_message_validation(self):
+        for bad_body in (
+            {"type": "click", "x": "not-a-number", "y": 0.5},
+            {"type": "click", "x": True, "y": 0.5},
+            {"type": "click", "x": [0.5], "y": 0.5},
+            {"type": "explode", "x": 0.5, "y": 0.5},
+        ):
+            status, _, _ = http(f"{self.base}/api/input/pointer", method="POST", body=bad_body)
+            self.assertEqual(status, 400, f"expected 400 for {bad_body}, got {status}")
+
+        # Raw JSON with NaN must return 400, never 500
+        req = urllib.request.Request(
+            f"{self.base}/api/input/pointer",
+            data=b'{"type":"click","x":NaN,"y":0.5}',
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(req, timeout=5)
+        self.assertEqual(ctx.exception.code, 400)
+        ctx.exception.close()
+
+        # Non-string or > 64_000 chars on /messages and /pc/prompt -> 400
+        too_big = "a" * (bridge.MAX_TEXT_CHARS + 1)
+        for endpoint in (f"/api/conversations/{self.conv_id}/messages", "/api/pc/prompt"):
+            for bad_payload in ({"text": 12345}, {"text": ["list"]}, {"text": too_big}):
+                status, _, _ = http(f"{self.base}{endpoint}", method="POST", body=bad_payload)
+                self.assertEqual(status, 400, f"expected 400 on {endpoint} for {type(bad_payload['text'])}")
+
+    def test_git_stash_invalid_action_returns_400(self):
+        for bad_body in (
+            {"action": "drop"},
+            {"action": "clear"},
+            {"action": 123},
+            {"action": "push", "message": ["not-a-str"]},
+        ):
+            status, _, _ = http(f"{self.base}/api/git/stash", method="POST", body=bad_body)
+            self.assertEqual(status, 400, f"expected 400 for {bad_body}, got {status}")
+
+    def test_options_bad_host_and_http11_missing_host(self):
+        status, _, _ = http(
+            f"{self.base}/api/health",
+            method="OPTIONS",
+            headers={"Host": "evil.example.com"},
+        )
+        self.assertEqual(status, 421)
+
+        for raw_req in (
+            b"GET /api/health HTTP/1.1\r\nConnection: close\r\n\r\n",
+            b"OPTIONS /api/health HTTP/1.1\r\nConnection: close\r\n\r\n",
+        ):
+            with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+                sock.sendall(raw_req)
+                resp = sock.recv(1024).decode("latin-1", errors="replace")
+            status_line = resp.splitlines()[0] if resp else ""
+            code = int(status_line.split()[1])
+            self.assertIn(code, (400, 421), f"unexpected status line: {status_line!r}")
+
+    def test_gzip_compression_and_static_etag_304(self):
+        req = urllib.request.Request(
+            f"{self.base}/api/config",
+            headers={"Accept-Encoding": "gzip"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as res:
+            self.assertEqual(res.status, 200)
+            self.assertEqual(res.headers.get("Content-Encoding"), "gzip")
+            self.assertIn("Accept-Encoding", res.headers.get("Vary", ""))
+            raw = res.read()
+        decoded = json.loads(gzip.decompress(raw).decode("utf-8"))
+        self.assertIn("skills", decoded)
+
+        req_static = urllib.request.Request(f"{self.base}/js/main.js")
+        with urllib.request.urlopen(req_static, timeout=5) as res:
+            self.assertEqual(res.status, 200)
+            etag = res.headers.get("ETag")
+            self.assertTrue(etag, "ETag header missing on static asset")
+            cc_headers = res.headers.get_all("Cache-Control") or []
+            self.assertEqual(cc_headers, ["no-cache"], f"contradictory Cache-Control: {cc_headers}")
+
+        req_304 = urllib.request.Request(
+            f"{self.base}/js/main.js",
+            headers={"If-None-Match": etag},
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(req_304, timeout=5)
+        self.assertEqual(ctx.exception.code, 304)
+        self.assertEqual(ctx.exception.read(), b"")
+        ctx.exception.close()
+
+        # URL redaction for sensitive query params
+        redacted = bridge._redact_url("https://user:pass@host.test/sse?token=abc123&api_key=xyz789&auth=secretval&safe=1")
+        self.assertNotIn("pass", redacted)
+        self.assertNotIn("abc123", redacted)
+        self.assertNotIn("xyz789", redacted)
+        self.assertNotIn("secretval", redacted)
+        self.assertIn("safe=1", redacted)
+        self.assertEqual(bridge.APP_VERSION, "1.0.33")
+
 
 class AuthTest(unittest.TestCase):
     """The pairing code must gate every /api route."""
@@ -352,10 +510,15 @@ class AuthTest(unittest.TestCase):
         deadline = time.time() + 25
         while time.time() < deadline:
             try:
-                if http(f"{cls.base}/api/health").get("__dummy__") is None:
+                status, _, _ = http(f"{cls.base}/api/health", timeout=1)
+                if status in (200, 401):
                     break
             except Exception:
-                time.sleep(0.25)
+                pass
+            time.sleep(0.05)
+        else:  # pragma: no cover
+            out, err = cls.proc.communicate(timeout=5)
+            raise RuntimeError(f"auth bridge did not start\n{out}\n{err}")
 
     @classmethod
     def tearDownClass(cls):
@@ -411,6 +574,27 @@ class AuthTest(unittest.TestCase):
         removed = bridge.purge_temp_audio_files(max_age_seconds=0.0, temp_dir=Path(self.tmp))
         self.assertEqual(removed, 1)
         self.assertFalse(audio_tmp.exists())
+
+    def test_z_bruteforce_blocked_until_blocks_valid_token(self):
+        from unittest import mock
+
+        state = bridge.BridgeState("424242", True, 8788)
+        for _ in range(bridge.MAX_AUTH_FAILURES):
+            self.assertFalse(state.check("000000", client_ip="10.9.9.1"))
+
+        # Must block even the valid token BEFORE calling hmac.compare_digest
+        with mock.patch.object(bridge.hmac, "compare_digest", side_effect=AssertionError("should not be called")):
+            self.assertFalse(state.check("424242", client_ip="10.9.9.1"))
+
+        # Another IP is unaffected
+        self.assertTrue(state.check("424242", client_ip="10.9.9.2"))
+
+        # Live HTTP check: 12 bad attempts lock out even the valid token during blocked_until
+        for _ in range(bridge.MAX_AUTH_FAILURES):
+            status, _, _ = http(f"{self.base}/api/conversations", headers={"X-MashFlow-Token": "000000"})
+            self.assertEqual(status, 401)
+        status, _, _ = http(f"{self.base}/api/conversations", headers={"X-MashFlow-Token": "424242"})
+        self.assertEqual(status, 401)
 
 
 class SelfTest(unittest.TestCase):
