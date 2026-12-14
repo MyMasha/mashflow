@@ -121,11 +121,15 @@ pub fn ensure_mashflow_browser_binary() -> Option<PathBuf> {
         .clone()
 }
 
-fn try_capture_mashflow_shell_screenshot(url: &str, out_png: & std::path::Path) -> Option<image::RgbaImage> {
+fn try_capture_mashflow_shell_screenshot(
+    url: &str,
+    out_png: &std::path::Path,
+) -> Option<image::RgbaImage> {
     let trimmed = url.trim();
     if cfg!(test) || trimmed.is_empty() || trimmed.starts_with('-') {
         return None;
     }
+    let validated = crate::tools::validate_http_url(trimmed).ok()?;
     let mash_exe = ensure_mashflow_browser_binary()?;
     let _ = fs::remove_file(out_png);
     let shot_arg = format!("--screenshot={}", out_png.display());
@@ -146,7 +150,7 @@ fn try_capture_mashflow_shell_screenshot(url: &str, out_png: & std::path::Path) 
         "--mute-audio",
         &shot_arg,
         "--",
-        trimmed,
+        validated.as_str(),
     ])
     .stdin(std::process::Stdio::null())
     .stdout(std::process::Stdio::null())
@@ -170,7 +174,11 @@ fn try_capture_mashflow_shell_screenshot(url: &str, out_png: & std::path::Path) 
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
-            Err(_) => return None,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
         }
     }
     let bytes = fs::read(out_png).ok()?;
@@ -180,37 +188,34 @@ fn try_capture_mashflow_shell_screenshot(url: &str, out_png: & std::path::Path) 
 }
 
 pub fn ui_new_tab() {
-    if let Ok(mut guard) = engine_lock().lock() {
-        let new_id = format!("tab-{}", guard.next_tab_num);
-        guard.next_tab_num += 1;
-        guard.tabs.push(NativeTab::new(new_id));
-        guard.active_tab = guard.tabs.len() - 1;
-        guard.sync_ui_snapshot(None);
-    }
+    let mut guard = lock_engine();
+    let new_id = format!("tab-{}", guard.next_tab_num);
+    guard.next_tab_num += 1;
+    guard.tabs.push(NativeTab::new(new_id));
+    guard.active_tab = guard.tabs.len() - 1;
+    guard.sync_ui_snapshot(None);
 }
 
 pub fn ui_select_tab(idx: usize) {
-    if let Ok(mut guard) = engine_lock().lock() {
-        if idx < guard.tabs.len() {
-            guard.active_tab = idx;
-            guard.sync_ui_snapshot(None);
-        }
+    let mut guard = lock_engine();
+    if idx < guard.tabs.len() {
+        guard.active_tab = idx;
+        guard.sync_ui_snapshot(None);
     }
 }
 
 pub fn ui_close_tab(idx: usize) {
-    if let Ok(mut guard) = engine_lock().lock() {
-        if guard.tabs.len() <= 1 {
-            guard.tabs[0] = NativeTab::new("tab-1".to_string());
-            guard.active_tab = 0;
-        } else if idx < guard.tabs.len() {
-            guard.tabs.remove(idx);
-            if guard.active_tab >= guard.tabs.len() {
-                guard.active_tab = guard.tabs.len() - 1;
-            }
+    let mut guard = lock_engine();
+    if guard.tabs.len() <= 1 {
+        guard.tabs[0] = NativeTab::new("tab-1".to_string());
+        guard.active_tab = 0;
+    } else if idx < guard.tabs.len() {
+        guard.tabs.remove(idx);
+        if guard.active_tab >= guard.tabs.len() {
+            guard.active_tab = guard.tabs.len() - 1;
         }
-        guard.sync_ui_snapshot(None);
     }
+    guard.sync_ui_snapshot(None);
 }
 
 fn percent_encode_query(input: &str) -> String {
@@ -274,15 +279,19 @@ fn ui_snapshot_lock() -> &'static Mutex<BrowserUiSnapshot> {
     })
 }
 
-pub fn ui_snapshot() -> BrowserUiSnapshot {
+fn lock_ui_snapshot() -> std::sync::MutexGuard<'static, BrowserUiSnapshot> {
     ui_snapshot_lock()
         .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn ui_snapshot() -> BrowserUiSnapshot {
+    lock_ui_snapshot().clone()
 }
 
 pub fn spawn_ui_action(args: Value, ctx: eframe::egui::Context) {
-    if let Ok(mut snap) = ui_snapshot_lock().lock() {
+    {
+        let mut snap = lock_ui_snapshot();
         let act = args.get("action").and_then(Value::as_str).unwrap_or("");
         if matches!(
             act,
@@ -307,18 +316,19 @@ pub fn normalize_url_or_search(raw: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    if trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-        || trimmed.starts_with("file://")
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("file://")
     {
         return trimmed.to_string();
     }
     if !trimmed.contains(' ')
         && (trimmed.contains('.')
-            || trimmed.starts_with("localhost")
+            || lower.starts_with("localhost")
             || trimmed.starts_with("127.0.0.1"))
     {
-        if trimmed.starts_with("localhost") || trimmed.starts_with("127.0.0.1") {
+        if lower.starts_with("localhost") || trimmed.starts_with("127.0.0.1") {
             return format!("http://{trimmed}");
         }
         return format!("https://{trimmed}");
@@ -449,7 +459,14 @@ fn engine_lock() -> &'static Mutex<NativeBrowserEngine> {
                 attempt.follow()
             }))
             .build()
-            .unwrap_or_else(|_| reqwest::blocking::Client::new());
+            .unwrap_or_else(|_| {
+                reqwest::blocking::Client::builder()
+                    .timeout(Duration::from_secs(20))
+                    .connect_timeout(Duration::from_secs(10))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .expect("fallback reqwest client with timeout")
+            });
         Mutex::new(NativeBrowserEngine {
             client,
             tabs: vec![NativeTab::new("tab-1".to_string())],
@@ -459,37 +476,40 @@ fn engine_lock() -> &'static Mutex<NativeBrowserEngine> {
     })
 }
 
+fn lock_engine() -> std::sync::MutexGuard<'static, NativeBrowserEngine> {
+    engine_lock().lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl NativeBrowserEngine {
     fn sync_ui_snapshot(&self, status_error: Option<String>) {
-        if let Ok(mut snap) = ui_snapshot_lock().lock() {
-            snap.tabs = self
-                .tabs
-                .iter()
-                .map(|t| BrowserTabSnapshot {
-                    id: t.id.clone(),
-                    title: if t.title.trim().is_empty() {
-                        if t.url.is_empty() {
-                            "Nouvel onglet".to_string()
-                        } else {
-                            t.url.clone()
-                        }
+        let mut snap = lock_ui_snapshot();
+        snap.tabs = self
+            .tabs
+            .iter()
+            .map(|t| BrowserTabSnapshot {
+                id: t.id.clone(),
+                title: if t.title.trim().is_empty() {
+                    if t.url.is_empty() {
+                        "Nouvel onglet".to_string()
                     } else {
-                        t.title.clone()
-                    },
-                    url: t.url.clone(),
-                    screenshot_path: t.screenshot_path.clone(),
-                    screenshot_version: t.screenshot_version,
-                    mouse_x: t.mouse_x,
-                    mouse_y: t.mouse_y,
-                    last_click_ms: t.last_click_ms,
-                    last_action: t.last_action.clone(),
-                    loading: t.loading,
-                })
-                .collect();
-            snap.active_tab = self.active_tab.min(snap.tabs.len().saturating_sub(1));
-            snap.browser_ready = true;
-            snap.status_error = status_error;
-        }
+                        t.url.clone()
+                    }
+                } else {
+                    t.title.clone()
+                },
+                url: t.url.clone(),
+                screenshot_path: t.screenshot_path.clone(),
+                screenshot_version: t.screenshot_version,
+                mouse_x: t.mouse_x,
+                mouse_y: t.mouse_y,
+                last_click_ms: t.last_click_ms,
+                last_action: t.last_action.clone(),
+                loading: t.loading,
+            })
+            .collect();
+        snap.active_tab = self.active_tab.min(snap.tabs.len().saturating_sub(1));
+        snap.browser_ready = true;
+        snap.status_error = status_error;
     }
 
     fn active_tab_mut(&mut self) -> &mut NativeTab {
@@ -527,13 +547,56 @@ impl NativeBrowserEngine {
         tab.scroll_y = 0.0;
         tab.loading = false;
     }
+}
 
-    fn load_url_into_active(&mut self, raw_url: &str, push_history: bool) -> Result<(), String> {
-        let client = self.client.clone();
-        let (final_url, parsed_doc) = fetch_and_parse_url(&client, raw_url)?;
-        self.apply_parsed_document(final_url, parsed_doc, push_history);
-        Ok(())
+/// Drops the global `BROWSER_ENGINE` lock before performing network/filesystem I/O,
+/// then re-acquires the lock and applies the parsed document to the active tab.
+fn load_url_unlocked(
+    mut guard: std::sync::MutexGuard<'static, NativeBrowserEngine>,
+    raw_url: &str,
+    push_history: bool,
+) -> (
+    std::sync::MutexGuard<'static, NativeBrowserEngine>,
+    Result<String, String>,
+) {
+    let client = guard.client.clone();
+    guard.active_tab_mut().loading = true;
+    guard.sync_ui_snapshot(None);
+    drop(guard);
+
+    let fetched = fetch_and_parse_url(&client, raw_url);
+    let mut guard = lock_engine();
+    match fetched {
+        Ok((final_url, parsed_doc)) => {
+            guard.apply_parsed_document(final_url.clone(), parsed_doc, push_history);
+            (guard, Ok(final_url))
+        }
+        Err(err) => {
+            guard.active_tab_mut().loading = false;
+            guard.sync_ui_snapshot(Some(err.clone()));
+            (guard, Err(err))
+        }
     }
+}
+
+fn is_allowed_file_url_path(canonical: &std::path::Path) -> bool {
+    if crate::tools::is_protected_path(canonical) {
+        return false;
+    }
+    let mut allowed_roots: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        allowed_roots.push(cwd);
+    }
+    allowed_roots.push(crate::store::projects_dir());
+    allowed_roots.push(crate::store::data_dir().join("workspaces"));
+    #[cfg(test)]
+    allowed_roots.push(std::env::temp_dir());
+
+    allowed_roots.into_iter().any(|root| {
+        fs::canonicalize(&root)
+            .map(|canon_root| canonical.starts_with(&canon_root))
+            .unwrap_or(false)
+    })
 }
 
 /// Fetches and parses a URL outside the global `BROWSER_ENGINE` mutex (Improvement 22)
@@ -547,20 +610,31 @@ fn fetch_and_parse_url(
         return Err("empty URL".to_string());
     }
 
-    let (final_url, html_body, content_type) = if let Some(file_path) =
-        target_url.strip_prefix("file://")
+    let (final_url, html_body, content_type) = if target_url
+        .to_ascii_lowercase()
+        .starts_with("file://")
     {
-        let stripped = file_path.trim_start_matches('/');
+        let file_path = &target_url["file://".len()..];
+        let decoded = percent_decode(file_path);
+        let stripped = decoded.trim_start_matches('/');
         let clean = if cfg!(windows) || stripped.as_bytes().get(1) == Some(&b':') {
             stripped.to_string()
         } else {
             format!("/{stripped}")
         };
-        if crate::tools::is_protected_path(std::path::Path::new(&clean)) {
+        let path_obj = std::path::Path::new(&clean);
+        if crate::tools::is_protected_path(path_obj) {
             return Err("access denied: protected application data directory".to_string());
         }
+        let canonical = fs::canonicalize(path_obj)
+            .map_err(|e| format!("failed to resolve {clean}: {e}"))?;
+        if !is_allowed_file_url_path(&canonical) {
+            return Err(
+                "access denied: file:// URL is outside allowed workspace directories".to_string(),
+            );
+        }
         let body =
-            fs::read_to_string(&clean).map_err(|e| format!("failed to read {clean}: {e}"))?;
+            fs::read_to_string(&canonical).map_err(|e| format!("failed to read {clean}: {e}"))?;
         (target_url, body, "text/html".to_string())
     } else {
         crate::tools::validate_http_url(&target_url)?;
@@ -1506,15 +1580,7 @@ pub fn execute_tool(args: &Value, cancel: &AtomicBool) -> ToolResult {
         .trim()
         .to_ascii_lowercase();
 
-    let mut guard = match engine_lock().lock() {
-        Ok(g) => g,
-        Err(_) => {
-            return ToolResult {
-                text: "browser mutex poisoned".into(),
-                is_error: true,
-            }
-        }
-    };
+    let mut guard = lock_engine();
 
     AUTO_FOCUS_BROWSER.store(true, Ordering::SeqCst);
     let action_desc: String;
@@ -1532,28 +1598,13 @@ pub fn execute_tool(args: &Value, cancel: &AtomicBool) -> ToolResult {
                     is_error: true,
                 };
             };
-            let client = guard.client.clone();
-            guard.active_tab_mut().loading = true;
-            guard.sync_ui_snapshot(None);
-            drop(guard);
-            let fetched = fetch_and_parse_url(&client, raw_url);
-            guard = match engine_lock().lock() {
-                Ok(g) => g,
-                Err(_) => {
-                    return ToolResult {
-                        text: "browser mutex poisoned".into(),
-                        is_error: true,
-                    }
-                }
-            };
-            match fetched {
-                Ok((final_url, parsed_doc)) => {
-                    guard.apply_parsed_document(final_url.clone(), parsed_doc, true);
+            let (new_guard, result) = load_url_unlocked(guard, raw_url, true);
+            guard = new_guard;
+            match result {
+                Ok(final_url) => {
                     action_desc = format!("Navigated to {final_url}");
                 }
                 Err(err) => {
-                    guard.active_tab_mut().loading = false;
-                    guard.sync_ui_snapshot(Some(err.clone()));
                     return ToolResult {
                         text: err,
                         is_error: true,
@@ -1571,10 +1622,20 @@ pub fn execute_tool(args: &Value, cancel: &AtomicBool) -> ToolResult {
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
             {
-                let _ = guard.load_url_into_active(raw_url, false);
-                let tab_idx = guard.active_tab;
-                let tab_url = guard.active_tab_mut().url.clone();
-                action_desc = format!("Opened new tab #{tab_idx} at {tab_url}");
+                let (new_guard, result) = load_url_unlocked(guard, raw_url, false);
+                guard = new_guard;
+                match result {
+                    Ok(final_url) => {
+                        let tab_idx = guard.active_tab;
+                        action_desc = format!("Opened new tab #{tab_idx} at {final_url}");
+                    }
+                    Err(err) => {
+                        return ToolResult {
+                            text: err,
+                            is_error: true,
+                        };
+                    }
+                }
             } else {
                 action_desc = format!("Opened blank tab #{}", guard.active_tab);
             }
@@ -1620,7 +1681,14 @@ pub fn execute_tool(args: &Value, cancel: &AtomicBool) -> ToolResult {
                 if !curr.is_empty() {
                     guard.active_tab_mut().history_forward.push(curr);
                 }
-                let _ = guard.load_url_into_active(&prev_url, false);
+                let (new_guard, result) = load_url_unlocked(guard, &prev_url, false);
+                guard = new_guard;
+                if let Err(err) = result {
+                    return ToolResult {
+                        text: err,
+                        is_error: true,
+                    };
+                }
                 action_desc = format!("Navigated back to {prev_url}");
             } else {
                 guard.active_tab_mut().loading = false;
@@ -1634,7 +1702,14 @@ pub fn execute_tool(args: &Value, cancel: &AtomicBool) -> ToolResult {
                 if !curr.is_empty() {
                     guard.active_tab_mut().history_back.push(curr);
                 }
-                let _ = guard.load_url_into_active(&next_url, false);
+                let (new_guard, result) = load_url_unlocked(guard, &next_url, false);
+                guard = new_guard;
+                if let Err(err) = result {
+                    return ToolResult {
+                        text: err,
+                        is_error: true,
+                    };
+                }
                 action_desc = format!("Navigated forward to {next_url}");
             } else {
                 guard.active_tab_mut().loading = false;
@@ -1644,7 +1719,14 @@ pub fn execute_tool(args: &Value, cancel: &AtomicBool) -> ToolResult {
         "reload" => {
             let curr = guard.active_tab_mut().url.clone();
             if !curr.is_empty() {
-                let _ = guard.load_url_into_active(&curr, false);
+                let (new_guard, result) = load_url_unlocked(guard, &curr, false);
+                guard = new_guard;
+                if let Err(err) = result {
+                    return ToolResult {
+                        text: err,
+                        is_error: true,
+                    };
+                }
                 action_desc = format!("Reloaded {curr}");
             } else {
                 guard.active_tab_mut().loading = false;
@@ -1704,7 +1786,14 @@ pub fn execute_tool(args: &Value, cancel: &AtomicBool) -> ToolResult {
                 match target.kind {
                     InteractiveKind::Link => {
                         if let Some(ref href) = target.href {
-                            let _ = guard.load_url_into_active(href, true);
+                            let (new_guard, result) = load_url_unlocked(guard, href, true);
+                            guard = new_guard;
+                            if let Err(err) = result {
+                                return ToolResult {
+                                    text: err,
+                                    is_error: true,
+                                };
+                            }
                             action_desc = format!(
                                 "Clicked link [{}] '{}' -> {}",
                                 target.index + 1,
@@ -1736,7 +1825,14 @@ pub fn execute_tool(args: &Value, cancel: &AtomicBool) -> ToolResult {
                                 .filter(|v| !v.trim().is_empty())
                         };
                         if let Some(q) = query_opt {
-                            let _ = guard.load_url_into_active(&q, true);
+                            let (new_guard, result) = load_url_unlocked(guard, &q, true);
+                            guard = new_guard;
+                            if let Err(err) = result {
+                                return ToolResult {
+                                    text: err,
+                                    is_error: true,
+                                };
+                            }
                             action_desc = format!(
                                 "Clicked button '{}' and submitted '{}'",
                                 target.label, q
@@ -1798,7 +1894,14 @@ pub fn execute_tool(args: &Value, cancel: &AtomicBool) -> ToolResult {
             };
 
             if submit && !final_val.trim().is_empty() {
-                let _ = guard.load_url_into_active(&final_val, true);
+                let (new_guard, result) = load_url_unlocked(guard, &final_val, true);
+                guard = new_guard;
+                if let Err(err) = result {
+                    return ToolResult {
+                        text: err,
+                        is_error: true,
+                    };
+                }
                 action_desc = format!("Typed {:?} and submitted", text);
             } else {
                 guard.active_tab_mut().loading = false;
@@ -1816,7 +1919,14 @@ pub fn execute_tool(args: &Value, cancel: &AtomicBool) -> ToolResult {
                         .filter(|v| !v.trim().is_empty())
                 };
                 if let Some(q) = query_opt {
-                    let _ = guard.load_url_into_active(&q, true);
+                    let (new_guard, result) = load_url_unlocked(guard, &q, true);
+                    guard = new_guard;
+                    if let Err(err) = result {
+                        return ToolResult {
+                            text: err,
+                            is_error: true,
+                        };
+                    }
                     action_desc = format!("Pressed Enter and submitted '{q}'");
                 } else {
                     action_desc = "Pressed Enter".to_string();

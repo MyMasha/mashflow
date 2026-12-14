@@ -437,6 +437,10 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
     let entries = std::fs::read_dir(src).map_err(|e| e.to_string())?;
     for entry in entries.flatten() {
+        let file_type = entry.file_type().map_err(|e| e.to_string())?;
+        if file_type.is_symlink() {
+            continue;
+        }
         let path = entry.path();
         let file_name = entry.file_name();
         let name_str = file_name.to_string_lossy();
@@ -444,9 +448,9 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
             continue;
         }
         let target = dst.join(&file_name);
-        if path.is_dir() {
+        if file_type.is_dir() {
             copy_dir_recursive(&path, &target)?;
-        } else {
+        } else if file_type.is_file() {
             std::fs::copy(&path, &target).map_err(|e| e.to_string())?;
         }
     }
@@ -887,13 +891,30 @@ pub fn import_from_github(raw_url: &str) -> Result<Vec<String>, String> {
 }
 
 fn import_single_remote_markdown(url: &str, name_hint: Option<&str>) -> Result<Vec<String>, String> {
+    let validated = crate::tools::validate_http_url(url)?;
     let client = reqwest::blocking::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "too many redirects",
+                ));
+            }
+            if crate::tools::is_blocked_remote_url(attempt.url()) {
+                return attempt.error(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "redirect to a blocked endpoint",
+                ));
+            }
+            attempt.follow()
+        }))
         .user_agent("MashFlow-Desktop/1.26")
         .build()
         .map_err(|e| format!("Client HTTP échoué : {e}"))?;
     let response = client
-        .get(url)
+        .get(validated)
         .send()
         .map_err(|e| format!("Échec du téléchargement HTTP : {e}"))?;
     if !response.status().is_success() {
@@ -901,7 +922,7 @@ fn import_single_remote_markdown(url: &str, name_hint: Option<&str>) -> Result<V
     }
     let mut text = String::new();
     response
-        .take(2_000_000)
+        .take(1_048_576)
         .read_to_string(&mut text)
         .map_err(|e| format!("Lecture de la réponse échouée : {e}"))?;
     if text.trim().is_empty() {
@@ -1351,5 +1372,36 @@ mod tests {
         assert!(std::path::Path::new(&srv.args[0]).is_absolute());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_dir_recursive_ignores_symlinks() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!(
+            "mashflow_test_symlink_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let src = base.join("src");
+        let dst = base.join("dst");
+        let outside = base.join("secret.txt");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(&outside, "TOP_SECRET_DATA").unwrap();
+        std::fs::write(src.join("SKILL.md"), "# Safe Skill\n").unwrap();
+        symlink(&outside, src.join("leaked.txt")).unwrap();
+
+        copy_dir_recursive(&src, &dst).expect("copy_dir_recursive");
+        assert!(dst.join("SKILL.md").is_file());
+        assert!(
+            !dst.join("leaked.txt").exists(),
+            "symlink must not be copied into destination"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn import_single_remote_markdown_rejects_blocked_urls() {
+        assert!(import_single_remote_markdown("http://169.254.169.254/latest/meta-data/", None).is_err());
+        assert!(import_single_remote_markdown("file:///etc/passwd", None).is_err());
     }
 }
