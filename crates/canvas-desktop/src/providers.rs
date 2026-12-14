@@ -76,12 +76,142 @@ pub const PROVIDERS: &[ProviderInfo] = &[
     },
     ProviderInfo {
         id: "ollama",
-        label: "Ollama / Local",
+        label: "Ollama",
         base_url: "http://127.0.0.1:11434/v1",
         default_model: "qwen2.5-coder:14b",
         env_key: "OLLAMA_API_KEY",
     },
+    ProviderInfo {
+        id: "local",
+        label: "Local",
+        base_url: "http://127.0.0.1:8420/v1",
+        default_model: "mashstar",
+        env_key: "LOCAL_API_KEY",
+    },
 ];
+
+/// Returns `true` for built-in local providers (`ollama`, `local`) that run on the user's
+/// machine or LAN without requiring a cloud API key.
+pub fn is_local_provider(id: &str) -> bool {
+    matches!(id, "ollama" | "local")
+}
+
+/// Returns `true` if `base_url` targets loopback or a private LAN host
+/// (`localhost`, `127.0.0.1`, `0.0.0.0`, `::1`, `*.local`, `192.168.*`, `10.*`, `172.16-31.*`).
+pub fn is_local_base_url(base_url: &str) -> bool {
+    let lower = base_url.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let without_scheme = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+        .unwrap_or(&lower);
+    let host_port = without_scheme.split('/').next().unwrap_or("");
+    let host = if host_port.starts_with('[') {
+        host_port
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('[')
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if matches!(host, "localhost" | "127.0.0.1" | "0.0.0.0" | "::1")
+        || host.ends_with(".local")
+        || host.starts_with("192.168.")
+        || host.starts_with("10.")
+    {
+        return true;
+    }
+    if let Some(rest) = host.strip_prefix("172.") {
+        if let Some(second) = rest.split('.').next() {
+            if let Ok(octet) = second.parse::<u8>() {
+                if (16..=31).contains(&octet) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Normalizes a user-entered custom base URL:
+/// - trims whitespace and trailing slashes
+/// - prepends `http://` when no scheme is present (e.g. `127.0.0.1:8420/v1`)
+/// - strips accidental trailing endpoint paths (`/chat/completions`, `/completions`, `/models`, `/messages`, `/health`)
+pub fn normalize_custom_base_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let with_scheme = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let mut clean = with_scheme.trim_end_matches('/').to_string();
+    loop {
+        let lower = clean.to_ascii_lowercase();
+        let strip_len = if lower.ends_with("/chat/completions") {
+            Some("/chat/completions".len())
+        } else if lower.ends_with("/completions") {
+            Some("/completions".len())
+        } else if lower.ends_with("/models") {
+            Some("/models".len())
+        } else if lower.ends_with("/messages") {
+            Some("/messages".len())
+        } else if lower.ends_with("/health") {
+            Some("/health".len())
+        } else {
+            None
+        };
+        if let Some(len) = strip_len {
+            let new_len = clean.len().saturating_sub(len);
+            clean.truncate(new_len);
+            clean = clean.trim_end_matches('/').to_string();
+        } else {
+            break;
+        }
+    }
+    clean
+}
+
+/// Derives the `/health` probe URL for a local base URL (e.g. `http://127.0.0.1:8420/v1` -> `http://127.0.0.1:8420/health`).
+pub fn local_health_url(base_url: &str) -> String {
+    let clean = normalize_custom_base_url(base_url);
+    let effective = if clean.is_empty() {
+        "http://127.0.0.1:8420".to_string()
+    } else {
+        clean
+    };
+    let root = effective
+        .strip_suffix("/v1")
+        .or_else(|| effective.strip_suffix("/api/v1"))
+        .unwrap_or(&effective)
+        .trim_end_matches('/');
+    format!("{root}/health")
+}
+
+/// Detects a local server base URL from environment variables (`LOCAL_BASE_URL`,
+/// or `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` when pointing to a local/LAN host).
+pub fn try_detect_local_env_base_url() -> Option<(String, String)> {
+    if let Ok(val) = std::env::var("LOCAL_BASE_URL") {
+        let norm = normalize_custom_base_url(&val);
+        if !norm.is_empty() {
+            return Some((norm, "variable LOCAL_BASE_URL".to_string()));
+        }
+    }
+    for var in ["OPENAI_BASE_URL", "ANTHROPIC_BASE_URL"] {
+        if let Ok(val) = std::env::var(var) {
+            let norm = normalize_custom_base_url(&val);
+            if !norm.is_empty() && is_local_base_url(&norm) {
+                return Some((norm, format!("variable {var}")));
+            }
+        }
+    }
+    None
+}
 
 pub fn provider(id: &str) -> &'static ProviderInfo {
     PROVIDERS
@@ -129,6 +259,7 @@ pub fn provider_auth_url(id: &str) -> (&'static str, &'static str) {
         ),
         "opencode" => ("https://opencode.ai/auth", "Se connecter à OpenCode"),
         "ollama" => ("https://ollama.com/download", "Installer Ollama Local"),
+        "local" => ("http://127.0.0.1:8420/health", "Vérifier /health Local"),
         _ => ("https://openrouter.ai/auth", "Connexion Compte Web"),
     }
 }
@@ -167,6 +298,7 @@ pub fn provider_api_key_url(id: &str) -> (&'static str, &'static str) {
         ),
         "opencode" => ("https://opencode.ai/auth", "Clé API OpenCode"),
         "ollama" => ("https://ollama.com/download", "Installer Ollama Local"),
+        "local" => ("http://127.0.0.1:8420/v1/models", "Endpoint /v1/models"),
         _ => ("https://openrouter.ai/settings/keys", "Obtenir une clé API"),
     }
 }
@@ -1347,6 +1479,28 @@ pub fn try_detect_cli_or_env_token(id: &str) -> Option<(String, String)> {
                 }
             }
         }
+        "local" => {
+            if let Ok(base) = std::env::var("OPENAI_BASE_URL") {
+                if is_local_base_url(&base) {
+                    if let Ok(val) = std::env::var("OPENAI_API_KEY") {
+                        let t = val.trim().to_string();
+                        if !t.is_empty() {
+                            return Some((t, "variable OPENAI_API_KEY (local)".to_string()));
+                        }
+                    }
+                }
+            }
+            if let Ok(base) = std::env::var("ANTHROPIC_BASE_URL") {
+                if is_local_base_url(&base) {
+                    if let Ok(val) = std::env::var("ANTHROPIC_AUTH_TOKEN") {
+                        let t = val.trim().to_string();
+                        if !t.is_empty() {
+                            return Some((t, "variable ANTHROPIC_AUTH_TOKEN (local)".to_string()));
+                        }
+                    }
+                }
+            }
+        }
         _ => {}
     }
     None
@@ -1425,6 +1579,12 @@ pub fn popular_models(id: &str) -> &'static [&'static str] {
             "deepseek-r1:14b",
             "llama3.3:latest",
             "codellama:latest",
+        ],
+        "local" => &[
+            "mashstar",
+            "local-model",
+            "qwen2.5-coder:14b",
+            "llama3.3:latest",
         ],
         _ => &["deepseek-v4.1"],
     }
@@ -1530,7 +1690,7 @@ impl LlmConfig {
             entry
                 .cached_models
                 .retain(|m| !m.to_ascii_lowercase().contains("argon"));
-            if !entry.cached_models.is_empty() && info.id != "ollama" {
+            if !entry.cached_models.is_empty() && !is_local_provider(info.id) {
                 for &flagship in popular_models(info.id).iter().rev() {
                     if !entry
                         .cached_models
@@ -1622,12 +1782,15 @@ impl LlmConfig {
         if info.id == "ollama" {
             return Some("ollama".to_string());
         }
+        if info.id == "local" {
+            return Some("sk-local".to_string());
+        }
         None
     }
 
     pub fn has_configured_key(&self, id: &str) -> bool {
         let info = provider(id);
-        if info.id == "ollama" {
+        if is_local_provider(info.id) {
             return true;
         }
         self.providers
@@ -1657,7 +1820,7 @@ impl LlmConfig {
         let info = provider(id);
         self.providers
             .get(info.id)
-            .map(|entry| entry.base_url.trim().to_string())
+            .map(|entry| normalize_custom_base_url(&entry.base_url))
             .filter(|url| !url.is_empty())
             .unwrap_or_else(|| info.base_url.to_string())
     }
@@ -1792,7 +1955,7 @@ pub fn context_limit(model: &str, provider: &str) -> u64 {
         "chatgpt" => 1_047_576,
         "openrouter" => 200_000,
         "opencode" => 262_144,
-        "ollama" => 128_000,
+        "ollama" | "local" => 128_000,
         _ => 128_000,
     }
 }
@@ -1873,6 +2036,13 @@ pub fn display_model_name(model: &str, provider: &str) -> String {
             format!("{raw} (Local)")
         };
     }
+    if provider == "local" || norm == "local" {
+        return if norm == "local" {
+            "Local (URL)".to_string()
+        } else {
+            format!("{raw} (Local)")
+        };
+    }
     if norm.contains("claude-opus") || norm.contains("opus-5") || norm.contains("opus-4") {
         return "Claude Opus 5.5".to_string();
     }
@@ -1920,7 +2090,7 @@ pub fn display_model_name(model: &str, provider: &str) -> String {
 /// right price row instead of falling back to the generic default.
 pub fn model_rates(model: &str, provider: &str) -> (f64, f64, f64) {
     let name = normalize_model_id(model);
-    if provider == "ollama"
+    if is_local_provider(provider)
         || name.starts_with("llama")
         || name.starts_with("qwen2.5-coder:")
         || name.starts_with("codellama")
@@ -2009,7 +2179,7 @@ pub fn estimate_cost(
 /// Best-effort detection of the provider behind a base URL (used to price routed calls).
 pub fn provider_for_base_url(base_url: &str) -> Option<&'static str> {
     let url = base_url.to_ascii_lowercase();
-    [
+    if let Some(found) = [
         ("openrouter", "openrouter"),
         ("deepseek", "deepseek"),
         ("generativelanguage", "gemini"),
@@ -2022,6 +2192,13 @@ pub fn provider_for_base_url(base_url: &str) -> Option<&'static str> {
     .iter()
     .find(|(needle, _)| url.contains(needle))
     .map(|(_, id)| *id)
+    {
+        return Some(found);
+    }
+    if is_local_base_url(&url) {
+        return Some("local");
+    }
+    None
 }
 
 pub const FERNET_PREFIX: &str = "gAAAAA";
@@ -2373,6 +2550,60 @@ mod tests {
         assert_eq!(model_rates("qwen2.5-coder:14b", "ollama"), (0.0, 0.0, 0.0));
         assert_eq!(model_rates("llama3.3:latest", "ollama"), (0.0, 0.0, 0.0));
         assert_eq!(model_rates("codellama", "ollama"), (0.0, 0.0, 0.0));
+        assert_eq!(model_rates("mashstar", "local"), (0.0, 0.0, 0.0));
+        assert_eq!(model_rates("claude-sonnet-4-6", "local"), (0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn local_provider_supports_arbitrary_local_urls_and_defaults() {
+        let mut cfg = LlmConfig::default();
+        assert_eq!(provider("local").id, "local");
+        assert_eq!(provider("local").label, "Local");
+        assert_eq!(cfg.base_url_for("local"), "http://127.0.0.1:8420/v1");
+        assert_eq!(cfg.model_for("local"), "mashstar");
+        assert_eq!(cfg.api_key_for("local").as_deref(), Some("sk-local"));
+        assert!(cfg.has_configured_key("local"));
+        assert!(is_local_provider("local"));
+        assert!(is_local_provider("ollama"));
+        assert!(!is_local_provider("deepseek"));
+
+        // Custom URL normalization for arbitrary local endpoints
+        assert_eq!(
+            normalize_custom_base_url("http://127.0.0.1:8420/v1/"),
+            "http://127.0.0.1:8420/v1"
+        );
+        assert_eq!(
+            normalize_custom_base_url("127.0.0.1:8420/v1/chat/completions"),
+            "http://127.0.0.1:8420/v1"
+        );
+        assert_eq!(
+            normalize_custom_base_url("http://192.168.1.42:1234/v1/models"),
+            "http://192.168.1.42:1234/v1"
+        );
+        assert_eq!(
+            local_health_url("http://127.0.0.1:8420/v1"),
+            "http://127.0.0.1:8420/health"
+        );
+
+        assert!(is_local_base_url("http://127.0.0.1:8420/v1"));
+        assert!(is_local_base_url("http://localhost:8080/v1"));
+        assert!(is_local_base_url("http://192.168.1.20:8420/v1"));
+        assert!(is_local_base_url("http://10.0.0.5:8000/v1"));
+        assert!(is_local_base_url("http://172.16.0.10:8000/v1"));
+        assert!(!is_local_base_url("https://api.openai.com/v1"));
+        assert!(!is_local_base_url("https://api.deepseek.com/v1"));
+
+        assert_eq!(provider_for_base_url("http://127.0.0.1:8420/v1"), Some("local"));
+        assert_eq!(provider_for_base_url("http://127.0.0.1:11434/v1"), Some("ollama"));
+
+        cfg.entry_mut("local").base_url = "127.0.0.1:9000/v1/".into();
+        cfg.entry_mut("local").api_key = "sk-custom-local".into();
+        assert_eq!(cfg.base_url_for("local"), "http://127.0.0.1:9000/v1");
+        assert_eq!(cfg.api_key_for("local").as_deref(), Some("sk-custom-local"));
+        assert_eq!(
+            cfg.resolve_provider_and_model("local:mashstar"),
+            ("local".to_string(), "mashstar".to_string())
+        );
     }
 
     #[test]

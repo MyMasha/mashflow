@@ -391,6 +391,17 @@ pub fn complete_streaming_with_url(
     )
 }
 
+/// Returns `true` when `base_url` has no path component after the host/port
+/// (for example `http://127.0.0.1:8420`, without `/v1`).
+fn has_no_url_path(base_url: &str) -> bool {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let after_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
+    !after_scheme.contains('/')
+}
+
 /// Normalizes a model identifier so it matches the wire format expected by `base_url`
 /// (whether the model ID came from OpenRouter `vendor/model`, `models.dev`, LiteLLM, or the native `/v1/models` endpoint).
 pub fn normalize_wire_model_for_endpoint(base_url: &str, model: &str, effort: &str) -> String {
@@ -399,6 +410,12 @@ pub fn normalize_wire_model_for_endpoint(base_url: &str, model: &str, effort: &s
     let is_deepseek = base_lower.contains("api.deepseek.com");
     let is_anthropic = base_lower.contains("api.anthropic.com");
     let trimmed = model.trim();
+
+    // Local/LAN servers (MashStarAI, Ollama, llama.cpp, LM Studio, vLLM, etc.) may serve arbitrary
+    // model identifiers including `:tags` or `org/model` — send them verbatim without cloud rewriting.
+    if crate::providers::is_local_base_url(base_url) {
+        return trimmed.to_string();
+    }
 
     if is_openrouter {
         if trimmed.contains('/') {
@@ -663,7 +680,17 @@ pub fn complete_streaming_with_effort(
     if !wire_tools.is_empty() {
         body["tools"] = Value::Array(wire_tools);
     }
-    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let clean_base = {
+        let norm = crate::providers::normalize_custom_base_url(base_url);
+        if norm.is_empty() {
+            base_url.trim().trim_end_matches('/').to_string()
+        } else {
+            norm
+        }
+    };
+    let is_local = crate::providers::is_local_base_url(&clean_base);
+    let mut url = format!("{clean_base}/chat/completions");
+    let mut tried_v1_fallback = false;
     let mut last_error = String::new();
     let mut downgraded_400 = false;
     let mut retry_after_hint: Option<u64> = None;
@@ -772,6 +799,18 @@ pub fn complete_streaming_with_effort(
                     break;
                 }
                 Err((false, _ra, fatal_err)) => {
+                    if !tried_v1_fallback
+                        && is_local
+                        && has_no_url_path(&clean_base)
+                        && fatal_err.starts_with("404 ")
+                    {
+                        url = format!("{clean_base}/v1/chat/completions");
+                        tried_v1_fallback = true;
+                        last_error = fatal_err;
+                        retry_needed = true;
+                        downgraded_400 = true;
+                        break;
+                    }
                     if attempt == 0 {
                         if is_deepseek && wire_model.eq_ignore_ascii_case("deepseek-reasoner") {
                             wire_model = "deepseek-chat";
@@ -789,6 +828,14 @@ pub fn complete_streaming_with_effort(
                             if let Some(obj) = body.as_object_mut() {
                                 obj.remove("reasoning_effort");
                                 obj.remove("reasoning");
+                            }
+                            last_error = fatal_err;
+                            retry_needed = true;
+                            downgraded_400 = true;
+                            break;
+                        } else if is_local && body.get("stream_options").is_some() {
+                            if let Some(obj) = body.as_object_mut() {
+                                obj.remove("stream_options");
                             }
                             last_error = fatal_err;
                             retry_needed = true;
@@ -1551,8 +1598,15 @@ pub fn test_connection(base_url: &str, api_key: &str, model: &str) -> Result<u12
         let text = resp.text().unwrap_or_default();
         return Err(error_text(status, &text));
     }
-    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
-    let wire_model = if base_url.to_ascii_lowercase().contains("api.deepseek.com")
+    let clean_base = {
+        let norm = crate::providers::normalize_custom_base_url(base_url);
+        if norm.is_empty() {
+            base_url.trim().trim_end_matches('/').to_string()
+        } else {
+            norm
+        }
+    };
+    let wire_model = if clean_base.to_ascii_lowercase().contains("api.deepseek.com")
         && matches!(
             model.trim().to_ascii_lowercase().as_str(),
             "deepseek-v4.1" | "deepseek-v4" | "deepseek-flash"
@@ -1567,21 +1621,32 @@ pub fn test_connection(base_url: &str, api_key: &str, model: &str) -> Result<u12
         "max_tokens": 4,
         "stream": false,
     });
-    let started = Instant::now();
-    let mut req = client.post(&url);
-    if !api_key.trim().is_empty() {
-        let trimmed = api_key.trim();
-        req = req.bearer_auth(trimmed);
-        if url.to_ascii_lowercase().contains("api.anthropic.com") {
-            req = req.header("anthropic-version", "2023-06-01");
-            if trimmed.starts_with("sk-ant-oat") {
-                req = req.header("anthropic-beta", "oauth-2025-04-20");
-            } else {
-                req = req.header("x-api-key", trimmed);
+    let send_once = |target_url: &str| {
+        let mut req = client.post(target_url);
+        if !api_key.trim().is_empty() {
+            let trimmed = api_key.trim();
+            req = req.bearer_auth(trimmed);
+            if target_url.to_ascii_lowercase().contains("api.anthropic.com") {
+                req = req.header("anthropic-version", "2023-06-01");
+                if trimmed.starts_with("sk-ant-oat") {
+                    req = req.header("anthropic-beta", "oauth-2025-04-20");
+                } else {
+                    req = req.header("x-api-key", trimmed);
+                }
             }
         }
+        req.json(&body).send().map_err(|e| e.to_string())
+    };
+    let started = Instant::now();
+    let url = format!("{clean_base}/chat/completions");
+    let mut response = send_once(&url)?;
+    if response.status().as_u16() == 404
+        && crate::providers::is_local_base_url(&clean_base)
+        && has_no_url_path(&clean_base)
+    {
+        let v1_url = format!("{clean_base}/v1/chat/completions");
+        response = send_once(&v1_url)?;
     }
-    let response = req.json(&body).send().map_err(|e| e.to_string())?;
     let status = response.status();
     if !status.is_success() {
         let text = response.text().unwrap_or_default();
@@ -1648,21 +1713,39 @@ fn chat_completion_request(
             return Ok((comp.text, "stop".to_string()));
         }
     }
-    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
-    let mut req = client.post(&url);
-    if !api_key.trim().is_empty() {
-        let trimmed = api_key.trim();
-        req = req.bearer_auth(trimmed);
-        if url.to_ascii_lowercase().contains("api.anthropic.com") {
-            req = req.header("anthropic-version", "2023-06-01");
-            if trimmed.starts_with("sk-ant-oat") {
-                req = req.header("anthropic-beta", "oauth-2025-04-20");
-            } else {
-                req = req.header("x-api-key", trimmed);
+    let clean_base = {
+        let norm = crate::providers::normalize_custom_base_url(base_url);
+        if norm.is_empty() {
+            base_url.trim().trim_end_matches('/').to_string()
+        } else {
+            norm
+        }
+    };
+    let send_once = |target_url: &str| {
+        let mut req = client.post(target_url);
+        if !api_key.trim().is_empty() {
+            let trimmed = api_key.trim();
+            req = req.bearer_auth(trimmed);
+            if target_url.to_ascii_lowercase().contains("api.anthropic.com") {
+                req = req.header("anthropic-version", "2023-06-01");
+                if trimmed.starts_with("sk-ant-oat") {
+                    req = req.header("anthropic-beta", "oauth-2025-04-20");
+                } else {
+                    req = req.header("x-api-key", trimmed);
+                }
             }
         }
+        req.json(body).send().map_err(|e| e.to_string())
+    };
+    let url = format!("{clean_base}/chat/completions");
+    let mut response = send_once(&url)?;
+    if response.status().as_u16() == 404
+        && crate::providers::is_local_base_url(&clean_base)
+        && has_no_url_path(&clean_base)
+    {
+        let v1_url = format!("{clean_base}/v1/chat/completions");
+        response = send_once(&v1_url)?;
     }
-    let response = req.json(body).send().map_err(|e| e.to_string())?;
     let status = response.status();
     if !status.is_success() {
         let text = response.text().unwrap_or_default();
@@ -2130,15 +2213,46 @@ pub fn fetch_provider_models(
         "mimo" => vec![("https://api.xiaomimimo.com/v1/models".to_string(), None)],
         "openrouter" => vec![("https://openrouter.ai/api/v1/models".to_string(), None)],
         "ollama" => {
-            let primary = if trimmed_base.is_empty() {
-                "http://127.0.0.1:11434/v1/models".to_string()
+            let clean = crate::providers::normalize_custom_base_url(trimmed_base);
+            let base = if clean.is_empty() {
+                "http://127.0.0.1:11434/v1".to_string()
             } else {
-                format!("{trimmed_base}/models")
+                clean
             };
-            let host = trimmed_base
+            let host = base
                 .strip_suffix("/v1")
-                .unwrap_or("http://127.0.0.1:11434");
-            vec![(primary, None), (format!("{host}/api/tags"), None)]
+                .unwrap_or(&base)
+                .trim_end_matches('/');
+            vec![
+                (format!("{base}/models"), None),
+                (format!("{host}/api/tags"), None),
+            ]
+        }
+        "local" => {
+            let clean = crate::providers::normalize_custom_base_url(trimmed_base);
+            let base = if clean.is_empty() {
+                "http://127.0.0.1:8420/v1".to_string()
+            } else {
+                clean
+            };
+            let host_root = base
+                .strip_suffix("/v1")
+                .unwrap_or(&base)
+                .trim_end_matches('/');
+            if has_no_url_path(&base) {
+                let v1_base = format!("{base}/v1");
+                vec![
+                    (format!("{v1_base}/models"), Some(v1_base)),
+                    (format!("{base}/models"), None),
+                    (format!("{base}/api/tags"), None),
+                ]
+            } else {
+                vec![
+                    (format!("{base}/models"), None),
+                    (format!("{host_root}/v1/models"), None),
+                    (format!("{host_root}/api/tags"), None),
+                ]
+            }
         }
         _ => {
             if !trimmed_base.is_empty() {
@@ -2150,7 +2264,7 @@ pub fn fetch_provider_models(
     };
 
     // If the user configured a custom base_url for a standard provider, try `{trimmed_base}/models` first
-    if !trimmed_base.is_empty() {
+    if !trimmed_base.is_empty() && !crate::providers::is_local_provider(provider_id) {
         let custom_models_url = format!("{trimmed_base}/models");
         if !endpoints.iter().any(|(u, _)| u.eq_ignore_ascii_case(&custom_models_url))
             && provider_id != "gemini"
@@ -2161,8 +2275,10 @@ pub fn fetch_provider_models(
 
     let mut last_err = "Impossible de récupérer la liste des modèles".to_string();
 
-    // 1. Try direct provider endpoint when API key is provided (or for keyless openrouter/ollama)
-    let try_direct = !trimmed_key.is_empty() || provider_id == "openrouter" || provider_id == "ollama";
+    // 1. Try direct provider endpoint when API key is provided (or for keyless openrouter/local/ollama)
+    let try_direct = !trimmed_key.is_empty()
+        || provider_id == "openrouter"
+        || crate::providers::is_local_provider(provider_id);
     if try_direct {
         for (raw_url, base_override) in endpoints {
             let is_google_v1beta =
@@ -2220,7 +2336,7 @@ pub fn fetch_provider_models(
                     };
                     let mut models = parse_models_response(provider_id, &value);
                     if !models.is_empty() {
-                        if provider_id != "ollama" {
+                        if !crate::providers::is_local_provider(provider_id) {
                             for &flagship in crate::providers::popular_models(provider_id) {
                                 if !models.iter().any(|m| m.eq_ignore_ascii_case(flagship)) {
                                     models.push(flagship.to_string());
@@ -2240,7 +2356,7 @@ pub fn fetch_provider_models(
     }
 
     // 2. Keyless public catalog fallback (`openrouter.ai/api/v1/models` -> `models.dev/api.json` -> `litellm`)
-    if provider_id != "ollama" {
+    if !crate::providers::is_local_provider(provider_id) {
         if let Ok(mut catalog) = fetch_public_catalog_all_providers_with_client(&client) {
             if let Some(mut models) = catalog.remove(provider_id) {
                 for &flagship in crate::providers::popular_models(provider_id) {
@@ -2987,5 +3103,102 @@ mod tests {
             .unwrap_or("")
             .len()
             > 20_000);
+    }
+
+    #[test]
+    fn preserves_local_model_ids_and_parses_local_models_response() {
+        assert_eq!(
+            normalize_wire_model_for_endpoint("http://127.0.0.1:8420/v1", "mashstar", "medium"),
+            "mashstar"
+        );
+        assert_eq!(
+            normalize_wire_model_for_endpoint(
+                "http://127.0.0.1:8420/v1",
+                "qwen2.5-coder:14b",
+                "high"
+            ),
+            "qwen2.5-coder:14b"
+        );
+        assert_eq!(
+            normalize_wire_model_for_endpoint(
+                "http://192.168.1.25:8080/v1",
+                "openai/gpt-oss-20b",
+                "auto"
+            ),
+            "openai/gpt-oss-20b"
+        );
+        assert!(has_no_url_path("http://127.0.0.1:8420"));
+        assert!(has_no_url_path("http://127.0.0.1:8420/"));
+        assert!(!has_no_url_path("http://127.0.0.1:8420/v1"));
+
+        let local_json = json!({
+            "object": "list",
+            "data": [
+                {"id": "mashstar", "object": "model"},
+                {"id": "qwen2.5-coder:14b", "object": "model"}
+            ]
+        });
+        assert_eq!(
+            parse_models_response("local", &local_json),
+            vec!["mashstar", "qwen2.5-coder:14b"]
+        );
+    }
+
+    #[test]
+    fn local_provider_fetches_models_and_tests_connection_with_or_without_v1() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for _ in 0..5 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.starts_with("GET /v1/models ") {
+                    (
+                        "200 OK",
+                        r#"{"object":"list","data":[{"id":"mashstar","object":"model"}]}"#,
+                    )
+                } else if first_line.starts_with("POST /v1/chat/completions ") {
+                    (
+                        "200 OK",
+                        r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#,
+                    )
+                } else {
+                    ("404 Not Found", r#"{"error":{"message":"not found"}}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        // 1. Explicit OpenAI `/v1` URL (like MashStarAI `http://127.0.0.1:8420/v1`)
+        let v1_url = format!("http://127.0.0.1:{port}/v1");
+        let (models_v1, override_v1) =
+            fetch_provider_models("local", &v1_url, "sk-local").expect("fetch /v1/models");
+        assert_eq!(models_v1, vec!["mashstar"]);
+        assert_eq!(override_v1, None);
+        assert!(test_connection(&v1_url, "sk-local", "mashstar").is_ok());
+
+        // 2. Bare origin URL without `/v1` (like `http://127.0.0.1:8420`) auto-discovers `/v1`
+        let bare_url = format!("http://127.0.0.1:{port}");
+        let (models_bare, override_bare) =
+            fetch_provider_models("local", &bare_url, "sk-local").expect("fetch bare -> /v1/models");
+        assert_eq!(models_bare, vec!["mashstar"]);
+        assert_eq!(override_bare.as_deref(), Some(v1_url.as_str()));
+        assert!(test_connection(&bare_url, "sk-local", "mashstar").is_ok());
+
+        let _ = server.join();
     }
 }

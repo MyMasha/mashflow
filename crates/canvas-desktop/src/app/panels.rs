@@ -1722,6 +1722,7 @@ impl DesktopApp {
                                             ("GPT-4.1", "gpt-4.1", "chatgpt"),
                                             ("Qwen 3 Coder", "qwen3-coder", "opencode"),
                                             ("Ollama (Local)", "ollama", "ollama"),
+                                            ("Local (URL)", "local", "local"),
                                         ];
                                         for (display, model_id, prov) in recent_models {
                                             let bench_norm = providers::normalize_model_id(model_id);

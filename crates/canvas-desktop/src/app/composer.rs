@@ -98,7 +98,7 @@ impl DesktopApp {
                     .providers
                     .get(p.id)
                     .is_some_and(|e| !e.api_key.trim().is_empty())
-                    || p.id == "ollama";
+                    || providers::is_local_provider(p.id);
                 for m in self.llm.available_models(p.id) {
                     let full_spec = format!("{}:{}", p.id, m);
                     if !filter.is_empty()
@@ -1507,7 +1507,7 @@ impl DesktopApp {
                                         .providers
                                         .get(info.id)
                                         .is_some_and(|e| !e.api_key.trim().is_empty())
-                                        || info.id == "ollama";
+                                        || providers::is_local_provider(info.id);
                                     let (ir, i_resp) = pui.allocate_exact_size(
                                         egui::vec2(35.0, 30.0),
                                         egui::Sense::click(),
@@ -1626,7 +1626,7 @@ impl DesktopApp {
                                     .providers
                                     .get(p.id)
                                     .is_some_and(|e| !e.api_key.trim().is_empty())
-                                    || p.id == "ollama";
+                                    || providers::is_local_provider(p.id);
                                 if has_key {
                                     for m in self.llm.available_models(p.id).into_iter().take(2) {
                                         models.push((
@@ -2481,7 +2481,7 @@ impl DesktopApp {
                     .providers
                     .get(p.id)
                     .is_some_and(|e| !e.api_key.trim().is_empty())
-                    || p.id == "ollama"
+                    || providers::is_local_provider(p.id)
                     || p.id == self.llm.active;
                 if has_key {
                     self.set_current_screen_model(p.id, arg);
@@ -2596,7 +2596,7 @@ impl DesktopApp {
         std::thread::spawn(move || {
             let key = match llm.api_key() {
                 Some(k) => k,
-                None if llm.active == "ollama" => String::new(),
+                None if providers::is_local_provider(&llm.active) => String::new(),
                 None => {
                     deliver(
                         &tx,

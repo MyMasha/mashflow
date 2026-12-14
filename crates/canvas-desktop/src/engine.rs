@@ -2181,11 +2181,15 @@ fn helper_endpoint_for(config: &LlmConfig, prefs: &Prefs) -> Option<(String, Str
         if prov.is_empty() {
             continue;
         }
-        if prov == "ollama" || config.has_configured_key(prov) {
+        if crate::providers::is_local_provider(prov) || config.has_configured_key(prov) {
             let base = config.base_url_for(prov);
-            let key = config
-                .api_key_for(prov)
-                .unwrap_or_else(|| "ollama".to_string());
+            let key = config.api_key_for(prov).unwrap_or_else(|| {
+                if prov == "local" {
+                    "sk-local".to_string()
+                } else {
+                    "ollama".to_string()
+                }
+            });
             let model = if candidate.1.is_empty() {
                 config.model_for(prov)
             } else {
@@ -3453,7 +3457,9 @@ fn resolve_tier_endpoint(
 ) -> (String, String, String) {
     let default_base = config.base_url();
     let default_key = config.api_key().unwrap_or_else(|| {
-        if config.active == "ollama" {
+        if config.active == "local" {
+            "sk-local".to_string()
+        } else if config.active == "ollama" {
             "ollama".to_string()
         } else {
             String::new()
@@ -3482,12 +3488,16 @@ fn resolve_tier_endpoint(
 
     if !prov.is_empty()
         && !crate::providers::is_provider_circuit_open(prov)
-        && (prov == "ollama" || config.has_configured_key(prov))
+        && (crate::providers::is_local_provider(prov) || config.has_configured_key(prov))
     {
         let base = config.base_url_for(prov);
-        let key = config
-            .api_key_for(prov)
-            .unwrap_or_else(|| "ollama".to_string());
+        let key = config.api_key_for(prov).unwrap_or_else(|| {
+            if prov == "local" {
+                "sk-local".to_string()
+            } else {
+                "ollama".to_string()
+            }
+        });
         let model = if custom_model.is_empty() {
             config.model_for(prov)
         } else {
@@ -4144,7 +4154,8 @@ fn execute_spawn_subagent(
                                 workspace,
                                 &parsed,
                                 &mut sub_policy,
-                                base_url.starts_with("http://127.0.0.1:"),
+                                base_url.starts_with("http://127.0.0.1:")
+                                    && !crate::providers::is_local_provider(sub_provider),
                                 cancel,
                                 notify,
                             )
@@ -4454,7 +4465,9 @@ fn agent_loop(
     notify: &(impl Fn(EngineMsg) + Sync),
 ) -> Result<(), String> {
     let primary_key = config.api_key().or_else(|| {
-        if config.active == "ollama" {
+        if config.active == "local" {
+            Some("sk-local".to_string())
+        } else if config.active == "ollama" {
             Some("ollama".to_string())
         } else {
             None
@@ -4467,11 +4480,12 @@ fn agent_loop(
         ));
     }
 
-    let is_mock_loopback = config
-        .providers
-        .get(&config.active)
-        .map(|e| e.base_url.starts_with("http://127.0.0.1:"))
-        .unwrap_or(false);
+    let is_mock_loopback = !crate::providers::is_local_provider(&config.active)
+        && config
+            .providers
+            .get(&config.active)
+            .map(|e| e.base_url.starts_with("http://127.0.0.1:"))
+            .unwrap_or(false);
 
     let mut mcp_pool = crate::mcp::McpPool::new();
     let persist = |event: Value| -> Result<String, String> {
@@ -4510,7 +4524,7 @@ fn agent_loop(
             config.clone()
         } else {
             let mut loaded = LlmConfig::load();
-            if loaded.api_key().is_none() && loaded.active != "ollama" {
+            if loaded.api_key().is_none() && !crate::providers::is_local_provider(&loaded.active) {
                 loaded = config.clone();
             }
             let conv_model = store::read_conversation(id)

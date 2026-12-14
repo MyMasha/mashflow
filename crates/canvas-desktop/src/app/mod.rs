@@ -2112,7 +2112,7 @@ impl DesktopApp {
             }
         }
         let base_url = if self.settings_provider == pid && !self.settings_base_url.trim().is_empty() {
-            self.settings_base_url.trim().to_string()
+            crate::providers::normalize_custom_base_url(&self.settings_base_url)
         } else {
             self.llm.base_url_for(&pid)
         };
@@ -2130,6 +2130,39 @@ impl DesktopApp {
                     result,
                 },
             );
+        });
+    }
+
+    pub(super) fn trigger_connection_test(&mut self, provider_id: &str) {
+        if self.testing_connection {
+            return;
+        }
+        let pid = provider_id.trim().to_string();
+        if pid.is_empty() {
+            return;
+        }
+        let base_url = if self.settings_provider == pid && !self.settings_base_url.trim().is_empty() {
+            crate::providers::normalize_custom_base_url(&self.settings_base_url)
+        } else {
+            self.llm.base_url_for(&pid)
+        };
+        let api_key = if self.settings_provider == pid && !self.settings_api_key.trim().is_empty() {
+            self.settings_api_key.trim().to_string()
+        } else {
+            self.llm.api_key_for(&pid).unwrap_or_default()
+        };
+        let model = if self.settings_provider == pid && !self.settings_model.trim().is_empty() {
+            self.settings_model.trim().to_string()
+        } else {
+            self.llm.model_for(&pid)
+        };
+        self.testing_connection = true;
+        self.connection_status = None;
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let result = crate::llm::test_connection(&base_url, &api_key, &model);
+            deliver(&tx, &ctx, Msg::ConnectionTest(result));
         });
     }
 
@@ -2302,7 +2335,7 @@ impl DesktopApp {
             );
         }
         if self.llm.api_key().is_none()
-            && self.llm.active != "ollama"
+            && !crate::providers::is_local_provider(&self.llm.active)
             && !self.prefs.onboarding_dismissed
             && self.screenshot_path.is_none()
         {
@@ -2329,7 +2362,7 @@ impl DesktopApp {
         if !self.prefs.auto_resume_interrupted {
             return;
         }
-        if self.llm.api_key().is_none() && self.llm.active != "ollama" {
+        if self.llm.api_key().is_none() && !crate::providers::is_local_provider(&self.llm.active) {
             return;
         }
         let mut interrupted: Vec<(String, String, Option<String>, String)> = self
@@ -4205,7 +4238,7 @@ try {{ \
         }
         self.pull_new_events(&id);
         let conv_llm = self.llm_for_conversation(&id);
-        if conv_llm.api_key().is_none() && conv_llm.active != "ollama" {
+        if conv_llm.api_key().is_none() && !crate::providers::is_local_provider(&conv_llm.active) {
             self.toast(
                 self.tr(
                     "Add an API key in Settings to chat.",

@@ -1775,43 +1775,75 @@ impl DesktopApp {
                 }
 
                 let info = providers::provider(&self.settings_provider);
+                let is_local_prov = providers::is_local_provider(info.id);
+                if is_local_prov {
+                    ui.add_space(12.0);
+                    ui.label(
+                        egui::RichText::new(self.tr(
+                            "2. Local Server URL (OpenAI-compatible)",
+                            "2. URL du serveur local (compatible OpenAI)",
+                        ))
+                        .font(theme::semibold(12.5))
+                        .color(TEXT_SOFT),
+                    );
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.settings_base_url)
+                            .desired_width(f32::INFINITY)
+                            .font(egui::FontId::monospace(12.0))
+                            .hint_text(info.base_url),
+                    );
+                }
+
                 ui.add_space(12.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        egui::RichText::new(if info.id == "ollama" {
-                            self.tr("2. API Key (optional for local Ollama)", "2. Clé API (optionnelle pour Ollama local)")
+                        egui::RichText::new(if info.id == "local" {
+                            self.tr(
+                                "3. API Key (optional for local server)",
+                                "3. Clé API (optionnelle en local)",
+                            )
+                        } else if info.id == "ollama" {
+                            self.tr(
+                                "3. API Key (optional for local Ollama)",
+                                "3. Clé API (optionnelle pour Ollama local)",
+                            )
                         } else {
                             self.tr("2. API Key", "2. Clé API")
                         })
                         .font(theme::semibold(12.5))
                         .color(TEXT_SOFT),
                     );
-                    let (_, auth_label_fr) = providers::provider_auth_url(info.id);
-                    if ui
-                        .link(egui::RichText::new(format!("{auth_label_fr} ↗")).size(11.5).color(GOLD))
-                        .clicked()
-                    {
-                        self.trigger_provider_oauth(info.id);
-                    }
-                    let (api_key_url, api_key_label_fr) = providers::provider_api_key_url(info.id);
-                    if ui
-                        .link(
-                            egui::RichText::new(format!("{api_key_label_fr} ↗"))
-                                .size(11.5)
-                                .color(TEXT_SOFT),
-                        )
-                        .on_hover_text(api_key_url)
-                        .clicked()
-                    {
-                        providers::open_browser_url(api_key_url);
+                    if info.id != "local" {
+                        let (_, auth_label_fr) = providers::provider_auth_url(info.id);
+                        if ui
+                            .link(egui::RichText::new(format!("{auth_label_fr} ↗")).size(11.5).color(GOLD))
+                            .clicked()
+                        {
+                            self.trigger_provider_oauth(info.id);
+                        }
+                        let (api_key_url, api_key_label_fr) = providers::provider_api_key_url(info.id);
+                        if ui
+                            .link(
+                                egui::RichText::new(format!("{api_key_label_fr} ↗"))
+                                    .size(11.5)
+                                    .color(TEXT_SOFT),
+                            )
+                            .on_hover_text(api_key_url)
+                            .clicked()
+                        {
+                            providers::open_browser_url(api_key_url);
+                        }
                     }
                 });
                 ui.add_space(4.0);
                 let welcome_key_resp = ui.add(
                     egui::TextEdit::singleline(&mut self.settings_api_key)
-                        .password(true)
+                        .password(!is_local_prov)
                         .desired_width(f32::INFINITY)
-                        .hint_text(if info.id == "ollama" {
+                        .hint_text(if info.id == "local" {
+                            "sk-local"
+                        } else if info.id == "ollama" {
                             "ollama"
                         } else if info.id == "claude" {
                             "sk-ant-... / code#state"
@@ -1830,9 +1862,13 @@ impl DesktopApp {
 
                 ui.add_space(12.0);
                 ui.label(
-                    egui::RichText::new(self.tr("3. Model", "3. Modèle"))
-                        .font(theme::semibold(12.5))
-                        .color(TEXT_SOFT),
+                    egui::RichText::new(if is_local_prov {
+                        self.tr("4. Model", "4. Modèle")
+                    } else {
+                        self.tr("3. Model", "3. Modèle")
+                    })
+                    .font(theme::semibold(12.5))
+                    .color(TEXT_SOFT),
                 );
                 ui.add_space(4.0);
                 ui.add(
@@ -1852,7 +1888,7 @@ impl DesktopApp {
                         } else {
                             self.settings_model.trim().to_string()
                         };
-                        entry.base_url = self.settings_base_url.trim().to_string();
+                        entry.base_url = providers::normalize_custom_base_url(&self.settings_base_url);
                         self.settings_draft.active = current.clone();
                         self.llm = self.settings_draft.clone();
                         self.llm.save();

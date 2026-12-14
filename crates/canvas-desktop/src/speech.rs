@@ -2018,6 +2018,7 @@ fn dispatch_live_reasoning_messages(
         "kimi",
         "mimo",
         "ollama",
+        "local",
     ] {
         if !candidate_providers.iter().any(|c| c == p) {
             candidate_providers.push(p.to_string());

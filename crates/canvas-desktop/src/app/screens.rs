@@ -2748,7 +2748,7 @@ impl DesktopApp {
                                             .providers
                                             .get(info.id)
                                             .is_some_and(|e| !e.api_key.trim().is_empty())
-                                            || info.id == "ollama";
+                                            || providers::is_local_provider(info.id);
                                         let short_title = match info.id {
                                             "gemini" => "Gemini",
                                             "claude" => "Claude",
@@ -2759,6 +2759,7 @@ impl DesktopApp {
                                             "openrouter" => "OpenRouter",
                                             "opencode" => "OpenCode",
                                             "ollama" => "Ollama",
+                                            "local" => "Local",
                                             _ => info.label,
                                         };
                                         let account_sub = match info.id {
@@ -2771,6 +2772,7 @@ impl DesktopApp {
                                             "openrouter" => "Multi-LLM",
                                             "opencode" => "Zen API",
                                             "ollama" => "Local",
+                                            "local" => "URL locale",
                                             _ => "API",
                                         };
                                         let (card_r, card_resp) = ui.allocate_exact_size(
@@ -2903,6 +2905,7 @@ impl DesktopApp {
                                         self.llm.entry_mut(p_id).api_key.clone();
                                     self.settings_base_url =
                                         self.llm.entry_mut(p_id).base_url.clone();
+                                    self.connection_status = None;
                                     self.settings_draft = self.llm.clone();
                                     self.refresh_provider_models(p_id, true);
                                 }
@@ -3252,6 +3255,7 @@ impl DesktopApp {
                                         self.settings_base_url =
                                             self.llm.entry_mut(&p_id).base_url.clone();
                                         if switched_prov {
+                                            self.connection_status = None;
                                             self.refresh_provider_models(&p_id, true);
                                         }
                                     }
@@ -3344,6 +3348,100 @@ impl DesktopApp {
                                     egui::Stroke::new(1.0, sep_col),
                                 );
 
+                                // ── Row 2b: URL du serveur local (Local & Ollama) ─────────
+                                let is_local_prov = providers::is_local_provider(&selected_prov_id);
+                                if is_local_prov {
+                                    let (r_url, _) = ui.allocate_exact_size(
+                                        egui::vec2(content_w, 72.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().text(
+                                        egui::pos2(r_url.left(), r_url.center().y - 8.0),
+                                        egui::Align2::LEFT_CENTER,
+                                        self.tr("Local Server URL", "URL du serveur local"),
+                                        theme::semibold(13.5),
+                                        TEXT,
+                                    );
+                                    let url_sub = if selected_prov_id == "local" {
+                                        self.tr(
+                                            "Any OpenAI-compatible URL (MashStarAI, llama.cpp, LM Studio…)",
+                                            "Toute URL locale compatible OpenAI (MashStarAI, llama.cpp…)",
+                                        )
+                                    } else {
+                                        self.tr(
+                                            "Custom Ollama URL (default: http://127.0.0.1:11434/v1)",
+                                            "URL Ollama perso (défaut : http://127.0.0.1:11434/v1)",
+                                        )
+                                    };
+                                    ui.painter().text(
+                                        egui::pos2(r_url.left(), r_url.center().y + 11.0),
+                                        egui::Align2::LEFT_CENTER,
+                                        url_sub,
+                                        egui::FontId::proportional(11.0),
+                                        MUTED,
+                                    );
+                                    let b_url = egui::Rect::from_min_size(
+                                        egui::pos2(
+                                            r_url.right() - box_w,
+                                            r_url.center().y - box_h / 2.0,
+                                        ),
+                                        egui::vec2(box_w, box_h),
+                                    );
+                                    ui.painter().rect_filled(b_url, 8.0, box_bg);
+                                    ui.painter().rect_stroke(
+                                        b_url,
+                                        8.0,
+                                        egui::Stroke::new(1.0, box_border),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    let mut url_ui = ui.new_child(
+                                        egui::UiBuilder::new()
+                                            .max_rect(b_url.shrink2(egui::vec2(14.0, 8.0)))
+                                            .layout(egui::Layout::left_to_right(
+                                                egui::Align::Center,
+                                            )),
+                                    );
+                                    let url_resp = url_ui.add(
+                                        egui::TextEdit::singleline(&mut self.settings_base_url)
+                                            .frame(egui::Frame::NONE)
+                                            .desired_width(box_w - 28.0)
+                                            .font(egui::FontId::monospace(12.5))
+                                            .text_color(TEXT)
+                                            .hint_text(
+                                                egui::RichText::new(selected_prov_info.base_url)
+                                                    .monospace()
+                                                    .size(12.0)
+                                                    .color(DIM),
+                                            ),
+                                    );
+                                    if url_resp.changed() {
+                                        let active_p = selected_prov_id.clone();
+                                        self.llm.entry_mut(&active_p).base_url =
+                                            self.settings_base_url.trim().to_string();
+                                        self.llm.save();
+                                        self.settings_draft = self.llm.clone();
+                                        self.connection_status = None;
+                                    }
+                                    let enter_in_url = url_resp.has_focus()
+                                        && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter));
+                                    if url_resp.lost_focus() || enter_in_url {
+                                        let active_p = selected_prov_id.clone();
+                                        let norm = providers::normalize_custom_base_url(
+                                            &self.settings_base_url,
+                                        );
+                                        self.settings_base_url = norm.clone();
+                                        self.llm.entry_mut(&active_p).base_url = norm;
+                                        self.llm.save();
+                                        self.settings_draft = self.llm.clone();
+                                        self.refresh_provider_models(&active_p, true);
+                                    }
+                                    ui.painter().hline(
+                                        r_url.x_range(),
+                                        r_url.bottom(),
+                                        egui::Stroke::new(1.0, sep_col),
+                                    );
+                                }
+
                                 // ── Row 3: Clé API + Connexion Compte / CLI ────────────────
                                 let (r3, _) = ui.allocate_exact_size(
                                     egui::vec2(content_w, 68.0),
@@ -3352,7 +3450,11 @@ impl DesktopApp {
                                 ui.painter().text(
                                     egui::pos2(r3.left(), r3.center().y),
                                     egui::Align2::LEFT_CENTER,
-                                    self.tr("API Key / Account", "Clé API & Connexion"),
+                                    if is_local_prov {
+                                        self.tr("API Key (optional)", "Clé API (optionnelle)")
+                                    } else {
+                                        self.tr("API Key / Account", "Clé API & Connexion")
+                                    },
                                     theme::semibold(13.5),
                                     TEXT,
                                 );
@@ -3372,15 +3474,22 @@ impl DesktopApp {
                                         .max_rect(b3.shrink2(egui::vec2(14.0, 8.0)))
                                         .layout(egui::Layout::left_to_right(egui::Align::Center)),
                                 );
+                                let key_hint = if selected_prov_id == "local" {
+                                    "sk-local"
+                                } else if selected_prov_id == "ollama" {
+                                    "ollama"
+                                } else {
+                                    "AIzaSy•••••••• / sk-ant-••••••••"
+                                };
                                 let key_resp = key_ui.add(
                                     egui::TextEdit::singleline(&mut self.settings_api_key)
                                         .frame(egui::Frame::NONE)
-                                        .password(!self.settings_show_key)
+                                        .password(!self.settings_show_key && !is_local_prov)
                                         .desired_width(box_w - 28.0)
                                         .font(egui::FontId::monospace(12.5))
                                         .text_color(TEXT)
                                         .hint_text(
-                                            egui::RichText::new("AIzaSy•••••••• / sk-ant-••••••••")
+                                            egui::RichText::new(key_hint)
                                                 .monospace()
                                                 .size(12.0)
                                                 .color(DIM),
@@ -3412,6 +3521,7 @@ impl DesktopApp {
                                 }
 
                                 // 1-click Account OAuth Sign-in, Direct API Key Console, CLI Auto-Import & API Model Fetch buttons
+                                // (or local Test Connection / Health / Env Detect / Model Fetch for `"local"`)
                                 let active_p = selected_prov_id.clone();
                                 let (auth_url, auth_label_fr) =
                                     providers::provider_auth_url(&active_p);
@@ -3420,179 +3530,373 @@ impl DesktopApp {
                                 let is_oauth_waiting =
                                     self.oauth_in_progress_for.as_deref() == Some(active_p.as_str());
                                 let action_w = ((content_w - 24.0) / 4.0).max(105.0);
+                                let brand_col = theme::provider_brand_color(&active_p);
                                 ui.add_space(6.0);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
-                                    // Web Account OAuth Sign-in button
-                                    let (btn_r, btn_resp) = ui.allocate_exact_size(
-                                        egui::vec2(action_w, 34.0),
-                                        egui::Sense::click(),
-                                    );
-                                    let btn_resp = btn_resp
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(auth_url);
-                                    let brand_col = theme::provider_brand_color(&active_p);
-                                    ui.painter().rect_filled(
-                                        btn_r,
-                                        7.0,
-                                        if btn_resp.hovered() || is_oauth_waiting {
-                                            egui::Color32::from_rgb(0x25, 0x23, 0x20)
-                                        } else {
-                                            box_bg
-                                        },
-                                    );
-                                    ui.painter().rect_stroke(
-                                        btn_r,
-                                        7.0,
-                                        egui::Stroke::new(
-                                            1.0,
-                                            if btn_resp.hovered() || is_oauth_waiting {
-                                                GOLD
+                                    if active_p == "local" {
+                                        // 1. Test local connection button
+                                        let is_testing = self.testing_connection;
+                                        let (test_r, test_resp) = ui.allocate_exact_size(
+                                            egui::vec2(action_w, 34.0),
+                                            egui::Sense::click(),
+                                        );
+                                        let effective_url = self.llm.base_url_for("local");
+                                        let test_resp = test_resp
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(format!(
+                                                "{} ({effective_url}/chat/completions)",
+                                                self.tr(
+                                                    "Send a ping to verify the local server",
+                                                    "Envoyer un ping pour tester le serveur local",
+                                                )
+                                            ));
+                                        ui.painter().rect_filled(
+                                            test_r,
+                                            7.0,
+                                            if test_resp.hovered() || is_testing {
+                                                egui::Color32::from_rgb(0x25, 0x23, 0x20)
                                             } else {
-                                                box_border
+                                                box_bg
                                             },
-                                        ),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                    theme::provider_icon(
-                                        ui.painter(),
-                                        &active_p,
-                                        egui::pos2(btn_r.left() + 14.0, btn_r.center().y),
-                                        12.0,
-                                        brand_col,
-                                    );
-                                    let btn_text = if is_oauth_waiting {
-                                        self.tr(
-                                            "OAuth Sign-in…",
-                                            "OAuth en cours…",
-                                        )
+                                        );
+                                        ui.painter().rect_stroke(
+                                            test_r,
+                                            7.0,
+                                            egui::Stroke::new(
+                                                1.0,
+                                                if test_resp.hovered() || is_testing {
+                                                    GOLD
+                                                } else {
+                                                    box_border
+                                                },
+                                            ),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        theme::provider_icon(
+                                            ui.painter(),
+                                            "local",
+                                            egui::pos2(test_r.left() + 14.0, test_r.center().y),
+                                            12.0,
+                                            brand_col,
+                                        );
+                                        ui.painter().text(
+                                            egui::pos2(test_r.left() + 26.0, test_r.center().y),
+                                            egui::Align2::LEFT_CENTER,
+                                            if is_testing {
+                                                self.tr("Testing…", "Test en cours…")
+                                            } else {
+                                                self.tr("Test Connection", "Tester connexion")
+                                            },
+                                            theme::semibold(11.0),
+                                            if is_testing { GOLD } else { TEXT },
+                                        );
+                                        if test_resp.clicked() && !is_testing {
+                                            self.trigger_connection_test("local");
+                                        }
+
+                                        // 2. Open local /health URL in browser
+                                        let health_url =
+                                            providers::local_health_url(&effective_url);
+                                        let (hlth_r, hlth_resp) = ui.allocate_exact_size(
+                                            egui::vec2(action_w, 34.0),
+                                            egui::Sense::click(),
+                                        );
+                                        let hlth_resp = hlth_resp
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(&health_url);
+                                        ui.painter().rect_filled(
+                                            hlth_r,
+                                            7.0,
+                                            if hlth_resp.hovered() {
+                                                egui::Color32::from_rgb(0x25, 0x23, 0x20)
+                                            } else {
+                                                box_bg
+                                            },
+                                        );
+                                        ui.painter().rect_stroke(
+                                            hlth_r,
+                                            7.0,
+                                            egui::Stroke::new(
+                                                1.0,
+                                                if hlth_resp.hovered() { GOLD } else { box_border },
+                                            ),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        theme::provider_icon(
+                                            ui.painter(),
+                                            "local",
+                                            egui::pos2(hlth_r.left() + 14.0, hlth_r.center().y),
+                                            12.0,
+                                            brand_col,
+                                        );
+                                        ui.painter().text(
+                                            egui::pos2(hlth_r.left() + 26.0, hlth_r.center().y),
+                                            egui::Align2::LEFT_CENTER,
+                                            self.tr("Open /health", "Ouvrir /health"),
+                                            theme::semibold(11.0),
+                                            TEXT,
+                                        );
+                                        theme::external_link_icon(
+                                            ui.painter(),
+                                            egui::pos2(hlth_r.right() - 12.0, hlth_r.center().y),
+                                            10.5,
+                                            GOLD,
+                                        );
+                                        if hlth_resp.clicked() {
+                                            providers::open_browser_url(&health_url);
+                                        }
+
+                                        // 3. Detect Local Env (LOCAL_BASE_URL / OPENAI_BASE_URL / ANTHROPIC_BASE_URL / LOCAL_API_KEY)
+                                        let (env_r, env_resp) = ui.allocate_exact_size(
+                                            egui::vec2(action_w, 34.0),
+                                            egui::Sense::click(),
+                                        );
+                                        let env_resp = env_resp
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(self.tr(
+                                                "Detect LOCAL_BASE_URL, local OPENAI_BASE_URL / ANTHROPIC_BASE_URL, and LOCAL_API_KEY from environment",
+                                                "Détecter LOCAL_BASE_URL, OPENAI_BASE_URL / ANTHROPIC_BASE_URL local et LOCAL_API_KEY",
+                                            ));
+                                        ui.painter().rect_filled(
+                                            env_r,
+                                            7.0,
+                                            if env_resp.hovered() {
+                                                egui::Color32::from_rgb(0x25, 0x23, 0x20)
+                                            } else {
+                                                box_bg
+                                            },
+                                        );
+                                        ui.painter().rect_stroke(
+                                            env_r,
+                                            7.0,
+                                            egui::Stroke::new(
+                                                1.0,
+                                                if env_resp.hovered() { GOLD } else { box_border },
+                                            ),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        theme::terminal(
+                                            ui.painter(),
+                                            egui::pos2(env_r.left() + 14.0, env_r.center().y),
+                                            11.5,
+                                            TEXT_SOFT,
+                                        );
+                                        ui.painter().text(
+                                            egui::pos2(env_r.left() + 26.0, env_r.center().y),
+                                            egui::Align2::LEFT_CENTER,
+                                            self.tr("Detect Env", "Détecter Env"),
+                                            egui::FontId::proportional(11.0),
+                                            TEXT_SOFT,
+                                        );
+                                        if env_resp.clicked() {
+                                            let mut imported = Vec::new();
+                                            if let Some((url, src)) =
+                                                providers::try_detect_local_env_base_url()
+                                            {
+                                                self.settings_base_url = url.clone();
+                                                self.llm.entry_mut("local").base_url = url;
+                                                imported.push(src);
+                                            }
+                                            if let Some((token, src)) =
+                                                providers::try_detect_cli_or_env_token("local")
+                                            {
+                                                self.settings_api_key = token.clone();
+                                                self.llm.entry_mut("local").api_key = token;
+                                                imported.push(src);
+                                            }
+                                            if !imported.is_empty() {
+                                                self.llm.save();
+                                                self.settings_draft = self.llm.clone();
+                                                self.toast(
+                                                    format!(
+                                                        "Configuration importée ({}) ✓",
+                                                        imported.join(", ")
+                                                    ),
+                                                    false,
+                                                );
+                                                self.refresh_provider_models("local", false);
+                                            } else {
+                                                self.toast(
+                                                    self.tr(
+                                                        "No local env vars found (LOCAL_BASE_URL / OPENAI_BASE_URL / LOCAL_API_KEY).",
+                                                        "Aucune variable locale détectée (LOCAL_BASE_URL / OPENAI_BASE_URL / LOCAL_API_KEY).",
+                                                    ),
+                                                    false,
+                                                );
+                                            }
+                                        }
                                     } else {
-                                        auth_label_fr.to_string()
-                                    };
-                                    ui.painter().text(
-                                        egui::pos2(btn_r.left() + 26.0, btn_r.center().y),
-                                        egui::Align2::LEFT_CENTER,
-                                        crate::model::truncate(&btn_text, 20),
-                                        theme::semibold(11.0),
-                                        if is_oauth_waiting { GOLD } else { TEXT },
-                                    );
-                                    theme::external_link_icon(
-                                        ui.painter(),
-                                        egui::pos2(btn_r.right() - 12.0, btn_r.center().y),
-                                        10.5,
-                                        GOLD,
-                                    );
-                                    if btn_resp.clicked() {
-                                        self.trigger_provider_oauth(&active_p);
-                                    }
+                                        // Web Account OAuth Sign-in button
+                                        let (btn_r, btn_resp) = ui.allocate_exact_size(
+                                            egui::vec2(action_w, 34.0),
+                                            egui::Sense::click(),
+                                        );
+                                        let btn_resp = btn_resp
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(auth_url);
+                                        ui.painter().rect_filled(
+                                            btn_r,
+                                            7.0,
+                                            if btn_resp.hovered() || is_oauth_waiting {
+                                                egui::Color32::from_rgb(0x25, 0x23, 0x20)
+                                            } else {
+                                                box_bg
+                                            },
+                                        );
+                                        ui.painter().rect_stroke(
+                                            btn_r,
+                                            7.0,
+                                            egui::Stroke::new(
+                                                1.0,
+                                                if btn_resp.hovered() || is_oauth_waiting {
+                                                    GOLD
+                                                } else {
+                                                    box_border
+                                                },
+                                            ),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        theme::provider_icon(
+                                            ui.painter(),
+                                            &active_p,
+                                            egui::pos2(btn_r.left() + 14.0, btn_r.center().y),
+                                            12.0,
+                                            brand_col,
+                                        );
+                                        let btn_text = if is_oauth_waiting {
+                                            self.tr(
+                                                "OAuth Sign-in…",
+                                                "OAuth en cours…",
+                                            )
+                                        } else {
+                                            auth_label_fr.to_string()
+                                        };
+                                        ui.painter().text(
+                                            egui::pos2(btn_r.left() + 26.0, btn_r.center().y),
+                                            egui::Align2::LEFT_CENTER,
+                                            crate::model::truncate(&btn_text, 20),
+                                            theme::semibold(11.0),
+                                            if is_oauth_waiting { GOLD } else { TEXT },
+                                        );
+                                        theme::external_link_icon(
+                                            ui.painter(),
+                                            egui::pos2(btn_r.right() - 12.0, btn_r.center().y),
+                                            10.5,
+                                            GOLD,
+                                        );
+                                        if btn_resp.clicked() {
+                                            self.trigger_provider_oauth(&active_p);
+                                        }
 
-                                    // Direct API Key Console link button
-                                    let (key_r, key_btn_resp) = ui.allocate_exact_size(
-                                        egui::vec2(action_w, 34.0),
-                                        egui::Sense::click(),
-                                    );
-                                    let key_btn_resp = key_btn_resp
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(api_key_url);
-                                    ui.painter().rect_filled(
-                                        key_r,
-                                        7.0,
-                                        if key_btn_resp.hovered() {
-                                            egui::Color32::from_rgb(0x25, 0x23, 0x20)
-                                        } else {
-                                            box_bg
-                                        },
-                                    );
-                                    ui.painter().rect_stroke(
-                                        key_r,
-                                        7.0,
-                                        egui::Stroke::new(
-                                            1.0,
-                                            if key_btn_resp.hovered() { GOLD } else { box_border },
-                                        ),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                    theme::provider_icon(
-                                        ui.painter(),
-                                        &active_p,
-                                        egui::pos2(key_r.left() + 14.0, key_r.center().y),
-                                        12.0,
-                                        brand_col,
-                                    );
-                                    ui.painter().text(
-                                        egui::pos2(key_r.left() + 26.0, key_r.center().y),
-                                        egui::Align2::LEFT_CENTER,
-                                        crate::model::truncate(api_key_label_fr, 20),
-                                        theme::semibold(11.0),
-                                        TEXT,
-                                    );
-                                    theme::external_link_icon(
-                                        ui.painter(),
-                                        egui::pos2(key_r.right() - 12.0, key_r.center().y),
-                                        10.5,
-                                        GOLD,
-                                    );
-                                    if key_btn_resp.clicked() {
-                                        providers::open_browser_url(api_key_url);
-                                    }
-
-                                    // Auto-detect from local CLI (~/.claude, ~/.gemini, ~/.codex) or Env
-                                    let (cli_r, cli_resp) = ui.allocate_exact_size(
-                                        egui::vec2(action_w, 34.0),
-                                        egui::Sense::click(),
-                                    );
-                                    let cli_resp = cli_resp
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(self.tr(
-                                            "Auto-import credentials from Claude Code (~/.claude), Gemini CLI (~/.gemini), Codex (~/.codex), or environment variables",
-                                            "Importer automatiquement depuis Claude Code (~/.claude), Gemini CLI (~/.gemini), Codex (~/.codex) ou les variables d'environnement",
-                                        ));
-                                    ui.painter().rect_filled(
-                                        cli_r,
-                                        7.0,
-                                        if cli_resp.hovered() {
-                                            egui::Color32::from_rgb(0x25, 0x23, 0x20)
-                                        } else {
-                                            box_bg
-                                        },
-                                    );
-                                    ui.painter().rect_stroke(
-                                        cli_r,
-                                        7.0,
-                                        egui::Stroke::new(
-                                            1.0,
-                                            if cli_resp.hovered() { GOLD } else { box_border },
-                                        ),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                    theme::terminal(
-                                        ui.painter(),
-                                        egui::pos2(cli_r.left() + 14.0, cli_r.center().y),
-                                        11.5,
-                                        TEXT_SOFT,
-                                    );
-                                    ui.painter().text(
-                                        egui::pos2(cli_r.left() + 26.0, cli_r.center().y),
-                                        egui::Align2::LEFT_CENTER,
-                                        self.tr("Detect CLI / Env", "Détecter CLI / Env"),
-                                        egui::FontId::proportional(11.0),
-                                        TEXT_SOFT,
-                                    );
-                                    if cli_resp.clicked() {
-                                        if let Some((token, source)) =
-                                            providers::try_detect_cli_or_env_token(&active_p)
-                                        {
-                                            self.settings_api_key = token.clone();
-                                            self.llm.entry_mut(&active_p).api_key = token;
-                                            self.llm.save();
-                                            self.settings_draft = self.llm.clone();
-                                            self.toast(
-                                                format!("Clé importée depuis {source} ✓"),
-                                                false,
-                                            );
-                                            self.refresh_provider_models(&active_p, false);
-                                        } else {
+                                        // Direct API Key Console link button
+                                        let (key_r, key_btn_resp) = ui.allocate_exact_size(
+                                            egui::vec2(action_w, 34.0),
+                                            egui::Sense::click(),
+                                        );
+                                        let key_btn_resp = key_btn_resp
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(api_key_url);
+                                        ui.painter().rect_filled(
+                                            key_r,
+                                            7.0,
+                                            if key_btn_resp.hovered() {
+                                                egui::Color32::from_rgb(0x25, 0x23, 0x20)
+                                            } else {
+                                                box_bg
+                                            },
+                                        );
+                                        ui.painter().rect_stroke(
+                                            key_r,
+                                            7.0,
+                                            egui::Stroke::new(
+                                                1.0,
+                                                if key_btn_resp.hovered() { GOLD } else { box_border },
+                                            ),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        theme::provider_icon(
+                                            ui.painter(),
+                                            &active_p,
+                                            egui::pos2(key_r.left() + 14.0, key_r.center().y),
+                                            12.0,
+                                            brand_col,
+                                        );
+                                        ui.painter().text(
+                                            egui::pos2(key_r.left() + 26.0, key_r.center().y),
+                                            egui::Align2::LEFT_CENTER,
+                                            crate::model::truncate(api_key_label_fr, 20),
+                                            theme::semibold(11.0),
+                                            TEXT,
+                                        );
+                                        theme::external_link_icon(
+                                            ui.painter(),
+                                            egui::pos2(key_r.right() - 12.0, key_r.center().y),
+                                            10.5,
+                                            GOLD,
+                                        );
+                                        if key_btn_resp.clicked() {
                                             providers::open_browser_url(api_key_url);
+                                        }
+
+                                        // Auto-detect from local CLI (~/.claude, ~/.gemini, ~/.codex) or Env
+                                        let (cli_r, cli_resp) = ui.allocate_exact_size(
+                                            egui::vec2(action_w, 34.0),
+                                            egui::Sense::click(),
+                                        );
+                                        let cli_resp = cli_resp
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(self.tr(
+                                                "Auto-import credentials from Claude Code (~/.claude), Gemini CLI (~/.gemini), Codex (~/.codex), or environment variables",
+                                                "Importer automatiquement depuis Claude Code (~/.claude), Gemini CLI (~/.gemini), Codex (~/.codex) ou les variables d'environnement",
+                                            ));
+                                        ui.painter().rect_filled(
+                                            cli_r,
+                                            7.0,
+                                            if cli_resp.hovered() {
+                                                egui::Color32::from_rgb(0x25, 0x23, 0x20)
+                                            } else {
+                                                box_bg
+                                            },
+                                        );
+                                        ui.painter().rect_stroke(
+                                            cli_r,
+                                            7.0,
+                                            egui::Stroke::new(
+                                                1.0,
+                                                if cli_resp.hovered() { GOLD } else { box_border },
+                                            ),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        theme::terminal(
+                                            ui.painter(),
+                                            egui::pos2(cli_r.left() + 14.0, cli_r.center().y),
+                                            11.5,
+                                            TEXT_SOFT,
+                                        );
+                                        ui.painter().text(
+                                            egui::pos2(cli_r.left() + 26.0, cli_r.center().y),
+                                            egui::Align2::LEFT_CENTER,
+                                            self.tr("Detect CLI / Env", "Détecter CLI / Env"),
+                                            egui::FontId::proportional(11.0),
+                                            TEXT_SOFT,
+                                        );
+                                        if cli_resp.clicked() {
+                                            if let Some((token, source)) =
+                                                providers::try_detect_cli_or_env_token(&active_p)
+                                            {
+                                                self.settings_api_key = token.clone();
+                                                self.llm.entry_mut(&active_p).api_key = token;
+                                                self.llm.save();
+                                                self.settings_draft = self.llm.clone();
+                                                self.toast(
+                                                    format!("Clé importée depuis {source} ✓"),
+                                                    false,
+                                                );
+                                                self.refresh_provider_models(&active_p, false);
+                                            } else {
+                                                providers::open_browser_url(api_key_url);
+                                            }
                                         }
                                     }
 
@@ -3656,6 +3960,14 @@ impl DesktopApp {
                                         self.refresh_provider_models(&active_p, false);
                                     }
                                 });
+                                if let Some((ok, ref msg)) = self.connection_status {
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new(msg)
+                                            .size(11.5)
+                                            .color(if ok { SUCCESS } else { RED }),
+                                    );
+                                }
                             }
                             1 => {
                                 // ── Onglet GitHub (même structure sobre à 3 lignes) ─────────

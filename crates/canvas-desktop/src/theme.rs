@@ -1173,6 +1173,7 @@ pub fn provider_brand_color(provider_id: &str) -> egui::Color32 {
         "openrouter" => egui::Color32::from_rgb(0xA7, 0x8B, 0xFA), // OpenRouter Violet
         "opencode" => egui::Color32::from_rgb(0xE2, 0xA8, 0x4B),   // OpenCode Warm Amber
         "ollama" => egui::Color32::from_rgb(0x9C, 0x9A, 0x92),     // Local Stone
+        "local" => egui::Color32::from_rgb(0x2D, 0xD4, 0xBF),      // Local Server Teal
         _ => GOLD,
     }
 }
@@ -1186,6 +1187,7 @@ pub fn provider_brand_color(provider_id: &str) -> egui::Color32 {
 /// - `mimo`: Xiaomi MiMo geometric M-arch
 /// - `openrouter`: Routing split arrows
 /// - `ollama`: Local terminal chip
+/// - `local`: Local headless server stack
 pub fn provider_icon(
     painter: &egui::Painter,
     provider_id: &str,
@@ -1291,6 +1293,46 @@ pub fn provider_icon(
         }
         "ollama" => {
             terminal_icon(painter, c, rect.width().min(rect.height()), color);
+        }
+        "local" => {
+            // Two stacked local server units with indicator LEDs
+            let w = s * 1.78;
+            let h = s * 0.66;
+            let top_box = egui::Rect::from_center_size(
+                egui::pos2(c.x, c.y - s * 0.44),
+                egui::vec2(w, h),
+            );
+            let bot_box = egui::Rect::from_center_size(
+                egui::pos2(c.x, c.y + s * 0.44),
+                egui::vec2(w, h),
+            );
+            let thin = egui::Stroke::new(1.35, color);
+            painter.rect_stroke(top_box, 2.0, thin, egui::StrokeKind::Inside);
+            painter.rect_stroke(bot_box, 2.0, thin, egui::StrokeKind::Inside);
+            painter.circle_filled(
+                egui::pos2(top_box.left() + s * 0.36, top_box.center().y),
+                1.3,
+                color,
+            );
+            painter.circle_filled(
+                egui::pos2(bot_box.left() + s * 0.36, bot_box.center().y),
+                1.3,
+                color,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(top_box.center().x, top_box.center().y),
+                    egui::pos2(top_box.right() - s * 0.28, top_box.center().y),
+                ],
+                thin,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(bot_box.center().x, bot_box.center().y),
+                    egui::pos2(bot_box.right() - s * 0.28, bot_box.center().y),
+                ],
+                thin,
+            );
         }
         _ => {
             layers_icon(painter, c, rect.width().min(rect.height()), color);
