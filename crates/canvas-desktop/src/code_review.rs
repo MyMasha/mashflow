@@ -1868,7 +1868,7 @@ pub fn scan_content_for_review(raw_path: &str, content: &str) -> Vec<ReviewFindi
                         if is_placeholder_secret(tok) {
                             continue;
                         }
-                        let preview_end = tok.len().min(10);
+                        let preview: String = tok.chars().take(10).collect();
                         push_unique_finding(
                             &mut findings,
                             &mut seen,
@@ -1880,7 +1880,7 @@ pub fn scan_content_for_review(raw_path: &str, content: &str) -> Vec<ReviewFindi
                                 message: format!(
                                     "{} exposé en clair (`{}...`)",
                                     rule.provider,
-                                    &tok[..preview_end]
+                                    preview
                                 ),
                                 remediation: "Révoquer immédiatement ce jeton et le lire via `std::env::var` / `process.env` / `os.environ`.",
                             },
@@ -2323,5 +2323,17 @@ pub fn fetch_user_profile(user_id: i64) -> Result<String, String> {
             findings.is_empty(),
             "Expected 0 findings on clean code, got: {findings:?}"
         );
+    }
+
+    #[test]
+    fn multibyte_utf8_secret_preview_never_panics() {
+        // Place multi-byte UTF-8 characters directly across byte index 10 of matched secret prefixes
+        let code = r#"
+const a = "sk-proj-aé🔥🚀こんにちは1234567890abcdefghijklmnopqrstuvwxyz";
+const b = "ghp_12345🔥éàこんにちは1234567890abcdefghijklmnopqrstuvwxyz";
+"#;
+        let findings = scan_content_for_review("src/secrets_utf8.ts", code);
+        assert!(findings.iter().any(|f| f.cwe == "CWE-798" && f.message.contains("OpenAI")));
+        assert!(findings.iter().any(|f| f.cwe == "CWE-798" && f.message.contains("GitHub")));
     }
 }

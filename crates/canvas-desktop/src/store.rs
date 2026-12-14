@@ -5,9 +5,13 @@
 //! The folder used to be called `.MashNey`; it is migrated automatically on first
 //! launch so no conversation, preference or API key is lost when renaming the app.
 
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use chrono::{Local, SecondsFormat, Utc};
 use serde_json::{json, Value};
@@ -19,30 +23,71 @@ pub const DATA_DIR_NAME: &str = ".MashFlow";
 /// Folder name used by previous releases (kept for the one-time migration).
 pub const LEGACY_DATA_DIR_NAME: &str = ".MashNey";
 
-static CUSTOM_DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static CUSTOM_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Allows Android/iOS FFI (`context.getFilesDir()`) or embedded hosts to inject the sandboxed app data directory (Improvement 33).
 pub fn set_custom_data_dir(path: PathBuf) {
     let _ = CUSTOM_DATA_DIR.set(path);
 }
 
-/// Atomically writes text to `path` via a sibling `.tmp` file + `sync_all()` + `rename` (Improvement 72).
-pub fn atomic_write_str(path: &std::path::Path, content: &str) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
+/// Applies restrictive ACLs on the root data directories once per process on Windows
+/// (avoiding spawning `icacls.exe` per event/meta write).
+fn ensure_root_acls_once() {
+    #[cfg(windows)]
+    {
+        static APPLIED: OnceLock<()> = OnceLock::new();
+        APPLIED.get_or_init(|| {
+            let root = data_dir();
+            let convs = conversations_dir();
+            let _ = fs::create_dir_all(&convs);
+            crate::providers::restrict_permissions(&root);
+            crate::providers::restrict_permissions(&convs);
+        });
+    }
+}
+
+/// Atomically writes text to `path` via a unique sibling `.tmp` file + `sync_all()` + `rename` with retries (Improvement 72).
+/// Never falls back to a destructive non-atomic `fs::write` if the temp file or rename fails.
+pub fn atomic_write_str(path: &Path, content: &str) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.as_os_str().is_empty() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp = parent.join(format!(
+        ".{file_name}.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
     {
         use std::io::Write;
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(content.as_bytes())?;
-        let _ = f.sync_all();
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(content.as_bytes())?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
     }
-    if fs::rename(&tmp, path).is_err() {
-        fs::write(path, content)?;
-        let _ = fs::remove_file(&tmp);
+    let mut last_err = None;
+    for attempt in 0..5u64 {
+        match fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 4 {
+                    std::thread::sleep(Duration::from_millis(10u64 << attempt));
+                }
+            }
+        }
     }
-    Ok(())
+    let _ = fs::remove_file(&tmp);
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("atomic rename failed")))
 }
 
 fn home_dir() -> PathBuf {
@@ -93,6 +138,8 @@ const LEGACY_FILES: &[&str] = &[
     "mcp.json",
     "chat_drafts.json",
     "automations.db",
+    "updater.json",
+    "trusted_workspaces.json",
 ];
 const LEGACY_DIRS: &[&str] = &[
     "dev_conversations",
@@ -101,6 +148,8 @@ const LEGACY_DIRS: &[&str] = &[
     "extensions",
     "workspaces",
     "projects",
+    "github",
+    "attachments",
 ];
 
 /// Migrates any repositories previously created under `<USERPROFILE>\Documents\MashFlow-Projects`
@@ -128,10 +177,10 @@ fn migrate_documents_projects() {
                 if !dest.exists() && fs::rename(&from, &dest).is_ok() {
                     continue;
                 }
-                merge_dir(&from, &dest);
-                let _ = fs::remove_dir_all(&from);
-            } else if from.is_file() {
-                copy_file_if_missing(&from, &dest);
+                if merge_dir(&from, &dest) == 0 {
+                    let _ = fs::remove_dir_all(&from);
+                }
+            } else if from.is_file() && copy_file_if_missing(&from, &dest).is_ok() {
                 let _ = fs::remove_file(&from);
             }
         }
@@ -159,19 +208,19 @@ fn migrate_legacy_data_dir() -> usize {
     }
     let before = count_conversations(&target.join("dev_conversations"));
     for name in LEGACY_FILES {
-        copy_file_if_missing(&legacy.join(name), &target.join(name));
+        let _ = copy_file_if_missing(&legacy.join(name), &target.join(name));
     }
     for name in LEGACY_DIRS {
         let from = legacy.join(name);
         if from.is_dir() {
-            merge_dir(&from, &target.join(name));
+            let _ = merge_dir(&from, &target.join(name));
         }
     }
     let after = count_conversations(&target.join("dev_conversations"));
     after.saturating_sub(before)
 }
 
-fn count_conversations(dir: &std::path::Path) -> usize {
+fn count_conversations(dir: &Path) -> usize {
     fs::read_dir(dir)
         .map(|entries| {
             entries
@@ -182,35 +231,53 @@ fn count_conversations(dir: &std::path::Path) -> usize {
         .unwrap_or(0)
 }
 
+fn conversation_id_set(dir: &Path) -> HashSet<String> {
+    fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().is_dir())
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Copies a file only when the destination does not exist yet (never overwrites).
-fn copy_file_if_missing(from: &std::path::Path, to: &std::path::Path) {
+fn copy_file_if_missing(from: &Path, to: &Path) -> std::io::Result<()> {
     if !from.is_file() || to.exists() {
-        return;
+        return Ok(());
     }
     if let Some(parent) = to.parent() {
-        let _ = fs::create_dir_all(parent);
+        fs::create_dir_all(parent)?;
     }
-    let _ = fs::copy(from, to);
+    fs::copy(from, to).map(|_| ())
 }
 
 /// Recursively merges two directories without ever overwriting an existing destination file.
-/// A locked source file (old app still running) is simply skipped and retried next launch.
-fn merge_dir(from: &std::path::Path, to: &std::path::Path) {
+/// A locked source file (old app still running) is skipped and counted in the returned error count.
+fn merge_dir(from: &Path, to: &Path) -> usize {
     if fs::create_dir_all(to).is_err() {
-        return;
+        return 1;
     }
     let Ok(entries) = fs::read_dir(from) else {
-        return;
+        return 1;
     };
-    for entry in entries.filter_map(Result::ok) {
+    let mut errors = 0usize;
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            errors += 1;
+            continue;
+        };
         let source = entry.path();
         let destination = to.join(entry.file_name());
         if source.is_dir() {
-            merge_dir(&source, &destination);
-        } else {
-            copy_file_if_missing(&source, &destination);
+            errors += merge_dir(&source, &destination);
+        } else if copy_file_if_missing(&source, &destination).is_err() {
+            errors += 1;
         }
     }
+    errors
 }
 
 /// Merges the legacy `desktop.json` into the current preferences file.
@@ -324,9 +391,10 @@ pub fn ensure_initialized() {
     ] {
         let _ = fs::create_dir_all(root.join(sub));
     }
+    ensure_root_acls_once();
     let mcp_path = root.join("mcp.json");
     if !mcp_path.exists() {
-        let _ = fs::write(&mcp_path, "{\n  \"servers\": {}\n}\n");
+        let _ = atomic_write_str(&mcp_path, "{\n  \"servers\": {}\n}\n");
     }
     let _ = automations_connection();
 }
@@ -340,8 +408,8 @@ fn legacy_import_marker() -> PathBuf {
 
 /// One-shot import of the previous release folder (conversations + preferences).
 ///
-/// The marker is only written once nothing is left behind: if the old binary was still
-/// running and locked files, the count does not match and the import is retried next launch.
+/// The marker is only written once every legacy conversation ID is present in `.MashFlow`:
+/// if the old binary was still running and locked files, the import is retried next launch.
 fn import_legacy_once() {
     if legacy_import_marker().exists() {
         return;
@@ -353,9 +421,13 @@ fn import_legacy_once() {
     merge_legacy_prefs();
 
     let legacy = legacy_data_dir();
-    let complete = !legacy.is_dir()
-        || count_conversations(&conversations_dir())
-            >= count_conversations(&legacy.join("dev_conversations"));
+    let complete = if !legacy.is_dir() {
+        true
+    } else {
+        let legacy_ids = conversation_id_set(&legacy.join("dev_conversations"));
+        let current_ids = conversation_id_set(&conversations_dir());
+        legacy_ids.is_subset(&current_ids)
+    };
     if complete {
         let _ = fs::create_dir_all(data_dir());
         let _ = fs::write(legacy_import_marker(), "1");
@@ -368,7 +440,7 @@ fn conversations_dir() -> PathBuf {
 
 /// Unsent composer drafts, keyed by conversation id (`""` = Home composer).
 /// Persisted on disk so a prompt that was never sent survives screen changes and restarts.
-pub fn load_chat_drafts() -> std::collections::HashMap<String, String> {
+pub fn load_chat_drafts() -> HashMap<String, String> {
     let path = data_dir().join("chat_drafts.json");
     fs::read_to_string(path)
         .ok()
@@ -376,20 +448,18 @@ pub fn load_chat_drafts() -> std::collections::HashMap<String, String> {
         .unwrap_or_default()
 }
 
-pub fn save_chat_drafts(drafts: &std::collections::HashMap<String, String>) {
+pub fn save_chat_drafts(drafts: &HashMap<String, String>) {
     let path = data_dir().join("chat_drafts.json");
     if drafts.is_empty() {
         let _ = fs::remove_file(path);
         return;
     }
     if let Ok(text) = serde_json::to_string(drafts) {
-        let tmp = data_dir().join("chat_drafts.json.tmp");
-        if fs::write(&tmp, &text).is_ok() {
-            if fs::rename(&tmp, &path).is_err() {
-                let _ = fs::write(&path, &text);
-                let _ = fs::remove_file(&tmp);
-            }
+        if atomic_write_str(&path, &text).is_ok() {
+            #[cfg(not(windows))]
             crate::providers::restrict_permissions(&path);
+            #[cfg(windows)]
+            ensure_root_acls_once();
         }
     }
 }
@@ -413,7 +483,7 @@ fn conversation_dir(id: &str) -> PathBuf {
     primary
 }
 
-fn conversation_dirs_of(root: &std::path::Path) -> Vec<PathBuf> {
+fn conversation_dirs_of(root: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(root) else {
         return Vec::new();
     };
@@ -437,29 +507,122 @@ pub fn event_timestamp() -> String {
     Local::now().format("%Y-%m-%dT%H:%M:%S%.6f").to_string()
 }
 
+/// Unified store lock serializing `meta.json` mutations, `append_event`, and `delete_conversation`
+/// to prevent lost updates and TOCTOU orphaned-directory recreation.
+fn meta_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+#[derive(Clone)]
+struct MetaCacheEntry {
+    mtime_ns: u128,
+    len: u64,
+    value: Value,
+}
+
+fn meta_cache() -> &'static Mutex<HashMap<PathBuf, MetaCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, MetaCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+fn meta_disk_reads_by_path() -> &'static Mutex<HashMap<PathBuf, usize>> {
+    static READS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+    READS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn file_mtime_ns_and_len(path: &Path) -> Option<(u128, u64)> {
+    let md = fs::metadata(path).ok()?;
+    let mtime_ns = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((mtime_ns, md.len()))
+}
+
+fn invalidate_meta_cache_for(id: &str) {
+    let primary = conversations_dir().join(id).join("meta.json");
+    let legacy = legacy_data_dir()
+        .join("dev_conversations")
+        .join(id)
+        .join("meta.json");
+    let mut cache = meta_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.remove(&primary);
+    cache.remove(&legacy);
+}
+
 fn read_meta(id: &str) -> Option<Value> {
     if !is_valid_id(id) {
         return None;
     }
-    let text = fs::read_to_string(conversation_dir(id).join("meta.json")).ok()?;
-    serde_json::from_str(&text).ok()
+    let path = conversation_dir(id).join("meta.json");
+    let (mtime_ns, len) = file_mtime_ns_and_len(&path)?;
+    {
+        let cache = meta_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.get(&path) {
+            if entry.mtime_ns == mtime_ns && entry.len == len {
+                return Some(entry.value.clone());
+            }
+        }
+    }
+    let text = fs::read_to_string(&path).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    #[cfg(test)]
+    {
+        let mut counts = meta_disk_reads_by_path()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *counts.entry(path.clone()).or_insert(0) += 1;
+    }
+    {
+        let mut cache = meta_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= 512 && !cache.contains_key(&path) {
+            cache.clear();
+        }
+        cache.insert(
+            path,
+            MetaCacheEntry {
+                mtime_ns,
+                len,
+                value: value.clone(),
+            },
+        );
+    }
+    Some(value)
 }
 
-fn write_meta(id: &str, meta: &Value) -> std::io::Result<()> {
+fn write_meta_unlocked(id: &str, meta: &Value) -> std::io::Result<()> {
     if !is_valid_id(id) {
         return Err(std::io::Error::other("invalid conversation id"));
     }
-    let text = serde_json::to_string_pretty(meta).map_err(std::io::Error::other)?;
     let dir = conversation_dir(id);
-    let path = dir.join("meta.json");
-    let tmp = dir.join(format!("meta.{}.tmp", uuid::Uuid::new_v4().simple()));
-    fs::write(&tmp, &text)?;
-    if fs::rename(&tmp, &path).is_err() {
-        let res = fs::write(&path, &text);
-        let _ = fs::remove_file(&tmp);
-        res?;
+    if !dir.is_dir() {
+        return Err(std::io::Error::other("conversation no longer exists"));
     }
+    let text = serde_json::to_string_pretty(meta).map_err(std::io::Error::other)?;
+    let path = dir.join("meta.json");
+    invalidate_meta_cache_for(id);
+    atomic_write_str(&path, &text)?;
+    #[cfg(not(windows))]
     crate::providers::restrict_permissions(&path);
+    #[cfg(windows)]
+    ensure_root_acls_once();
+    if let Some((mtime_ns, len)) = file_mtime_ns_and_len(&path) {
+        let mut cache = meta_cache().lock().unwrap_or_else(|e| e.into_inner());
+        cache.insert(
+            path,
+            MetaCacheEntry {
+                mtime_ns,
+                len,
+                value: meta.clone(),
+            },
+        );
+    }
+    let mut last_touch = last_touch_map().lock().unwrap_or_else(|e| e.into_inner());
+    last_touch.insert(id.to_string(), Instant::now());
     Ok(())
 }
 
@@ -556,7 +719,22 @@ pub fn load_events(id: &str) -> Vec<Value> {
     load_events_from(id, 0)
 }
 
-fn next_sequence(id: &str) -> usize {
+fn next_sequence_cache() -> &'static Mutex<HashMap<String, usize>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn last_touch_map() -> &'static Mutex<HashMap<String, Instant>> {
+    static MAP: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn invalidate_sequence_cache_for(id: &str) {
+    let mut cache = next_sequence_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.remove(id);
+}
+
+fn scan_next_sequence(id: &str) -> usize {
     if !is_valid_id(id) {
         return 0;
     }
@@ -579,19 +757,35 @@ fn next_sequence(id: &str) -> usize {
         .unwrap_or(0)
 }
 
-fn event_write_lock() -> &'static std::sync::Mutex<()> {
-    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+fn allocate_next_sequence(id: &str) -> usize {
+    let mut cache = next_sequence_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let seq = match cache.get_mut(id) {
+        Some(next) => {
+            let current = *next;
+            *next = current + 1;
+            current
+        }
+        None => {
+            let current = scan_next_sequence(id);
+            cache.insert(id.to_string(), current + 1);
+            current
+        }
+    };
+    seq
 }
 
 /// Persists one event; the caller supplies the JSON body, `id`/`timestamp` are
 /// filled in when missing. Returns the event id.
 pub fn append_event(id: &str, mut event: Value) -> std::io::Result<String> {
-    if !is_valid_id(id) || !conversation_dir(id).is_dir() {
+    if !is_valid_id(id) {
+        return Err(std::io::Error::other("invalid conversation id"));
+    }
+    let _guard = meta_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let conv_dir = conversation_dir(id);
+    if !conv_dir.is_dir() {
         return Err(std::io::Error::other("conversation no longer exists"));
     }
-    let _guard = event_write_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let dir = conversation_dir(id).join("events");
+    let dir = conv_dir.join("events");
     fs::create_dir_all(&dir)?;
     let event_id = event
         .get("id")
@@ -603,19 +797,31 @@ pub fn append_event(id: &str, mut event: Value) -> std::io::Result<String> {
     if event.get("timestamp").is_none() {
         event["timestamp"] = json!(event_timestamp());
     }
-    let name = format!("event-{:05}-{event_id}.json", next_sequence(id));
+    let seq = allocate_next_sequence(id);
+    let name = format!("event-{:05}-{event_id}.json", seq);
     let text = serde_json::to_string(&event).map_err(std::io::Error::other)?;
     let target = dir.join(name);
-    fs::write(&target, text)?;
+    atomic_write_str(&target, &text)?;
+    #[cfg(not(windows))]
     crate::providers::restrict_permissions(&target);
-    touch(id);
+    #[cfg(windows)]
+    ensure_root_acls_once();
+    touch_debounced_unlocked(id);
     Ok(event_id)
 }
 
-fn touch(id: &str) {
+fn touch_debounced_unlocked(id: &str) {
+    let should_write = {
+        let map = last_touch_map().lock().unwrap_or_else(|e| e.into_inner());
+        map.get(id)
+            .is_none_or(|last| last.elapsed() >= Duration::from_secs(1))
+    };
+    if !should_write {
+        return;
+    }
     if let Some(mut meta) = read_meta(id) {
         meta["updated_at"] = json!(now_utc());
-        let _ = write_meta(id, &meta);
+        let _ = write_meta_unlocked(id, &meta);
     }
 }
 
@@ -691,6 +897,7 @@ pub fn add_usage_with_model(
     model: &str,
     provider: &str,
 ) {
+    let _guard = meta_lock().lock().unwrap_or_else(|e| e.into_inner());
     let Some(mut meta) = read_meta(id) else {
         return;
     };
@@ -792,7 +999,7 @@ pub fn add_usage_with_model(
         "models": models,
     });
     meta["updated_at"] = json!(now_utc());
-    let _ = write_meta(id, &meta);
+    let _ = write_meta_unlocked(id, &meta);
 }
 
 pub fn read_usage(id: &str) -> UsageTotals {
@@ -971,7 +1178,7 @@ pub fn save_director_state(id: &str, state: &DirectorState) {
         return;
     }
     if let Ok(text) = serde_json::to_string_pretty(state) {
-        let _ = fs::write(dir.join("director.json"), text);
+        let _ = atomic_write_str(&dir.join("director.json"), &text);
     }
 }
 
@@ -1012,14 +1219,18 @@ pub fn read_tasks(id: &str) -> Vec<TaskItem> {
         .unwrap_or_default()
 }
 
-pub fn set_tasks(id: &str, tasks: &[TaskItem]) -> std::io::Result<()> {
+fn set_tasks_unlocked(id: &str, tasks: &[TaskItem]) -> std::io::Result<()> {
     let Some(mut meta) = read_meta(id) else {
         return Err(std::io::Error::other("conversation not found"));
     };
     // Keep the history of the list: the agent re-posts the whole list on every update, so
     // the creation date of an existing task and the moment it was finished must survive.
     // Without this the UI showed "added just now" for tasks created minutes ago.
-    let previous = read_tasks(id);
+    let previous: Vec<TaskItem> = meta
+        .get("tasks")
+        .cloned()
+        .and_then(|value| serde_json::from_value::<Vec<TaskItem>>(value).ok())
+        .unwrap_or_default();
     let now = Local::now().to_rfc3339_opts(SecondsFormat::Secs, false);
     let merged: Vec<TaskItem> = tasks
         .iter()
@@ -1053,8 +1264,13 @@ pub fn set_tasks(id: &str, tasks: &[TaskItem]) -> std::io::Result<()> {
         })
         .collect();
     meta["tasks"] = serde_json::to_value(&merged).map_err(std::io::Error::other)?;
-    let _ = write_meta(id, &meta);
+    let _ = write_meta_unlocked(id, &meta);
     Ok(())
+}
+
+pub fn set_tasks(id: &str, tasks: &[TaskItem]) -> std::io::Result<()> {
+    let _guard = meta_lock().lock().unwrap_or_else(|e| e.into_inner());
+    set_tasks_unlocked(id, tasks)
 }
 
 /// Extra folders the agent is allowed to touch in this conversation (outside the main
@@ -1084,6 +1300,7 @@ pub fn add_extra_folder(id: &str, path: &str) -> std::io::Result<()> {
     if normalized.is_empty() {
         return Err(std::io::Error::other("empty folder path"));
     }
+    let _guard = meta_lock().lock().unwrap_or_else(|e| e.into_inner());
     let Some(mut meta) = read_meta(id) else {
         return Err(std::io::Error::other("conversation not found"));
     };
@@ -1096,7 +1313,7 @@ pub fn add_extra_folder(id: &str, path: &str) -> std::io::Result<()> {
     }
     meta["extra_folders"] = serde_json::to_value(&folders).map_err(std::io::Error::other)?;
     // Also clear any pending folder requests covered by the newly granted root
-    let granted_path = std::path::Path::new(&normalized);
+    let granted_path = Path::new(&normalized);
     let remaining_requests: Vec<FolderRequest> = meta
         .get("folder_requests")
         .cloned()
@@ -1112,17 +1329,18 @@ pub fn add_extra_folder(id: &str, path: &str) -> std::io::Result<()> {
                 && !req.path.eq_ignore_ascii_case(&normalized)
                 && !crate::tools::is_within_workspace(
                     granted_path,
-                    std::path::Path::new(&req.path),
+                    Path::new(&req.path),
                 )
         })
         .collect();
     meta["folder_requests"] =
         serde_json::to_value(&remaining_requests).map_err(std::io::Error::other)?;
-    write_meta(id, &meta)
+    write_meta_unlocked(id, &meta)
 }
 
 pub fn remove_extra_folder(id: &str, path: &str) -> std::io::Result<()> {
     let normalized = normalize_workspace_path(path);
+    let _guard = meta_lock().lock().unwrap_or_else(|e| e.into_inner());
     let Some(mut meta) = read_meta(id) else {
         return Err(std::io::Error::other("conversation not found"));
     };
@@ -1131,7 +1349,7 @@ pub fn remove_extra_folder(id: &str, path: &str) -> std::io::Result<()> {
         .filter(|existing| !existing.eq_ignore_ascii_case(&normalized))
         .collect();
     meta["extra_folders"] = serde_json::to_value(&folders).map_err(std::io::Error::other)?;
-    write_meta(id, &meta)
+    write_meta_unlocked(id, &meta)
 }
 
 /// A folder access request emitted by the agent (`request_folder` tool) and awaiting the
@@ -1156,13 +1374,13 @@ pub fn read_folder_requests(id: &str) -> Vec<FolderRequest> {
         if req.path.is_empty() {
             continue;
         }
-        let req_path = std::path::Path::new(&req.path);
+        let req_path = Path::new(&req.path);
         let already_granted = granted.iter().any(|root| {
             root.eq_ignore_ascii_case(&req.path)
-                || crate::tools::is_within_workspace(std::path::Path::new(root), req_path)
+                || crate::tools::is_within_workspace(Path::new(root), req_path)
         }) || ws.as_ref().is_some_and(|w| {
             w.eq_ignore_ascii_case(&req.path)
-                || crate::tools::is_within_workspace(std::path::Path::new(w), req_path)
+                || crate::tools::is_within_workspace(Path::new(w), req_path)
         });
         if !already_granted
             && !out
@@ -1180,6 +1398,7 @@ pub fn push_folder_request(id: &str, request: FolderRequest) -> std::io::Result<
     if normalized.is_empty() {
         return Err(std::io::Error::other("empty folder path"));
     }
+    let _guard = meta_lock().lock().unwrap_or_else(|e| e.into_inner());
     let Some(mut meta) = read_meta(id) else {
         return Err(std::io::Error::other("conversation not found"));
     };
@@ -1194,11 +1413,12 @@ pub fn push_folder_request(id: &str, request: FolderRequest) -> std::io::Result<
         });
     }
     meta["folder_requests"] = serde_json::to_value(&requests).map_err(std::io::Error::other)?;
-    write_meta(id, &meta)
+    write_meta_unlocked(id, &meta)
 }
 
 pub fn clear_folder_request(id: &str, path: &str) -> std::io::Result<()> {
     let normalized = normalize_workspace_path(path);
+    let _guard = meta_lock().lock().unwrap_or_else(|e| e.into_inner());
     let Some(mut meta) = read_meta(id) else {
         return Err(std::io::Error::other("conversation not found"));
     };
@@ -1207,7 +1427,7 @@ pub fn clear_folder_request(id: &str, path: &str) -> std::io::Result<()> {
         .filter(|existing| !existing.path.eq_ignore_ascii_case(&normalized))
         .collect();
     meta["folder_requests"] = serde_json::to_value(&requests).map_err(std::io::Error::other)?;
-    write_meta(id, &meta)
+    write_meta_unlocked(id, &meta)
 }
 
 /// Interactive multiple-choice + free-form question asked by the AI (or Director AI)
@@ -1274,6 +1494,7 @@ pub fn read_question_state(id: &str) -> Option<UserQuestion> {
 }
 
 pub fn set_pending_question(id: &str, mut question: UserQuestion) -> std::io::Result<UserQuestion> {
+    let _guard = meta_lock().lock().unwrap_or_else(|e| e.into_inner());
     let Some(mut meta) = read_meta(id) else {
         return Err(std::io::Error::other("conversation not found"));
     };
@@ -1284,7 +1505,7 @@ pub fn set_pending_question(id: &str, mut question: UserQuestion) -> std::io::Re
     question.options = normalize_question_options(question.options);
     question.answer = None;
     meta["pending_question"] = serde_json::to_value(&question).map_err(std::io::Error::other)?;
-    write_meta(id, &meta)?;
+    write_meta_unlocked(id, &meta)?;
     Ok(question)
 }
 
@@ -1293,34 +1514,46 @@ pub fn answer_pending_question(id: &str, answer: &str) -> std::io::Result<Option
     if trimmed.is_empty() {
         return Err(std::io::Error::other("empty answer"));
     }
-    let Some(mut meta) = read_meta(id) else {
-        return Err(std::io::Error::other("conversation not found"));
+    let question = {
+        let _guard = meta_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut meta) = read_meta(id) else {
+            return Err(std::io::Error::other("conversation not found"));
+        };
+        let Some(mut question) = meta
+            .get("pending_question")
+            .cloned()
+            .and_then(|v| serde_json::from_value::<UserQuestion>(v).ok())
+        else {
+            return Ok(None);
+        };
+        question.options = normalize_question_options(question.options);
+        question.answer = Some(trimmed.to_string());
+        meta["pending_question"] =
+            serde_json::to_value(&question).map_err(std::io::Error::other)?;
+        write_meta_unlocked(id, &meta)?;
+        question
     };
-    let Some(mut question) = meta
-        .get("pending_question")
-        .cloned()
-        .and_then(|v| serde_json::from_value::<UserQuestion>(v).ok())
-    else {
-        return Ok(None);
-    };
-    question.options = normalize_question_options(question.options);
-    question.answer = Some(trimmed.to_string());
-    meta["pending_question"] = serde_json::to_value(&question).map_err(std::io::Error::other)?;
-    write_meta(id, &meta)?;
     apply_user_resolution_to_director(id, &question.question, trimmed);
     Ok(Some(question))
 }
 
-pub fn clear_pending_question(id: &str) -> std::io::Result<()> {
+fn clear_pending_question_unlocked(id: &str) -> std::io::Result<()> {
     let Some(mut meta) = read_meta(id) else {
         return Ok(());
     };
     if let Some(obj) = meta.as_object_mut() {
         obj.remove("pending_question");
     }
-    write_meta(id, &meta)
+    write_meta_unlocked(id, &meta)
 }
+
+pub fn clear_pending_question(id: &str) -> std::io::Result<()> {
+    let _guard = meta_lock().lock().unwrap_or_else(|e| e.into_inner());
+    clear_pending_question_unlocked(id)
+}
+
 pub fn create_conversation(title: &str, working_dir: Option<&str>) -> std::io::Result<Conversation> {
+    let _guard = meta_lock().lock().unwrap_or_else(|e| e.into_inner());
     let id = uuid::Uuid::new_v4().simple().to_string();
     fs::create_dir_all(conversation_dir(&id).join("events"))?;
     let now = now_utc();
@@ -1335,7 +1568,7 @@ pub fn create_conversation(title: &str, working_dir: Option<&str>) -> std::io::R
             "kind": "LocalWorkspace",
         },
     });
-    write_meta(&id, &meta)?;
+    write_meta_unlocked(&id, &meta)?;
     Ok(conversation_from_meta(id, &meta))
 }
 
@@ -1348,11 +1581,12 @@ pub fn create_subagent_conversation(
     working_dir: Option<&str>,
     llm_model: &str,
 ) -> std::io::Result<Conversation> {
+    let extra_folders = read_extra_folders(parent_id);
+    let _guard = meta_lock().lock().unwrap_or_else(|e| e.into_inner());
     let id = uuid::Uuid::new_v4().simple().to_string();
     fs::create_dir_all(conversation_dir(&id).join("events"))?;
     let now = now_utc();
     let norm_dir = working_dir.map(normalize_workspace_path).unwrap_or_default();
-    let extra_folders = read_extra_folders(parent_id);
     let title = if name.trim().is_empty() {
         format!("🤖 {role}")
     } else {
@@ -1373,25 +1607,28 @@ pub fn create_subagent_conversation(
             "kind": "LocalWorkspace",
         },
     });
-    write_meta(&id, &meta)?;
+    write_meta_unlocked(&id, &meta)?;
     Ok(conversation_from_meta(id, &meta))
 }
 
 pub fn set_status(id: &str, status: &str) {
+    let _guard = meta_lock().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(mut meta) = read_meta(id) {
         meta["execution_status"] = json!(status);
         meta["updated_at"] = json!(now_utc());
-        let _ = write_meta(id, &meta);
+        let _ = write_meta_unlocked(id, &meta);
     }
 }
 
 pub fn rename_conversation(id: &str, title: &str) -> std::io::Result<()> {
+    let _guard = meta_lock().lock().unwrap_or_else(|e| e.into_inner());
     let mut meta = read_meta(id).ok_or_else(|| std::io::Error::other("conversation not found"))?;
     meta["title"] = json!(title);
-    write_meta(id, &meta)
+    write_meta_unlocked(id, &meta)
 }
 
 pub fn set_conversation_workspace(id: &str, working_dir: Option<&str>) -> std::io::Result<()> {
+    let _guard = meta_lock().lock().unwrap_or_else(|e| e.into_inner());
     let mut meta = read_meta(id).ok_or_else(|| std::io::Error::other("conversation not found"))?;
     let norm = working_dir.map(normalize_workspace_path).unwrap_or_default();
     meta["workspace"] = json!({
@@ -1410,7 +1647,7 @@ pub fn set_conversation_workspace(id: &str, working_dir: Option<&str>) -> std::i
         if let Ok(val) = serde_json::to_value(&folders) {
             meta["extra_folders"] = val;
         }
-        let granted_path = std::path::Path::new(&norm);
+        let granted_path = Path::new(&norm);
         let remaining_requests: Vec<FolderRequest> = meta
             .get("folder_requests")
             .cloned()
@@ -1426,7 +1663,7 @@ pub fn set_conversation_workspace(id: &str, working_dir: Option<&str>) -> std::i
                     && !req.path.eq_ignore_ascii_case(&norm)
                     && !crate::tools::is_within_workspace(
                         granted_path,
-                        std::path::Path::new(&req.path),
+                        Path::new(&req.path),
                     )
             })
             .collect();
@@ -1434,7 +1671,7 @@ pub fn set_conversation_workspace(id: &str, working_dir: Option<&str>) -> std::i
             meta["folder_requests"] = val;
         }
     }
-    write_meta(id, &meta)?;
+    write_meta_unlocked(id, &meta)?;
 
     // Propagate workspace and folder permissions to any spawned sub-agent conversations of `id`
     for dir in conversation_dirs_of(&conversations_dir()) {
@@ -1464,7 +1701,7 @@ pub fn set_conversation_workspace(id: &str, working_dir: Option<&str>) -> std::i
                     sub_meta["extra_folders"] = val;
                 }
             }
-            let _ = write_meta(sub_id, &sub_meta);
+            let _ = write_meta_unlocked(sub_id, &sub_meta);
         }
     }
     Ok(())
@@ -1476,15 +1713,17 @@ pub fn set_conversation_workspace(id: &str, working_dir: Option<&str>) -> std::i
 /// the global default: switching model from the composer only changed the global entry, so a
 /// conversation kept showing the context window of the previous model.
 pub fn set_conversation_model(id: &str, model: &str) -> std::io::Result<()> {
+    let _guard = meta_lock().lock().unwrap_or_else(|e| e.into_inner());
     let mut meta = read_meta(id).ok_or_else(|| std::io::Error::other("conversation not found"))?;
     meta["llm_model"] = json!(model);
-    write_meta(id, &meta)
+    write_meta_unlocked(id, &meta)
 }
 
 pub fn delete_conversation(id: &str) -> std::io::Result<()> {
     if !is_valid_id(id) {
         return Err(std::io::Error::other("invalid conversation id"));
     }
+    let _guard = meta_lock().lock().unwrap_or_else(|e| e.into_inner());
     let primary = conversations_dir().join(id);
     let mut result = Ok(());
     if primary.exists() {
@@ -1496,6 +1735,13 @@ pub fn delete_conversation(id: &str) -> std::io::Result<()> {
     if legacy.exists() {
         let _ = fs::remove_dir_all(&legacy);
     }
+    invalidate_meta_cache_for(id);
+    invalidate_sequence_cache_for(id);
+    last_touch_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(id);
+    clear_active_checkpoint_for(id);
     result
 }
 
@@ -1508,6 +1754,7 @@ pub fn compact_conversation(
     if !is_valid_id(id) {
         return Err("invalid conversation id".into());
     }
+    let _guard = meta_lock().lock().unwrap_or_else(|e| e.into_inner());
     let files = event_files(id);
     let boundary = files.len().saturating_sub(keep_tail.max(2));
     let mut compacted = 0usize;
@@ -1541,8 +1788,9 @@ pub fn compact_conversation(
         }
         if modified {
             if let Ok(new_text) = serde_json::to_string(&event) {
-                let _ = fs::write(path, new_text);
-                compacted += 1;
+                if atomic_write_str(path, &new_text).is_ok() {
+                    compacted += 1;
+                }
             }
         }
     }
@@ -1551,7 +1799,7 @@ pub fn compact_conversation(
             usage["lastPromptTokens"] = json!(0);
         }
         meta["updated_at"] = json!(now_utc());
-        let _ = write_meta(id, &meta);
+        let _ = write_meta_unlocked(id, &meta);
     }
     Ok(compacted)
 }
@@ -1567,6 +1815,7 @@ pub fn replace_old_events_with_summary(
     if !is_valid_id(id) {
         return Err("invalid conversation id".into());
     }
+    let _guard = meta_lock().lock().unwrap_or_else(|e| e.into_inner());
     let files = event_files(id);
     // Clean up any legacy `event-00000-condensed-*.json` injected by earlier versions
     for path in &files {
@@ -1607,7 +1856,7 @@ pub fn replace_old_events_with_summary(
             usage["lastCachedTokens"] = json!(0);
         }
         meta["updated_at"] = json!(now_utc());
-        let _ = write_meta(id, &meta);
+        let _ = write_meta_unlocked(id, &meta);
     }
     Ok(cut)
 }
@@ -1803,8 +2052,7 @@ fn position_of(id: &str, event_id: &str) -> Option<usize> {
     })
 }
 
-/// Removes every event after `event_id` (inclusive of it staying), keeping history before it.
-pub fn truncate_after(id: &str, event_id: &str) -> Result<usize, String> {
+fn truncate_after_unlocked(id: &str, event_id: &str) -> Result<usize, String> {
     let files = event_files(id);
     let position = position_of(id, event_id).ok_or("event not found")?;
     let mut removed = 0;
@@ -1812,46 +2060,90 @@ pub fn truncate_after(id: &str, event_id: &str) -> Result<usize, String> {
         fs::remove_file(path).map_err(|error| error.to_string())?;
         removed += 1;
     }
+    invalidate_sequence_cache_for(id);
     if let Some(mut meta) = read_meta(id) {
         if let Some(usage) = meta.get_mut("usage") {
             usage["lastPromptTokens"] = json!(0);
         }
         meta["execution_status"] = json!("paused");
         meta["updated_at"] = json!(now_utc());
-        let _ = write_meta(id, &meta);
+        let _ = write_meta_unlocked(id, &meta);
     }
     Ok(removed)
 }
 
-static ACTIVE_CHECKPOINT: std::sync::OnceLock<std::sync::Mutex<Option<(String, String)>>> =
-    std::sync::OnceLock::new();
+/// Removes every event after `event_id` (inclusive of it staying), keeping history before it.
+pub fn truncate_after(id: &str, event_id: &str) -> Result<usize, String> {
+    let _guard = meta_lock().lock().unwrap_or_else(|e| e.into_inner());
+    truncate_after_unlocked(id, event_id)
+}
 
-fn active_checkpoint_lock() -> &'static std::sync::Mutex<Option<(String, String)>> {
-    ACTIVE_CHECKPOINT.get_or_init(|| std::sync::Mutex::new(None))
+static ACTIVE_CHECKPOINTS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+thread_local! {
+    static CURRENT_CHECKPOINT_CONV: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+fn active_checkpoints_lock() -> &'static Mutex<HashMap<String, String>> {
+    ACTIVE_CHECKPOINTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 pub fn set_active_checkpoint(conv_id: &str, event_id: &str) {
-    if let Ok(mut guard) = active_checkpoint_lock().lock() {
-        *guard = Some((conv_id.to_string(), event_id.to_string()));
-    }
+    let mut guard = active_checkpoints_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.insert(conv_id.to_string(), event_id.to_string());
+    CURRENT_CHECKPOINT_CONV.with(|cell| {
+        *cell.borrow_mut() = Some(conv_id.to_string());
+    });
 }
 
 pub fn clear_active_checkpoint() {
-    if let Ok(mut guard) = active_checkpoint_lock().lock() {
-        *guard = None;
+    let current_conv = CURRENT_CHECKPOINT_CONV.with(|cell| cell.borrow_mut().take());
+    if let Some(conv_id) = current_conv {
+        let mut guard = active_checkpoints_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.remove(&conv_id);
     }
 }
 
+pub fn clear_active_checkpoint_for(conv_id: &str) {
+    let mut guard = active_checkpoints_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.remove(conv_id);
+    CURRENT_CHECKPOINT_CONV.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.as_deref() == Some(conv_id) {
+            *slot = None;
+        }
+    });
+}
+
+pub fn active_checkpoint_for(conv_id: &str) -> Option<String> {
+    let guard = active_checkpoints_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.get(conv_id).cloned()
+}
+
 /// Automatically snapshots `target` before `write_file`, `edit_file`, `multi_edit`, or `apply_patch` modifies it.
-pub fn backup_file_before_write(target: &std::path::Path) {
-    let Some((conv_id, event_id)) = active_checkpoint_lock().lock().ok().and_then(|g| g.clone())
-    else {
+pub fn backup_file_before_write(target: &Path) {
+    let Some(conv_id) = CURRENT_CHECKPOINT_CONV.with(|cell| cell.borrow().clone()) else {
         return;
     };
-    if !is_valid_id(&conv_id) || !is_valid_id(&event_id) {
+    backup_file_before_write_for(&conv_id, target);
+}
+
+pub fn backup_file_before_write_for(conv_id: &str, target: &Path) {
+    let Some(event_id) = active_checkpoint_for(conv_id) else {
+        return;
+    };
+    if !is_valid_id(conv_id) || !is_valid_id(&event_id) {
         return;
     }
-    let ckpt_dir = conversation_dir(&conv_id).join("checkpoints").join(&event_id);
+    let ckpt_dir = conversation_dir(conv_id).join("checkpoints").join(&event_id);
     if fs::create_dir_all(&ckpt_dir).is_err() {
         return;
     }
@@ -1888,11 +2180,32 @@ pub fn backup_file_before_write(target: &std::path::Path) {
         "backup_file": backup_file,
     }));
     if let Ok(serialized) = serde_json::to_string_pretty(&entries) {
-        let _ = fs::write(&manifest_path, serialized);
+        let _ = atomic_write_str(&manifest_path, &serialized);
     }
 }
 
-fn restore_checkpoint_dir(ckpt_dir: &std::path::Path) -> usize {
+fn allowed_workspace_roots_for_conversation(id: &str) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(ws) = read_conversation(id).and_then(|c| c.normalized_workspace()) {
+        if !ws.trim().is_empty() {
+            roots.push(PathBuf::from(ws));
+        }
+    }
+    for extra in read_extra_folders(id) {
+        if !extra.trim().is_empty() {
+            roots.push(PathBuf::from(extra));
+        }
+    }
+    if is_valid_id(id) {
+        let sandbox = data_dir().join("workspaces").join(id);
+        if sandbox.is_dir() {
+            roots.push(sandbox);
+        }
+    }
+    roots
+}
+
+fn restore_checkpoint_dir(ckpt_dir: &Path, allowed_roots: &[PathBuf]) -> usize {
     let manifest_path = ckpt_dir.join("manifest.json");
     let Ok(raw) = fs::read_to_string(&manifest_path) else {
         return 0;
@@ -1907,12 +2220,19 @@ fn restore_checkpoint_dir(ckpt_dir: &std::path::Path) -> usize {
         };
         let existed = entry.get("existed").and_then(Value::as_bool).unwrap_or(false);
         let backup_file = entry.get("backup_file").and_then(Value::as_str).unwrap_or("");
-        let target = std::path::Path::new(path_str);
+        let target = Path::new(path_str);
         if crate::tools::is_protected_path(target) {
             continue;
         }
+        let within_allowed = !allowed_roots.is_empty()
+            && allowed_roots
+                .iter()
+                .any(|root| crate::tools::is_within_workspace(root, target));
+        if !within_allowed {
+            continue;
+        }
         if existed && !backup_file.is_empty() {
-            let Some(safe_bak) = std::path::Path::new(backup_file)
+            let Some(safe_bak) = Path::new(backup_file)
                 .file_name()
                 .and_then(|s| s.to_str())
                 .filter(|s| !s.is_empty() && *s != "." && *s != "..")
@@ -1941,6 +2261,8 @@ fn restore_checkpoint_dir(ckpt_dir: &std::path::Path) -> usize {
 /// Restores all file checkpoints created by events strictly after `event_id` (in reverse chronological order),
 /// then truncates the conversation events after `event_id`.
 pub fn restore_checkpoints_and_truncate_after(id: &str, event_id: &str) -> Result<(usize, usize), String> {
+    let _guard = meta_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let allowed_roots = allowed_workspace_roots_for_conversation(id);
     let files = event_files(id);
     let position = position_of(id, event_id).ok_or("event not found")?;
     let mut restored_files = 0usize;
@@ -1950,12 +2272,12 @@ pub fn restore_checkpoints_and_truncate_after(id: &str, event_id: &str) -> Resul
             if let Some(ev_id) = stem.splitn(3, '-').nth(2) {
                 let ckpt_dir = conversation_dir(id).join("checkpoints").join(ev_id);
                 if ckpt_dir.is_dir() {
-                    restored_files += restore_checkpoint_dir(&ckpt_dir);
+                    restored_files += restore_checkpoint_dir(&ckpt_dir, &allowed_roots);
                 }
             }
         }
     }
-    let removed_events = truncate_after(id, event_id)?;
+    let removed_events = truncate_after_unlocked(id, event_id)?;
     Ok((removed_events, restored_files))
 }
 
@@ -1968,6 +2290,8 @@ pub fn rewind_conversation(
     event_id: &str,
     restore_files: bool,
 ) -> Result<(usize, usize, Option<String>), String> {
+    let _guard = meta_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let allowed_roots = allowed_workspace_roots_for_conversation(id);
     let files = event_files(id);
     let position = position_of(id, event_id).ok_or("event not found")?;
 
@@ -2009,7 +2333,7 @@ pub fn rewind_conversation(
                 if let Some(ev_id) = stem.splitn(3, '-').nth(2) {
                     let ckpt_dir = conversation_dir(id).join("checkpoints").join(ev_id);
                     if ckpt_dir.is_dir() {
-                        restored_files += restore_checkpoint_dir(&ckpt_dir);
+                        restored_files += restore_checkpoint_dir(&ckpt_dir, &allowed_roots);
                     }
                 }
             }
@@ -2033,11 +2357,12 @@ pub fn rewind_conversation(
             removed_events += 1;
         }
     }
+    invalidate_sequence_cache_for(id);
 
     if remove_from == 0 {
-        let _ = set_tasks(id, &[]);
+        let _ = set_tasks_unlocked(id, &[]);
     }
-    let _ = clear_pending_question(id);
+    let _ = clear_pending_question_unlocked(id);
 
     if let Some(mut meta) = read_meta(id) {
         if let Some(usage) = meta.get_mut("usage") {
@@ -2045,7 +2370,7 @@ pub fn rewind_conversation(
         }
         meta["execution_status"] = json!("paused");
         meta["updated_at"] = json!(now_utc());
-        let _ = write_meta(id, &meta);
+        let _ = write_meta_unlocked(id, &meta);
     }
 
     Ok((removed_events, restored_files, rewound_user_text))
@@ -2058,23 +2383,21 @@ pub fn revert_single_file(
     file_path: &str,
     action_id: Option<&str>,
 ) -> Result<String, String> {
-    let resolved = if let Some(ws) = workspace.filter(|w| !w.trim().is_empty()) {
-        let p = std::path::Path::new(file_path);
-        if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            std::path::Path::new(ws).join(p)
-        }
+    let Some(ws) = workspace.map(str::trim).filter(|w| !w.is_empty()) else {
+        return Err("access denied: workspace directory is required to revert a file".into());
+    };
+    let ws_path = Path::new(ws);
+    let p = Path::new(file_path);
+    let resolved = if p.is_absolute() {
+        p.to_path_buf()
     } else {
-        std::path::PathBuf::from(file_path)
+        ws_path.join(p)
     };
     if crate::tools::is_protected_path(&resolved) {
         return Err("access denied: protected application data directory".into());
     }
-    if let Some(ws) = workspace.filter(|w| !w.trim().is_empty()) {
-        if !crate::tools::is_within_workspace(std::path::Path::new(ws), &resolved) {
-            return Err("access denied: file is outside the workspace directory".into());
-        }
+    if !crate::tools::is_within_workspace(ws_path, &resolved) {
+        return Err("access denied: file is outside the workspace directory".into());
     }
     let resolved_norm = resolved.to_string_lossy().replace('/', "\\").to_lowercase();
     let file_norm = file_path.replace('/', "\\").to_lowercase();
@@ -2115,17 +2438,15 @@ pub fn revert_single_file(
                 if p_norm == resolved_norm || p_norm.ends_with(&format!("\\{file_norm}")) {
                     let existed = entry.get("existed").and_then(Value::as_bool).unwrap_or(false);
                     let backup_file = entry.get("backup_file").and_then(Value::as_str).unwrap_or("");
-                    let target = std::path::Path::new(p_str);
+                    let target = Path::new(p_str);
                     if crate::tools::is_protected_path(target) {
                         return Err("access denied: protected application data directory".into());
                     }
-                    if let Some(ws) = workspace.filter(|w| !w.trim().is_empty()) {
-                        if !crate::tools::is_within_workspace(std::path::Path::new(ws), target) {
-                            return Err("access denied: checkpoint target is outside workspace".into());
-                        }
+                    if !crate::tools::is_within_workspace(ws_path, target) {
+                        return Err("access denied: checkpoint target is outside workspace".into());
                     }
                     if existed && !backup_file.is_empty() {
-                        let Some(safe_bak) = std::path::Path::new(backup_file)
+                        let Some(safe_bak) = Path::new(backup_file)
                             .file_name()
                             .and_then(|s| s.to_str())
                             .filter(|s| !s.is_empty() && *s != "." && *s != "..")
@@ -2146,18 +2467,41 @@ pub fn revert_single_file(
         }
     }
 
-    // 2. Fallback to `git checkout -- <file_path>` in workspace
-    if let Some(ws) = workspace.filter(|w| !w.trim().is_empty()) {
-        let mut cmd = std::process::Command::new("git");
-        cmd.current_dir(ws).args(["checkout", "--", file_path]);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-        if let Ok(out) = cmd.output() {
-            if out.status.success() {
-                return Ok(format!("Reverted {} via git checkout", file_path));
+    // 2. Fallback to `git checkout -- <file_path>` in workspace with GIT_TERMINAL_PROMPT=0 and 15s timeout
+    let mut cmd = std::process::Command::new("git");
+    cmd.current_dir(ws)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .args(["checkout", "--", file_path]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    if let Ok(mut child) = cmd.spawn() {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if status.success() {
+                        return Ok(format!("Reverted {} via git checkout", file_path));
+                    }
+                    break;
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(format!(
+                            "Timed out after 15s running git checkout for '{}'",
+                            file_path
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => break,
             }
         }
     }
@@ -2170,6 +2514,7 @@ pub fn revert_single_file(
 
 /// Copies the conversation up to `event_id` into a new conversation.
 pub fn fork_conversation(id: &str, event_id: &str) -> Result<Conversation, String> {
+    let _guard = meta_lock().lock().unwrap_or_else(|e| e.into_inner());
     let meta = read_meta(id).ok_or("conversation not found")?;
     let files = event_files(id);
     let position = position_of(id, event_id).ok_or("event not found")?;
@@ -2191,7 +2536,7 @@ pub fn fork_conversation(id: &str, event_id: &str) -> Result<Conversation, Strin
     if let Some(map) = new_meta.as_object_mut() {
         map.remove("usage");
     }
-    write_meta(&new_id, &new_meta).map_err(|error| error.to_string())?;
+    write_meta_unlocked(&new_id, &new_meta).map_err(|error| error.to_string())?;
     read_conversation(&new_id).ok_or_else(|| "fork could not be created".to_string())
 }
 
@@ -2577,5 +2922,124 @@ mod tests {
         let _ = fs::remove_dir_all(&target_ws);
         let _ = fs::remove_dir_all(conversation_dir(&conv_id));
         let _ = fs::remove_dir_all(conversation_dir(&sub_id));
+    }
+
+    #[test]
+    fn read_meta_cache_coalesces_consecutive_reads_to_single_disk_read() {
+        let conv = create_conversation("Meta Cache Test", None).unwrap();
+        let id = conv.id.clone();
+        let meta_path = conversation_dir(&id).join("meta.json");
+
+        // Evict cache and reset per-path counter to simulate cold read
+        invalidate_meta_cache_for(&id);
+        meta_disk_reads_by_path()
+            .lock()
+            .unwrap()
+            .insert(meta_path.clone(), 0);
+
+        // 8+ consecutive metadata reads should trigger only 1 disk read + JSON parse
+        assert!(read_conversation(&id).is_some());
+        let _ = read_usage(&id);
+        let _ = read_tasks(&id);
+        let _ = read_pending_question(&id);
+        let _ = read_question_state(&id);
+        let _ = read_extra_folders(&id);
+        let _ = read_folder_requests(&id);
+        let _ = read_condensed_state(&id);
+
+        let disk_reads = meta_disk_reads_by_path()
+            .lock()
+            .unwrap()
+            .get(&meta_path)
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(
+            disk_reads, 1,
+            "Expected exactly 1 disk read across 8 consecutive meta reads, got {disk_reads}"
+        );
+
+        // Subsequent write invalidates and refreshes the cache with the new title
+        rename_conversation(&id, "Updated Title").unwrap();
+        assert_eq!(read_conversation(&id).unwrap().title, "Updated Title");
+
+        let _ = delete_conversation(&id);
+    }
+
+    #[test]
+    fn active_checkpoint_is_scoped_per_conversation_without_overwriting() {
+        let conv_a = create_conversation("Ckpt A", None).unwrap();
+        let conv_b = create_conversation("Ckpt B", None).unwrap();
+        let id_a = conv_a.id.clone();
+        let id_b = conv_b.id.clone();
+
+        set_active_checkpoint(&id_a, "ev-alpha");
+        set_active_checkpoint(&id_b, "ev-beta");
+
+        assert_eq!(active_checkpoint_for(&id_a).as_deref(), Some("ev-alpha"));
+        assert_eq!(active_checkpoint_for(&id_b).as_deref(), Some("ev-beta"));
+
+        // Clearing on a separate thread for conv_b must not disturb conv_a
+        let id_b_clone = id_b.clone();
+        let handle = std::thread::spawn(move || {
+            set_active_checkpoint(&id_b_clone, "ev-beta-2");
+            assert_eq!(
+                active_checkpoint_for(&id_b_clone).as_deref(),
+                Some("ev-beta-2")
+            );
+            clear_active_checkpoint();
+        });
+        handle.join().unwrap();
+
+        assert_eq!(active_checkpoint_for(&id_a).as_deref(), Some("ev-alpha"));
+        assert_eq!(active_checkpoint_for(&id_b), None);
+
+        clear_active_checkpoint_for(&id_a);
+        assert_eq!(active_checkpoint_for(&id_a), None);
+
+        let _ = delete_conversation(&id_a);
+        let _ = delete_conversation(&id_b);
+    }
+
+    #[test]
+    fn revert_single_file_rejects_none_workspace_and_restore_blocks_escape() {
+        let conv = create_conversation("Secu25 Test", None).unwrap();
+        let id = conv.id.clone();
+
+        // 1. revert_single_file must refuse None workspace
+        let err = revert_single_file(&id, None, "foo.txt", None).unwrap_err();
+        assert!(
+            err.contains("workspace"),
+            "Expected workspace required error, got: {err}"
+        );
+
+        // 2. restore_checkpoint_dir must refuse targets outside allowed workspace roots
+        let allowed_ws = temp_dir("allowed-ws");
+        let outside_dir = temp_dir("outside-ws");
+        let outside_file = outside_dir.join("victim.txt");
+        fs::write(&outside_file, "original-untouched").unwrap();
+
+        let ckpt_dir = temp_dir("evil-ckpt");
+        fs::write(ckpt_dir.join("file_0.bak"), "overwritten-by-attacker").unwrap();
+        fs::write(
+            ckpt_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&json!([{
+                "path": outside_file.to_string_lossy(),
+                "existed": true,
+                "backup_file": "file_0.bak",
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let restored = restore_checkpoint_dir(&ckpt_dir, &[allowed_ws.clone()]);
+        assert_eq!(restored, 0);
+        assert_eq!(
+            fs::read_to_string(&outside_file).unwrap(),
+            "original-untouched"
+        );
+
+        let _ = fs::remove_dir_all(&allowed_ws);
+        let _ = fs::remove_dir_all(&outside_dir);
+        let _ = delete_conversation(&id);
     }
 }

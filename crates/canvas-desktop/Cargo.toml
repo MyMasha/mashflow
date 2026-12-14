@@ -3,6 +3,7 @@ name = "canvas-desktop"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "MashFlow native desktop app (egui)"
 
 [[bin]]
@@ -28,7 +29,7 @@ base64 = "0.22"
 rfd = "0.17.2"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 arboard = "3.7.0"
-openhands-types = { path = "../openhands-types" }
+openhands-types.workspace = true
 
 
 [target.'cfg(windows)'.dependencies]
@@ -43,7 +44,10 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-[build-dependencies]
+[target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
+
+[lints]
+workspace = true
 
 

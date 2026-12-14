@@ -205,11 +205,15 @@ impl SecretApiKey {
 
 impl Drop for SecretApiKey {
     fn drop(&mut self) {
-        // Zeroize the underlying buffer bytes in memory before deallocation.
+        // Zeroize the underlying buffer bytes with volatile writes + compiler fence
+        // so the optimizer cannot eliminate the zeroization via Dead Store Elimination.
         // SAFETY: Filling with 0x00 ASCII NUL bytes preserves valid UTF-8 invariants.
         unsafe {
-            self.0.as_bytes_mut().fill(0);
+            for byte in self.0.as_bytes_mut() {
+                std::ptr::write_volatile(byte as *mut u8, 0);
+            }
         }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -257,6 +261,9 @@ const KNOWN_SECRET_PREFIXES: &[&str] = &[
     "github_pat_",
     "sk-ant-",
     "sk-proj-",
+    "sk-or-",
+    "sk-",
+    "ya29.",
     "GOCSPX-",
     "AIzaSy",
     "xoxb-",
@@ -275,14 +282,33 @@ pub fn redact_secrets(input: &str, extra_secrets: &[&str]) -> String {
         }
     }
     for prefix in KNOWN_SECRET_PREFIXES {
+        let min_suffix_len = if *prefix == "sk-" { 16 } else { 6 };
+        let allow_dots = *prefix == "ya29.";
         let mut search_from = 0;
         while let Some(rel_idx) = out[search_from..].find(prefix) {
             let start = search_from + rel_idx;
             let after_prefix = start + prefix.len();
-            let token_end = out[after_prefix..]
-                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+            // Prevent false positives when a short prefix like `sk-` appears mid-word (e.g. `task-...`, `disk-...`).
+            let preceded_by_word = out[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            if preceded_by_word {
+                search_from = after_prefix;
+                continue;
+            }
+            let mut token_end = out[after_prefix..]
+                .find(|c: char| {
+                    !c.is_ascii_alphanumeric()
+                        && c != '_'
+                        && c != '-'
+                        && !(allow_dots && c == '.')
+                })
                 .map_or(out.len(), |i| after_prefix + i);
-            if token_end.saturating_sub(start) >= prefix.len() + 6 {
+            while allow_dots && token_end > after_prefix && out.as_bytes()[token_end - 1] == b'.' {
+                token_end -= 1;
+            }
+            if token_end.saturating_sub(after_prefix) >= min_suffix_len {
                 let replacement = format!("{prefix}[REDACTED]");
                 out.replace_range(start..token_end, &replacement);
                 search_from = start + replacement.len();
@@ -497,6 +523,21 @@ mod foundation_tests {
         assert!(!scrubbed.contains("my_super_secret_key_99"));
         assert!(scrubbed.contains("ghp_[REDACTED]"));
         assert!(scrubbed.contains("[REDACTED_SECRET]"));
+    }
+
+    #[test]
+    fn redact_secrets_masks_sk_openrouter_and_ya29_without_trivial_false_positives() {
+        let raw = "openai=sk-1234567890abcdef1234567890 openrouter=sk-or-v1-abcdef1234567890 google=ya29.a0AfH6SMBx1234567890.xyz. short=sk-local word=task-1234567890abcdef123456";
+        let scrubbed = redact_secrets(raw, &[]);
+        assert!(scrubbed.contains("openai=sk-[REDACTED]"), "got: {scrubbed}");
+        assert!(scrubbed.contains("openrouter=sk-or-[REDACTED]"), "got: {scrubbed}");
+        assert!(scrubbed.contains("google=ya29.[REDACTED]."), "got: {scrubbed}");
+        assert!(!scrubbed.contains("a0AfH6SMBx1234567890"));
+        assert!(scrubbed.contains("short=sk-local"), "short sk-local must not be redacted: {scrubbed}");
+        assert!(
+            scrubbed.contains("word=task-1234567890abcdef123456"),
+            "mid-word sk- must not be redacted: {scrubbed}"
+        );
     }
 
     #[test]

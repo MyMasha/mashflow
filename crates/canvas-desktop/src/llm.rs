@@ -520,7 +520,7 @@ fn shared_streaming_client() -> Result<reqwest::blocking::Client, String> {
         return Ok(c.clone());
     }
     let built = reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(600))
         .pool_max_idle_per_host(8)
         .pool_idle_timeout(Duration::from_secs(90))
@@ -700,7 +700,17 @@ pub fn complete_streaming_with_effort(
         }
         if attempt > 0 && !downgraded_400 {
             let delay_ms = compute_retry_backoff_ms(attempt, retry_after_hint.take());
-            sleep(Duration::from_millis(delay_ms));
+            let deadline = Instant::now() + Duration::from_millis(delay_ms);
+            while Instant::now() < deadline {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("cancelled".into());
+                }
+                let rem = deadline.saturating_duration_since(Instant::now());
+                sleep(rem.min(Duration::from_millis(100)));
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return Err("cancelled".into());
+            }
         }
         downgraded_400 = false;
         let req_url = url.clone();
@@ -768,6 +778,7 @@ pub fn complete_streaming_with_effort(
         // Per-attempt state: a retry starts from a clean slate, so nothing accumulated by a
         // failed attempt can leak into the next one.
         let req_started = Instant::now();
+        let mut last_activity_at = Instant::now();
         let mut first_token_at: Option<Instant> = None;
         let mut line_buf: Vec<u8> = Vec::new();
         let mut raw = Vec::new();
@@ -776,17 +787,83 @@ pub fn complete_streaming_with_effort(
         let mut think_state = ThinkStreamState::default();
         let mut calls: Vec<(String, String, String)> = Vec::new();
         let mut saw_stream = false;
+        let mut saw_done = false;
         let mut usage: Option<Usage> = None;
         let mut served_model: Option<String> = None;
         let mut last_finish_reason = String::new();
         let mut retry_needed = false;
+
+        let mut process_sse_line = |line: &str, saw_stream_flag: &mut bool| {
+            let Some(data) = line.strip_prefix("data:") else {
+                return;
+            };
+            let data = data.trim();
+            if data == "[DONE]" {
+                saw_done = true;
+                return;
+            }
+            let Ok(value) = serde_json::from_str::<Value>(data) else {
+                return;
+            };
+            if served_model.is_none() {
+                served_model = response_model(&value);
+            }
+            if let Some(parsed) = parse_usage(&value) {
+                usage = Some(parsed);
+            }
+            if let Some(fr) = value
+                .get("choices")
+                .and_then(|c| c.get(0))
+                .and_then(|c| c.get("finish_reason"))
+                .and_then(Value::as_str)
+            {
+                if !fr.is_empty() {
+                    last_finish_reason = fr.to_string();
+                }
+            }
+            let Some(delta) = value
+                .get("choices")
+                .and_then(|c| c.get(0))
+                .and_then(|c| c.get("delta"))
+            else {
+                return;
+            };
+            if first_token_at.is_none() {
+                first_token_at = Some(Instant::now());
+            }
+            *saw_stream_flag = true;
+            apply_delta_with_think(
+                delta,
+                want_reasoning,
+                &mut think_state,
+                &mut text,
+                &mut reasoning,
+                &mut calls,
+                on_text,
+                on_reasoning,
+            );
+        };
+
         loop {
             if cancel.load(Ordering::Relaxed) {
                 return Err("cancelled".into());
             }
             let incoming = match chunk_rx.recv_timeout(Duration::from_millis(25)) {
-                Ok(msg) => msg,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Ok(msg) => {
+                    last_activity_at = Instant::now();
+                    msg
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if last_activity_at.elapsed() >= Duration::from_secs(60) {
+                        last_error = "LLM stream stalled (60s inactivity watchdog)".to_string();
+                        if !saw_stream && attempt + 1 < 4 {
+                            retry_needed = true;
+                            break;
+                        }
+                        return Err(last_error);
+                    }
+                    continue;
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             };
             let bytes = match incoming {
@@ -859,55 +936,18 @@ pub fn complete_streaming_with_effort(
                     .trim_end()
                     .to_string();
                 line_buf.drain(..=position);
-                let Some(data) = line.strip_prefix("data:") else {
-                    continue;
-                };
-                let data = data.trim();
-                if data == "[DONE]" {
-                    continue;
-                }
-                let Ok(value) = serde_json::from_str::<Value>(data) else {
-                    continue;
-                };
-                if served_model.is_none() {
-                    served_model = response_model(&value);
-                }
-                if let Some(parsed) = parse_usage(&value) {
-                    usage = Some(parsed);
-                }
-                if let Some(fr) = value
-                    .get("choices")
-                    .and_then(|c| c.get(0))
-                    .and_then(|c| c.get("finish_reason"))
-                    .and_then(Value::as_str)
-                {
-                    if !fr.is_empty() {
-                        last_finish_reason = fr.to_string();
-                    }
-                }
-                let Some(delta) = value
-                    .get("choices")
-                    .and_then(|c| c.get(0))
-                    .and_then(|c| c.get("delta"))
-                else {
-                    continue;
-                };
-                if first_token_at.is_none() {
-                    first_token_at = Some(Instant::now());
-                }
-                saw_stream = true;
-                apply_delta_with_think(
-                    delta,
-                    want_reasoning,
-                    &mut think_state,
-                    &mut text,
-                    &mut reasoning,
-                    &mut calls,
-                    on_text,
-                    on_reasoning,
-                );
+                process_sse_line(&line, &mut saw_stream);
             }
         }
+        // Flush any trailing SSE line without a final newline at EOF.
+        if !retry_needed && !line_buf.is_empty() {
+            let remainder = String::from_utf8_lossy(&line_buf).trim_end().to_string();
+            line_buf.clear();
+            if !remainder.is_empty() {
+                process_sse_line(&remainder, &mut saw_stream);
+            }
+        }
+        drop(process_sse_line);
         if retry_needed {
             // Transient provider error (429/5xx) or parameter fallback: rebuild state cleanly.
             continue;
@@ -961,9 +1001,26 @@ pub fn complete_streaming_with_effort(
                     );
                 }
                 if serde_json::from_str::<Value>(arguments).is_err() {
-                    *arguments = repair_truncated_json_arguments(arguments);
+                    return Err(format!(
+                        "Stream truncated: tool '{}' arguments JSON is incomplete or invalid (finish_reason={})",
+                        name,
+                        if last_finish_reason.is_empty() {
+                            "none"
+                        } else {
+                            last_finish_reason.as_str()
+                        }
+                    ));
                 }
             }
+        }
+        // Reject prematurely truncated streams that reached EOF with neither finish_reason nor [DONE]
+        if last_finish_reason.is_empty()
+            && !saw_done
+            && (!text.trim().is_empty() || !reasoning.trim().is_empty() || !calls.is_empty())
+        {
+            return Err(
+                "Stream truncated unexpectedly: EOF reached without finish_reason or [DONE]".into(),
+            );
         }
         let tool_calls: Vec<ToolCall> = calls
             .into_iter()
@@ -1420,109 +1477,158 @@ fn complete_gemini_code_assist_streaming(
     };
 
     let req_started = Instant::now();
+    let mut last_activity_at = Instant::now();
     let mut first_token_at: Option<Instant> = None;
     let mut text = String::new();
     let mut reasoning = String::new();
     let mut tool_calls: Vec<ToolCall> = Vec::new();
     let mut usage: Option<Usage> = None;
     let mut line_buf: Vec<u8> = Vec::new();
-    let mut buf = [0u8; 4096];
 
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("cancelled".into());
-        }
-        let n = response.read(&mut buf).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        line_buf.extend_from_slice(&buf[..n]);
-        while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
-            let line_bytes: Vec<u8> = line_buf.drain(..=pos).collect();
-            let line = String::from_utf8_lossy(&line_bytes);
-            let trimmed = line.trim();
-            let Some(data_str) = trimmed.strip_prefix("data:") else {
-                continue;
-            };
-            let data_str = data_str.trim();
-            if data_str.is_empty() || data_str == "[DONE]" {
-                continue;
+    let (chunk_tx, chunk_rx) = std::sync::mpsc::sync_channel::<Result<Vec<u8>, String>>(256);
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match response.read(&mut buf) {
+                Ok(0) => {
+                    let _ = chunk_tx.send(Ok(Vec::new()));
+                    break;
+                }
+                Ok(n) => {
+                    if chunk_tx.send(Ok(buf[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = chunk_tx.send(Err(e.to_string()));
+                    break;
+                }
             }
-            let Ok(chunk) = serde_json::from_str::<Value>(data_str) else {
-                continue;
-            };
-            let inner = chunk.get("response").unwrap_or(&chunk);
-            if let Some(cands) = inner.get("candidates").and_then(Value::as_array) {
-                for cand in cands {
-                    if let Some(parts) = cand
-                        .pointer("/content/parts")
-                        .and_then(Value::as_array)
-                    {
-                        for part in parts {
-                            if first_token_at.is_none() {
-                                first_token_at = Some(Instant::now());
-                            }
-                            let is_thought =
-                                part.get("thought").and_then(Value::as_bool) == Some(true);
-                            if let Some(t) = part.get("text").and_then(Value::as_str) {
-                                if !t.is_empty() {
-                                    if is_thought {
-                                        reasoning.push_str(t);
-                                        on_reasoning(t);
-                                    } else {
-                                        text.push_str(t);
-                                        on_text(t);
-                                    }
+        }
+    });
+
+    let mut process_gemini_line = |raw_line: &str| {
+        let trimmed = raw_line.trim();
+        let Some(data_str) = trimmed.strip_prefix("data:") else {
+            return;
+        };
+        let data_str = data_str.trim();
+        if data_str.is_empty() || data_str == "[DONE]" {
+            return;
+        }
+        let Ok(chunk) = serde_json::from_str::<Value>(data_str) else {
+            return;
+        };
+        let inner = chunk.get("response").unwrap_or(&chunk);
+        if let Some(cands) = inner.get("candidates").and_then(Value::as_array) {
+            for cand in cands {
+                if let Some(parts) = cand
+                    .pointer("/content/parts")
+                    .and_then(Value::as_array)
+                {
+                    for part in parts {
+                        if first_token_at.is_none() {
+                            first_token_at = Some(Instant::now());
+                        }
+                        let is_thought =
+                            part.get("thought").and_then(Value::as_bool) == Some(true);
+                        if let Some(t) = part.get("text").and_then(Value::as_str) {
+                            if !t.is_empty() {
+                                if is_thought {
+                                    reasoning.push_str(t);
+                                    on_reasoning(t);
+                                } else {
+                                    text.push_str(t);
+                                    on_text(t);
                                 }
                             }
-                            if let Some(fc) = part.get("functionCall") {
-                                let name = fc
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .to_string();
-                                if !name.is_empty() {
-                                    let args = fc
-                                        .get("args")
-                                        .map(|a| a.to_string())
-                                        .unwrap_or_else(|| "{}".to_string());
-                                    tool_calls.push(ToolCall {
-                                        id: format!("call_{}", tool_calls.len() + 1),
-                                        name,
-                                        arguments: args,
-                                    });
-                                }
+                        }
+                        if let Some(fc) = part.get("functionCall") {
+                            let name = fc
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            if !name.is_empty() {
+                                let args = fc
+                                    .get("args")
+                                    .map(|a| a.to_string())
+                                    .unwrap_or_else(|| "{}".to_string());
+                                tool_calls.push(ToolCall {
+                                    id: format!("call_{}", tool_calls.len() + 1),
+                                    name,
+                                    arguments: args,
+                                });
                             }
                         }
                     }
                 }
             }
-            if let Some(um) = inner.get("usageMetadata") {
-                let p_tok = um
-                    .get("promptTokenCount")
+        }
+        if let Some(um) = inner.get("usageMetadata") {
+            let p_tok = um
+                .get("promptTokenCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let c_tok = um
+                .get("candidatesTokenCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let tot_tok = um
+                .get("totalTokenCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(p_tok + c_tok);
+            usage = Some(Usage {
+                prompt_tokens: p_tok,
+                cached_tokens: um
+                    .get("cachedContentTokenCount")
                     .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let c_tok = um
-                    .get("candidatesTokenCount")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let tot_tok = um
-                    .get("totalTokenCount")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(p_tok + c_tok);
-                usage = Some(Usage {
-                    prompt_tokens: p_tok,
-                    cached_tokens: um
-                        .get("cachedContentTokenCount")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0),
-                    completion_tokens: c_tok,
-                    total_tokens: tot_tok,
-                    tokens_per_sec: 0.0,
-                });
+                    .unwrap_or(0),
+                completion_tokens: c_tok,
+                total_tokens: tot_tok,
+                tokens_per_sec: 0.0,
+            });
+        }
+    };
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        let incoming = match chunk_rx.recv_timeout(Duration::from_millis(25)) {
+            Ok(msg) => {
+                last_activity_at = Instant::now();
+                msg
             }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if last_activity_at.elapsed() >= Duration::from_secs(60) {
+                    return Err("Gemini SSE stream stalled (60s inactivity watchdog)".into());
+                }
+                continue;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        let bytes = match incoming {
+            Ok(b) if b.is_empty() => break,
+            Ok(b) => b,
+            Err(e) => return Err(e),
+        };
+        line_buf.extend_from_slice(&bytes);
+        if line_buf.len() > 4 * 1024 * 1024 && !line_buf.contains(&b'\n') {
+            return Err("Gemini SSE stream exceeded maximum line length (4 MiB without newline)".into());
+        }
+        while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = line_buf.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&line_bytes);
+            process_gemini_line(&line);
         }
     }
+    if !line_buf.is_empty() {
+        let remainder = String::from_utf8_lossy(&line_buf);
+        process_gemini_line(&remainder);
+        line_buf.clear();
+    }
+    drop(process_gemini_line);
 
     let gen_secs = first_token_at
         .map(|t| t.elapsed().as_secs_f32())
@@ -1558,7 +1664,7 @@ fn complete_gemini_code_assist_streaming(
 /// Tests connectivity and authentication with a provider endpoint, returning latency in ms.
 pub fn test_connection(base_url: &str, api_key: &str, model: &str) -> Result<u128, String> {
     let client = reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(8))
+        .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| e.to_string())?;
@@ -2082,7 +2188,7 @@ pub fn fetch_provider_models(
     api_key: &str,
 ) -> Result<(Vec<String>, Option<String>), String> {
     let client = reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(8))
+        .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| e.to_string())?;
@@ -2383,7 +2489,7 @@ pub fn fetch_provider_models(
 pub fn fetch_public_catalog_all_providers(
 ) -> Result<std::collections::BTreeMap<String, Vec<String>>, String> {
     let client = reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(8))
+        .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| e.to_string())?;

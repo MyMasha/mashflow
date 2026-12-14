@@ -97,7 +97,7 @@ pub fn is_local_provider(id: &str) -> bool {
 }
 
 /// Returns `true` if `base_url` targets loopback or a private LAN host
-/// (`localhost`, `127.0.0.1`, `0.0.0.0`, `::1`, `*.local`, `192.168.*`, `10.*`, `172.16-31.*`).
+/// (`localhost`, `127.0.0.0/8`, `0.0.0.0`, `::1`, `*.local`, `192.168.0.0/16`, `10.0.0.0/8`, `172.16.0.0/12`).
 pub fn is_local_base_url(base_url: &str) -> bool {
     let lower = base_url.trim().to_ascii_lowercase();
     if lower.is_empty() {
@@ -107,31 +107,40 @@ pub fn is_local_base_url(base_url: &str) -> bool {
         .strip_prefix("http://")
         .or_else(|| lower.strip_prefix("https://"))
         .unwrap_or(&lower);
-    let host_port = without_scheme.split('/').next().unwrap_or("");
-    let host = if host_port.starts_with('[') {
-        host_port
-            .split(']')
-            .next()
-            .unwrap_or("")
-            .trim_start_matches('[')
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
     } else {
         host_port.split(':').next().unwrap_or("")
     };
-    if matches!(host, "localhost" | "127.0.0.1" | "0.0.0.0" | "::1")
-        || host.ends_with(".local")
-        || host.starts_with("192.168.")
-        || host.starts_with("10.")
+    if host.is_empty() || host.contains(char::is_whitespace) {
+        return false;
+    }
+    if host == "localhost"
+        || (host.ends_with(".local")
+            && host.len() > ".local".len()
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.'))
     {
         return true;
     }
-    if let Some(rest) = host.strip_prefix("172.") {
-        if let Some(second) = rest.split('.').next() {
-            if let Ok(octet) = second.parse::<u8>() {
-                if (16..=31).contains(&octet) {
-                    return true;
-                }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_unspecified(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
             }
-        }
+        };
     }
     false
 }
@@ -310,9 +319,14 @@ pub fn supports_browser_oauth(id: &str) -> bool {
 
 /// Opens a URL in the user's default system browser without `cmd.exe` mangling `&` in query strings
 /// and without `rundll32.exe url.dll,FileProtocolHandler`'s 260-char (`MAX_PATH`) truncation bug on Windows.
+/// Only `http://` and `https://` URLs are accepted.
 pub fn open_browser_url(url: &str) {
     let trimmed = url.trim();
-    if trimmed.is_empty() {
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.is_empty()
+        || !(lower.starts_with("http://") || lower.starts_with("https://"))
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
         return;
     }
     #[cfg(target_os = "windows")]
@@ -337,7 +351,7 @@ pub fn open_browser_url(url: &str) {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        let ret = unsafe {
+        let _ = unsafe {
             ShellExecuteW(
                 0,
                 op.as_ptr(),
@@ -347,21 +361,6 @@ pub fn open_browser_url(url: &str) {
                 1, // SW_SHOWNORMAL
             )
         };
-        if ret <= 32 {
-            use std::os::windows::process::CommandExt;
-            let escaped = trimmed.replace('\'', "''");
-            let _ = std::process::Command::new("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-Command",
-                    &format!("Start-Process '{escaped}'"),
-                ])
-                .creation_flags(0x0800_0000)
-                .spawn();
-        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -506,23 +505,25 @@ fn wait_for_oauth_callback(
                 let first_line = req_str.lines().next().unwrap_or("");
                 let path_and_query = first_line.split_whitespace().nth(1).unwrap_or("");
                 if path_and_query.starts_with("/favicon.ico") {
-                    let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                    let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'\r\nContent-Length: 0\r\n\r\n");
                     continue;
                 }
+                let escaped_provider = html_escape(provider_label);
                 let query = path_and_query.split_once('?').map(|(_, q)| q).unwrap_or("");
                 if let Some(err) = extract_query_param(query, "error") {
                     let desc = extract_query_param(query, "error_description")
                         .unwrap_or_else(|| err.clone());
+                    let escaped_desc = html_escape(&desc);
                     let html = format!(
                         "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>MashFlow OAuth</title></head>\
                         <body style=\"background:#141413;color:#F5F4EF;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;\">\
                         <div style=\"background:#1C1C1A;border:1px solid #3A2525;border-radius:14px;padding:32px 40px;text-align:center;max-width:460px;\">\
-                        <h2 style=\"color:#E56B6F;margin:0 0 10px 0;\">Échec de la connexion {provider_label}</h2>\
-                        <p style=\"color:#A6A49E;font-size:14px;margin:0;\">{desc}</p>\
+                        <h2 style=\"color:#E56B6F;margin:0 0 10px 0;\">Échec de la connexion {escaped_provider}</h2>\
+                        <p style=\"color:#A6A49E;font-size:14px;margin:0;\">{escaped_desc}</p>\
                         </div></body></html>"
                     );
                     let resp = format!(
-                        "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         html.len(),
                         html
                     );
@@ -535,7 +536,7 @@ fn wait_for_oauth_callback(
                         let actual_state = extract_query_param(query, "state");
                         if actual_state.as_deref() != Some(expected) {
                             let _ = stream.write_all(
-                                b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 20\r\nConnection: close\r\n\r\nInvalid OAuth state.",
+                                b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'\r\nContent-Length: 20\r\nConnection: close\r\n\r\nInvalid OAuth state.",
                             );
                             let _ = stream.flush();
                             continue;
@@ -546,12 +547,12 @@ fn wait_for_oauth_callback(
                         <body style=\"background:#141413;color:#F5F4EF;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;\">\
                         <div style=\"background:#1C1C1A;border:1px solid #2E2E2B;border-radius:14px;padding:34px 44px;text-align:center;max-width:460px;box-shadow:0 16px 48px rgba(0,0,0,0.45);\">\
                         <div style=\"width:44px;height:44px;border-radius:50%;background:rgba(217,169,91,0.16);color:#D9A95B;display:inline-flex;align-items:center;justify-content:center;font-size:22px;margin-bottom:14px;\">✓</div>\
-                        <h2 style=\"color:#F5F4EF;margin:0 0 8px 0;font-size:19px;\">Compte {provider_label} connecté à MashFlow</h2>\
+                        <h2 style=\"color:#F5F4EF;margin:0 0 8px 0;font-size:19px;\">Compte {escaped_provider} connecté à MashFlow</h2>\
                         <p style=\"color:#9E9C96;font-size:13.5px;margin:0;\">Vous pouvez fermer cet onglet et revenir dans l'application MashFlow.</p>\
-                        </div><script>setTimeout(()=>window.close(),1800);</script></body></html>"
+                        </div></body></html>"
                     );
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         html.len(),
                         html
                     );
@@ -567,13 +568,35 @@ fn wait_for_oauth_callback(
     }
 }
 
-/// Official Google Antigravity OAuth 2.0 Client ID & Secret (avoids Gemini CLI Enterprise license check #3501).
+fn html_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn generate_oauth_state() -> String {
+    // 256-bit random hex state (>= 128 bits entropy) for CSRF protection.
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+/// Official Google Antigravity OAuth 2.0 Client ID (secret is loaded strictly from environment).
 const GEMINI_OAUTH_CLIENT_ID: &str =
     "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
-const GEMINI_OAUTH_CLIENT_SECRET: &str = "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";
 const GEMINI_LEGACY_CLI_CLIENT_ID: &str =
     "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com";
-const GEMINI_LEGACY_CLI_CLIENT_SECRET: &str = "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";
 pub const ANTIGRAVITY_USER_AGENT: &str =
     "antigravity/hub/2.19.1 (aidev_client; os_type=windows; arch=amd64)";
 const OPENAI_CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -589,11 +612,34 @@ fn gemini_oauth_client_id() -> String {
 }
 
 fn gemini_oauth_client_secret() -> String {
-    std::env::var("MASHFLOW_GEMINI_CLIENT_SECRET")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| GEMINI_OAUTH_CLIENT_SECRET.to_string())
+    for key in [
+        "MASHFLOW_GEMINI_OAUTH_CLIENT_SECRET",
+        "GEMINI_OAUTH_CLIENT_SECRET",
+        "MASHFLOW_GEMINI_CLIENT_SECRET",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim().to_string();
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+    }
+    String::new()
+}
+
+fn gemini_legacy_cli_client_secret() -> String {
+    for key in [
+        "MASHFLOW_GEMINI_LEGACY_CLI_CLIENT_SECRET",
+        "GEMINI_LEGACY_CLI_CLIENT_SECRET",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim().to_string();
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+    }
+    String::new()
 }
 
 /// Checks whether a pasted string in the API Key box is an Anthropic OAuth authorization code (`code#state` or callback URL).
@@ -630,13 +676,21 @@ pub fn exchange_claude_oauth_code(raw_input: &str) -> Result<(String, String), S
     };
 
     let saved_pkce = LAST_CLAUDE_PKCE.lock().ok().and_then(|g| g.clone());
-    let (verifier, saved_state) = saved_pkce.unwrap_or_else(|| {
-        let s = state_from_input.clone().unwrap_or_default();
-        (s.clone(), s)
-    });
-    let state = state_from_input.unwrap_or(saved_state);
+    let (verifier, saved_state) = saved_pkce.ok_or_else(|| {
+        "Aucune session OAuth Claude active (state manquant). Relancez la connexion OAuth."
+            .to_string()
+    })?;
+    let provided_state = state_from_input.as_deref().unwrap_or("").trim();
+    if provided_state.len() < 32 || provided_state != saved_state {
+        return Err("État OAuth Claude invalide (CSRF state mismatch).".to_string());
+    }
+    if let Ok(mut guard) = LAST_CLAUDE_PKCE.lock() {
+        *guard = None;
+    }
+    let state = saved_state;
 
     let client = reqwest::blocking::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(20))
         .build()
         .map_err(|e| e.to_string())?;
@@ -739,6 +793,7 @@ pub fn exchange_claude_oauth_code(raw_input: &str) -> Result<(String, String), S
 pub fn start_browser_oauth_flow(provider_id: &str) -> Result<(String, String), String> {
     OAUTH_CANCEL_FLAG.store(false, std::sync::atomic::Ordering::SeqCst);
     let client = reqwest::blocking::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(20))
         .build()
         .map_err(|e| e.to_string())?;
@@ -748,7 +803,7 @@ pub fn start_browser_oauth_flow(provider_id: &str) -> Result<(String, String), S
             let (listeners, port) = bind_oauth_loopback(0)?;
             let redirect_uri = format!("http://localhost:{port}/oauth2callback");
             let (verifier, challenge) = generate_pkce_pair();
-            let state = uuid::Uuid::new_v4().simple().to_string();
+            let state = generate_oauth_state();
             // Request the exact scopes registered on the Google Antigravity OAuth client.
             let scope = "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs";
             let client_id = gemini_oauth_client_id();
@@ -824,8 +879,9 @@ pub fn start_browser_oauth_flow(provider_id: &str) -> Result<(String, String), S
                     stored["email"] = serde_json::json!(email);
                 }
                 if let Ok(pretty) = serde_json::to_string_pretty(&stored) {
-                    let _ = fs::write(&creds_path, pretty);
-                    restrict_permissions(&creds_path);
+                    if store::atomic_write_str(&creds_path, &pretty).is_ok() {
+                        restrict_permissions(&creds_path);
+                    }
                 }
             }
             let label = match user_email {
@@ -838,7 +894,7 @@ pub fn start_browser_oauth_flow(provider_id: &str) -> Result<(String, String), S
             let (listeners, port) = bind_oauth_loopback(1455)?;
             let redirect_uri = format!("http://localhost:{port}/auth/callback");
             let (verifier, challenge) = generate_pkce_pair();
-            let state = uuid::Uuid::new_v4().simple().to_string();
+            let state = generate_oauth_state();
             let scope = "openid profile email offline_access";
             let auth_url = format!(
                 "https://auth.openai.com/oauth/authorize?response_type=code&client_id={}&redirect_uri={}&scope={}&code_challenge={}&code_challenge_method=S256&id_token_add_organizations=true&codex_cli_simplified_flow=true&originator=codex_cli_rs&state={}",
@@ -898,27 +954,30 @@ pub fn start_browser_oauth_flow(provider_id: &str) -> Result<(String, String), S
                     "last_refresh": chrono::Utc::now().to_rfc3339(),
                 });
                 if let Ok(pretty) = serde_json::to_string_pretty(&doc) {
-                    let _ = fs::write(&auth_path, pretty);
-                    restrict_permissions(&auth_path);
+                    if store::atomic_write_str(&auth_path, &pretty).is_ok() {
+                        restrict_permissions(&auth_path);
+                    }
                 }
             }
             Ok((access_token, "Compte ChatGPT / OpenAI (OAuth 2.0)".to_string()))
         }
         "openrouter" => {
             let (listeners, port) = bind_oauth_loopback(0)?;
-            let callback_url = format!("http://127.0.0.1:{port}/callback");
+            let state = generate_oauth_state();
+            let callback_url = format!("http://127.0.0.1:{port}/callback?state={}", url_encode(&state));
             let (verifier, challenge) = generate_pkce_pair();
             let auth_url = format!(
-                "https://openrouter.ai/auth?callback_url={}&code_challenge={}&code_challenge_method=S256",
+                "https://openrouter.ai/auth?callback_url={}&code_challenge={}&code_challenge_method=S256&state={}",
                 url_encode(&callback_url),
                 url_encode(&challenge),
+                url_encode(&state),
             );
             open_browser_url(&auth_url);
             let code = wait_for_oauth_callback(
                 &listeners,
                 std::time::Duration::from_secs(180),
                 "OpenRouter",
-                None,
+                Some(&state),
             )?;
             let resp = client
                 .post("https://openrouter.ai/api/v1/auth/keys")
@@ -954,7 +1013,7 @@ pub fn start_browser_oauth_flow(provider_id: &str) -> Result<(String, String), S
                 .map(|s| s.trim().to_string())
                 .unwrap_or_default();
             let (verifier, challenge) = generate_pkce_pair();
-            let state = uuid::Uuid::new_v4().simple().to_string();
+            let state = generate_oauth_state();
             if let Ok(mut guard) = LAST_CLAUDE_PKCE.lock() {
                 *guard = Some((verifier.clone(), state.clone()));
             }
@@ -1211,6 +1270,7 @@ pub fn ensure_fresh_gemini_oauth_session(current_token: &str) -> (String, String
                 }
                 if is_invalid_gemini_project_id(&project_id) && !active_tok.is_empty() {
                     if let Ok(client) = reqwest::blocking::Client::builder()
+                        .connect_timeout(std::time::Duration::from_secs(10))
                         .timeout(std::time::Duration::from_secs(12))
                         .build()
                     {
@@ -1218,7 +1278,9 @@ pub fn ensure_fresh_gemini_oauth_session(current_token: &str) -> (String, String
                         if !project_id.is_empty() {
                             v["project_id"] = serde_json::json!(project_id);
                             if let Ok(pretty) = serde_json::to_string_pretty(&v) {
-                                let _ = fs::write(&creds_path, pretty);
+                                if store::atomic_write_str(&creds_path, &pretty).is_ok() {
+                                    restrict_permissions(&creds_path);
+                                }
                             }
                         }
                     }
@@ -1237,6 +1299,7 @@ pub fn ensure_fresh_gemini_oauth_session(current_token: &str) -> (String, String
 
     if is_invalid_gemini_project_id(&project_id) && !active_tok.is_empty() {
         if let Ok(client) = reqwest::blocking::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(12))
             .build()
         {
@@ -1267,6 +1330,7 @@ pub fn force_refresh_gemini_oauth_token() -> Option<(String, String)> {
         .trim()
         .to_string();
     if let Ok(client) = reqwest::blocking::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(12))
         .build()
     {
@@ -1276,7 +1340,9 @@ pub fn force_refresh_gemini_oauth_token() -> Option<(String, String)> {
             v["access_token"] = serde_json::json!(refreshed);
             v["project_id"] = serde_json::json!(project_id);
             if let Ok(pretty) = serde_json::to_string_pretty(&v) {
-                let _ = fs::write(&creds_path, pretty);
+                if store::atomic_write_str(&creds_path, &pretty).is_ok() {
+                    restrict_permissions(&creds_path);
+                }
             }
         }
     }
@@ -1298,14 +1364,16 @@ fn try_refresh_gemini_oauth_token(creds_path: &std::path::Path, v: &Value) -> Op
         return None;
     }
     let client = reqwest::blocking::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .ok()?;
     let primary_id = gemini_oauth_client_id();
     let primary_secret = gemini_oauth_client_secret();
+    let legacy_secret = gemini_legacy_cli_client_secret();
     let candidates = [
         (primary_id.as_str(), primary_secret.as_str()),
-        (GEMINI_LEGACY_CLI_CLIENT_ID, GEMINI_LEGACY_CLI_CLIENT_SECRET),
+        (GEMINI_LEGACY_CLI_CLIENT_ID, legacy_secret.as_str()),
     ];
     for (cid, csec) in candidates {
         let body = format!(
@@ -1343,7 +1411,9 @@ fn try_refresh_gemini_oauth_token(creds_path: &std::path::Path, v: &Value) -> Op
                 serde_json::json!(chrono::Utc::now().timestamp_millis() + exp * 1000);
         }
         if let Ok(pretty) = serde_json::to_string_pretty(&updated) {
-            let _ = fs::write(creds_path, pretty);
+            if store::atomic_write_str(creds_path, &pretty).is_ok() {
+                restrict_permissions(creds_path);
+            }
         }
         return Some(new_tok);
     }
@@ -1353,7 +1423,7 @@ fn try_refresh_gemini_oauth_token(creds_path: &std::path::Path, v: &Value) -> Op
 /// Detects an API key or CLI session token from environment variables or local CLI configs
 /// (`~/.claude/`, `~/.codex/`, `~/.gemini/`). Returns `(key, source_description)`.
 pub fn try_detect_cli_or_env_token(id: &str) -> Option<(String, String)> {
-    let info = provider(id);
+    let info = PROVIDERS.iter().find(|p| p.id == id)?;
     if let Ok(val) = std::env::var(info.env_key) {
         let trimmed = val.trim().to_string();
         if !trimmed.is_empty() {
@@ -1727,7 +1797,7 @@ impl LlmConfig {
             }
         }
         if let Ok(text) = serde_json::to_string_pretty(&encrypted) {
-            if fs::write(&path, text).is_ok() {
+            if store::atomic_write_str(&path, &text).is_ok() {
                 restrict_permissions(&path);
             }
         }
@@ -1769,7 +1839,7 @@ impl LlmConfig {
     }
 
     pub fn api_key_for(&self, id: &str) -> Option<String> {
-        let info = provider(id);
+        let info = PROVIDERS.iter().find(|p| p.id == id)?;
         let configured = self
             .providers
             .get(info.id)
@@ -1789,7 +1859,9 @@ impl LlmConfig {
     }
 
     pub fn has_configured_key(&self, id: &str) -> bool {
-        let info = provider(id);
+        let Some(info) = PROVIDERS.iter().find(|p| p.id == id) else {
+            return false;
+        };
         if is_local_provider(info.id) {
             return true;
         }
@@ -1817,11 +1889,20 @@ impl LlmConfig {
     }
 
     pub fn base_url_for(&self, id: &str) -> String {
-        let info = provider(id);
+        let Some(info) = PROVIDERS.iter().find(|p| p.id == id) else {
+            return String::new();
+        };
         self.providers
             .get(info.id)
             .map(|entry| normalize_custom_base_url(&entry.base_url))
             .filter(|url| !url.is_empty())
+            .or_else(|| {
+                if info.id == "local" {
+                    try_detect_local_env_base_url().map(|(url, _)| url)
+                } else {
+                    None
+                }
+            })
             .unwrap_or_else(|| info.base_url.to_string())
     }
 
@@ -1844,6 +1925,15 @@ impl LlmConfig {
                 let pid = provider(p_trim).id.to_string();
                 return (pid, m_trim.to_string());
             }
+        }
+        if is_local_provider(&self.active)
+            && (self.model_for(&self.active).eq_ignore_ascii_case(trimmed)
+                || self
+                    .available_models(&self.active)
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(trimmed)))
+        {
+            return (self.active.clone(), trimmed.to_string());
         }
         let lower = trimmed.to_ascii_lowercase();
         let inferred_provider = if trimmed.contains('/') {
@@ -2659,5 +2749,57 @@ mod tests {
             "AbCdEfGhIjKlMnOpQrStUvWxYz012345#9876543210fedcba"
         ));
         assert!(!looks_like_claude_oauth_code("sk-ant-api03-123456#abcdef"));
+    }
+
+    #[test]
+    fn is_local_base_url_uses_ip_parsing_and_rejects_spoofed_domains() {
+        assert!(!is_local_base_url("https://10.attacker.com/v1"));
+        assert!(!is_local_base_url("http://192.168.evil.example/v1"));
+        assert!(!is_local_base_url("https://172.16.attacker.com/v1"));
+        assert!(is_local_base_url("http://127.0.0.2:8080/v1"));
+        assert!(is_local_base_url("http://127.0.0.1:8420/v1"));
+        assert!(is_local_base_url("http://[::1]:11434/v1"));
+        assert!(is_local_base_url("http://localhost:8000/v1"));
+        assert!(is_local_base_url("http://mybox.local:8080/v1"));
+    }
+
+    #[test]
+    fn unknown_provider_never_leaks_deepseek_api_key_or_base_url() {
+        let mut cfg = LlmConfig::default();
+        cfg.entry_mut("deepseek").api_key = "sk-deepseek-secret-key-1234567890".into();
+        assert_eq!(
+            cfg.api_key_for("deepseek").as_deref(),
+            Some("sk-deepseek-secret-key-1234567890")
+        );
+        assert_eq!(cfg.api_key_for("groq"), None);
+        assert_eq!(cfg.api_key_for("openai"), None);
+        assert!(!cfg.has_configured_key("groq"));
+        assert_eq!(cfg.base_url_for("groq"), "");
+    }
+
+    #[test]
+    fn resolve_provider_and_model_preserves_local_provider_with_slash_model() {
+        let mut cfg = LlmConfig::default();
+        cfg.active = "local".to_string();
+        cfg.entry_mut("local").model = "Qwen/Qwen2.5-Coder-14B".to_string();
+        assert_eq!(
+            cfg.resolve_provider_and_model("Qwen/Qwen2.5-Coder-14B"),
+            ("local".to_string(), "Qwen/Qwen2.5-Coder-14B".to_string())
+        );
+
+        cfg.entry_mut("local").model = "mashstar".to_string();
+        cfg.entry_mut("local").cached_models = vec!["Qwen/Qwen2.5-Coder-14B".to_string()];
+        assert_eq!(
+            cfg.resolve_provider_and_model("Qwen/Qwen2.5-Coder-14B"),
+            ("local".to_string(), "Qwen/Qwen2.5-Coder-14B".to_string())
+        );
+    }
+
+    #[test]
+    fn oauth_html_escape_escapes_special_characters() {
+        assert_eq!(
+            html_escape("<script>alert(\"x\" & 'y')</script>"),
+            "&lt;script&gt;alert(&quot;x&quot; &amp; &#x27;y&#x27;)&lt;/script&gt;"
+        );
     }
 }
