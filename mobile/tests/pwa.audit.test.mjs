@@ -531,7 +531,7 @@ test('the service worker precaches entry by entry and never caches the API', asy
   const code = sw.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
   assert.doesNotMatch(code, /\.addAll\s*\(/, 'cache.addAll() is atomic: one 404 voided the whole precache');
   assert.match(code, /cache\.add\(/, 'precache must be per entry');
-  assert.match(code, /VERSION\s*=\s*'mashflow-mobile-v2'/, 'the cache version must be bumped when the shell changes');
+  assert.match(code, /VERSION\s*=\s*'mashflow-mobile-v3'/, 'the cache version must be bumped when the shell changes');
   assert.match(code, /SKIP_WAITING/, 'a waiting worker must be promotable');
   assert.match(code, /no-store/, 'API traffic must be fetched with cache: no-store');
   assert.match(code, /pathname\.startsWith\('\/api\/'\)/, 'the bridge API must be excluded from the cache');

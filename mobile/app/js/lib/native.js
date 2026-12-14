@@ -287,7 +287,13 @@ export function restartApp(delayMs = 250) {
 /** Ouvre une URL externe via l'Intent Android (`MashFlowNative.openExternalUrl`) ou `window.open` sur le web. */
 export function openExternalUrl(url) {
   const clean = String(url || '').trim();
-  if (!clean) return false;
+  if (!clean || !/^https?:\/\//i.test(clean)) return false;
+  try {
+    const parsed = new URL(clean);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  } catch {
+    return false;
+  }
   const nativeRes = call('openExternalUrl', clean);
   if (nativeRes === true || nativeRes === 'true') return true;
   if (typeof window !== 'undefined' && typeof window.open === 'function') {

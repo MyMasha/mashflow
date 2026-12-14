@@ -16,6 +16,7 @@
  */
 
 import { aiEndpoint, aiModelName, aiKey } from './state.js';
+import { sha256Bytes } from './pc-client.js';
 
 const DEFAULT_TIMEOUT = 25000;
 
@@ -29,17 +30,47 @@ export class AIError extends Error {
   }
 }
 
-function timeoutSignal(ms) {
-  if (typeof AbortController === 'undefined') return { signal: undefined, cancel: () => {} };
+function createAttemptSignal(ms, externalSignal) {
+  if (typeof AbortController === 'undefined') {
+    return { signal: externalSignal, timedOut: () => false, cleanup: () => {} };
+  }
   const ctrl = new AbortController();
-  const id = setTimeout(() => {
+  let didTimeout = false;
+  const onExternalAbort = () => {
     try {
-      ctrl.abort();
+      ctrl.abort(externalSignal && externalSignal.reason);
     } catch {
       /* déjà fini */
     }
-  }, ms);
-  return { signal: ctrl.signal, cancel: () => clearTimeout(id) };
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      onExternalAbort();
+    } else if (typeof externalSignal.addEventListener === 'function') {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+  const timer =
+    Number.isFinite(Number(ms)) && Number(ms) > 0
+      ? setTimeout(() => {
+          didTimeout = true;
+          try {
+            ctrl.abort();
+          } catch {
+            /* déjà fini */
+          }
+        }, Number(ms))
+      : null;
+  return {
+    signal: ctrl.signal,
+    timedOut: () => didTimeout,
+    cleanup() {
+      if (timer) clearTimeout(timer);
+      if (externalSignal && typeof externalSignal.removeEventListener === 'function') {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+    },
+  };
 }
 
 /** Retire un secret d'un texte : certains fournisseurs (ou un proxy maison)
@@ -298,20 +329,23 @@ async function generatePkcePair() {
   if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
     crypto.getRandomValues(bytes);
   } else {
-    for (let i = 0; i < 32; i += 1) bytes[i] = (Date.now() + i * 37) & 0xff;
+    for (let i = 0; i < 32; i += 1) bytes[i] = Math.floor(Math.random() * 256) & 0xff;
   }
   const verifier = base64UrlEncode(bytes);
-  let challenge = verifier;
+  const encoded = new TextEncoder().encode(verifier);
+  let hashBytes;
   if (typeof crypto !== 'undefined' && crypto.subtle && typeof crypto.subtle.digest === 'function') {
-    const encoded = new TextEncoder().encode(verifier);
     const hash = await crypto.subtle.digest('SHA-256', encoded);
-    challenge = base64UrlEncode(new Uint8Array(hash));
+    hashBytes = new Uint8Array(hash);
+  } else {
+    hashBytes = sha256Bytes(encoded);
   }
+  const challenge = base64UrlEncode(hashBytes);
   const stateBytes = new Uint8Array(16);
   if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
     crypto.getRandomValues(stateBytes);
   } else {
-    for (let i = 0; i < 16; i += 1) stateBytes[i] = (Date.now() + i * 19) & 0xff;
+    for (let i = 0; i < 16; i += 1) stateBytes[i] = Math.floor(Math.random() * 256) & 0xff;
   }
   const state = Array.from(stateBytes)
     .map((b) => b.toString(16).padStart(2, '0'))
@@ -379,6 +413,7 @@ export async function buildProviderOAuthUrl(provider) {
       callback_url: `${callbackOrigin}/oauth/callback`,
       code_challenge: challenge,
       code_challenge_method: 'S256',
+      state,
     });
     return `https://openrouter.ai/auth?${params.toString()}`;
   }
@@ -394,7 +429,7 @@ export function looksLikeClaudeOAuthCode(raw) {
 }
 
 /** Échange un code OAuth Claude (`code#state`) contre un jeton OAuth ou une clé API Anthropic. */
-export async function exchangeClaudeOAuthCode(rawCode, { fetchImpl } = {}) {
+export async function exchangeClaudeOAuthCode(rawCode, { fetchImpl, timeout = 15000 } = {}) {
   const doFetch = fetchImpl || (typeof fetch === 'function' ? fetch : null);
   if (!doFetch) throw new AIError('fetch indisponible', { provider: 'anthropic', hint: 'network' });
   let savedVerifier = '';
@@ -411,19 +446,32 @@ export async function exchangeClaudeOAuthCode(rawCode, { fetchImpl } = {}) {
   }
   const clean = String(rawCode || '').trim();
   const [codePart, statePart] = clean.includes('#') ? clean.split('#') : [clean, savedState];
-  const res = await doFetch('https://console.anthropic.com/v1/oauth/token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      grant_type: 'authorization_code',
-      client_id: CLAUDE_OAUTH_CLIENT_ID,
-      code: codePart,
-      state: statePart || savedState,
-      redirect_uri: CLAUDE_OAUTH_REDIRECT_URI,
-      code_verifier: savedVerifier,
-    }),
-  });
-  const data = await res.json().catch(() => ({}));
+  const tokenAttempt = createAttemptSignal(timeout);
+  let res;
+  let data = {};
+  try {
+    try {
+      res = await doFetch('https://console.anthropic.com/v1/oauth/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: tokenAttempt.signal,
+        body: JSON.stringify({
+          grant_type: 'authorization_code',
+          client_id: CLAUDE_OAUTH_CLIENT_ID,
+          code: codePart,
+          state: statePart || savedState,
+          redirect_uri: CLAUDE_OAUTH_REDIRECT_URI,
+          code_verifier: savedVerifier,
+        }),
+      });
+    } catch (err) {
+      const aborted = Boolean((err && (err.name === 'AbortError' || err.code === 20)) || tokenAttempt.timedOut());
+      throw new AIError(aborted ? 'délai dépassé' : 'réseau injoignable', { provider: 'anthropic', hint: 'network' });
+    }
+    data = await res.json().catch(() => ({}));
+  } finally {
+    tokenAttempt.cleanup();
+  }
   if (!res.ok) {
     throw new AIError((data && data.error_description) || `Échec OAuth Claude (${res.status})`, {
       status: res.status,
@@ -433,6 +481,7 @@ export async function exchangeClaudeOAuthCode(rawCode, { fetchImpl } = {}) {
   }
   const accessToken = String((data && data.access_token) || '').trim();
   if (!accessToken) throw new AIError('Jeton OAuth Claude manquant', { provider: 'anthropic', hint: 'key' });
+  const keyAttempt = createAttemptSignal(timeout);
   try {
     const keyRes = await doFetch('https://api.anthropic.com/api/oauth/claude_cli/create_api_key', {
       method: 'POST',
@@ -440,6 +489,7 @@ export async function exchangeClaudeOAuthCode(rawCode, { fetchImpl } = {}) {
         Authorization: `Bearer ${accessToken}`,
         'Content-Type': 'application/json',
       },
+      signal: keyAttempt.signal,
     });
     if (keyRes.ok) {
       const keyJson = await keyRes.json().catch(() => ({}));
@@ -449,6 +499,8 @@ export async function exchangeClaudeOAuthCode(rawCode, { fetchImpl } = {}) {
     }
   } catch {
     /* fallback to access_token */
+  } finally {
+    keyAttempt.cleanup();
   }
   return accessToken;
 }
@@ -465,33 +517,40 @@ const OPENROUTER_PREFIX_BY_PROVIDER = {
 /**
  * Récupère en direct la liste des modèles du fournisseur via `/v1/models` ou `/v1beta/models`,
  * avec repli automatique sur le catalogue public OpenRouter (`https://openrouter.ai/api/v1/models`).
+ * En mode 100 % Local (`localOnlyMode === true`), tout appel réseau externe est bloqué.
  */
 export async function fetchProviderModels(settings, { fetchImpl, timeout = 12000 } = {}) {
   const doFetch = fetchImpl || (typeof fetch === 'function' ? fetch : null);
   if (!doFetch) return [];
+  const localOnly = Boolean(settings && settings.localOnlyMode === true);
   const provider = String((settings && settings.aiProvider) || 'gemini').toLowerCase();
   const base = aiEndpoint(settings);
   const key = aiKey(settings);
 
-  // 1. Appel direct à l'endpoint du fournisseur si une clé est présente
-  if (key && base) {
+  if (localOnly && (!base || !isLocalEndpoint(base))) {
+    return [];
+  }
+
+  // 1. Appel direct à l'endpoint du fournisseur si une clé est présente (ou endpoint local)
+  if (base && (key || (localOnly && isLocalEndpoint(base)))) {
+    const t = createAttemptSignal(timeout);
     try {
-      const t = timeoutSignal(timeout);
       const url = `${base}/models`;
       let headers = { Accept: 'application/json' };
-      if (provider === 'gemini') {
-        headers = key.startsWith('ya29.')
-          ? { Accept: 'application/json', Authorization: `Bearer ${key}` }
-          : { Accept: 'application/json', 'x-goog-api-key': key };
-      } else if (provider === 'anthropic' || provider === 'claude') {
-        headers = key.startsWith('sk-ant-oat')
-          ? { Accept: 'application/json', Authorization: `Bearer ${key}`, 'anthropic-beta': 'oauth-2025-04-20', 'anthropic-version': '2023-06-01' }
-          : { Accept: 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01' };
-      } else {
-        headers = { Accept: 'application/json', Authorization: `Bearer ${key}` };
+      if (key) {
+        if (provider === 'gemini') {
+          headers = key.startsWith('ya29.')
+            ? { Accept: 'application/json', Authorization: `Bearer ${key}` }
+            : { Accept: 'application/json', 'x-goog-api-key': key };
+        } else if (provider === 'anthropic' || provider === 'claude') {
+          headers = key.startsWith('sk-ant-oat')
+            ? { Accept: 'application/json', Authorization: `Bearer ${key}`, 'anthropic-beta': 'oauth-2025-04-20', 'anthropic-version': '2023-06-01' }
+            : { Accept: 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01' };
+        } else {
+          headers = { Accept: 'application/json', Authorization: `Bearer ${key}` };
+        }
       }
       const res = await doFetch(url, { headers, signal: t.signal });
-      t.cancel();
       if (res && res.ok) {
         const json = await res.json();
         const rawList = Array.isArray(json?.data) ? json.data : Array.isArray(json?.models) ? json.models : [];
@@ -502,17 +561,21 @@ export async function fetchProviderModels(settings, { fetchImpl, timeout = 12000
       }
     } catch {
       /* fallback to public OpenRouter catalog */
+    } finally {
+      t.cleanup();
     }
   }
 
+  // En mode 100 % Local (Air-Gapped), ne jamais contacter OpenRouter externe
+  if (localOnly) return [];
+
   // 2. Repli public sans clé via https://openrouter.ai/api/v1/models
+  const tFallback = createAttemptSignal(timeout);
   try {
-    const t = timeoutSignal(timeout);
     const res = await doFetch('https://openrouter.ai/api/v1/models', {
       headers: { Accept: 'application/json' },
-      signal: t.signal,
+      signal: tFallback.signal,
     });
-    t.cancel();
     if (res && res.ok) {
       const json = await res.json();
       const data = Array.isArray(json?.data) ? json.data : [];
@@ -533,6 +596,8 @@ export async function fetchProviderModels(settings, { fetchImpl, timeout = 12000
     }
   } catch {
     /* ignore */
+  } finally {
+    tFallback.cleanup();
   }
   return [];
 }
@@ -707,51 +772,48 @@ export async function callChatCompletion(
 
   let lastError = null;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
-    const t = timeoutSignal(timeout);
-    const onExternalAbort = () => {
-      try {
-        t.cancel();
-      } catch {
-        /* ignore */
-      }
-    };
-    if (signal && typeof signal.addEventListener === 'function') {
-      signal.addEventListener('abort', onExternalAbort, { once: true });
-    }
+    const attemptCtrl = createAttemptSignal(timeout, signal);
     let res;
+    let data = null;
+    let shouldRetry = false;
     try {
-      res = await doFetch(req.url, {
-        method: 'POST',
-        headers: req.headers,
-        body: JSON.stringify(req.body),
-        signal: signal || t.signal,
-      });
-    } catch (err) {
-      t.cancel();
-      if (signal && typeof signal.removeEventListener === 'function') {
-        signal.removeEventListener('abort', onExternalAbort);
+      try {
+        res = await doFetch(req.url, {
+          method: 'POST',
+          headers: req.headers,
+          body: JSON.stringify(req.body),
+          signal: attemptCtrl.signal,
+        });
+      } catch (err) {
+        const aborted = Boolean((err && (err.name === 'AbortError' || err.code === 20)) || attemptCtrl.signal?.aborted);
+        lastError = new AIError(aborted ? 'délai dépassé' : 'réseau injoignable', {
+          provider: req.provider,
+          hint: 'network',
+        });
+        if (!aborted && attempt < retries) {
+          shouldRetry = true;
+        } else {
+          throw lastError;
+        }
       }
-      const aborted = err && (err.name === 'AbortError' || err.code === 20);
-      lastError = new AIError(aborted ? 'délai dépassé' : 'réseau injoignable', {
-        provider: req.provider,
-        hint: 'network',
-      });
-      if (!aborted && attempt < retries) {
-        await sleepMs(computeBackoffDelayMs(attempt, effectiveBaseDelay, 0), signal);
-        continue;
+
+      if (!shouldRetry) {
+        try {
+          data = await res.json();
+        } catch (err) {
+          if (attemptCtrl.timedOut() || (err && (err.name === 'AbortError' || err.code === 20))) {
+            throw new AIError('délai dépassé', { provider: req.provider, hint: 'network' });
+          }
+          data = null;
+        }
       }
-      throw lastError;
-    }
-    t.cancel();
-    if (signal && typeof signal.removeEventListener === 'function') {
-      signal.removeEventListener('abort', onExternalAbort);
+    } finally {
+      attemptCtrl.cleanup();
     }
 
-    let data = null;
-    try {
-      data = await res.json();
-    } catch {
-      data = null;
+    if (shouldRetry) {
+      await sleepMs(computeBackoffDelayMs(attempt, effectiveBaseDelay, 0), signal);
+      continue;
     }
 
     if (!res.ok) {

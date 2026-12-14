@@ -2,7 +2,7 @@
  * Network-only for the API (never cached), stale-while-revalidate for the
  * shell so the phone still opens when the bridge restarts. */
 
-const VERSION = 'mashflow-mobile-v2';
+const VERSION = 'mashflow-mobile-v3';
 
 /* Every file the runtime can ask for. `tests/e2e.mjs` cross-checks this list
  * against app/js/** and `tests/pwa.audit.test.mjs` against the disk. */

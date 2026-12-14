@@ -81,7 +81,24 @@ export class GitHubClient {
 
   async request(path, { method = 'GET', body, params, raw = false, accept } = {}) {
     if (!this._fetch) throw new GitHubError('fetch unavailable', 0);
-    let url = path.startsWith('http') ? path : `${this.apiBase}${path.startsWith('/') ? path : `/${path}`}`;
+    const rawPath = String(path || '');
+    let url;
+    if (/^https?:\/\//i.test(rawPath) || rawPath.toLowerCase().startsWith('http')) {
+      let targetUrl;
+      let baseUrl;
+      try {
+        targetUrl = new URL(rawPath);
+        baseUrl = new URL(this.apiBase);
+      } catch {
+        throw new GitHubError(`invalid URL: ${rawPath}`, 400);
+      }
+      if (targetUrl.origin !== baseUrl.origin) {
+        throw new GitHubError(`refusing cross-origin GitHub request: ${targetUrl.origin}`, 403);
+      }
+      url = targetUrl.href;
+    } else {
+      url = `${this.apiBase}${rawPath.startsWith('/') ? rawPath : `/${rawPath}`}`;
+    }
     if (params) {
       const qs = new URLSearchParams();
       for (const [k, v] of Object.entries(params)) {

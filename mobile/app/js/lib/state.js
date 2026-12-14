@@ -55,9 +55,11 @@ export function defaultSettings() {
 
     // --- GitHub fallback ---
     githubToken: '',
+    githubOrgToken: '',
     githubRepo: '',             // owner/name
     githubBranch: 'main',
     favoriteRepos: ['MyMasha/mashflow'], // #70 multi-dépôts favoris rapides
+    disabledExtensions: [],
     agentWorkflow: 'mashflow-agent.yml',
     agentEventType: 'mashflow-task',
 
@@ -110,7 +112,7 @@ function getStorage() {
   return null;
 }
 
-const SECRET_KEYS = ['aiApiKey', 'githubToken', 'bridgeToken'];
+const SECRET_KEYS = ['aiApiKey', 'githubToken', 'githubOrgToken', 'bridgeToken', 'appLockPin'];
 const LEGACY_KEYS = ['mashflow.mobile.settings', 'mashflow.settings'];
 
 /** Horodatage d'écriture d'une copie de réglages (0 = inconnu). */
@@ -276,6 +278,9 @@ export function sanitizeSettings(input) {
   const favList = Array.isArray(s.favoriteRepos)
     ? s.favoriteRepos.map((r) => str(r).trim()).filter((r) => /^[\w.-]+\/[\w.-]+$/.test(r))
     : ['MyMasha/mashflow'];
+  const disabledExtList = Array.isArray(s.disabledExtensions)
+    ? [...new Set(s.disabledExtensions.map((x) => str(x).trim()).filter(Boolean))].slice(0, 100)
+    : [];
   return {
     schemaVersion: CURRENT_SCHEMA_VERSION,
     mode: oneOf(s.mode, [MODES.AUTO, MODES.PC, MODES.GITHUB], MODES.AUTO),
@@ -283,9 +288,11 @@ export function sanitizeSettings(input) {
     bridgeToken: str(s.bridgeToken).trim(),
     autoConnect: s.autoConnect !== false,
     githubToken: str(s.githubToken).trim(),
+    githubOrgToken: str(s.githubOrgToken).trim(),
     githubRepo: str(s.githubRepo).trim(),
     githubBranch: str(s.githubBranch).trim() || 'main',
     favoriteRepos: favList.length ? [...new Set(favList)].slice(0, 12) : ['MyMasha/mashflow'],
+    disabledExtensions: disabledExtList,
     agentWorkflow: str(s.agentWorkflow).trim() || 'mashflow-agent.yml',
     agentEventType: str(s.agentEventType).trim() || 'mashflow-task',
     model: str(s.model),
@@ -333,15 +340,15 @@ export function saveSettings(settings) {
 
 /**
  * Réglages sérialisés pour survivre à un changement de téléphone.
- * `withSecrets: false` retire le jeton GitHub et la clé API.
+ * `withSecrets: false` retire les jetons GitHub, la clé API, le jeton bridge et le code PIN.
  */
 export function exportSettings(settings, { withSecrets = true } = {}) {
   const s = sanitizeSettings(settings || {});
   const out = { ...s };
   if (!withSecrets) {
-    out.githubToken = '';
-    out.aiApiKey = '';
-    out.bridgeToken = '';
+    for (const k of SECRET_KEYS) {
+      out[k] = '';
+    }
   }
   return JSON.stringify({ app: 'mashflow-mobile', kind: 'settings', exportedAt: new Date().toISOString(), settings: out }, null, 2);
 }
@@ -371,6 +378,9 @@ export function importSettings(text) {
 
 /* ----------------------------------- #84 sauvegarde chiffrée (AES-GCM/PBKDF2) --- */
 
+const BACKUP_PBKDF2_ITERATIONS = 600000;
+const LEGACY_PBKDF2_ITERATIONS = 25000;
+
 function bytesToB64(bytes) {
   let bin = '';
   for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
@@ -389,22 +399,32 @@ function b64ToBytes(b64) {
   return new Uint8Array(Buffer.from(clean, 'base64'));
 }
 
-function xorStreamBytes(dataBytes, keyStr, saltHex) {
-  const keyBytes = new TextEncoder().encode(`${keyStr}:${saltHex}:mashflow-v1`);
-  const out = new Uint8Array(dataBytes.length);
-  for (let i = 0; i < dataBytes.length; i += 1) {
-    out[i] = dataBytes[i] ^ keyBytes[i % keyBytes.length] ^ ((i * 31) & 0xff);
+function requireWebCrypto() {
+  if (
+    typeof crypto === 'undefined' ||
+    !crypto ||
+    typeof crypto.getRandomValues !== 'function' ||
+    !crypto.subtle ||
+    typeof crypto.subtle.importKey !== 'function' ||
+    typeof crypto.subtle.deriveKey !== 'function' ||
+    typeof crypto.subtle.encrypt !== 'function' ||
+    typeof crypto.subtle.decrypt !== 'function'
+  ) {
+    throw new Error(
+      'Chiffrement WebCrypto indisponible dans ce contexte non sécurisé (crypto.subtle / getRandomValues requis en HTTPS ou localhost)',
+    );
   }
-  return out;
+  return crypto;
 }
 
 /**
  * #84 Exporte l'état complet (réglages + conversations récentes) chiffré par mot de passe.
- * Utilise WebCrypto PBKDF2 + AES-GCM 256 bits quand disponible, avec repli déterministe.
+ * Exige WebCrypto PBKDF2 (600 000 itérations) + AES-GCM 256 bits et un CSPRNG.
  */
 export async function exportEncryptedBackup(settings, passphrase) {
   const pass = String(passphrase || '').trim();
   if (!pass) throw new Error('Mot de passe requis pour chiffrer la sauvegarde');
+  const webCrypto = requireWebCrypto();
   const plainJson = JSON.stringify({
     app: 'mashflow-mobile',
     kind: 'encrypted-backup',
@@ -416,40 +436,25 @@ export async function exportEncryptedBackup(settings, passphrase) {
   const plainBytes = new TextEncoder().encode(plainJson);
   const salt = new Uint8Array(16);
   const iv = new Uint8Array(12);
-  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
-    crypto.getRandomValues(salt);
-    crypto.getRandomValues(iv);
-  } else {
-    for (let i = 0; i < 16; i += 1) salt[i] = (i * 17 + 43) & 0xff;
-    for (let i = 0; i < 12; i += 1) iv[i] = (i * 29 + 11) & 0xff;
-  }
-  if (typeof crypto !== 'undefined' && crypto.subtle && typeof crypto.subtle.importKey === 'function') {
-    const baseKey = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveKey']);
-    const aesKey = await crypto.subtle.deriveKey(
-      { name: 'PBKDF2', salt, iterations: 25000, hash: 'SHA-256' },
-      baseKey,
-      { name: 'AES-GCM', length: 256 },
-      false,
-      ['encrypt'],
-    );
-    const cipherBuf = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aesKey, plainBytes);
-    return JSON.stringify({
-      app: 'mashflow-mobile',
-      kind: 'encrypted-backup',
-      alg: 'AES-GCM-PBKDF2',
-      salt: bytesToB64(salt),
-      iv: bytesToB64(iv),
-      ciphertext: bytesToB64(new Uint8Array(cipherBuf)),
-    });
-  }
-  const saltHex = bytesToB64(salt);
-  const cipher = xorStreamBytes(plainBytes, pass, saltHex);
+  webCrypto.getRandomValues(salt);
+  webCrypto.getRandomValues(iv);
+  const baseKey = await webCrypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveKey']);
+  const aesKey = await webCrypto.subtle.deriveKey(
+    { name: 'PBKDF2', salt, iterations: BACKUP_PBKDF2_ITERATIONS, hash: 'SHA-256' },
+    baseKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt'],
+  );
+  const cipherBuf = await webCrypto.subtle.encrypt({ name: 'AES-GCM', iv }, aesKey, plainBytes);
   return JSON.stringify({
     app: 'mashflow-mobile',
     kind: 'encrypted-backup',
-    alg: 'XOR-FALLBACK',
-    salt: saltHex,
-    ciphertext: bytesToB64(cipher),
+    alg: 'AES-GCM-PBKDF2',
+    iterations: BACKUP_PBKDF2_ITERATIONS,
+    salt: bytesToB64(salt),
+    iv: bytesToB64(iv),
+    ciphertext: bytesToB64(new Uint8Array(cipherBuf)),
   });
 }
 
@@ -468,28 +473,31 @@ export async function importEncryptedBackup(payloadText, passphrase) {
   if (!env || env.kind !== 'encrypted-backup' || !env.ciphertext) {
     throw new Error('Enveloppe de sauvegarde non reconnue');
   }
+  if (env.alg !== 'AES-GCM-PBKDF2') {
+    throw new Error('Algorithme de sauvegarde non sécurisé ou non pris en charge (AES-GCM-PBKDF2 requis)');
+  }
+  const webCrypto = requireWebCrypto();
+  const iterations = env.iterations === undefined ? LEGACY_PBKDF2_ITERATIONS : Number(env.iterations);
+  if (!Number.isInteger(iterations) || iterations < 10000 || iterations > 5000000) {
+    throw new Error('Paramètre d’itérations PBKDF2 invalide');
+  }
   let plainBytes = null;
-  if (env.alg === 'AES-GCM-PBKDF2' && typeof crypto !== 'undefined' && crypto.subtle) {
-    try {
-      const salt = b64ToBytes(env.salt);
-      const iv = b64ToBytes(env.iv);
-      const cipher = b64ToBytes(env.ciphertext);
-      const baseKey = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveKey']);
-      const aesKey = await crypto.subtle.deriveKey(
-        { name: 'PBKDF2', salt, iterations: 25000, hash: 'SHA-256' },
-        baseKey,
-        { name: 'AES-GCM', length: 256 },
-        false,
-        ['decrypt'],
-      );
-      const decBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, aesKey, cipher);
-      plainBytes = new Uint8Array(decBuf);
-    } catch {
-      throw new Error('Mot de passe incorrect ou sauvegarde altérée');
-    }
-  } else {
+  try {
+    const salt = b64ToBytes(env.salt);
+    const iv = b64ToBytes(env.iv);
     const cipher = b64ToBytes(env.ciphertext);
-    plainBytes = xorStreamBytes(cipher, pass, String(env.salt || ''));
+    const baseKey = await webCrypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveKey']);
+    const aesKey = await webCrypto.subtle.deriveKey(
+      { name: 'PBKDF2', salt, iterations, hash: 'SHA-256' },
+      baseKey,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['decrypt'],
+    );
+    const decBuf = await webCrypto.subtle.decrypt({ name: 'AES-GCM', iv }, aesKey, cipher);
+    plainBytes = new Uint8Array(decBuf);
+  } catch {
+    throw new Error('Mot de passe incorrect ou sauvegarde altérée');
   }
   let decoded = null;
   try {
@@ -550,12 +558,14 @@ export function patchSettings(patch) {
 const IDB_NAME = 'mashflow_mobile_db';
 const IDB_STORE = 'conversations';
 let memoryIdbStore = new Map();
+let idbPromise = null;
 
 function openIdb() {
   if (typeof indexedDB === 'undefined' || !indexedDB || typeof indexedDB.open !== 'function') {
     return Promise.resolve(null);
   }
-  return new Promise((resolve) => {
+  if (idbPromise) return idbPromise;
+  idbPromise = new Promise((resolve) => {
     try {
       const req = indexedDB.open(IDB_NAME, 1);
       req.onupgradeneeded = () => {
@@ -564,12 +574,36 @@ function openIdb() {
           db.createObjectStore(IDB_STORE, { keyPath: 'id' });
         }
       };
-      req.onsuccess = () => resolve(req.result || null);
-      req.onerror = () => resolve(null);
+      req.onsuccess = () => {
+        const db = req.result || null;
+        if (!db) {
+          idbPromise = null;
+          resolve(null);
+          return;
+        }
+        db.onclose = () => {
+          idbPromise = null;
+        };
+        db.onversionchange = () => {
+          try {
+            db.close();
+          } catch {
+            /* ignore */
+          }
+          idbPromise = null;
+        };
+        resolve(db);
+      };
+      req.onerror = () => {
+        idbPromise = null;
+        resolve(null);
+      };
     } catch {
+      idbPromise = null;
       resolve(null);
     }
   });
+  return idbPromise;
 }
 
 /** #96 Sauvegarde asynchrone d'une conversation dans IndexedDB (au-delà de la limite 5 Mo de localStorage). */
@@ -586,6 +620,7 @@ export async function idbSaveConversation(conv) {
       tx.oncomplete = () => resolve(true);
       tx.onerror = () => resolve(false);
     } catch {
+      idbPromise = null;
       resolve(false);
     }
   });
@@ -611,6 +646,7 @@ export async function idbLoadConversations() {
       };
       req.onerror = () => resolve(loadRecent());
     } catch {
+      idbPromise = null;
       resolve(loadRecent());
     }
   });
@@ -630,6 +666,7 @@ export async function idbDeleteConversation(id) {
       tx.oncomplete = () => resolve(true);
       tx.onerror = () => resolve(false);
     } catch {
+      idbPromise = null;
       resolve(false);
     }
   });
@@ -639,13 +676,52 @@ export async function idbDeleteConversation(id) {
 
 const RECENT_KEY = 'mashflow.mobile.recent.v1';
 
+/** Extrait uniquement les métadonnées légères pour localStorage (sans copier `events` / `messages`). */
+function toRecentMeta(entry) {
+  if (!entry || typeof entry !== 'object') return null;
+  const previewText =
+    typeof entry.preview === 'string' && entry.preview
+      ? entry.preview.slice(0, 200)
+      : Array.isArray(entry.messages) && entry.messages.length
+        ? String(
+            entry.messages[entry.messages.length - 1]?.content ||
+              entry.messages[entry.messages.length - 1]?.text ||
+              '',
+          ).slice(0, 200)
+        : '';
+  const meta = {
+    id: entry.id,
+    title: entry.title || '',
+    updatedAt: entry.updatedAt || Date.now(),
+    workingDir: entry.workingDir || '',
+    status: entry.status || '',
+    pinned: Boolean(entry.pinned),
+    archived: Boolean(entry.archived),
+    preview: previewText,
+    model: entry.model || entry.llm_model || '',
+  };
+  if (entry.createdAt !== undefined) meta.createdAt = entry.createdAt;
+  if (entry.source !== undefined) meta.source = entry.source;
+  if (entry.llm_model !== undefined) meta.llm_model = entry.llm_model;
+  if (entry.aiProvider !== undefined) meta.aiProvider = entry.aiProvider;
+  if (entry.folder !== undefined) meta.folder = entry.folder;
+  if (Array.isArray(entry.tags)) meta.tags = entry.tags;
+  return meta;
+}
+
 export function loadRecent() {
   const storage = getStorage();
   if (!storage) return [...memoryIdbStore.values()];
   try {
     const raw = storage.getItem(RECENT_KEY);
     const parsed = raw ? JSON.parse(raw) : [];
-    return Array.isArray(parsed) ? parsed : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed.map((r) => {
+      if (r && r.id && memoryIdbStore.has(r.id)) {
+        return { ...memoryIdbStore.get(r.id), ...r };
+      }
+      return r;
+    });
   } catch {
     return [];
   }
@@ -659,7 +735,7 @@ export function getRecent(id) {
 export function pushRecent(entry) {
   if (!entry || !entry.id) return null;
   const current = loadRecent();
-  const prev = current.find((r) => r && r.id === entry.id) || {};
+  const prev = current.find((r) => r && r.id === entry.id) || memoryIdbStore.get(entry.id) || {};
   const merged = { ...prev, ...entry };
   idbSaveConversation(merged).catch(() => {});
   const storage = getStorage();
@@ -667,7 +743,8 @@ export function pushRecent(entry) {
   const list = current.filter((r) => r && r.id !== entry.id);
   list.unshift(merged);
   try {
-    storage.setItem(RECENT_KEY, JSON.stringify(list.slice(0, 40)));
+    const lightweight = list.slice(0, 40).map(toRecentMeta).filter(Boolean);
+    storage.setItem(RECENT_KEY, JSON.stringify(lightweight));
   } catch {
     /* localStorage plein : IndexedDB (#96) conserve l'intégralité */
   }
@@ -683,7 +760,8 @@ export function updateRecent(id, patch) {
   list[idx] = { ...list[idx], ...patch };
   idbSaveConversation(list[idx]).catch(() => {});
   try {
-    storage.setItem(RECENT_KEY, JSON.stringify(list.slice(0, 40)));
+    const lightweight = list.slice(0, 40).map(toRecentMeta).filter(Boolean);
+    storage.setItem(RECENT_KEY, JSON.stringify(lightweight));
   } catch {
     /* ignore */
   }
@@ -697,7 +775,7 @@ export function removeRecent(id) {
   const list = loadRecent();
   const next = list.filter((r) => r && r.id !== id);
   try {
-    storage.setItem(RECENT_KEY, JSON.stringify(next));
+    storage.setItem(RECENT_KEY, JSON.stringify(next.map(toRecentMeta).filter(Boolean)));
   } catch {
     /* ignore */
   }

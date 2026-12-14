@@ -44,16 +44,35 @@ export function resolveSafe(root, relative) {
   return resolved;
 }
 
-/** Refuse les écritures dans la CI et les dossiers de métadonnées. */
+function assertNotProtectedPath(relPosix, relative) {
+  const lower = String(relPosix || '').toLowerCase();
+  for (const prefix of PROTECTED_PREFIXES) {
+    const pLower = prefix.toLowerCase();
+    const bare = pLower.replace(/\/$/, '');
+    if (lower === bare || lower.startsWith(pLower)) {
+      throw new Error(`refusing to write inside ${prefix} (${relative})`);
+    }
+  }
+}
+
+function isBlockedReadPath(relPosix) {
+  const lower = String(relPosix || '').toLowerCase();
+  if (!lower) return false;
+  if (lower === '.git' || lower.startsWith('.git/')) return true;
+  const segments = lower.split('/').filter(Boolean);
+  if (segments.includes('.git')) return true;
+  const base = segments[segments.length - 1] || '';
+  if (base === '.env' || base.startsWith('.env.')) return true;
+  if (base.endsWith('.pem') || base.endsWith('.key')) return true;
+  return false;
+}
+
+/** Refuse les écritures dans la CI et les dossiers de métadonnées (insensible à la casse). */
 export function assertWritable(root, relative) {
   const full = resolveSafe(root, relative);
   const rel = path.relative(root, full).split(path.sep).join('/');
   if (!rel) throw new Error('empty path');
-  for (const prefix of PROTECTED_PREFIXES) {
-    if (rel === prefix.replace(/\/$/, '') || rel.startsWith(prefix)) {
-      throw new Error(`refusing to write inside ${prefix} (${relative})`);
-    }
-  }
+  assertNotProtectedPath(rel, relative);
   return full;
 }
 
@@ -70,6 +89,7 @@ export async function listFiles(root, dir = '.', depth = 1) {
   const out = [];
   // depth borné : `depth: 50` faisait parcourir tout l'arbre à chaque étape
   const maxDepth = Math.min(4, Math.max(0, Number.isFinite(depth) ? Math.floor(depth) : 1));
+  const STAT_BATCH = 16;
   async function walk(current, level) {
     if (level < 0) return;
     if (out.length >= 400) return;
@@ -79,24 +99,45 @@ export async function listFiles(root, dir = '.', depth = 1) {
     } catch {
       return;
     }
-    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+    const filtered = entries
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .filter((entry) => {
+        if (entry.name.startsWith('.') && entry.name !== '.mashflow') return false;
+        if (SKIP_DIRS.has(entry.name)) return false;
+        if (typeof entry.isSymbolicLink === 'function' && entry.isSymbolicLink()) return false;
+        return true;
+      });
+
+    // Parallélise fs.stat() par batch pour les fichiers du dossier courant ([PERF-22])
+    const fileEntries = filtered.filter((e) => !e.isDirectory());
+    const sizeMap = new Map();
+    const budget = Math.max(0, 400 - out.length);
+    const toStat = fileEntries.slice(0, budget);
+    for (let i = 0; i < toStat.length; i += STAT_BATCH) {
+      const slice = toStat.slice(i, i + STAT_BATCH);
+      const sizes = await Promise.all(
+        slice.map(async (entry) => {
+          try {
+            return (await fs.stat(path.join(current, entry.name))).size;
+          } catch {
+            return 0;
+          }
+        }),
+      );
+      for (let j = 0; j < slice.length; j += 1) {
+        sizeMap.set(slice[j].name, sizes[j]);
+      }
+    }
+
+    for (const entry of filtered) {
       if (out.length >= 400) return;
-      if (entry.name.startsWith('.') && entry.name !== '.mashflow') continue;
-      if (SKIP_DIRS.has(entry.name)) continue;
-      if (typeof entry.isSymbolicLink === 'function' && entry.isSymbolicLink()) continue;
       const full = path.join(current, entry.name);
       const rel = path.relative(root, full).split(path.sep).join('/');
       if (entry.isDirectory()) {
         out.push({ path: rel, type: 'dir' });
         await walk(full, level - 1);
       } else {
-        let size = 0;
-        try {
-          size = (await fs.stat(full)).size;
-        } catch {
-          size = 0;
-        }
-        out.push({ path: rel, type: 'file', size });
+        out.push({ path: rel, type: 'file', size: sizeMap.get(entry.name) || 0 });
       }
     }
   }
@@ -106,6 +147,10 @@ export async function listFiles(root, dir = '.', depth = 1) {
 
 export async function readFileTool(root, filePath, startLine, endLine) {
   const full = resolveSafe(root, filePath);
+  const relLogical = path.relative(root, full).split(path.sep).join('/');
+  if (isBlockedReadPath(relLogical)) {
+    throw new Error(`refusing to read protected or secret file: ${filePath}`);
+  }
   // resolveSafe ne suit pas les liens : un symlink sortait du checkout
   const real = await fs.realpath(full).catch(() => full);
   const realRoot = await fs.realpath(root).catch(() => path.resolve(root));
@@ -114,6 +159,10 @@ export async function readFileTool(root, filePath, startLine, endLine) {
     if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
       throw new Error(`path escapes the repository through a link: ${filePath}`);
     }
+    const relRealPosix = rel.split(path.sep).join('/');
+    if (isBlockedReadPath(relRealPosix)) {
+      throw new Error(`refusing to read protected or secret file: ${filePath}`);
+    }
   }
   const stat = await fs.stat(full);
   if (!stat.isFile()) throw new Error(`not a file: ${filePath}`);
@@ -121,8 +170,8 @@ export async function readFileTool(root, filePath, startLine, endLine) {
   try {
     const length = Math.min(stat.size, MAX_FILE_BYTES);
     const buffer = Buffer.alloc(length);
-    await handle.read(buffer, 0, length, 0);
-    let content = buffer.toString('utf8');
+    const { bytesRead } = await handle.read(buffer, 0, length, 0);
+    let content = buffer.subarray(0, bytesRead).toString('utf8');
     if (Number.isFinite(startLine) || Number.isFinite(endLine)) {
       const lines = content.split('\n');
       const s = Math.max(1, Math.floor(Number(startLine) || 1));
@@ -162,31 +211,54 @@ async function assertRealpathWritable(root, full, relative) {
       throw new Error(`path escapes the repository through a link: ${relative}`);
     }
     const relPosix = relReal.split(path.sep).join('/');
-    for (const prefix of PROTECTED_PREFIXES) {
-      if (relPosix === prefix.replace(/\/$/, '') || relPosix.startsWith(prefix)) {
-        throw new Error(`refusing to write inside ${prefix} (${relative})`);
-      }
-    }
+    assertNotProtectedPath(relPosix, relative);
   }
 }
 
 export async function writeFileTool(root, filePath, content, oldString, newString) {
   const full = assertWritable(root, filePath);
-  let text = String(content == null ? '' : content);
-  if (content == null && typeof oldString === 'string' && oldString.length > 0 && typeof newString === 'string') {
+  // Vérifier les symlinks AVANT toute lecture (fs.readFile) ou création de dossier
+  await assertRealpathWritable(root, full, filePath);
+
+  let text;
+  if (content == null) {
+    if (typeof oldString !== 'string' || oldString.length === 0 || typeof newString !== 'string') {
+      throw new Error(
+        `write_file requires either string content or non-empty old_string + string new_string (${filePath})`,
+      );
+    }
+    const st = await fs.stat(full);
+    if (!st.isFile()) throw new Error(`not a file: ${filePath}`);
+    if (st.size > MAX_FILE_BYTES) {
+      throw new Error(`existing file too large (${st.size} > ${MAX_FILE_BYTES} bytes): ${filePath}`);
+    }
     const existing = await fs.readFile(full, 'utf8');
     if (!existing.includes(oldString)) {
       throw new Error(`old_string not found in ${filePath}`);
     }
     text = existing.replace(oldString, () => newString);
+  } else {
+    if (typeof content !== 'string') {
+      throw new Error(`write_file content must be a string (${filePath})`);
+    }
+    text = content;
   }
+
   const bytes = Buffer.byteLength(text, 'utf8');
   if (bytes > MAX_FILE_BYTES) {
     throw new Error(`content too large (${bytes} > ${MAX_FILE_BYTES} bytes) — write a smaller file`);
   }
-  await assertRealpathWritable(root, full, filePath);
-  await fs.mkdir(path.dirname(full), { recursive: true });
-  await assertRealpathWritable(root, full, filePath);
+  const dir = path.dirname(full);
+  let dirExists = false;
+  try {
+    await fs.access(dir);
+    dirExists = true;
+  } catch {
+    dirExists = false;
+  }
+  if (!dirExists) {
+    await fs.mkdir(dir, { recursive: true });
+  }
   await fs.writeFile(full, text, 'utf8');
   return { path: filePath, bytes };
 }
@@ -283,6 +355,66 @@ export function systemPrompt({ repo, branch, mode, pathHint }) {
     .join('\n');
 }
 
+const READ_ONLY_TOOLS = new Set(['list_files', 'read_file']);
+
+function parseAgentToolCall(call, step, index) {
+  const isValidObj = Boolean(call && typeof call === 'object' && call.function && typeof call.function === 'object');
+  const callId = call && typeof call === 'object' && call.id ? String(call.id) : `call_${step}_${index}`;
+  if (!isValidObj) {
+    return { callId, name: '', args: null, error: 'malformed tool_call entry (missing function object)' };
+  }
+  const name = typeof call.function.name === 'string' ? call.function.name : '';
+  if (!name) {
+    return { callId, name: '', args: null, error: 'malformed tool_call entry (missing function name)' };
+  }
+  const rawArgs = call.function.arguments;
+  let args = null;
+  try {
+    if (rawArgs === undefined || rawArgs === null || rawArgs === '') {
+      args = {};
+    } else if (typeof rawArgs === 'string') {
+      args = JSON.parse(rawArgs);
+    } else {
+      args = rawArgs;
+    }
+  } catch (err) {
+    return { callId, name, args: null, error: `arguments are not valid JSON: ${String(err && err.message)}` };
+  }
+  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+    return { callId, name, args: null, error: 'arguments must be a JSON object' };
+  }
+  return { callId, name, args, error: '' };
+}
+
+async function fetchLlmWithRetry(fetchImpl, endpoint, initFactory, { maxRetries = 2, baseDelayMs = 200 } = {}) {
+  let lastErr = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    let res;
+    try {
+      res = await fetchImpl(endpoint, initFactory());
+    } catch (err) {
+      lastErr = err;
+      if (attempt < maxRetries) {
+        await new Promise((r) => setTimeout(r, baseDelayMs * 2 ** attempt));
+        continue;
+      }
+      throw err;
+    }
+    if (!res.ok) {
+      const status = Number(res.status) || 0;
+      const retryable = status === 429 || (status >= 500 && status <= 599);
+      if (retryable && attempt < maxRetries) {
+        await new Promise((r) => setTimeout(r, baseDelayMs * 2 ** attempt));
+        continue;
+      }
+      const detail = typeof res.text === 'function' ? await res.text().catch(() => '') : '';
+      throw new Error(`LLM HTTP ${status}: ${String(detail || '').slice(0, 400)}`);
+    }
+    return res;
+  }
+  throw lastErr || new Error('LLM request failed');
+}
+
 /**
  * Runs the agent loop. `fetchImpl` and `root` are injectable for tests.
  * Returns { summary, steps, changed }.
@@ -298,13 +430,17 @@ export async function runAgent({
   baseUrl = 'https://api.openai.com/v1',
   apiKey = '',
   maxSteps = 8,
+  maxRetries = 2,
+  baseDelayMs,
   fetchImpl = fetch,
   onStep = () => {},
 }) {
-  if (!prompt || !prompt.trim()) throw new Error('empty prompt');
+  if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('empty prompt');
   if (!apiKey) throw new Error('MASHFLOW_API_KEY / OPENAI_API_KEY is missing');
   // `maxSteps` venait de l'environnement : NaN ou 0 => boucle jamais exécutée
   const steps = Number.isFinite(Number(maxSteps)) ? Math.min(20, Math.max(1, Math.floor(Number(maxSteps)))) : 8;
+  const retries = Number.isFinite(Number(maxRetries)) ? Math.max(0, Math.min(5, Math.floor(Number(maxRetries)))) : 2;
+  const retryDelay = baseDelayMs !== undefined ? Math.max(0, Number(baseDelayMs)) : fetchImpl === fetch ? 250 : 5;
   const endpoint = `${String(baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '')}/chat/completions`;
 
   const messages = [
@@ -314,24 +450,30 @@ export async function runAgent({
   const changed = new Set();
 
   for (let step = 0; step < steps; step += 1) {
-    const res = await fetchImpl(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
-      // sans timeout une requête bloquée immobilisait le job jusqu'à 6 h
-      signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(120_000) : undefined,
-      body: JSON.stringify({
-        model,
-        messages,
-        tools: toolDefinitions(),
-        tool_choice: 'auto',
-        temperature: 0.2,
+    const res = await fetchLlmWithRetry(
+      fetchImpl,
+      endpoint,
+      () => ({
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+        // sans timeout une requête bloquée immobilisait le job jusqu'à 6 h
+        signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(120_000) : undefined,
+        body: JSON.stringify({
+          model,
+          messages,
+          tools: toolDefinitions(),
+          tool_choice: 'auto',
+          temperature: 0.2,
+        }),
       }),
-    });
-    if (!res.ok) {
-      const detail = await res.text().catch(() => '');
-      throw new Error(`LLM HTTP ${res.status}: ${detail.slice(0, 400)}`);
+      { maxRetries: retries, baseDelayMs: retryDelay },
+    );
+    let payload;
+    try {
+      payload = await res.json();
+    } catch (err) {
+      throw new Error(`LLM returned invalid JSON: ${String(err && err.message ? err.message : err)}`);
     }
-    const payload = await res.json();
     const choice = payload && payload.choices && payload.choices[0];
     const message = choice && choice.message;
     if (!message) throw new Error('LLM returned no message');
@@ -348,25 +490,45 @@ export async function runAgent({
       return { summary: message.content || 'no changes', steps: step + 1, changed: [...changed] };
     }
 
-    for (const [index, call] of calls.entries()) {
-      const name = call.function && call.function.name;
-      const callId = call.id || `call_${step}_${index}`;
-      let args = null;
-      let argsError = '';
-      try {
-        args = JSON.parse((call.function && call.function.arguments) || '{}');
-      } catch (err) {
-        argsError = `arguments are not valid JSON: ${String(err && err.message)}`;
+    const parsedCalls = calls.map((call, index) => parseAgentToolCall(call, step, index));
+    let cursor = 0;
+    while (cursor < parsedCalls.length) {
+      const current = parsedCalls[cursor];
+      if (!current.error && READ_ONLY_TOOLS.has(current.name)) {
+        const batch = [];
+        while (cursor < parsedCalls.length && !parsedCalls[cursor].error && READ_ONLY_TOOLS.has(parsedCalls[cursor].name)) {
+          batch.push(parsedCalls[cursor]);
+          cursor += 1;
+        }
+        const results = await Promise.all(
+          batch.map(async (item) => {
+            try {
+              return await executeTool(root, item.name, item.args);
+            } catch (err) {
+              return { error: String(err && err.message ? err.message : err) };
+            }
+          }),
+        );
+        for (let b = 0; b < batch.length; b += 1) {
+          const item = batch[b];
+          messages.push({
+            role: 'tool',
+            tool_call_id: item.callId,
+            content: JSON.stringify(results[b]).slice(0, 6000),
+          });
+          onStep({ step, name: item.name, args: item.args || {} });
+        }
+        continue;
       }
+
+      cursor += 1;
       let result;
-      if (argsError) {
-        result = { error: argsError };
-      } else if (!args || typeof args !== 'object') {
-        result = { error: 'arguments must be a JSON object' };
+      if (current.error) {
+        result = { error: current.error };
       } else {
         try {
-          result = await executeTool(root, name, args);
-          if (name === 'write_file' && args.path) changed.add(args.path);
+          result = await executeTool(root, current.name, current.args);
+          if (current.name === 'write_file' && current.args.path) changed.add(current.args.path);
         } catch (err) {
           result = { error: String(err && err.message ? err.message : err) };
         }
@@ -376,10 +538,10 @@ export async function runAgent({
       }
       messages.push({
         role: 'tool',
-        tool_call_id: callId,
+        tool_call_id: current.callId,
         content: JSON.stringify(result).slice(0, 6000),
       });
-      onStep({ step, name, args: args || {} });
+      onStep({ step, name: current.name, args: current.args || {} });
     }
 
     const boundary = Math.floor(Math.max(0, messages.length - 4) / 4) * 4;
