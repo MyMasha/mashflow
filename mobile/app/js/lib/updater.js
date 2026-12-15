@@ -27,10 +27,10 @@ const GH_API = 'https://api.github.com';
 export const DEFAULT_REPO = 'MyMasha/mashflow';
 
 /** Version connue du bundle web Mobile (indépendante de la version PC Desktop, gardée en phase avec AndroidManifest). */
-export const FALLBACK_VERSION = '1.0.17';
+export const FALLBACK_VERSION = '1.0.18';
 
 /** Version actuelle de l'application PC Desktop (séparée de la version Mobile). */
-export const DESKTOP_VERSION = '1.0.33';
+export const DESKTOP_VERSION = '1.0.34';
 
 /** Intervalle minimum entre deux contrôles automatiques (24 h). */
 export const AUTO_CHECK_INTERVAL = 24 * 60 * 60 * 1000;

@@ -325,10 +325,9 @@ test('touch targets reach 44x44 on coarse pointers without touching the desktop 
     const value = size(selector, 'min-height') ?? size(selector, 'height');
     assert.ok(value >= 44, `${selector} must be >= 44px on touch (got ${value})`);
   }
-  // the switch track stays 48x28 for the visual, its hit area is grown to 44
-  assert.equal(size('.switch', 'width'), 48);
-  assert.match(coarse.get('.switch') || '', /height:\s*28px/);
-  assert.match(coarse.get('.switch::before') || '', /inset:\s*-8px 0/);
+  // the switch button itself has a real >= 48x44 hit box while ::before paints the 48x28 visual track
+  assert.ok(size('.switch', 'width') >= 48 && size('.switch', 'height') >= 44);
+  assert.match(coarse.get('.switch::before') || '', /inset:\s*8px 2px/);
   // iOS zoom-on-focus once user-scalable=no is gone
   assert.match(coarse.get('.input') || '', /font-size:\s*16px/);
   // the desktop breakpoint keeps its density

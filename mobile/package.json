@@ -1,6 +1,6 @@
 {
   "name": "mashflow-mobile",
-  "version": "1.0.17",
+  "version": "1.0.18",
   "private": true,
   "type": "module",
   "description": "MashFlow Mobile — PWA du harnais MashFlow (streaming PC + mode GitHub)",

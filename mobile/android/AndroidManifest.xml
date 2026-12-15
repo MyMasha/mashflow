@@ -14,8 +14,8 @@
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.novatool.mashflow"
-    android:versionCode="10017"
-    android:versionName="1.0.17">
+    android:versionCode="10018"
+    android:versionName="1.0.18">
 
     <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
 
