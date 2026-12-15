@@ -93,6 +93,16 @@ pub fn runtime_health_snapshot() -> RuntimeHealthSnapshot {
     RUNTIME_HEALTH.snapshot()
 }
 
+fn extract_panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_string()
+    }
+}
+
 pub fn spawn_with_prefs(
     id: String,
     workspace: PathBuf,
@@ -102,37 +112,57 @@ pub fn spawn_with_prefs(
     notify: impl Fn(EngineMsg) + Send + Sync + 'static,
 ) {
     std::thread::spawn(move || {
-        let workspace = tools::coerce_windows_drive_root(&workspace);
-        store::set_status(&id, "running");
-        notify(EngineMsg::Changed(id.clone()));
-        let status = match agent_loop(&id, &workspace, &config, &prefs, &cancel, &notify) {
-            Ok(()) => {
-                RUNTIME_HEALTH.record_turn_completed();
-                "finished"
-            }
-            Err(error) if error == "cancelled" => {
-                // If force_stop in the UI already handled cancellation (or started a new run), exit quietly.
-                if store::read_conversation(&id)
-                    .and_then(|c| c.execution_status)
-                    .as_deref()
-                    == Some("interrupted")
-                {
-                    store::set_status(&id, "interrupted");
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let workspace = tools::coerce_windows_drive_root(&workspace);
+            store::set_status(&id, "running");
+            notify(EngineMsg::Changed(id.clone()));
+            let status = match agent_loop(&id, &workspace, &config, &prefs, &cancel, &notify) {
+                Ok(()) => {
+                    RUNTIME_HEALTH.record_turn_completed();
+                    "finished"
                 }
-                return;
-            }
-            Err(error) => {
-                RUNTIME_HEALTH.record_turn_failed();
-                let _ = store::append_event(
-                    &id,
-                    json!({"kind": "AgentErrorEvent", "source": "agent", "error": error}),
-                );
-                "error"
-            }
-        };
-        store::set_status(&id, status);
-        notify(EngineMsg::Changed(id.clone()));
-        notify(EngineMsg::Done(id));
+                Err(error) if error == "cancelled" => {
+                    let disk_status = store::read_conversation(&id)
+                        .and_then(|c| c.execution_status);
+                    if matches!(
+                        disk_status.as_deref(),
+                        Some("running" | "waiting_for_confirmation" | "interrupted")
+                    ) {
+                        store::set_status(&id, "interrupted");
+                        notify(EngineMsg::Changed(id.clone()));
+                        notify(EngineMsg::Done(id.clone()));
+                    }
+                    return;
+                }
+                Err(error) => {
+                    RUNTIME_HEALTH.record_turn_failed();
+                    let _ = store::append_event(
+                        &id,
+                        json!({"kind": "AgentErrorEvent", "source": "agent", "error": error}),
+                    );
+                    "error"
+                }
+            };
+            store::set_status(&id, status);
+            notify(EngineMsg::Changed(id.clone()));
+            notify(EngineMsg::Done(id.clone()));
+        }));
+        if let Err(payload) = result {
+            store::clear_active_checkpoint();
+            RUNTIME_HEALTH.record_turn_failed();
+            let panic_msg = extract_panic_message(payload.as_ref());
+            let _ = store::append_event(
+                &id,
+                json!({
+                    "kind": "AgentErrorEvent",
+                    "source": "agent",
+                    "error": format!("Internal agent thread panic: {panic_msg}")
+                }),
+            );
+            store::set_status(&id, "error");
+            notify(EngineMsg::Changed(id.clone()));
+            notify(EngineMsg::Done(id));
+        }
     });
 }
 
@@ -1164,316 +1194,343 @@ pub fn spawn_subagent_followup(
     notify(EngineMsg::Changed(conv_id.clone()));
 
     std::thread::spawn(move || {
-        let workspace = tools::coerce_windows_drive_root(&workspace);
-        let (base_url, api_key, model) = resolve_tier_endpoint(&config, &prefs, "balanced");
-        let sub_provider = crate::providers::provider_for_base_url(&base_url).unwrap_or("");
-        let disabled_tools = prefs.disabled_tools.clone();
-        let sub_tool_defs: Vec<Value> = tools::definitions()
-            .into_iter()
-            .filter(|t| {
-                let n = t["function"]["name"].as_str().unwrap_or("");
-                n != "spawn_subagent"
-                    && n != "ask_user_question"
-                    && n != "create_extension"
-                    && n != "project_memory"
-                    && !disabled_tools.iter().any(|d| d.eq_ignore_ascii_case(n))
-            })
-            .collect();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let workspace = tools::coerce_windows_drive_root(&workspace);
+            let (base_url, api_key, model) = resolve_tier_endpoint(&config, &prefs, "balanced");
+            let sub_provider = crate::providers::provider_for_base_url(&base_url).unwrap_or("");
+            let disabled_tools = prefs.disabled_tools.clone();
+            let sub_tool_defs: Vec<Value> = tools::definitions()
+                .into_iter()
+                .filter(|t| {
+                    let n = t["function"]["name"].as_str().unwrap_or("");
+                    n != "spawn_subagent"
+                        && n != "ask_user_question"
+                        && n != "create_extension"
+                        && n != "project_memory"
+                        && !disabled_tools.iter().any(|d| d.eq_ignore_ascii_case(n))
+                })
+                .collect();
 
-        let sub_effort = prefs.reasoning_effort.clone();
-        let sys = subagent_system_prompt(&name, &role, &workspace, &mode, &sub_effort);
-        let mut msgs = vec![json!({"role": "system", "content": sys})];
-        for entry in prior_entries.iter().rev().take(12).rev() {
-            match entry.kind.as_str() {
-                "user" => msgs.push(json!({"role": "user", "content": entry.text})),
-                "assistant" => msgs.push(json!({"role": "assistant", "content": entry.text})),
-                _ => {}
-            }
-        }
-        msgs.push(json!({"role": "user", "content": prompt}));
-
-        let mut policy = ToolPolicy::default();
-        policy.block_dangerous_commands = prefs.block_dangerous_commands;
-        policy.restrict_to_workspace = prefs.restrict_to_workspace;
-        policy.custom_secrets = prefs.custom_secrets.clone();
-        policy.git_user_name = prefs.git_user_name.clone();
-        policy.git_user_email = prefs.git_user_email.clone();
-        policy.max_command_timeout_secs =
-            store::load_director_state(&conv_id).command_timeout_secs;
-        policy.extra_folders = store::read_extra_folders(&conv_id)
-            .into_iter()
-            .chain(store::read_extra_folders(&sub_id))
-            .map(PathBuf::from)
-            .collect();
-
-        let mut final_output = String::new();
-        let mut had_err = false;
-        let mut step = 0usize;
-        let mut sub_recent_calls: Vec<(String, String, bool)> = Vec::new();
-        let sub_director = store::load_director_state(&conv_id);
-
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                final_output = "[Cancelled]".to_string();
-                record_subagent_event(
-                    &sub_id,
-                    Some("error"),
-                    Some("Interrompu".to_string()),
-                    Some(SubagentChatEntry {
-                        kind: "error".to_string(),
-                        title: "Exécution interrompue".to_string(),
-                        text: final_output.clone(),
-                        timestamp: subagent_now_hm(),
-                    }),
-                );
-                had_err = true;
-                break;
-            }
-            let mut streamed_text = String::new();
-            let mut streamed_reason = String::new();
-            let comp = {
-                let mut on_text = |chunk: &str| {
-                    streamed_text.push_str(chunk);
-                    notify(EngineMsg::Stream(sub_id.clone(), chunk.to_string()));
-                };
-                let mut on_reason = |chunk: &str| {
-                    streamed_reason.push_str(chunk);
-                    notify(EngineMsg::Reasoning(sub_id.clone(), chunk.to_string()));
-                };
-                match llm::complete_streaming_with_effort(
-                    &base_url,
-                    &api_key,
-                    &model,
-                    &msgs,
-                    &sub_tool_defs,
-                    &sub_effort,
-                    &cancel,
-                    &mut on_text,
-                    &mut on_reason,
-                ) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        had_err = true;
-                        final_output = format!("Sub-agent LLM error: {e}");
-                        record_subagent_event(
-                            &sub_id,
-                            Some("error"),
-                            Some("Erreur LLM".to_string()),
-                            Some(SubagentChatEntry {
-                                kind: "error".to_string(),
-                                title: "Erreur LLM".to_string(),
-                                text: final_output,
-                                timestamp: subagent_now_hm(),
-                            }),
-                        );
-                        break;
-                    }
+            let sub_effort = prefs.reasoning_effort.clone();
+            let sys = subagent_system_prompt(&name, &role, &workspace, &mode, &sub_effort);
+            let mut msgs = vec![json!({"role": "system", "content": sys})];
+            for entry in prior_entries.iter().rev().take(12).rev() {
+                match entry.kind.as_str() {
+                    "user" => msgs.push(json!({"role": "user", "content": entry.text})),
+                    "assistant" => msgs.push(json!({"role": "assistant", "content": entry.text})),
+                    _ => {}
                 }
-            };
-            if !streamed_text.is_empty() {
-                notify(EngineMsg::Stream(sub_id.clone(), String::new()));
             }
-            if !streamed_reason.is_empty() {
-                notify(EngineMsg::Reasoning(sub_id.clone(), String::new()));
-            }
-            if let Some(u) = &comp.usage {
-                let served_model = comp
-                    .model
-                    .clone()
-                    .filter(|m| !m.trim().is_empty())
-                    .unwrap_or_else(|| model.clone());
-                store::add_usage_with_model(&conv_id, u, &served_model, sub_provider);
-                store::add_usage_with_model(&sub_id, u, &served_model, sub_provider);
-            }
-            if !comp.reasoning.trim().is_empty() {
-                record_subagent_event(
-                    &sub_id,
-                    Some("running"),
-                    Some("Réflexion...".to_string()),
-                    Some(SubagentChatEntry {
-                        kind: "reasoning".to_string(),
-                        title: "Réflexion".to_string(),
-                        text: comp.reasoning.trim().to_string(),
-                        timestamp: subagent_now_hm(),
-                    }),
-                );
-            }
-            if comp.tool_calls.is_empty() {
-                if !comp.text.trim().is_empty() {
+            msgs.push(json!({"role": "user", "content": prompt}));
+
+            let mut policy = ToolPolicy::default();
+            policy.block_dangerous_commands = prefs.block_dangerous_commands;
+            policy.restrict_to_workspace = prefs.restrict_to_workspace;
+            policy.custom_secrets = prefs.custom_secrets.clone();
+            policy.git_user_name = prefs.git_user_name.clone();
+            policy.git_user_email = prefs.git_user_email.clone();
+            policy.max_command_timeout_secs =
+                store::load_director_state(&conv_id).command_timeout_secs;
+            policy.extra_folders = store::read_extra_folders(&conv_id)
+                .into_iter()
+                .chain(store::read_extra_folders(&sub_id))
+                .map(PathBuf::from)
+                .collect();
+
+            let mut had_err = false;
+            let mut step = 0usize;
+            let mut sub_recent_calls: Vec<(String, String, bool)> = Vec::new();
+            let sub_director = store::load_director_state(&conv_id);
+
+            loop {
+                if cancel.load(Ordering::Relaxed) {
                     record_subagent_event(
                         &sub_id,
-                        Some("running"),
-                        Some("Réponse finale...".to_string()),
+                        Some("error"),
+                        Some("Interrompu".to_string()),
                         Some(SubagentChatEntry {
-                            kind: "assistant".to_string(),
-                            title: "Rapport".to_string(),
-                            text: comp.text.trim().to_string(),
+                            kind: "error".to_string(),
+                            title: "Exécution interrompue".to_string(),
+                            text: "[Cancelled]".to_string(),
                             timestamp: subagent_now_hm(),
                         }),
                     );
-                    let _ = store::append_event(
+                    had_err = true;
+                    break;
+                }
+                let mut streamed_text = String::new();
+                let mut streamed_reason = String::new();
+                let comp = {
+                    let mut on_text = |chunk: &str| {
+                        streamed_text.push_str(chunk);
+                        notify(EngineMsg::Stream(sub_id.clone(), chunk.to_string()));
+                    };
+                    let mut on_reason = |chunk: &str| {
+                        streamed_reason.push_str(chunk);
+                        notify(EngineMsg::Reasoning(sub_id.clone(), chunk.to_string()));
+                    };
+                    match llm::complete_streaming_with_effort(
+                        &base_url,
+                        &api_key,
+                        &model,
+                        &msgs,
+                        &sub_tool_defs,
+                        &sub_effort,
+                        &cancel,
+                        &mut on_text,
+                        &mut on_reason,
+                    ) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            had_err = true;
+                            let err_text = format!("Sub-agent LLM error: {e}");
+                            record_subagent_event(
+                                &sub_id,
+                                Some("error"),
+                                Some("Erreur LLM".to_string()),
+                                Some(SubagentChatEntry {
+                                    kind: "error".to_string(),
+                                    title: "Erreur LLM".to_string(),
+                                    text: err_text,
+                                    timestamp: subagent_now_hm(),
+                                }),
+                            );
+                            break;
+                        }
+                    }
+                };
+                if !streamed_text.is_empty() {
+                    notify(EngineMsg::Stream(sub_id.clone(), String::new()));
+                }
+                if !streamed_reason.is_empty() {
+                    notify(EngineMsg::Reasoning(sub_id.clone(), String::new()));
+                }
+                if let Some(u) = &comp.usage {
+                    let served_model = comp
+                        .model
+                        .clone()
+                        .filter(|m| !m.trim().is_empty())
+                        .unwrap_or_else(|| model.clone());
+                    store::add_usage_with_model(&conv_id, u, &served_model, sub_provider);
+                    store::add_usage_with_model(&sub_id, u, &served_model, sub_provider);
+                }
+                if !comp.reasoning.trim().is_empty() {
+                    record_subagent_event(
                         &sub_id,
-                        json!({
-                            "kind": "MessageEvent",
-                            "source": "agent",
-                            "llm_message": {"role": "assistant", "content": text_block(&comp.text)},
+                        Some("running"),
+                        Some("Réflexion...".to_string()),
+                        Some(SubagentChatEntry {
+                            kind: "reasoning".to_string(),
+                            title: "Réflexion".to_string(),
+                            text: comp.reasoning.trim().to_string(),
+                            timestamp: subagent_now_hm(),
                         }),
                     );
                 }
-                break;
-            }
-            let tc_json: Vec<Value> = comp
-                .tool_calls
-                .iter()
-                .enumerate()
-                .map(|(i, tc)| {
+                if comp.tool_calls.is_empty() {
+                    if !comp.text.trim().is_empty() {
+                        record_subagent_event(
+                            &sub_id,
+                            Some("running"),
+                            Some("Réponse finale...".to_string()),
+                            Some(SubagentChatEntry {
+                                kind: "assistant".to_string(),
+                                title: "Rapport".to_string(),
+                                text: comp.text.trim().to_string(),
+                                timestamp: subagent_now_hm(),
+                            }),
+                        );
+                        let _ = store::append_event(
+                            &sub_id,
+                            json!({
+                                "kind": "MessageEvent",
+                                "source": "agent",
+                                "llm_message": {"role": "assistant", "content": text_block(&comp.text)},
+                            }),
+                        );
+                    }
+                    break;
+                }
+                let tc_json: Vec<Value> = comp
+                    .tool_calls
+                    .iter()
+                    .enumerate()
+                    .map(|(i, tc)| {
+                        let cid = if tc.id.is_empty() {
+                            format!("subf_{step}_{i}")
+                        } else {
+                            tc.id.clone()
+                        };
+                        let args_fixed = if serde_json::from_str::<Value>(&tc.arguments).is_ok() {
+                            tc.arguments.clone()
+                        } else {
+                            llm::repair_truncated_json_arguments(&tc.arguments)
+                        };
+                        json!({
+                            "id": cid,
+                            "type": "function",
+                            "function": {"name": tc.name, "arguments": args_fixed}
+                        })
+                    })
+                    .collect();
+                msgs.push(json!({
+                    "role": "assistant",
+                    "content": if comp.text.trim().is_empty() { Value::Null } else { json!(comp.text) },
+                    "reasoning_content": comp.reasoning,
+                    "tool_calls": tc_json,
+                }));
+
+                let mut finished_now = false;
+                for (i, tc) in comp.tool_calls.iter().enumerate() {
                     let cid = if tc.id.is_empty() {
                         format!("subf_{step}_{i}")
                     } else {
                         tc.id.clone()
                     };
-                    let args_fixed = if serde_json::from_str::<Value>(&tc.arguments).is_ok() {
+                    let fixed_args_str = if serde_json::from_str::<Value>(&tc.arguments).is_ok() {
                         tc.arguments.clone()
                     } else {
                         llm::repair_truncated_json_arguments(&tc.arguments)
                     };
-                    json!({
-                        "id": cid,
-                        "type": "function",
-                        "function": {"name": tc.name, "arguments": args_fixed}
-                    })
-                })
-                .collect();
-            msgs.push(json!({
-                "role": "assistant",
-                "content": if comp.text.trim().is_empty() { Value::Null } else { json!(comp.text) },
-                "reasoning_content": comp.reasoning,
-                "tool_calls": tc_json,
-            }));
-
-            let mut finished_now = false;
-            for (i, tc) in comp.tool_calls.iter().enumerate() {
-                let cid = if tc.id.is_empty() {
-                    format!("subf_{step}_{i}")
-                } else {
-                    tc.id.clone()
-                };
-                let fixed_args_str = if serde_json::from_str::<Value>(&tc.arguments).is_ok() {
-                    tc.arguments.clone()
-                } else {
-                    llm::repair_truncated_json_arguments(&tc.arguments)
-                };
-                let parsed =
-                    serde_json::from_str::<Value>(&fixed_args_str).unwrap_or_else(|_| json!({}));
-                if tc.name == "finish" {
-                    final_output = parsed
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&comp.text)
-                        .to_string();
+                    let parsed =
+                        serde_json::from_str::<Value>(&fixed_args_str).unwrap_or_else(|_| json!({}));
+                    if tc.name == "finish" {
+                        let finish_output = parsed
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&comp.text)
+                            .to_string();
+                        record_subagent_event(
+                            &sub_id,
+                            Some("running"),
+                            Some("Finalisation...".to_string()),
+                            Some(SubagentChatEntry {
+                                kind: "assistant".to_string(),
+                                title: "Conclusion".to_string(),
+                                text: finish_output.trim().to_string(),
+                                timestamp: subagent_now_hm(),
+                            }),
+                        );
+                        let _ = store::append_event(
+                            &sub_id,
+                            json!({
+                                "kind": "MessageEvent",
+                                "source": "agent",
+                                "llm_message": {"role": "assistant", "content": text_block(&finish_output)},
+                            }),
+                        );
+                        finished_now = true;
+                        break;
+                    }
                     record_subagent_event(
                         &sub_id,
                         Some("running"),
-                        Some("Finalisation...".to_string()),
+                        Some(format!("Outil : {}", tc.name)),
                         Some(SubagentChatEntry {
-                            kind: "assistant".to_string(),
-                            title: "Conclusion".to_string(),
-                            text: final_output.trim().to_string(),
+                            kind: "action".to_string(),
+                            title: format!("Outil · {}", tc.name),
+                            text: fixed_args_str.clone(),
                             timestamp: subagent_now_hm(),
                         }),
                     );
-                    let _ = store::append_event(
-                        &sub_id,
-                        json!({
-                            "kind": "MessageEvent",
-                            "source": "agent",
-                            "llm_message": {"role": "assistant", "content": text_block(&final_output)},
-                        }),
-                    );
-                    finished_now = true;
-                    break;
-                }
-                record_subagent_event(
-                    &sub_id,
-                    Some("running"),
-                    Some(format!("Outil : {}", tc.name)),
-                    Some(SubagentChatEntry {
-                        kind: "action".to_string(),
-                        title: format!("Outil · {}", tc.name),
-                        text: fixed_args_str.clone(),
-                        timestamp: subagent_now_hm(),
-                    }),
-                );
-                notify(EngineMsg::Changed(sub_id.clone()));
-                notify(EngineMsg::Changed(conv_id.clone()));
+                    notify(EngineMsg::Changed(sub_id.clone()));
+                    notify(EngineMsg::Changed(conv_id.clone()));
 
-                let res = if let Some(block_msg) = director_check_before_tool(
-                    &conv_id,
-                    &sub_director,
-                    &tc.name,
-                    &parsed,
-                    &sub_recent_calls,
-                ) {
-                    tools::ToolResult {
-                        text: block_msg,
-                        is_error: true,
-                    }
-                } else {
-                    tools::execute_with_policy(
+                    let res = if let Some(block_msg) = director_check_before_tool(
+                        &conv_id,
+                        &sub_director,
                         &tc.name,
                         &parsed,
-                        &workspace,
-                        &cancel,
-                        &policy,
-                    )
-                };
-                sub_recent_calls.push((tc.name.clone(), parsed.to_string(), res.is_error));
-                record_subagent_event(
-                    &sub_id,
-                    Some("running"),
-                    Some(format!("Résultat : {}", tc.name)),
-                    Some(SubagentChatEntry {
-                        kind: if res.is_error {
-                            "error".to_string()
-                        } else {
-                            "observation".to_string()
-                        },
-                        title: format!("Résultat · {}", tc.name),
-                        text: res.text.clone(),
-                        timestamp: subagent_now_hm(),
-                    }),
-                );
-                notify(EngineMsg::Changed(sub_id.clone()));
-                notify(EngineMsg::Changed(conv_id.clone()));
+                        &sub_recent_calls,
+                    ) {
+                        tools::ToolResult {
+                            text: block_msg,
+                            is_error: true,
+                        }
+                    } else {
+                        tools::execute_with_policy(
+                            &tc.name,
+                            &parsed,
+                            &workspace,
+                            &cancel,
+                            &policy,
+                        )
+                    };
+                    sub_recent_calls.push((tc.name.clone(), parsed.to_string(), res.is_error));
+                    record_subagent_event(
+                        &sub_id,
+                        Some("running"),
+                        Some(format!("Résultat : {}", tc.name)),
+                        Some(SubagentChatEntry {
+                            kind: if res.is_error {
+                                "error".to_string()
+                            } else {
+                                "observation".to_string()
+                            },
+                            title: format!("Résultat · {}", tc.name),
+                            text: res.text.clone(),
+                            timestamp: subagent_now_hm(),
+                        }),
+                    );
+                    notify(EngineMsg::Changed(sub_id.clone()));
+                    notify(EngineMsg::Changed(conv_id.clone()));
 
-                msgs.push(json!({
-                    "role": "tool",
-                    "tool_call_id": cid,
-                    "content": res.text,
-                }));
+                    msgs.push(json!({
+                        "role": "tool",
+                        "tool_call_id": cid,
+                        "content": res.text,
+                    }));
+                }
+                compact_subagent_messages(&mut msgs);
+                step += 1;
+                if finished_now || step >= 20 {
+                    break;
+                }
             }
-            compact_subagent_messages(&mut msgs);
-            step += 1;
-            if finished_now || step >= 20 {
-                break;
-            }
+
+            let final_status = if had_err { "error" } else { "finished" };
+            store::set_status(&sub_id, final_status);
+            record_subagent_event(
+                &sub_id,
+                Some(final_status),
+                Some(if had_err {
+                    "Erreur".to_string()
+                } else {
+                    "Terminé ✓".to_string()
+                }),
+                None,
+            );
+            notify(EngineMsg::Changed(sub_id.clone()));
+            notify(EngineMsg::Done(sub_id.clone()));
+            notify(EngineMsg::Changed(conv_id.clone()));
+        }));
+        if let Err(payload) = result {
+            let panic_msg = extract_panic_message(payload.as_ref());
+            let err_text = format!("Internal sub-agent thread panic: {panic_msg}");
+            let _ = store::append_event(
+                &sub_id,
+                json!({
+                    "kind": "AgentErrorEvent",
+                    "source": "agent",
+                    "error": err_text,
+                }),
+            );
+            store::set_status(&sub_id, "error");
+            record_subagent_event(
+                &sub_id,
+                Some("error"),
+                Some("Erreur interne".to_string()),
+                Some(SubagentChatEntry {
+                    kind: "error".to_string(),
+                    title: "Erreur interne".to_string(),
+                    text: err_text,
+                    timestamp: subagent_now_hm(),
+                }),
+            );
+            notify(EngineMsg::Changed(sub_id.clone()));
+            notify(EngineMsg::Done(sub_id));
+            notify(EngineMsg::Changed(conv_id));
         }
-
-        let final_status = if had_err { "error" } else { "finished" };
-        store::set_status(&sub_id, final_status);
-        record_subagent_event(
-            &sub_id,
-            Some(final_status),
-            Some(if had_err {
-                "Erreur".to_string()
-            } else {
-                "Terminé ✓".to_string()
-            }),
-            None,
-        );
-        notify(EngineMsg::Changed(sub_id.clone()));
-        notify(EngineMsg::Done(sub_id));
-        notify(EngineMsg::Changed(conv_id));
     });
 }
 
@@ -2411,7 +2468,7 @@ pub fn condense_conversation(
         let old_slice = &events[..cut];
         let mut used_llm = false;
 
-        let mut summary = if prefs.condenser_use_llm {
+        let summary = if prefs.condenser_use_llm {
             if let Some((base_url, api_key, model)) = helper_endpoint_for(config, prefs) {
                 let mut transcript = String::new();
                 for ev in old_slice {
@@ -4569,7 +4626,7 @@ fn agent_loop(
             }
         }
 
-        if cached_extensions.is_none() {
+        let (skills, mcp_tools, mcp_errors) = &*cached_extensions.get_or_insert_with(|| {
             let loaded_skills = crate::skills::load_dynamic(
                 Some(workspace),
                 &extra_folder_strings,
@@ -4585,9 +4642,8 @@ fn agent_loop(
                     Some(workspace),
                 )
             };
-            cached_extensions = Some((loaded_skills, loaded_mcp_tools, loaded_mcp_errors));
-        }
-        let (skills, mcp_tools, mcp_errors) = cached_extensions.as_ref().unwrap();
+            (loaded_skills, loaded_mcp_tools, loaded_mcp_errors)
+        });
 
         let events = store::load_events(id);
 
