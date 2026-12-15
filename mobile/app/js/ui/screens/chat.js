@@ -23,7 +23,7 @@
 import { el, append, clear, iconEl, toast, copyText, isNearBottom, scrollToBottom } from '../dom.js';
 import { t } from '../../lib/i18n.js';
 import * as i18nNS from '../../lib/i18n.js';
-import { renderMarkdown, relativeTime } from '../../lib/format.js';
+import { renderMarkdown, relativeTime, debounce } from '../../lib/format.js';
 import { toViewItems, eventKind, KIND } from '../../lib/events.js';
 import * as ai from '../../lib/ai.js';
 import { aiKey, aiModelName, getRecent, pushRecent, saveDraft, loadDraft, clearDraft } from '../../lib/state.js';
@@ -51,6 +51,8 @@ function tk(key, fr, en) {
 /* requestAnimationFrame avec repli (jsdom / navigateurs sans rAF). */
 const raf =
   typeof requestAnimationFrame === 'function' ? (fn) => requestAnimationFrame(fn) : (fn) => setTimeout(fn, 16);
+const cancelRaf =
+  typeof cancelAnimationFrame === 'function' ? (id) => cancelAnimationFrame(id) : (id) => clearTimeout(id);
 
 const state = {
   gen: 0, // jeton de génération : invalide toutes les réponses en vol
@@ -80,6 +82,10 @@ const state = {
   sending: false,
   stopBusy: false,
   enhancing: false,
+  speechRec: null,
+  closeAllMenus: null,
+  hasOpenMenu: null,
+  disposers: [],
 };
 
 function isPcConv() {
@@ -215,21 +221,59 @@ export function render(app, params) {
     else if (app.settings) Object.assign(app.settings, patch);
   };
 
+  const menuRegistry = [];
+  const registerMenu = (menu, btn) => {
+    if (btn) {
+      btn.setAttribute('aria-haspopup', 'menu');
+      btn.setAttribute('aria-expanded', 'false');
+    }
+    menuRegistry.push({ menu, btn });
+  };
   const setMenuHidden = (menu, hide) => {
     const next = Boolean(hide);
     menu.hidden = next;
     menu.classList.toggle('hidden', next);
+    const entry = menuRegistry.find((e) => e.menu === menu);
+    if (entry && entry.btn) entry.btn.setAttribute('aria-expanded', String(!next));
   };
+  const closeAllMenus = (except = null) => {
+    for (const entry of menuRegistry) {
+      if (entry.menu !== except) setMenuHidden(entry.menu, true);
+    }
+  };
+  const toggleMenu = (menu) => {
+    const willOpen = Boolean(menu.hidden);
+    closeAllMenus(menu);
+    setMenuHidden(menu, !willOpen);
+  };
+  const hasOpenMenu = () => menuRegistry.some((e) => !e.menu.hidden);
+  const makeMenuCloseBtn = () =>
+    el(
+      'button',
+      {
+        type: 'button',
+        class: 'iconbtn iconbtn--sm chat-popup-menu__close',
+        dataset: { action: 'close-menu' },
+        title: 'Fermer',
+        'aria-label': 'Fermer le menu',
+        onclick: () => closeAllMenus(),
+      },
+      iconEl('x', 14),
+    );
+  state.closeAllMenus = closeAllMenus;
+  state.hasOpenMenu = hasOpenMenu;
 
   const projectBtnLabel = el('span', { class: 'project-selector-btn__label', text: activeProjectLabel });
   const branchBtnLabel = el('span', { text: activeBranchLabel });
   const projectMenu = el('div', {
     class: 'project-selector-menu hidden',
+    role: 'menu',
     hidden: true,
     dataset: { testid: 'project-selector-menu' },
   });
   const branchMenu = el('div', {
     class: 'project-selector-menu hidden',
+    role: 'menu',
     hidden: true,
     dataset: { testid: 'project-branch-menu' },
   });
@@ -241,7 +285,7 @@ export function render(app, params) {
     const patch = { workingDir: wsLabel, activeWorkspace: wsLabel, workspaceSource: sourceType };
     if (sourceType === 'github' && wsLabel.includes('/')) patch.githubRepo = wsLabel;
     persistPatch(patch);
-    setMenuHidden(projectMenu, true);
+    closeAllMenus();
     toast(tk('project.selected', `Dossier actif : ${wsLabel}`, `Active folder: ${wsLabel}`), 'ok', 1800);
     renderProjectMenu();
   }
@@ -250,7 +294,7 @@ export function render(app, params) {
     activeBranchLabel = b;
     branchBtnLabel.textContent = b;
     persistPatch({ githubBranch: b });
-    setMenuHidden(branchMenu, true);
+    closeAllMenus();
     toast(`Branche active : ${b}`, 'ok', 1600);
     renderBranchMenu();
   }
@@ -272,7 +316,12 @@ export function render(app, params) {
       branches.unshift(activeBranchLabel);
     }
     append(branchMenu, [
-      el('div', { class: 'project-menu__section-title', text: `Branches Git (${activeProjectLabel})` }),
+      el(
+        'div',
+        { class: 'chat-popup-menu__head' },
+        el('div', { class: 'project-menu__section-title', style: { padding: '0' }, text: `Branches Git (${activeProjectLabel})` }),
+        makeMenuCloseBtn(),
+      ),
       ...branches.map((b) =>
         el(
           'button',
@@ -346,7 +395,7 @@ export function render(app, params) {
 
     const catBar = el(
       'div',
-      { class: 'row', style: { gap: '4px', padding: '4px 6px', flexWrap: 'wrap' }, dataset: { testid: 'project-cat-tabs' } },
+      { class: 'row', style: { gap: '4px', padding: '4px 6px', flexWrap: 'wrap', alignItems: 'center' }, dataset: { testid: 'project-cat-tabs' } },
       ...[
         ['all', 'Récents & Tous'],
         ['pc', 'This PC'],
@@ -366,6 +415,8 @@ export function render(app, params) {
           el('span', { text: label }),
         ),
       ),
+      el('span', { class: 'spacer' }),
+      makeMenuCloseBtn(),
     );
 
     const pcSection = el(
@@ -476,47 +527,39 @@ export function render(app, params) {
   }
   renderProjectMenu();
 
+  const projectBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'chipbtn project-selector-btn',
+      dataset: { testid: 'project-selector-btn' },
+      onclick: () => toggleMenu(projectMenu),
+    },
+    iconEl('folder', 14),
+    projectBtnLabel,
+    el('span', { class: 'project-selector-btn__chev', text: '▾' }),
+  );
+  const branchBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'chipbtn project-branch-btn',
+      dataset: { testid: 'project-branch-btn' },
+      onclick: () => toggleMenu(branchMenu),
+    },
+    iconEl('git-branch', 13),
+    branchBtnLabel,
+    el('span', { class: 'project-selector-btn__chev', text: '▾' }),
+  );
+  registerMenu(projectMenu, projectBtn);
+  registerMenu(branchMenu, branchBtn);
+
   const projectSelectorBox = el(
     'div',
     { class: 'project-selector-box', dataset: { testid: 'project-selector-box' } },
     projectMenu,
     branchMenu,
-    el(
-      'div',
-      { class: 'project-selector-bar' },
-      el(
-        'button',
-        {
-          type: 'button',
-          class: 'chipbtn project-selector-btn',
-          dataset: { testid: 'project-selector-btn' },
-          onclick: () => {
-            const willOpen = Boolean(projectMenu.hidden);
-            setMenuHidden(branchMenu, true);
-            setMenuHidden(projectMenu, !willOpen);
-          },
-        },
-        iconEl('folder', 14),
-        projectBtnLabel,
-        el('span', { class: 'project-selector-btn__chev', text: '▾' }),
-      ),
-      el(
-        'button',
-        {
-          type: 'button',
-          class: 'chipbtn project-branch-btn',
-          dataset: { testid: 'project-branch-btn' },
-          onclick: () => {
-            const willOpen = Boolean(branchMenu.hidden);
-            setMenuHidden(projectMenu, true);
-            setMenuHidden(branchMenu, !willOpen);
-          },
-        },
-        iconEl('git-branch', 13),
-        branchBtnLabel,
-        el('span', { class: 'project-selector-btn__chev', text: '▾' }),
-      ),
-    ),
+    el('div', { class: 'project-selector-bar' }, projectBtn, branchBtn),
   );
 
   const quickStarters = [
@@ -583,6 +626,7 @@ export function render(app, params) {
               if (state.nodes && state.nodes.input) {
                 state.nodes.input.value = q.prompt;
                 saveDraft(state.id || 'global', q.prompt);
+                if (state.nodes.sendBtn) state.nodes.sendBtn.disabled = Boolean(state.sending || !q.prompt.trim());
                 state.nodes.input.focus();
               }
             },
@@ -644,11 +688,13 @@ export function render(app, params) {
 
   let lastHeight = -1;
   let lastLength = -1;
+  let autosizeRaf = 0;
   const maxComposerHeight = () => {
     const viewport = typeof window !== 'undefined' && window.innerHeight ? window.innerHeight : 768;
     return Math.max(80, Math.round((viewport * COMPOSER_MAX_DVH) / 100));
   };
-  const autosize = () => {
+  const applyAutosize = () => {
+    autosizeRaf = 0;
     const length = input.value ? input.value.length : 0;
     if (length < lastLength) input.style.height = 'auto';
     lastLength = length;
@@ -657,12 +703,27 @@ export function render(app, params) {
     lastHeight = next;
     input.style.height = `${next}px`;
   };
+  const autosize = () => {
+    if (autosizeRaf) return;
+    autosizeRaf = raf(applyAutosize);
+  };
+  const debouncedSaveDraft = debounce((val) => saveDraft(state.id || 'global', val), 300);
+  state.disposers.push(() => {
+    if (autosizeRaf) {
+      cancelRaf(autosizeRaf);
+      autosizeRaf = 0;
+    }
+    debouncedSaveDraft.cancel();
+  });
 
   const sendBtn = el(
     'button',
     { class: 'sendbtn', 'aria-label': t('composer.send'), title: t('composer.send'), onclick: () => send() },
     iconEl('arrow-up', 18),
   );
+  const syncSendState = () => {
+    sendBtn.disabled = Boolean(state.sending || !input.value.trim());
+  };
   const stopBtn = el(
     'button',
     {
@@ -687,7 +748,6 @@ export function render(app, params) {
     el('span', { class: 'composer-btn-label', text: 'Améliorer' }),
   );
 
-  let speechRec = null;
   let isListening = false;
   const voiceBtn = el(
     'button',
@@ -702,6 +762,21 @@ export function render(app, params) {
     iconEl('mic', 16),
   );
 
+  function stopVoiceDictation() {
+    if (state.speechRec) {
+      try {
+        if (typeof state.speechRec.abort === 'function') state.speechRec.abort();
+        else if (typeof state.speechRec.stop === 'function') state.speechRec.stop();
+      } catch {
+        /* ignore */
+      }
+      state.speechRec = null;
+    }
+    isListening = false;
+    voiceBtn.dataset.listening = 'false';
+  }
+  state.disposers.push(stopVoiceDictation);
+
   function toggleVoiceDictation() {
     const SR =
       typeof window !== 'undefined' && (window.SpeechRecognition || window.webkitSpeechRecognition);
@@ -709,14 +784,8 @@ export function render(app, params) {
       toast(t('home.voiceUnavailable'), 'info', 2800);
       return;
     }
-    if (isListening && speechRec) {
-      try {
-        speechRec.stop();
-      } catch {
-        /* ignore */
-      }
-      isListening = false;
-      voiceBtn.dataset.listening = 'false';
+    if (isListening && state.speechRec) {
+      stopVoiceDictation();
       return;
     }
     try {
@@ -725,10 +794,13 @@ export function render(app, params) {
       rec.interimResults = false;
       rec.maxAlternatives = 1;
       rec.onresult = (ev) => {
+        if (state.speechRec !== rec) return;
         const transcript = ev.results?.[0]?.[0]?.transcript || '';
         if (transcript.trim()) {
           input.value = input.value.trim() ? `${input.value.trim()} ${transcript.trim()}` : transcript.trim();
           autosize();
+          debouncedSaveDraft(input.value);
+          syncSendState();
           input.focus();
         }
       };
@@ -739,17 +811,17 @@ export function render(app, params) {
         else toast(t('home.voiceError', { code }), 'error', 2600);
       };
       rec.onend = () => {
+        if (state.speechRec === rec) state.speechRec = null;
         isListening = false;
         voiceBtn.dataset.listening = 'false';
       };
-      speechRec = rec;
+      state.speechRec = rec;
       isListening = true;
       voiceBtn.dataset.listening = 'true';
       toast(t('home.voiceListening'), 'info', 2000);
       rec.start();
     } catch {
-      isListening = false;
-      voiceBtn.dataset.listening = 'false';
+      stopVoiceDictation();
       toast(t('home.voiceUnavailable'), 'info', 2600);
     }
   }
@@ -765,9 +837,15 @@ export function render(app, params) {
       title: 'Démarrer une nouvelle conversation vide',
       'aria-label': t('chat.newConv'),
       onclick: () => {
+        closeAllMenus();
+        debouncedSaveDraft.cancel();
+        reset({ keepNodes: true });
         app.currentId = '';
         state.id = '';
-        state.statusSig = '';
+        input.value = '';
+        clearDraft('global');
+        autosize();
+        syncSendState();
         loadLocal();
         if (location.hash !== '#/chat') app.navigate('#/chat');
         input.focus();
@@ -778,49 +856,75 @@ export function render(app, params) {
     el('span', { text: t('chat.newConv') }),
   );
 
-  /* --- Hidden file inputs for the '+' attachment menu --- */
+  /* --- Hidden file & image inputs for the '+' attachment menu --- */
   const hiddenFileInput = el('input', {
     type: 'file',
     multiple: 'multiple',
     class: 'hidden',
+    dataset: { testid: 'chat-file-input' },
     onchange: () => {
       const files = Array.from(hiddenFileInput.files || []);
       if (files.length) {
         const names = files.map((f) => `[Fichier joint : ${f.name}]`).join('\n');
         input.value = input.value ? `${input.value.trim()}\n${names}\n` : `${names}\n`;
         autosize();
+        debouncedSaveDraft(input.value);
+        syncSendState();
         input.focus();
       }
+      hiddenFileInput.value = '';
+    },
+  });
+  const hiddenImageInput = el('input', {
+    type: 'file',
+    accept: 'image/*',
+    multiple: 'multiple',
+    class: 'hidden',
+    dataset: { testid: 'chat-image-input' },
+    onchange: () => {
+      const files = Array.from(hiddenImageInput.files || []);
+      if (files.length) {
+        const names = files.map((f) => `[Image jointe : ${f.name}]`).join('\n');
+        input.value = input.value ? `${input.value.trim()}\n${names}\n` : `${names}\n`;
+        autosize();
+        debouncedSaveDraft(input.value);
+        syncSendState();
+        input.focus();
+      }
+      hiddenImageInput.value = '';
     },
   });
 
   /* --- 1) '+' Button & Unfolded Attachment Menu (left of model) --- */
   const plusMenu = el('div', {
     class: 'chat-popup-menu chat-plus-menu hidden',
+    role: 'menu',
     hidden: true,
     dataset: { testid: 'chat-plus-menu' },
   });
   const modelMenu = el('div', {
     class: 'chat-popup-menu chat-model-menu hidden',
+    role: 'menu',
     hidden: true,
     dataset: { testid: 'chat-model-menu' },
   });
 
-  function closeAllComposerMenus(except = null) {
-    for (const m of [plusMenu, modelMenu]) {
-      if (m !== except) setMenuHidden(m, true);
-    }
-  }
-
   function appendContextSnippet(snippet) {
     input.value = input.value.trim() ? `${input.value.trim()}\n${snippet} ` : `${snippet} `;
     autosize();
-    closeAllComposerMenus();
+    debouncedSaveDraft(input.value);
+    syncSendState();
+    closeAllMenus();
     input.focus();
   }
 
   append(plusMenu, [
-    el('div', { class: 'chat-popup-menu__title', text: 'Joindre au message (+)' }),
+    el(
+      'div',
+      { class: 'chat-popup-menu__head' },
+      el('div', { class: 'chat-popup-menu__title', style: { padding: '0' }, text: 'Joindre au message (+)' }),
+      makeMenuCloseBtn(),
+    ),
     el(
       'button',
       {
@@ -828,9 +932,8 @@ export function render(app, params) {
         class: 'chat-popup-menu__item',
         dataset: { plusKind: 'file' },
         onclick: () => {
-          closeAllComposerMenus();
+          closeAllMenus();
           if (typeof hiddenFileInput.click === 'function') hiddenFileInput.click();
-          appendContextSnippet('[Fichier joint]');
         },
       },
       iconEl('file', 14),
@@ -865,9 +968,8 @@ export function render(app, params) {
         class: 'chat-popup-menu__item',
         dataset: { plusKind: 'image' },
         onclick: () => {
-          closeAllComposerMenus();
-          if (typeof hiddenFileInput.click === 'function') hiddenFileInput.click();
-          appendContextSnippet('[Capture / Image]');
+          closeAllMenus();
+          if (typeof hiddenImageInput.click === 'function') hiddenImageInput.click();
         },
       },
       iconEl('image', 14),
@@ -884,14 +986,11 @@ export function render(app, params) {
       dataset: { testid: 'chat-plus-btn' },
       title: 'Joindre un fichier, dossier, image ou URL (+)',
       'aria-label': 'Joindre un fichier, dossier, image ou URL (+)',
-      onclick: () => {
-        const willOpen = Boolean(plusMenu.hidden);
-        closeAllComposerMenus(plusMenu);
-        setMenuHidden(plusMenu, !willOpen);
-      },
+      onclick: () => toggleMenu(plusMenu),
     },
     iconEl('plus', 14),
   );
+  registerMenu(plusMenu, plusBtn);
 
   /* --- 2) Model Selector (next to '+') --- */
   const savedConv = id ? getRecent(id) : null;
@@ -967,28 +1066,38 @@ export function render(app, params) {
       ),
     );
 
+    const refreshModelsBtn = el(
+      'button',
+      {
+        type: 'button',
+        class: 'btn btn--ghost btn--sm',
+        style: { padding: '0 8px', fontSize: '11px' },
+        onclick: async () => {
+          if (refreshModelsBtn.disabled) return;
+          refreshModelsBtn.disabled = true;
+          try {
+            const fetched = await ai.fetchProviderModels({ ...settings, aiProvider: currentProvider });
+            if (fetched.length) {
+              liveModelsCache[currentProvider] = fetched.slice(0, 12);
+              renderModelMenu();
+              toast(`${fetched.length} modèles récupérés via l'API`, 'ok', 1800);
+            }
+          } catch (err) {
+            toast(`${t('common.error')}: ${errMessage(err)}`, 'error', 2800);
+          } finally {
+            refreshModelsBtn.disabled = false;
+          }
+        },
+      },
+      el('span', { text: '↻ /v1/models' }),
+    );
+
     append(modelMenu, [
       el(
         'div',
-        { class: 'row row--between', style: { padding: '4px 8px 2px' } },
+        { class: 'chat-popup-menu__head' },
         el('div', { class: 'chat-popup-menu__title', style: { padding: '0' }, text: 'Fournisseurs & Modèles IA' }),
-        el(
-          'button',
-          {
-            type: 'button',
-            class: 'btn btn--ghost btn--sm',
-            style: { height: '24px', padding: '0 6px', fontSize: '11px' },
-            onclick: async () => {
-              const fetched = await ai.fetchProviderModels({ ...settings, aiProvider: currentProvider });
-              if (fetched.length) {
-                liveModelsCache[currentProvider] = fetched.slice(0, 12);
-                renderModelMenu();
-                toast(`${fetched.length} modèles récupérés via l'API`, 'ok', 1800);
-              }
-            },
-          },
-          el('span', { text: '↻ /v1/models' }),
-        ),
+        el('div', { class: 'row', style: { gap: '4px' } }, refreshModelsBtn, makeMenuCloseBtn()),
       ),
       provBar,
       ...provModels.map((m) =>
@@ -1000,7 +1109,7 @@ export function render(app, params) {
             dataset: { modelOption: m, active: String(currentModel === m) },
             onclick: () => {
               applyConversationModel(currentProvider, m);
-              closeAllComposerMenus();
+              closeAllMenus();
               renderModelMenu();
             },
           },
@@ -1016,7 +1125,7 @@ export function render(app, params) {
           class: 'chat-popup-menu__item',
           dataset: { testid: 'chat-oauth-signin-btn' },
           onclick: async () => {
-            closeAllComposerMenus();
+            closeAllMenus();
             const oauthUrl = await ai.buildProviderOAuthUrl(currentProvider);
             if (typeof window !== 'undefined' && typeof window.open === 'function') {
               window.open(oauthUrl, '_blank', 'noopener');
@@ -1034,7 +1143,7 @@ export function render(app, params) {
           class: 'chat-popup-menu__item',
           dataset: { testid: 'chat-settings-effort-link' },
           onclick: () => {
-            closeAllComposerMenus();
+            closeAllMenus();
             app.navigate('#/settings');
           },
         },
@@ -1052,15 +1161,47 @@ export function render(app, params) {
       class: 'chipbtn chat-model-btn',
       dataset: { testid: 'chat-model-btn' },
       title: 'Choisir le modèle IA',
-      onclick: () => {
-        const willOpen = Boolean(modelMenu.hidden);
-        closeAllComposerMenus(modelMenu);
-        setMenuHidden(modelMenu, !willOpen);
-      },
+      onclick: () => toggleMenu(modelMenu),
     },
     modelBtnLabel,
     el('span', { text: '▾' }),
   );
+  registerMenu(modelMenu, modelBtn);
+
+  // Fermeture globale des 4 menus sur clic extérieur (pointerdown) ou Escape
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    const onOutsidePointer = (ev) => {
+      if (!hasOpenMenu()) return;
+      const target = ev && ev.target;
+      if (!target) return;
+      for (const { menu, btn } of menuRegistry) {
+        if ((menu && typeof menu.contains === 'function' && menu.contains(target)) || (btn && typeof btn.contains === 'function' && btn.contains(target))) {
+          return;
+        }
+      }
+      closeAllMenus();
+    };
+    const onMenuEscape = (ev) => {
+      if (ev && ev.key === 'Escape' && hasOpenMenu()) {
+        ev.preventDefault?.();
+        const activeEntry = menuRegistry.find((e) => !e.menu.hidden);
+        closeAllMenus();
+        if (activeEntry && activeEntry.btn && typeof activeEntry.btn.focus === 'function') {
+          try {
+            activeEntry.btn.focus({ preventScroll: true });
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    };
+    document.addEventListener('pointerdown', onOutsidePointer);
+    document.addEventListener('keydown', onMenuEscape);
+    state.disposers.push(() => {
+      document.removeEventListener('pointerdown', onOutsidePointer);
+      document.removeEventListener('keydown', onMenuEscape);
+    });
+  }
 
   state.nodes.input = input;
   state.nodes.sendBtn = sendBtn;
@@ -1072,6 +1213,7 @@ export function render(app, params) {
     'div',
     { class: 'composer' },
     hiddenFileInput,
+    hiddenImageInput,
     plusMenu,
     modelMenu,
     input,
@@ -1101,10 +1243,12 @@ export function render(app, params) {
     input.value = initialDraft;
     autosize();
   }
+  syncSendState();
 
   input.addEventListener('input', () => {
     autosize();
-    saveDraft(state.id || 'global', input.value);
+    debouncedSaveDraft(input.value);
+    syncSendState();
   });
   input.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.altKey) {
@@ -1130,17 +1274,26 @@ export function render(app, params) {
     },
     { passive: true },
   );
+  state.disposers.push(() => {
+    if (scrollFrame) {
+      cancelRaf(scrollFrame);
+      scrollFrame = 0;
+    }
+  });
 
   /* ------------------------------------------------------------- actions --- */
 
   async function send() {
-    const text = input.value.trim();
+    const rawText = input.value;
+    const text = rawText.trim();
     if (!text || state.sending) return;
     const gen = state.gen;
     state.sending = true;
+    debouncedSaveDraft.cancel();
     input.value = '';
     clearDraft(state.id || 'global');
     autosize();
+    syncSendState();
 
     // 1) Conversation PC existante
     if (isPcConv()) {
@@ -1153,9 +1306,17 @@ export function render(app, params) {
         poll(); // récupère tout de suite l'écho du message
       } catch (err) {
         if (gen !== state.gen) return;
+        if (!err || !err.queuedOffline) {
+          input.value = rawText;
+          saveDraft(state.id || 'global', rawText);
+          autosize();
+        }
         toast(`${t('common.error')}: ${errMessage(err)}`, 'error', 4000);
       } finally {
-        if (gen === state.gen) state.sending = false;
+        if (gen === state.gen) {
+          state.sending = false;
+          syncSendState();
+        }
       }
       return;
     }
@@ -1225,6 +1386,7 @@ export function render(app, params) {
       saveLocalConv(curApp, state.id, convTitle, state.events, 'finished');
       if (gen === state.gen) {
         state.sending = false;
+        syncSendState();
         paint();
         safeScrollBottom(true);
       }
@@ -1286,6 +1448,11 @@ export function render(app, params) {
         paintStatus();
         return;
       }
+      if (!err || !err.queuedOffline) {
+        input.value = rawText;
+        saveDraft(state.id || 'global', rawText);
+        autosize();
+      }
       const msg = errMessage(err);
       state.events.push({
         id: `e-${Date.now()}-${state.events.length}`,
@@ -1301,7 +1468,10 @@ export function render(app, params) {
       safeScrollBottom(true);
     } finally {
       releaseController(ctrl);
-      if (gen === state.gen) state.sending = false;
+      if (gen === state.gen) {
+        state.sending = false;
+        syncSendState();
+      }
     }
   }
 
@@ -1325,6 +1495,7 @@ export function render(app, params) {
       if (!text) throw new Error(tk('composer.enhanceEmpty', 'réponse vide', 'empty answer'));
       input.value = text;
       autosize();
+      syncSendState();
       input.focus();
     } catch (err) {
       if (gen !== state.gen) return;
@@ -1334,6 +1505,7 @@ export function render(app, params) {
       try {
         input.value = ai.localEnhance(draft);
         autosize();
+        syncSendState();
         input.focus();
         applied = true;
       } catch {
@@ -1402,10 +1574,41 @@ export function render(app, params) {
   return root;
 }
 
+export function onBack() {
+  if (typeof state.hasOpenMenu === 'function' && state.hasOpenMenu()) {
+    if (typeof state.closeAllMenus === 'function') state.closeAllMenus();
+    return true;
+  }
+  return false;
+}
+
+function runDisposers() {
+  const list = state.disposers.splice(0);
+  for (const fn of list) {
+    try {
+      fn();
+    } catch {
+      /* ignore */
+    }
+  }
+  if (state.speechRec) {
+    try {
+      if (typeof state.speechRec.abort === 'function') state.speechRec.abort();
+      else if (typeof state.speechRec.stop === 'function') state.speechRec.stop();
+    } catch {
+      /* ignore */
+    }
+    state.speechRec = null;
+  }
+  state.closeAllMenus = null;
+  state.hasOpenMenu = null;
+}
+
 export function destroy() {
   if (state.timer) clearInterval(state.timer);
   state.timer = null;
   abortAll();
+  runDisposers();
   state.gen += 1; // toute réponse encore en vol est désormais périmée
   state.nodes = null;
   state.items = new Map();
@@ -1419,10 +1622,16 @@ export function destroy() {
   state.sending = false;
 }
 
-function reset() {
+function reset({ keepNodes = false } = {}) {
   if (state.timer) clearInterval(state.timer);
   state.timer = null;
   abortAll();
+  if (!keepNodes) runDisposers();
+  if (keepNodes && state.items) {
+    for (const entry of state.items.values()) {
+      if (entry && entry.node && entry.node.parentNode) entry.node.parentNode.removeChild(entry.node);
+    }
+  }
   state.gen += 1;
   state.polling = false;
   state.loading = false;
@@ -1444,7 +1653,7 @@ function reset() {
   state.items = new Map();
   state.folds = new Map();
   state.extraWindow = 0;
-  state.nodes = null;
+  if (!keepNodes) state.nodes = null;
 }
 
 /* ---------------------------------------------------------------- réseau --- */
@@ -1541,7 +1750,15 @@ async function poll() {
 async function loadEarlier() {
   const app = state.app;
   const nodes = state.nodes;
-  if (!app || !app.pc || !nodes || state.loadingEarlier) return; // verrou anti-double-tap
+  if (!nodes || state.loadingEarlier) return; // verrou anti-double-tap
+  const currentWindow = Math.min(VIRTUAL_WINDOW_SIZE + state.extraWindow, MAX_NODES);
+  if (state.events.length > currentWindow && currentWindow < MAX_NODES) {
+    state.extraWindow = Math.min(state.extraWindow + VIRTUAL_WINDOW_SIZE, MAX_NODES - VIRTUAL_WINDOW_SIZE);
+    state.autoScroll = false;
+    paint();
+    return;
+  }
+  if (!app || !app.pc) return;
   const from = Math.max(0, state.start - PAGE);
   const limit = state.start - from;
   if (limit <= 0) {
@@ -1686,7 +1903,7 @@ function sameItem(a, b) {
 function paint() {
   const nodes = state.nodes;
   if (!nodes) return;
-  const { thread, earlierBtn, emptyNode, errorNode } = nodes;
+  const { thread, earlierBtn, emptyNode, errorNode, errorText } = nodes;
 
   const items = toViewItems(state.events);
   const keys = [];
@@ -1701,8 +1918,8 @@ function paint() {
   // l'état déplié des items disparus n'a plus de sens
   for (const key of [...state.folds.keys()]) if (!byKey.has(key)) state.folds.delete(key);
 
-  // 1) libère les nœuds sortis de la fenêtre (plafond DOM) ou disparus
-  const windowSize = MAX_NODES + state.extraWindow;
+  // 1) libère les nœuds sortis de la fenêtre (virtualisation initiale VIRTUAL_WINDOW_SIZE) ou disparus
+  const windowSize = Math.min(VIRTUAL_WINDOW_SIZE + state.extraWindow, MAX_NODES);
   const from = Math.max(0, keys.length - windowSize);
   const visible = new Set(keys.slice(from));
   for (const [key, entry] of state.items) {
@@ -1733,9 +1950,9 @@ function paint() {
   }
 
   // 3) boutons et états vides
-  earlierBtn.classList.toggle('hidden', !state.hasEarlier);
+  earlierBtn.classList.toggle('hidden', !state.hasEarlier && from === 0);
   emptyNode.classList.toggle('hidden', keys.length > 0 || Boolean(state.fatalError));
-  if (state.fatalError) errorText.textContent = `${t('common.error')}: ${state.fatalError}`;
+  if (state.fatalError && errorText) errorText.textContent = `${t('common.error')}: ${state.fatalError}`;
   errorNode.classList.toggle('hidden', !state.fatalError);
 
   paintStatus();
@@ -1861,7 +2078,24 @@ function renderItem(item, key) {
     return el(
       'div',
       { class: 'msg msg--agent' },
-      el('div', { class: 'msg__label' }, el('span', { text: t('chat.assistant') })),
+      el(
+        'div',
+        { class: 'msg__label' },
+        el('span', { text: t('chat.assistant') }),
+        el('span', { class: 'spacer' }),
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'iconbtn iconbtn--sm',
+            dataset: { action: 'copy-assistant' },
+            title: t('chat.copy'),
+            'aria-label': t('chat.copy'),
+            onclick: () => copyLater(item.text),
+          },
+          iconEl('copy', 13),
+        ),
+      ),
       body,
     );
   }

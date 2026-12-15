@@ -398,3 +398,103 @@ test('(g) un double clic sur Enregistrer ne produit qu’un seul commit', async 
   release({ commit: { sha: 'c0ffee' } });
   await wait(40);
 });
+
+/* ------------------------------ (h) onglet repos sans dépôt configuré ----- */
+
+test('(h) l’onglet repos fonctionne sans dépôt configuré et l’état vide propose « Choisir un dépôt »', async (t) => {
+  const { window, document, restore } = await bootDom();
+  t.after(restore);
+  const mod = await loadScreen();
+  const { app } = makeApp({
+    settings: { ...makeApp().app.settings, githubRepo: '' },
+  });
+  app.gh.repos = async () => [
+    { full: 'MyMasha/mashflow', defaultBranch: 'main', private: false, language: 'JavaScript', updatedAt: ISO, description: 'App' },
+  ];
+
+  const root = await mount(document, mod, app, 'tab=tasks');
+  const pickBtn = root.querySelector('[data-action="pick-repo"]');
+  assert.ok(pickBtn, 'bouton direct « Choisir un dépôt » dans l’état vide');
+
+  pickBtn.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+  await wait(60);
+  assert.ok(/MyMasha\/mashflow/.test(root.textContent), 'l’onglet repos liste les dépôts même sans githubRepo configuré');
+});
+
+/* ---------------- (i) navigation #/chat?id=, confirmations et verrous ----- */
+
+test('(i) solve-issue navigue vers #/chat?id= avec content, merge/cancel demandent confirmation et Stop est masqué si terminé', async (t) => {
+  const { window, document, restore } = await bootDom();
+  t.after(restore);
+  const mod = await loadScreen();
+  const { app, calls } = makeApp();
+  let mergeCalls = 0;
+  let cancelCalls = 0;
+  let rerunCalls = 0;
+  app._issues = [issueFixture(7)];
+  app._runs = [
+    runFixture({ id: 501, status: 'completed', conclusion: 'success' }),
+    runFixture({ id: 502, status: 'in_progress', conclusion: '' }),
+  ];
+  app.gh.pulls = async () => [{ number: 12, title: 'Fix UI', head: 'fix', base: 'main', user: 'alice' }];
+  app.gh.mergePullRequest = async () => {
+    mergeCalls += 1;
+    return { merged: true };
+  };
+  app.gh.cancelRun = async () => {
+    cancelCalls += 1;
+    return null;
+  };
+  app.gh.rerunWorkflow = async () => {
+    rerunCalls += 1;
+    await wait(40);
+    return null;
+  };
+
+  // 1) solve-issue utilise #/chat?id= et content
+  const rootIssues = await mount(document, mod, app, 'tab=issues');
+  rootIssues.querySelector('[data-action="solve-issue"]').click();
+  await wait(20);
+  assert.ok(calls.navigate.at(-1)?.startsWith('#/chat?id='), 'navigation vers #/chat?id= (et plus #/c/)');
+  const saved = JSON.parse(window.localStorage.getItem('mashflow.mobile.recent.v1') || '[]');
+  assert.ok(saved[0]?.messages?.[0]?.content, 'le message utilise la clé content');
+
+  // 2) merge PR demande confirmation via sheet (Annuler ne fusionne pas, Confirmer fusionne)
+  document.getElementById('screen').replaceChildren();
+  const rootPulls = await mount(document, mod, app, 'tab=pulls');
+  rootPulls.querySelector('[data-action="merge-pr"]').click();
+  const sheet = document.getElementById('sheet');
+  assert.equal(sheet.dataset.open, 'true', 'sheet de confirmation ouverte avant merge');
+  assert.equal(mergeCalls, 0, 'aucun merge avant confirmation');
+  sheet.querySelector('[data-action="confirm-cancel"]').click();
+  assert.equal(mergeCalls, 0, 'Annuler ne déclenche pas de merge');
+
+  rootPulls.querySelector('[data-action="merge-pr"]').click();
+  sheet.querySelector('[data-action="confirm-ok"]').click();
+  await wait(40);
+  assert.equal(mergeCalls, 1, 'Confirmer exécute mergePullRequest une fois');
+
+  // 3) Run terminé : Stop masqué ; run actif : Stop présent avec confirmation + rerun verrouillé
+  document.getElementById('screen').replaceChildren();
+  const rootRuns = await mount(document, mod, app, 'tab=runs');
+  rootRuns.querySelector('[data-run="501"]').click();
+  assert.equal(sheet.querySelector('[data-action="cancel-run"]'), null, 'Stop masqué quand st.done === true');
+
+  const rerunBtn = sheet.querySelector('[data-action="rerun-workflow"]');
+  rerunBtn.click();
+  rerunBtn.click();
+  await wait(60);
+  assert.equal(rerunCalls, 1, 'verrou anti-spam sur rerun-workflow');
+
+  document.getElementById('sheet-close').click();
+  rootRuns.querySelector('[data-run="502"]').click();
+  const cancelBtn = sheet.querySelector('[data-action="cancel-run"]');
+  assert.ok(cancelBtn, 'Stop visible pour un run en cours');
+  cancelBtn.click();
+  assert.equal(cancelCalls, 0, 'cancelRun attend la confirmation');
+  sheet.querySelector('[data-action="confirm-ok"]').click();
+  await wait(40);
+  assert.equal(cancelCalls, 1, 'cancelRun exécuté après confirmation');
+
+  mod.destroy();
+});

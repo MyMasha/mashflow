@@ -5,7 +5,7 @@
  *   - Les réglages experts sont rangés dans un tiroir replié « Options avancées ».
  */
 
-import { el, clear, iconEl, toast } from '../dom.js';
+import { el, clear, iconEl, toast, openConfirmSheet } from '../dom.js';
 import * as i18n from '../../lib/i18n.js';
 import { debounce } from '../../lib/format.js';
 import {
@@ -127,10 +127,16 @@ export function render(app) {
       type: 'button',
       dataset: { testid: 'settings-ota-hotreload' },
       onclick: async () => {
+        if (hotReloadBtn.disabled) return;
         hotReloadBtn.disabled = true;
-        const r = await updater.hotReloadWebBundle();
-        hotReloadBtn.disabled = false;
-        if (r && r.ok) toast('Bundle web rechargé à chaud (OTA)', 'ok', 2000);
+        try {
+          const r = await updater.hotReloadWebBundle(app.settings, { reload: true });
+          if (r && r.ok) toast('Bundle web rechargé à chaud (OTA)', 'ok', 2000);
+        } catch (err) {
+          toast(`${t('common.error')}: ${err && err.message ? err.message : err}`, 'error', 3600);
+        } finally {
+          hotReloadBtn.disabled = false;
+        }
       },
     },
     iconEl('zap', 12),
@@ -191,11 +197,18 @@ export function render(app) {
         checkBtn.disabled = true;
         updateStatus.hidden = false;
         updateStatus.textContent = t('settings.updateChecking');
-        const token = app.settings.githubToken || updater.defaultUpdateToken();
-        const res = await updater.checkForUpdate({ ...app.settings, githubToken: token });
-        checkBtn.disabled = false;
-        if (res && res.ok) silent({ lastUpdateCheck: Date.now() });
-        paintUpdate(res);
+        try {
+          const token = app.settings.githubToken || updater.defaultUpdateToken();
+          const res = await updater.checkForUpdate({ ...app.settings, githubToken: token });
+          if (res && res.ok) silent({ lastUpdateCheck: Date.now() });
+          paintUpdate(res);
+        } catch (err) {
+          const msg = err && err.message ? err.message : String(err);
+          updateStatus.textContent = t('settings.updateError', { error: msg });
+          toast(`${t('common.error')}: ${msg}`, 'error', 3600);
+        } finally {
+          checkBtn.disabled = false;
+        }
       },
     },
     iconEl('refresh', 13),
@@ -297,12 +310,21 @@ export function render(app) {
     type: 'button',
     text: t('settings.pasteKey'),
     onclick: async () => {
+      let denied = false;
       let clip = readClipboardText() || '';
-      if (!clip && typeof navigator !== 'undefined' && navigator.clipboard) {
-        clip = await navigator.clipboard.readText().catch(() => '');
+      if (!clip && typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+        try {
+          clip = await navigator.clipboard.readText();
+        } catch {
+          denied = true;
+          clip = '';
+        }
       }
       const clean = normalizeKey(clip);
-      if (!clean) return;
+      if (!clean) {
+        toast(denied ? 'Accès au presse-papiers refusé' : 'Presse-papiers vide', 'info', 2200);
+        return;
+      }
       ghTokenInput.value = clean;
       silent({ githubToken: clean });
       toast(t('settings.saved'), 'ok', 1600);
@@ -343,6 +365,7 @@ export function render(app) {
         type: 'button',
         onclick: async (e) => {
           const btn = e.currentTarget;
+          if (btn.disabled) return;
           btn.disabled = true;
           try {
             const user = await app.gh.user();
@@ -360,6 +383,14 @@ export function render(app) {
   ]);
 
   /* --- Onglet 3 : PC (Connexion directe + Options avancées repliées) --- */
+  const pcStatusTxt = el('span', { class: 'pill__txt', text: app.mode === 'pc' ? t('common.pcOnline') : t('common.pcOffline') });
+  const pcStatusPill = el('span', { class: `pill ${app.mode === 'pc' ? 'pill--green' : ''}`, dataset: { testid: 'settings-pc-status' } }, pcStatusTxt);
+  const syncPcStatusPill = (connected) => {
+    const isOnline = typeof connected === 'boolean' ? connected : app.mode === 'pc';
+    pcStatusPill.className = `pill ${isOnline ? 'pill--green' : ''}`;
+    pcStatusTxt.textContent = isOnline ? t('common.pcOnline') : t('common.pcOffline');
+  };
+
   addSection('pc', 'monitor', t('settings.connection'), [
     field(
       t('settings.mode'),
@@ -373,8 +404,14 @@ export function render(app) {
         async (v) => {
           silent({ mode: v });
           if (typeof app.connect !== 'function') return;
-          const ok = await app.connect({ quiet: true });
-          toast(ok ? t('common.pcOnline') : t('common.pcOffline'), ok ? 'ok' : 'info', 2400);
+          try {
+            const ok = await app.connect({ quiet: true });
+            syncPcStatusPill(ok);
+            toast(ok ? t('common.pcOnline') : t('common.pcOffline'), ok ? 'ok' : 'info', 2400);
+          } catch (err) {
+            syncPcStatusPill(false);
+            toast(`${t('common.error')}: ${err && err.message ? err.message : err}`, 'error', 3000);
+          }
         },
       ),
     ),
@@ -398,12 +435,18 @@ export function render(app) {
         {
           class: 'btn btn--sm',
           type: 'button',
+          dataset: { action: 'test-pc' },
           onclick: async (e) => {
             const btn = e.currentTarget;
+            if (btn.disabled) return;
             btn.disabled = true;
             try {
               const ok = await app.connect({ quiet: true });
+              syncPcStatusPill(ok);
               toast(ok ? `${t('common.pcOnline')} — ${app.pcHealth?.host || ''}` : t('live.offline'), ok ? 'ok' : 'error', 3000);
+            } catch (err) {
+              syncPcStatusPill(false);
+              toast(`${t('common.error')}: ${err && err.message ? err.message : err}`, 'error', 3000);
             } finally {
               btn.disabled = false;
             }
@@ -412,11 +455,7 @@ export function render(app) {
         iconEl('monitor', 15),
         t('settings.testPc'),
       ),
-      el(
-        'span',
-        { class: `pill ${app.mode === 'pc' ? 'pill--green' : ''}` },
-        el('span', { class: 'pill__txt', text: app.mode === 'pc' ? t('common.pcOnline') : t('common.pcOffline') }),
-      ),
+      pcStatusPill,
     ),
     moreDrawer(`${t('settings.agent')} & ${t('settings.stream')}`, [
       el(
@@ -505,8 +544,13 @@ function aiRows(app, silent, s, heroBadge) {
 
   const status = el('div', { class: 'field__hint' });
 
+  let claudeExchanging = false;
+  let lastClaudeCode = '';
   const tryExchangeClaudeCodeIfNeeded = async (cleanVal) => {
     if ((provider === 'anthropic' || provider === 'claude') && ai.looksLikeClaudeOAuthCode(cleanVal)) {
+      if (claudeExchanging || cleanVal === lastClaudeCode) return true;
+      claudeExchanging = true;
+      lastClaudeCode = cleanVal;
       status.textContent = 'Échange du code OAuth Claude.ai en cours…';
       try {
         const token = await ai.exchangeClaudeOAuthCode(cleanVal);
@@ -516,9 +560,12 @@ function aiRows(app, silent, s, heroBadge) {
         toast('Compte Claude connecté via OAuth ✓', 'ok', 2400);
         return true;
       } catch (err) {
+        lastClaudeCode = '';
         status.textContent = `Échec OAuth Claude : ${err.message || err}`;
         toast(`Échec OAuth Claude : ${err.message || err}`, 'error', 3600);
         return false;
+      } finally {
+        claudeExchanging = false;
       }
     }
     return false;
@@ -562,12 +609,21 @@ function aiRows(app, silent, s, heroBadge) {
     type: 'button',
     text: t('settings.pasteKey'),
     onclick: async () => {
+      let denied = false;
       let clip = readClipboardText() || '';
-      if (!clip && typeof navigator !== 'undefined' && navigator.clipboard) {
-        clip = await navigator.clipboard.readText().catch(() => '');
+      if (!clip && typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+        try {
+          clip = await navigator.clipboard.readText();
+        } catch {
+          denied = true;
+          clip = '';
+        }
       }
       const clean = normalizeKey(clip);
-      if (!clean) return;
+      if (!clean) {
+        toast(denied ? 'Accès au presse-papiers refusé' : 'Presse-papiers vide', 'info', 2200);
+        return;
+      }
       if (await tryExchangeClaudeCodeIfNeeded(clean)) return;
       keyNode.value = clean;
       silent({ aiApiKey: clean });
@@ -584,10 +640,18 @@ function aiRows(app, silent, s, heroBadge) {
       type: 'button',
       dataset: { testid: 'settings-oauth-btn', provider },
       onclick: async () => {
-        const info = ai.providerAuthInfo(provider);
-        const oauthUrl = await ai.buildProviderOAuthUrl(provider);
-        openExternalUrl(oauthUrl);
-        toast(`Ouverture de ${info.labelFr}…`, 'info', 2800);
+        if (oauthBtn.disabled) return;
+        oauthBtn.disabled = true;
+        try {
+          const info = ai.providerAuthInfo(provider);
+          const oauthUrl = await ai.buildProviderOAuthUrl(provider);
+          openExternalUrl(oauthUrl);
+          toast(`Ouverture de ${info.labelFr}…`, 'info', 2800);
+        } catch (err) {
+          toast(`${t('common.error')}: ${err && err.message ? err.message : err}`, 'error', 3600);
+        } finally {
+          oauthBtn.disabled = false;
+        }
       },
     },
     iconEl('globe', 14),
@@ -603,19 +667,24 @@ function aiRows(app, silent, s, heroBadge) {
       onclick: async () => {
         if (fetchModelsBtn.disabled) return;
         fetchModelsBtn.disabled = true;
-        const cleanKey = normalizeKey(keyNode.value);
-        const list = await ai.fetchProviderModels({
-          ...app.settings,
-          aiProvider: provider,
-          aiApiKey: cleanKey,
-        });
-        fetchModelsBtn.disabled = false;
-        if (list.length) {
-          fetchedModelsByProvider[provider] = list.slice(0, 14);
-          rebuildModelChips();
-          toast(`${list.length} modèles récupérés via l'API`, 'ok', 2000);
-        } else {
-          toast('Aucun modèle supplémentaire renvoyé par l’API', 'info', 2200);
+        try {
+          const cleanKey = normalizeKey(keyNode.value);
+          const list = await ai.fetchProviderModels({
+            ...app.settings,
+            aiProvider: provider,
+            aiApiKey: cleanKey,
+          });
+          if (list.length) {
+            fetchedModelsByProvider[provider] = list.slice(0, 14);
+            rebuildModelChips();
+            toast(`${list.length} modèles récupérés via l'API`, 'ok', 2000);
+          } else {
+            toast('Aucun modèle supplémentaire renvoyé par l’API', 'info', 2200);
+          }
+        } catch (err) {
+          toast(`${t('common.error')}: ${err && err.message ? err.message : err}`, 'error', 3600);
+        } finally {
+          fetchModelsBtn.disabled = false;
         }
       },
     },
@@ -716,15 +785,23 @@ function aiRows(app, silent, s, heroBadge) {
       testBtn.textContent = t('settings.aiTesting');
       status.classList.remove('dim');
       status.textContent = t('settings.aiTesting');
-      const res = await ai.testKey(current);
-      testBtn.disabled = false;
-      testBtn.textContent = t('settings.aiTest');
-      if (res.ok) {
-        status.textContent = t('settings.aiOk', { model: res.model, ms: res.ms });
-        toast(t('settings.aiOk', { model: res.model, ms: res.ms }), 'ok', 2600);
-      } else {
-        status.textContent = t('settings.aiFail', { error: res.error || '?' });
-        toast(t('settings.aiFail', { error: res.error || '?' }), 'error', 3800);
+      try {
+        const res = await ai.testKey(current);
+        if (res && res.ok) {
+          status.textContent = t('settings.aiOk', { model: res.model, ms: res.ms });
+          toast(t('settings.aiOk', { model: res.model, ms: res.ms }), 'ok', 2600);
+        } else {
+          const errText = (res && res.error) || '?';
+          status.textContent = t('settings.aiFail', { error: errText });
+          toast(t('settings.aiFail', { error: errText }), 'error', 3800);
+        }
+      } catch (err) {
+        const errText = err && err.message ? err.message : String(err);
+        status.textContent = t('settings.aiFail', { error: errText });
+        toast(t('settings.aiFail', { error: errText }), 'error', 3800);
+      } finally {
+        testBtn.disabled = false;
+        testBtn.textContent = t('settings.aiTest');
       }
     },
   });
@@ -851,13 +928,17 @@ function backupRows(app) {
       type: 'button',
       dataset: { testid: 'settings-backup-enc-export' },
       onclick: async () => {
+        if (encExportBtn.disabled) return;
+        encExportBtn.disabled = true;
         const pass = encPassInput.value.trim() || 'mashflow-default-key';
         try {
           const payload = await exportEncryptedBackup(app.settings, pass);
           copyText(payload);
           toast('Sauvegarde chiffrée AES-256 copiée 🔐', 'ok', 2200);
         } catch (err) {
-          toast(`Erreur export chiffré : ${err.message}`, 'error', 3000);
+          toast(`Erreur export chiffré : ${err && err.message ? err.message : err}`, 'error', 3000);
+        } finally {
+          encExportBtn.disabled = false;
         }
       },
     },
@@ -872,18 +953,26 @@ function backupRows(app) {
       type: 'button',
       dataset: { testid: 'settings-backup-enc-import' },
       onclick: async () => {
+        if (encImportBtn.disabled) return;
+        encImportBtn.disabled = true;
         const pass = encPassInput.value.trim() || 'mashflow-default-key';
-        let clip = readClipboardText() || '';
-        if (!clip && typeof navigator !== 'undefined' && navigator.clipboard) {
-          clip = await navigator.clipboard.readText().catch(() => '');
+        try {
+          let clip = readClipboardText() || '';
+          if (!clip && typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+            clip = await navigator.clipboard.readText().catch(() => '');
+          }
+          const restored = await importEncryptedBackup(clip, pass);
+          if (!restored) {
+            toast('Sauvegarde chiffrée invalide ou mot de passe erroné', 'error', 3200);
+            return;
+          }
+          app.setSettings(restored, { silent: true, rerender: 'route' });
+          toast('Sauvegarde chiffrée restaurée 🔓', 'ok', 2400);
+        } catch (err) {
+          toast(`Erreur import chiffré : ${err && err.message ? err.message : err}`, 'error', 3200);
+        } finally {
+          encImportBtn.disabled = false;
         }
-        const restored = await importEncryptedBackup(clip, pass);
-        if (!restored) {
-          toast('Sauvegarde chiffrée invalide ou mot de passe erroné', 'error', 3200);
-          return;
-        }
-        app.setSettings(restored, { silent: true, rerender: 'route' });
-        toast('Sauvegarde chiffrée restaurée 🔓', 'ok', 2400);
       },
     },
     iconEl('key', 12),
@@ -893,10 +982,20 @@ function backupRows(app) {
   const resetBtn = el('button', {
     class: 'btn btn--danger btn--sm',
     type: 'button',
+    dataset: { testid: 'settings-backup-reset' },
     text: t('settings.backupReset'),
     onclick: () => {
-      app.setSettings({ aiApiKey: '', bridgeToken: '', githubToken: '' }, { silent: true });
-      toast(t('settings.backupResetDone'), 'ok', 2400);
+      openConfirmSheet({
+        title: t('settings.backupReset'),
+        message: 'Effacer les clés API, jetons GitHub (personnel & organisation) et code d’appairage PC ?',
+        confirmLabel: 'Effacer les clés',
+        cancelLabel: 'Annuler',
+        danger: true,
+        onConfirm: () => {
+          app.setSettings({ aiApiKey: '', bridgeToken: '', githubToken: '', githubOrgToken: '' }, { silent: true });
+          toast(t('settings.backupResetDone'), 'ok', 2400);
+        },
+      });
     },
   });
 

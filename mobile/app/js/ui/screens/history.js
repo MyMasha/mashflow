@@ -33,6 +33,7 @@ const pending = new Set();
 /** Debounce de recherche de l'écran courant (annulé dans `destroy`). */
 let pendingPaint = null;
 let applySidebarState = null;
+let escListener = null;
 
 export function setSidebarOpen(open) {
   ui.sidebarOpen = Boolean(open);
@@ -43,9 +44,18 @@ export function isSidebarOpen() {
   return Boolean(ui.sidebarOpen);
 }
 
+export function onBack() {
+  if (ui.sidebarOpen) {
+    setSidebarOpen(false);
+    return true;
+  }
+  return false;
+}
+
 export function render(app) {
   // l'écran repart toujours de son état par défaut : un filtre laissé sur
   // « Archivées » ne doit pas suivre l'utilisateur d'une navigation à l'autre
+  destroy();
   resetFilters();
 
   const root = el('div', {
@@ -114,19 +124,42 @@ export function render(app) {
     autocorrect: 'off',
     spellcheck: 'false',
   });
+  const clearSearchBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'iconbtn iconbtn--sm',
+      dataset: { action: 'clear-search' },
+      title: 'Effacer',
+      'aria-label': 'Effacer la recherche',
+      hidden: !ui.query,
+      onclick: () => {
+        search.value = '';
+        ui.query = '';
+        clearSearchBtn.hidden = true;
+        repaintSoon.cancel();
+        paint();
+        search.focus();
+      },
+    },
+    iconEl('x', 15),
+  );
   // 220 ms : la liste n'est reconstruite qu'une fois la frappe posée
   const repaintSoon = debounce(() => paint(), 220);
   pendingPaint = repaintSoon;
   search.addEventListener('input', () => {
     ui.query = search.value;
+    clearSearchBtn.hidden = !search.value;
     repaintSoon();
   });
   // touche « rechercher » du clavier Android : on n'attend pas le debounce
   search.addEventListener('search', () => {
+    ui.query = search.value;
+    clearSearchBtn.hidden = !search.value;
     repaintSoon.cancel();
     paint();
   });
-  historyPane.appendChild(el('div', { class: 'searchbar' }, iconEl('search', 16), search));
+  historyPane.appendChild(el('div', { class: 'searchbar' }, iconEl('search', 16), search, clearSearchBtn));
 
   const seg = el('div', { class: 'segmented', style: { marginTop: '8px' } });
   const filters = [
@@ -165,25 +198,37 @@ export function render(app) {
   const sidebarScrim = el('div', {
     class: 'project-sidebar-scrim',
     dataset: { open: 'false' },
+    'aria-hidden': 'true',
     onclick: () => setSidebarOpen(false),
   });
+  const sidebarCloseBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'iconbtn',
+      dataset: { action: 'close-sidebar' },
+      style: { minWidth: '44px', minHeight: '44px' },
+      title: 'Fermer',
+      'aria-label': 'Fermer le panneau Projets',
+      onclick: () => setSidebarOpen(false),
+    },
+    iconEl('x', 18),
+  );
   const sidebar = el(
     'aside',
     {
       class: 'project-sidebar',
+      role: 'dialog',
+      'aria-modal': 'true',
+      tabindex: '-1',
       dataset: { open: 'false' },
       'aria-label': t('history.sidebarTitle'),
     },
     el(
       'div',
-      { class: 'row', style: { justifyContent: 'space-between', marginBottom: '10px' } },
+      { class: 'row', style: { justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' } },
       el('div', { style: { fontWeight: '600', fontSize: '15px' }, text: t('history.sidebarTitle') }),
-      el(
-        'button',
-        { class: 'btn btn--sm', onclick: () => setSidebarOpen(false) },
-        iconEl('history', 14),
-        el('span', { text: t('history.viewHistory') }),
-      ),
+      sidebarCloseBtn,
     ),
     el(
       'button',
@@ -274,6 +319,16 @@ export function render(app) {
     sideBtn.dataset.active = String(open);
   };
 
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    escListener = (ev) => {
+      if (ev && ev.key === 'Escape' && ui.sidebarOpen) {
+        ev.preventDefault?.();
+        setSidebarOpen(false);
+      }
+    };
+    document.addEventListener('keydown', escListener);
+  }
+
   /* --- Gestes Swipe : Swipe Gauche -> Sidebar | Swipe Droite -> Histoire --- */
   let startX = null;
   let startY = null;
@@ -309,10 +364,9 @@ export function render(app) {
       setSidebarOpen(false);
     }
   };
+  // Un seul jeu d'écouteurs tactiles (plus de doublon touch* + pointer*)
   root.addEventListener('touchstart', onStart, { passive: true });
   root.addEventListener('touchend', onEnd, { passive: true });
-  root.addEventListener('pointerdown', onStart);
-  root.addEventListener('pointerup', onEnd);
 
   paint();
 
@@ -593,6 +647,10 @@ export function destroy() {
   if (pendingPaint) {
     pendingPaint.cancel();
     pendingPaint = null;
+  }
+  if (escListener && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+    document.removeEventListener('keydown', escListener);
+    escListener = null;
   }
   applySidebarState = null;
 }

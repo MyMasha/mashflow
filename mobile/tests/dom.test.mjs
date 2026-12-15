@@ -134,7 +134,7 @@ test('command palette opens, filters and closes', async (t) => {
   const input = document.querySelector('#palette-input');
   input.value = 'github';
   input.dispatchEvent(new window.Event('input'));
-  await wait(20);
+  await wait(160);
   const filtered = [...document.querySelectorAll('#palette-list .palette__item')].map((n) => n.textContent);
   assert.ok(filtered.length >= 1 && filtered.every((l) => /github/i.test(l)), 'palette filters on the query');
 
@@ -198,7 +198,7 @@ test('conversation screen renders the desktop anatomy from raw events', async (t
   };
 
   const node = chatMod.render(app, new URLSearchParams('id=conv-1'));
-  document.getElementById('screen').appendChild(node);
+  document.getElementById('screen').replaceChildren(node);
   await wait(80);
   t.after(() => chatMod.destroy());
 
@@ -235,7 +235,7 @@ test('github screen without a token asks for one', async (t) => {
     setSettings: () => {},
   };
   const node = ghMod.render(app, new URLSearchParams());
-  document.getElementById('screen').appendChild(node);
+  document.getElementById('screen').replaceChildren(node);
   await wait(30);
   assert.ok(/jeton GitHub/i.test(node.textContent), 'token banner shown');
   assert.ok(node.querySelector('.btn'), 'call to action present');
@@ -248,7 +248,7 @@ test('live screen falls back to the offline state without a PC', async (t) => {
   const liveMod = await import('../app/js/ui/screens/live.js');
   const app = { mode: 'github', settings: { streamFps: 6 }, pc: null, connect: async () => false, navigate: () => {} };
   const node = liveMod.render(app, new URLSearchParams());
-  document.getElementById('screen').appendChild(node);
+  document.getElementById('screen').replaceChildren(node);
   await wait(30);
   assert.ok(/PC injoignable/.test(node.textContent));
   assert.ok(node.querySelector('button'), 'retry button present');
@@ -310,4 +310,89 @@ test('mise à jour : l’ancien champ state reste toléré', async (t) => {
   const toast = lastToast(document);
   assert.ok(toast.classList.contains('toast--error'), 'state/error encore compris');
   assert.ok(/réseau coupé/.test(toast.textContent));
+});
+
+/* ------------------------------ modales, scrims, inert, alias, PIN, toasts --- */
+
+test('sheet & palette : backdrop scrim unifié, #app.inert, restauration focus et fermeture Escape/clic extérieur', async (t) => {
+  const { window, document, restore } = await bootDom();
+  t.after(restore);
+  const mod = await loadMain(window);
+  const domMod = await import('../app/js/ui/dom.js');
+
+  const appRoot = document.getElementById('app');
+  const triggerBtn = document.getElementById('btn-palette');
+  triggerBtn.focus();
+
+  // Palette
+  mod.openPalette();
+  assert.equal(document.getElementById('palette').dataset.open, 'true');
+  assert.equal(appRoot.inert, true, '#app est inert quand la palette est ouverte');
+  const palScrim = document.getElementById('palette-scrim');
+  assert.ok(palScrim && palScrim.dataset.for === 'palette', 'scrim dédié palette présent');
+  palScrim.click();
+  assert.equal(document.getElementById('palette').dataset.open, 'false', 'clic extérieur ferme la palette');
+  assert.equal(appRoot.inert, false, '#app redevient interactif');
+  assert.equal(document.activeElement, triggerBtn, 'focus restauré sur le déclencheur');
+
+  // Sheet
+  domMod.openSheet('Test Sheet', domMod.el('button', { type: 'button', text: 'Action' }));
+  assert.equal(document.getElementById('sheet').dataset.open, 'true');
+  assert.equal(appRoot.inert, true, '#app est inert quand une sheet est ouverte');
+  const sheetScrim = document.getElementById('sheet-scrim');
+  assert.ok(sheetScrim && sheetScrim.dataset.for === 'sheet', 'scrim unifié de sheet présent');
+  sheetScrim.click();
+  assert.equal(document.getElementById('sheet').dataset.open, 'false', 'clic sur le backdrop ferme la sheet');
+  assert.equal(document.getElementById('sheet-scrim'), null);
+  assert.equal(appRoot.inert, false);
+});
+
+test('alias #/c/<id> route vers chat avec id et écran de verrouillage PIN fonctionne', async (t) => {
+  const { window, document, restore } = await bootDom();
+  t.after(restore);
+  window.localStorage.setItem(
+    'mashflow.mobile.settings.v1',
+    JSON.stringify({ appLockPin: '2468', language: 'fr' }),
+  );
+  const mod = await loadMain(window);
+
+  // Overlay PIN affiché au boot
+  const overlay = document.querySelector('[data-testid="pin-lock-overlay"]');
+  assert.ok(overlay, 'overlay de verrouillage PIN affiché au démarrage');
+  assert.equal(document.getElementById('app').inert, true, '#app bloqué tant que le PIN n’est pas validé');
+
+  const pinInput = overlay.querySelector('[data-testid="pin-lock-input"]');
+  const submitBtn = overlay.querySelector('[data-testid="pin-lock-submit"]');
+  pinInput.value = '0000';
+  submitBtn.click();
+  assert.match(overlay.querySelector('[data-testid="pin-lock-error"]').textContent, /incorrect/i, 'erreur claire sur mauvais PIN');
+  assert.equal(mod.isAppLocked(), true);
+
+  pinInput.value = '2468';
+  submitBtn.click();
+  assert.equal(mod.isAppLocked(), false, 'bon PIN déverrouille l’application');
+  assert.equal(document.getElementById('app').inert, false);
+
+  // Alias #/c/<id>
+  mod.app.navigate('#/c/local-99');
+  await wait(40);
+  assert.equal(mod.app.screenName, 'chat');
+  assert.equal(mod.app.currentId, 'local-99');
+});
+
+test('toasts : maximum 3 simultanés et fermables au clic / bouton ×', async (t) => {
+  const { document, restore } = await bootDom();
+  t.after(restore);
+  const domMod = await import('../app/js/ui/dom.js');
+
+  for (let i = 1; i <= 5; i += 1) domMod.toast(`Toast ${i}`, 'info', 60_000);
+  const stack = document.getElementById('toasts');
+  assert.equal(stack.querySelectorAll('.toast').length, 3, 'la pile est plafonnée à 3 toasts');
+  assert.match(stack.textContent, /Toast 5/);
+  assert.ok(!/Toast 1/.test(stack.textContent), 'les plus anciens sont évincés');
+
+  stack.querySelector('.toast__close').click();
+  assert.equal(stack.querySelectorAll('.toast').length, 2, 'le bouton × ferme le toast immédiatement');
+  stack.querySelector('.toast').click();
+  assert.equal(stack.querySelectorAll('.toast').length, 1, 'le clic sur le toast le ferme immédiatement');
 });

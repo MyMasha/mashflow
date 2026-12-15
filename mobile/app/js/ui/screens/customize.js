@@ -41,12 +41,53 @@ const DEFAULT_PLUGINS = [
   { name: 'apk-autoupdater', description: 'Vérification et installation OTA des nouvelles versions APK.', builtin: true, enabled: true },
 ];
 
+const DISABLED_EXT_LS_KEY = 'mashflow.mobile.disabledExtensions.v1';
+
+function loadDisabledExtensions(app) {
+  if (app && app.settings && Array.isArray(app.settings.disabledExtensions)) {
+    return new Set(app.settings.disabledExtensions.map(String));
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(DISABLED_EXT_LS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return new Set(parsed.map(String));
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  return new Set();
+}
+
+function persistDisabledExtensions(app, set) {
+  const list = [...set];
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(DISABLED_EXT_LS_KEY, JSON.stringify(list));
+    }
+  } catch {
+    /* ignore */
+  }
+  if (app) {
+    if (typeof app.updateSettings === 'function') {
+      app.updateSettings({ disabledExtensions: list }, { silent: true });
+    } else if (typeof app.setSettings === 'function') {
+      app.setSettings({ disabledExtensions: list }, { silent: true });
+    }
+    if (app.settings && !Array.isArray(app.settings.disabledExtensions)) {
+      app.settings.disabledExtensions = list;
+    }
+  }
+}
+
 export function render(app) {
   const root = el('div', { class: 'screen--pad', dataset: { testid: 'customize-screen' } });
   const state = {
     tab: 'skills',
     query: '',
-    disabledIds: new Set(),
+    disabledIds: loadDisabledExtensions(app),
     cfg: null,
     loading: false,
     error: '',
@@ -237,6 +278,7 @@ export function render(app) {
           ev.stopPropagation();
           if (state.disabledIds.has(item.id)) state.disabledIds.delete(item.id);
           else state.disabledIds.add(item.id);
+          persistDisabledExtensions(app, state.disabledIds);
           renderContent();
         },
       });

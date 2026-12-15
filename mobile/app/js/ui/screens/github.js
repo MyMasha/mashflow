@@ -10,10 +10,10 @@
  * server of ours, which is exactly why this path works with the PC powered off.
  */
 
-import { el, clear, iconEl, toast, openSheet, closeSheet, copyText } from '../dom.js';
+import { el, clear, iconEl, toast, openSheet, closeSheet, copyText, openConfirmSheet } from '../dom.js';
 import { t } from '../../lib/i18n.js';
 import * as i18n from '../../lib/i18n.js';
-import { relativeTime, formatBytes, basename, truncate } from '../../lib/format.js';
+import { relativeTime, formatBytes, basename, truncate, debounce } from '../../lib/format.js';
 import { parseRepo, runState, detectMergeConflicts, resolveConflictBlock } from '../../lib/github-client.js';
 import { generateCommitMessage } from '../../lib/ai.js';
 import { toggleFavoriteRepo, pushRecent } from '../../lib/state.js';
@@ -38,11 +38,39 @@ const ui = {
   branch: '',
   path: '',
   tree: null,
+  treeIndex: null,
   runs: [],
   timer: null,
+  renderGen: 0,
+  fetchingRuns: false,
   issuesSeq: 0, // ignore une réponse /issues périmée (onglet quitté entre-temps)
   app: null,
 };
+
+function buildTreeIndex(tree) {
+  const index = new Map();
+  const bucketFor = (dir) => {
+    let b = index.get(dir);
+    if (!b) {
+      b = { dirs: [], files: [] };
+      index.set(dir, b);
+    }
+    return b;
+  };
+  for (const entry of Array.isArray(tree) ? tree : []) {
+    if (!entry || !entry.path) continue;
+    const slash = entry.path.lastIndexOf('/');
+    const parent = slash > 0 ? entry.path.slice(0, slash) : '';
+    const b = bucketFor(parent);
+    if (entry.type === 'dir') b.dirs.push(entry);
+    else if (entry.type === 'file') b.files.push(entry);
+  }
+  for (const b of index.values()) {
+    b.dirs.sort((a, b2) => a.path.localeCompare(b2.path));
+    b.files.sort((a, b2) => a.path.localeCompare(b2.path));
+  }
+  return index;
+}
 
 export function render(app, params) {
   stopTimers();
@@ -95,6 +123,7 @@ export function render(app, params) {
               repoInput.value = fav;
               ui.path = '';
               ui.tree = null;
+              ui.treeIndex = null;
               app.setSettings({ githubRepo: fav }, { silent: true, rerender: false });
               paintFavBar();
               paint();
@@ -113,6 +142,7 @@ export function render(app, params) {
     ui.repo = repoInput.value.trim();
     ui.path = '';
     ui.tree = null;
+    ui.treeIndex = null;
     app.setSettings({ githubRepo: ui.repo }, { silent: true, rerender: false });
     paintFavBar();
     paint();
@@ -139,6 +169,7 @@ export function render(app, params) {
     ui.branch = branchInput.value.trim() || 'main';
     ui.path = '';
     ui.tree = null;
+    ui.treeIndex = null;
     app.setSettings({ githubBranch: ui.branch }, { silent: true, rerender: false });
     paint();
   });
@@ -209,14 +240,17 @@ export function render(app, params) {
     ['issues', t('gh.issues'), 'info'],
   ];
   const seg = el('div', { class: 'segmented segmented--gh', style: { marginTop: '10px' } });
+  const setActiveTabUi = (id) => {
+    ui.tab = id;
+    [...seg.children].forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.tab === id)));
+  };
   for (const [id, label, icon] of tabs) {
     seg.appendChild(
       el('button', {
         'aria-pressed': String(ui.tab === id),
         dataset: { tab: id },
         onclick: () => {
-          ui.tab = id;
-          [...seg.children].forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.tab === id)));
+          setActiveTabUi(id);
           paint();
         },
       }, iconEl(icon, 13), el('span', { style: { marginLeft: '5px' }, text: label })),
@@ -233,25 +267,50 @@ export function render(app, params) {
     // un auto-refresh ne doit jamais survivre au changement d’onglet : la boucle
     // continuerait sur un nœud détaché (appels API + quota PAT gaspillés)
     stopTimers();
+    const gen = ++ui.renderGen;
+    ui.fetchingRuns = false;
     clear(host);
+    if (ui.tab === 'repos') return paintRepos(app, host, gen);
     if (!ui.repo || !parseRepo(ui.repo)) {
       host.appendChild(
-        el('div', { class: 'empty' }, iconEl('repo', 24), el('div', { class: 'empty__title', text: t('gh.repos') }), el('div', { text: 'owner/repo' })),
+        el(
+          'div',
+          { class: 'empty' },
+          iconEl('repo', 24),
+          el('div', { class: 'empty__title', text: t('gh.repos') }),
+          el('div', { text: 'owner/repo' }),
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn--primary btn--sm',
+              dataset: { action: 'pick-repo' },
+              style: { marginTop: '8px' },
+              onclick: () => {
+                setActiveTabUi('repos');
+                paint();
+              },
+            },
+            iconEl('repo', 14),
+            'Choisir un dépôt',
+          ),
+        ),
       );
       return;
     }
-    if (ui.tab === 'repos') return paintRepos(app, host);
-    if (ui.tab === 'files') return paintFiles(app, host, paint);
-    if (ui.tab === 'pulls') return paintPulls(app, host);
-    if (ui.tab === 'tasks') return paintTasks(app, host);
-    if (ui.tab === 'runs') return paintRuns(app, host);
-    return paintIssues(app, host);
+    if (ui.tab === 'files') return paintFiles(app, host, paint, gen);
+    if (ui.tab === 'pulls') return paintPulls(app, host, gen);
+    if (ui.tab === 'tasks') return paintTasks(app, host, gen);
+    if (ui.tab === 'runs') return paintRuns(app, host, gen);
+    return paintIssues(app, host, gen);
   }
 
   return root;
 }
 
 export function destroy() {
+  ui.renderGen += 1;
+  ui.fetchingRuns = false;
   stopTimers();
   ui.app = null;
 }
@@ -263,11 +322,12 @@ function stopTimers() {
 
 /* ---------------------------------------------------------------- repos --- */
 
-function paintRepos(app, host) {
+function paintRepos(app, host, gen = ui.renderGen) {
   host.appendChild(el('div', { class: 'empty' }, iconEl('loading', 20), el('div', { text: t('common.loading') })));
   app.gh
     .repos()
     .then((repos) => {
+      if (gen !== ui.renderGen) return;
       clear(host);
       if (!repos.length) {
         host.appendChild(el('div', { class: 'empty' }, el('div', { text: t('gh.empty') })));
@@ -284,6 +344,7 @@ function paintRepos(app, host) {
                 ui.repo = repo.full;
                 ui.branch = repo.defaultBranch;
                 ui.tree = null;
+                ui.treeIndex = null;
                 ui.path = '';
                 app.setSettings({ githubRepo: repo.full, githubBranch: repo.defaultBranch }, { silent: true, rerender: false });
                 ui.tab = 'files';
@@ -310,28 +371,33 @@ function paintRepos(app, host) {
       host.appendChild(card);
     })
     .catch((err) => {
+      if (gen !== ui.renderGen) return;
       clear(host);
-      host.appendChild(errorBox(err, () => paintRepos(app, host)));
+      host.appendChild(errorBox(err, () => paintRepos(app, host, gen)));
     });
 }
 
 /* ---------------------------------------------------------------- files --- */
 
-function paintFiles(app, host, repaint) {
-  if (!ui.tree) {
+function paintFiles(app, host, repaint, gen = ui.renderGen) {
+  if (!ui.tree || !ui.treeIndex) {
     host.appendChild(el('div', { class: 'empty' }, iconEl('loading', 20), el('div', { text: t('common.loading') })));
     app.gh
       .tree(ui.repo, ui.branch)
       .then((tree) => {
+        if (gen !== ui.renderGen) return;
         ui.tree = tree;
+        ui.treeIndex = buildTreeIndex(tree);
         clear(host);
-        paintFiles(app, host, repaint);
+        paintFiles(app, host, repaint, gen);
       })
       .catch((err) => {
+        if (gen !== ui.renderGen) return;
         clear(host);
         host.appendChild(errorBox(err, () => {
           ui.tree = null;
-          paintFiles(app, host, repaint);
+          ui.treeIndex = null;
+          paintFiles(app, host, repaint, gen);
         }));
       });
     return;
@@ -339,7 +405,7 @@ function paintFiles(app, host, repaint) {
 
   const crumbs = el('div', { class: 'row', style: { gap: '4px', flexWrap: 'wrap', marginBottom: '8px' } });
   crumbs.appendChild(
-    el('button', { class: 'pill', onclick: () => { ui.path = ''; clear(host); paintFiles(app, host, repaint); } }, iconEl('repo', 12), el('span', { class: 'pill__txt', text: ui.repo })),
+    el('button', { class: 'pill', onclick: () => { ui.path = ''; clear(host); paintFiles(app, host, repaint, gen); } }, iconEl('repo', 12), el('span', { class: 'pill__txt', text: ui.repo })),
   );
   let acc = '';
   for (const part of ui.path.split('/').filter(Boolean)) {
@@ -347,17 +413,16 @@ function paintFiles(app, host, repaint) {
     const target = acc;
     crumbs.appendChild(el('span', { class: 'dim', text: '/' }));
     crumbs.appendChild(
-      el('button', { class: 'pill', onclick: () => { ui.path = target; clear(host); paintFiles(app, host, repaint); } }, el('span', { class: 'pill__txt', text: part })),
+      el('button', { class: 'pill', onclick: () => { ui.path = target; clear(host); paintFiles(app, host, repaint, gen); } }, el('span', { class: 'pill__txt', text: part })),
     );
   }
   host.appendChild(crumbs);
 
-  const prefix = ui.path ? `${ui.path}/` : '';
-  const dirs = ui.tree.filter((e) => e.type === 'dir' && e.path.startsWith(prefix) && !e.path.slice(prefix.length).includes('/'));
-  const files = ui.tree.filter((e) => e.type === 'file' && e.path.startsWith(prefix) && !e.path.slice(prefix.length).includes('/'));
+  const bucket = (ui.treeIndex && ui.treeIndex.get(ui.path)) || { dirs: [], files: [] };
+  const { dirs, files } = bucket;
 
   const card = el('div', { class: 'card' });
-  for (const dir of dirs.sort((a, b) => a.path.localeCompare(b.path))) {
+  for (const dir of dirs) {
     card.appendChild(
       el(
         'button',
@@ -366,7 +431,7 @@ function paintFiles(app, host, repaint) {
           onclick: () => {
             ui.path = dir.path;
             clear(host);
-            paintFiles(app, host, repaint);
+            paintFiles(app, host, repaint, gen);
           },
         },
         iconEl('folder', 15),
@@ -375,7 +440,7 @@ function paintFiles(app, host, repaint) {
       ),
     );
   }
-  for (const file of files.sort((a, b) => a.path.localeCompare(b.path))) {
+  for (const file of files) {
     card.appendChild(
       el(
         'button',
@@ -441,7 +506,7 @@ function openFile(app, file, repaint) {
   );
   const saveBtn = el('button', { class: 'btn btn--primary btn--block', dataset: { action: 'save-file' }, disabled: true }, iconEl('git-commit', 15), t('gh.saveFile'));
 
-  // #69: Détection et résolution assistée des conflits Git
+  // #69: Détection et résolution assistée des conflits Git (debouncée 250 ms)
   const refreshConflicts = () => {
     clear(conflictBar);
     const conflicts = detectMergeConflicts(editor.value);
@@ -465,7 +530,8 @@ function openFile(app, file, repaint) {
       ),
     );
   };
-  editor.addEventListener('input', refreshConflicts);
+  const debouncedConflicts = debounce(refreshConflicts, 250);
+  editor.addEventListener('input', debouncedConflicts);
 
   body.appendChild(info);
   body.appendChild(notice);
@@ -480,7 +546,7 @@ function openFile(app, file, repaint) {
     ),
   );
   body.appendChild(saveBtn);
-  openSheet(truncate(file.path, 34), body);
+  openSheet(truncate(file.path, 34), body, { onClose: () => debouncedConflicts.cancel() });
 
   function showNotice(node) {
     clear(notice);
@@ -579,6 +645,7 @@ function openFile(app, file, repaint) {
       toast(t('gh.saved'), 'ok', 2200);
       closeSheet();
       ui.tree = null;
+      ui.treeIndex = null;
       repaint();
     } catch (err) {
       toast(`${t('common.error')}: ${err.message}`, 'error', 4200);
@@ -591,7 +658,7 @@ function openFile(app, file, repaint) {
 
 /* ---------------------------------------------------------------- tasks --- */
 
-function paintTasks(app, host) {
+function paintTasks(app, host, gen = ui.renderGen) {
   const body = el('div', { class: 'card' });
   const head = el('div', { class: 'card__head' }, iconEl('zap', 16), el('h3', { text: t('gh.newTask') }));
   body.appendChild(head);
@@ -630,7 +697,7 @@ function paintTasks(app, host) {
       prompt.value = '';
       toast(t('gh.dispatched'), 'ok', 2600);
       // on passe par le routeur : URL, segmented et contenu restent cohérents
-      // (et plus de setTimeout(repaint) non annulé)
+      // (et plus de timer différé non annulé)
       app.navigate('#/github?tab=runs');
     } catch (err) {
       toast(`${t('common.error')}: ${err.message}`, 'error', 4600);
@@ -642,12 +709,12 @@ function paintTasks(app, host) {
   const recent = el('div', { style: { marginTop: '12px' } });
   host.appendChild(recent);
   recent.appendChild(el('div', { class: 'drawer__section', text: t('gh.runs') }));
-  loadRuns(app, recent, 4);
+  loadRuns(app, recent, 4, false, gen);
 }
 
 /* ----------------------------------------------------------------- runs --- */
 
-function paintRuns(app, host) {
+function paintRuns(app, host, gen = ui.renderGen) {
   const box = el('div');
   host.appendChild(box);
   // on annonce la branche réellement envoyée à l’API (plus de branch: '')
@@ -655,15 +722,19 @@ function paintRuns(app, host) {
   const filter = el('span', { class: 'field__hint', dataset: { branch: filtered }, text: tr('gh.filterBranch', `Branche filtrée : ${filtered}`, { branch: filtered }) });
   const refreshBtn = el('button', { class: 'btn btn--sm', dataset: { action: 'refresh-runs' } }, iconEl('refresh', 13), t('gh.refresh'));
   refreshBtn.addEventListener('click', async () => {
+    if (refreshBtn.disabled) return;
     refreshBtn.disabled = true;
-    await loadRuns(app, box, 15, true);
-    refreshBtn.disabled = false;
+    try {
+      await loadRuns(app, box, 15, true, gen);
+    } finally {
+      refreshBtn.disabled = false;
+    }
   });
   host.appendChild(el('div', { class: 'row', style: { marginTop: '8px', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } }, refreshBtn, filter));
-  loadRuns(app, box, 15, true);
+  loadRuns(app, box, 15, true, gen);
 }
 
-function loadRuns(app, host, limit = 10, autoRefresh = false) {
+function loadRuns(app, host, limit = 10, autoRefresh = false, gen = ui.renderGen) {
   if (!host) return Promise.resolve();
   // une seule boucle d’auto-refresh à la fois, sinon chaque repaint en empile une
   if (autoRefresh) stopTimers();
@@ -671,12 +742,15 @@ function loadRuns(app, host, limit = 10, autoRefresh = false) {
   host.appendChild(el('div', { class: 'empty' }, iconEl('loading', 18), el('div', { text: t('common.loading') })));
   const branch = app.settings.githubBranch || ui.branch || '';
   const fetchRuns = async () => {
+    if (gen !== ui.renderGen || ui.fetchingRuns) return;
+    ui.fetchingRuns = true;
     try {
       const { runs, workflowMissing } = await app.gh.agentRuns(ui.repo, {
         workflow: app.settings.agentWorkflow,
         branch,
         perPage: limit,
       });
+      if (gen !== ui.renderGen) return;
       ui.runs = runs;
       clear(host);
       if (workflowMissing) {
@@ -726,10 +800,14 @@ function loadRuns(app, host, limit = 10, autoRefresh = false) {
       }
       host.appendChild(card);
       const active = runs.some((r) => !runState(r).done);
-      // on ne sonde le réseau que s’il reste une exécution à voir avancer
-      if (autoRefresh && active) {
+      // on ne sonde le réseau que s’il reste une exécution à voir avancer et que le gen est toujours valide
+      if (gen === ui.renderGen && autoRefresh && active) {
         if (!ui.timer) {
           ui.timer = setInterval(() => {
+            if (gen !== ui.renderGen) {
+              stopTimers();
+              return;
+            }
             if (document.hidden) return; // écran éteint : aucun appel inutile
             fetchRuns();
           }, 8000);
@@ -738,9 +816,12 @@ function loadRuns(app, host, limit = 10, autoRefresh = false) {
         stopTimers();
       }
     } catch (err) {
+      if (gen !== ui.renderGen) return;
       stopTimers(); // sur 429/401 inutile de continuer à marteler l’API
       clear(host);
-      host.appendChild(errorBox(err, () => loadRuns(app, host, limit, autoRefresh)));
+      host.appendChild(errorBox(err, () => loadRuns(app, host, limit, autoRefresh, gen)));
+    } finally {
+      if (gen === ui.renderGen) ui.fetchingRuns = false;
     }
   };
   return fetchRuns();
@@ -826,58 +907,108 @@ function openRun(app, run) {
     });
 
   // #63: Relance de workflow & #64: Diagnostic IA des échecs CI
+  const rerunBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn',
+      dataset: { action: 'rerun-workflow' },
+      onclick: async () => {
+        if (rerunBtn.disabled) return;
+        rerunBtn.disabled = true;
+        try {
+          await app.gh.rerunWorkflow(ui.repo, run.id, { failedOnly: st.tone === 'red' });
+          toast('Workflow relancé 🔄', 'ok', 1800);
+        } catch (e) {
+          toast(`${t('common.error')}: ${e && e.message ? e.message : e}`, 'error', 3000);
+        } finally {
+          rerunBtn.disabled = false;
+        }
+      },
+    },
+    iconEl('refresh', 14),
+    'Relancer',
+  );
+
+  const diagBtn = el(
+    'button',
+    {
+      type: 'button',
+      class: 'btn',
+      dataset: { action: 'diagnose-ci' },
+      onclick: async () => {
+        if (diagBtn.disabled) return;
+        diagBtn.disabled = true;
+        try {
+          const diag = await app.gh.failedRunSummary(ui.repo, run.id);
+          const id = `local-${Date.now()}`;
+          pushRecent({
+            id,
+            title: `Diagnostic CI #${run.id}`,
+            source: 'local',
+            updatedAt: new Date().toISOString(),
+            messages: [
+              {
+                role: 'user',
+                content: `Analyse cet échec CI GitHub Actions sur ${ui.repo} (${run.branch}) et propose un correctif :\n\n${diag.summary}`,
+                at: new Date().toISOString(),
+              },
+            ],
+          });
+          closeSheet();
+          app.navigate(`#/chat?id=${encodeURIComponent(id)}`);
+        } catch (err) {
+          toast(`${t('common.error')}: ${err && err.message ? err.message : err}`, 'error', 3000);
+        } finally {
+          diagBtn.disabled = false;
+        }
+      },
+    },
+    iconEl('sparkles', 14),
+    'Diagnostic IA',
+  );
+
+  const cancelBtn = !st.done
+    ? el(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn--danger',
+          dataset: { action: 'cancel-run' },
+          onclick: () => {
+            if (cancelBtn.disabled) return;
+            openConfirmSheet({
+              title: t('composer.stop'),
+              message: `Annuler l’exécution #${run.id} (${run.title || run.name || 'workflow'}) ?`,
+              confirmLabel: 'Annuler le run',
+              cancelLabel: 'Retour',
+              danger: true,
+              onConfirm: async () => {
+                cancelBtn.disabled = true;
+                try {
+                  await app.gh.cancelRun(ui.repo, run.id);
+                  toast(tr('gh.cancelled', 'Exécution annulée'), 'ok', 1400);
+                } catch (e) {
+                  toast(`${t('common.error')}: ${e && e.message ? e.message : e}`, 'error', 3000);
+                } finally {
+                  cancelBtn.disabled = false;
+                }
+              },
+            });
+          },
+        },
+        t('composer.stop'),
+      )
+    : null;
+
   body.appendChild(
     el(
       'div',
       { class: 'row', style: { gap: '8px', flexWrap: 'wrap' } },
       el('button', { class: 'btn', onclick: () => window.open(run.url, '_blank', 'noopener') }, iconEl('globe', 15), 'GitHub'),
-      el(
-        'button',
-        {
-          class: 'btn',
-          dataset: { action: 'rerun-workflow' },
-          onclick: () =>
-            app.gh
-              .rerunWorkflow(ui.repo, run.id, { failedOnly: st.tone === 'red' })
-              .then(() => toast('Workflow relancé 🔄', 'ok', 1800))
-              .catch((e) => toast(`${t('common.error')}: ${e.message}`, 'error', 3000)),
-        },
-        iconEl('refresh', 14),
-        'Relancer',
-      ),
-      el(
-        'button',
-        {
-          class: 'btn',
-          dataset: { action: 'diagnose-ci' },
-          onclick: async () => {
-            try {
-              const diag = await app.gh.failedRunSummary(ui.repo, run.id);
-              const id = `local-${Date.now()}`;
-              pushRecent({
-                id,
-                title: `Diagnostic CI #${run.id}`,
-                source: 'local',
-                updatedAt: new Date().toISOString(),
-                messages: [
-                  {
-                    role: 'user',
-                    text: `Analyse cet échec CI GitHub Actions sur ${ui.repo} (${run.branch}) et propose un correctif :\n\n${diag.summary}`,
-                    at: new Date().toISOString(),
-                  },
-                ],
-              });
-              closeSheet();
-              app.navigate(`#/c/${encodeURIComponent(id)}`);
-            } catch (err) {
-              toast(`${t('common.error')}: ${err.message}`, 'error', 3000);
-            }
-          },
-        },
-        iconEl('sparkles', 14),
-        'Diagnostic IA',
-      ),
-      el('button', { class: 'btn btn--danger', onclick: () => app.gh.cancelRun(ui.repo, run.id).then(() => toast(tr('gh.cancelled', 'Exécution annulée'), 'ok', 1400)).catch((e) => toast(`${t('common.error')}: ${e.message}`, 'error', 3000)) }, t('composer.stop')),
+      rerunBtn,
+      diagBtn,
+      cancelBtn,
     ),
   );
 
@@ -886,7 +1017,7 @@ function openRun(app, run) {
 
 /* ---------------------------------------------------------------- pulls --- */
 
-function paintPulls(app, host) {
+function paintPulls(app, host, gen = ui.renderGen) {
   clear(host);
   const box = el('div');
   host.appendChild(box);
@@ -917,7 +1048,7 @@ function paintPulls(app, host) {
         });
         toast('Pull Request créée sur GitHub', 'ok', 1800);
         closeSheet();
-        paintPulls(app, host);
+        paintPulls(app, host, gen);
       } catch (err) {
         toast(`${t('common.error')}: ${err.message}`, 'error', 3600);
       } finally {
@@ -936,6 +1067,7 @@ function paintPulls(app, host) {
   app.gh
     .pulls(ui.repo, { state: 'open' })
     .then((prs) => {
+      if (gen !== ui.renderGen) return;
       clear(box);
       if (!prs.length) {
         box.appendChild(el('div', { class: 'empty' }, iconEl('git-branch', 20), el('div', { text: 'Aucune Pull Request ouverte' })));
@@ -946,19 +1078,29 @@ function paintPulls(app, host) {
         const mergeBtn = el(
           'button',
           {
+            type: 'button',
             class: 'btn btn--sm btn--primary',
             dataset: { action: 'merge-pr', pr: String(pr.number) },
-            onclick: async (ev) => {
+            onclick: (ev) => {
               ev.stopPropagation();
-              mergeBtn.disabled = true;
-              try {
-                await app.gh.mergePullRequest(ui.repo, pr.number, { mergeMethod: 'squash' });
-                toast(`PR #${pr.number} fusionnée 🎉`, 'ok', 2000);
-                paintPulls(app, host);
-              } catch (err) {
-                toast(`${t('common.error')}: ${err.message}`, 'error', 3600);
-                mergeBtn.disabled = false;
-              }
+              if (mergeBtn.disabled) return;
+              openConfirmSheet({
+                title: `Fusionner PR #${pr.number}`,
+                message: `Confirmer la fusion (squash) de « ${pr.title} » (${pr.head} → ${pr.base}) ?`,
+                confirmLabel: 'Fusionner',
+                cancelLabel: 'Annuler',
+                onConfirm: async () => {
+                  mergeBtn.disabled = true;
+                  try {
+                    await app.gh.mergePullRequest(ui.repo, pr.number, { mergeMethod: 'squash' });
+                    toast(`PR #${pr.number} fusionnée 🎉`, 'ok', 2000);
+                    paintPulls(app, host, gen);
+                  } catch (err) {
+                    toast(`${t('common.error')}: ${err && err.message ? err.message : err}`, 'error', 3600);
+                    mergeBtn.disabled = false;
+                  }
+                },
+              });
             },
           },
           'Fusionner',
@@ -981,14 +1123,15 @@ function paintPulls(app, host) {
       box.appendChild(card);
     })
     .catch((err) => {
+      if (gen !== ui.renderGen) return;
       clear(box);
-      box.appendChild(errorBox(err, () => paintPulls(app, host)));
+      box.appendChild(errorBox(err, () => paintPulls(app, host, gen)));
     });
 }
 
 /* --------------------------------------------------------------- issues --- */
 
-function paintIssues(app, host) {
+function paintIssues(app, host, gen = ui.renderGen) {
   // sans clear(host) chaque création empilait une 2e liste, un 2e bouton et un
   // 2e gestionnaire : 2 → 3 → 4 cartes mesurées à l’audit.
   clear(host);
@@ -1024,7 +1167,7 @@ function paintIssues(app, host) {
         await app.gh.createIssue(ui.repo, { title: value, body: text.value, labels: ['mashflow'] });
         toast(tr('gh.issueCreated', 'Issue créée sur GitHub'), 'ok', 1800);
         closeSheet();
-        paintIssues(app, host);
+        paintIssues(app, host, gen);
       } catch (err) {
         toast(`${t('common.error')}: ${err.message}`, 'error', 3600);
       } finally {
@@ -1037,7 +1180,7 @@ function paintIssues(app, host) {
   app.gh
     .issues(ui.repo, { state: 'open', perPage: 20 })
     .then((issues) => {
-      if (seq !== ui.issuesSeq) return; // réponse périmée : un autre paint a pris la main
+      if (seq !== ui.issuesSeq || gen !== ui.renderGen) return; // réponse périmée : un autre paint a pris la main
       clear(box);
       if (!issues.length) {
         box.appendChild(el('div', { class: 'empty' }, iconEl('info', 20), el('div', { text: t('gh.empty') })));
@@ -1049,26 +1192,33 @@ function paintIssues(app, host) {
         const solveBtn = el(
           'button',
           {
+            type: 'button',
             class: 'btn btn--sm',
             dataset: { action: 'solve-issue', issue: String(issue.number) },
             title: 'Résoudre cette issue avec l’IA (#66)',
             onclick: (ev) => {
               ev.stopPropagation();
-              const id = `local-${Date.now()}`;
-              pushRecent({
-                id,
-                title: `Issue #${issue.number}: ${issue.title}`,
-                source: 'local',
-                updatedAt: new Date().toISOString(),
-                messages: [
-                  {
-                    role: 'user',
-                    text: `Résous l'issue GitHub #${issue.number} sur ${ui.repo} :\nTitre : ${issue.title}\n\n${issue.body || ''}`,
-                    at: new Date().toISOString(),
-                  },
-                ],
-              });
-              app.navigate(`#/c/${encodeURIComponent(id)}`);
+              if (solveBtn.disabled) return;
+              solveBtn.disabled = true;
+              try {
+                const id = `local-${Date.now()}`;
+                pushRecent({
+                  id,
+                  title: `Issue #${issue.number}: ${issue.title}`,
+                  source: 'local',
+                  updatedAt: new Date().toISOString(),
+                  messages: [
+                    {
+                      role: 'user',
+                      content: `Résous l'issue GitHub #${issue.number} sur ${ui.repo} :\nTitre : ${issue.title}\n\n${issue.body || ''}`,
+                      at: new Date().toISOString(),
+                    },
+                  ],
+                });
+                app.navigate(`#/chat?id=${encodeURIComponent(id)}`);
+              } finally {
+                solveBtn.disabled = false;
+              }
             },
           },
           iconEl('zap', 12),
@@ -1088,9 +1238,9 @@ function paintIssues(app, host) {
       box.appendChild(card);
     })
     .catch((err) => {
-      if (seq !== ui.issuesSeq) return;
+      if (seq !== ui.issuesSeq || gen !== ui.renderGen) return;
       clear(box);
-      box.appendChild(errorBox(err, () => paintIssues(app, host)));
+      box.appendChild(errorBox(err, () => paintIssues(app, host, gen)));
     });
 }
 
