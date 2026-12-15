@@ -986,12 +986,36 @@ progress { accent-color: var(--primary); }
   .tree__row { min-height: 44px; }
   .tool__head, .reasoning__head, .card__head { min-height: 44px; }
   .listrow { min-height: 56px; }
+  .listrow__main { min-height: 44px; display: flex; flex-direction: column; justify-content: center; }
   .searchbar { height: 44px; }
   .input, .select, .textarea { min-height: 44px; }
   .composer__row { min-height: 44px; }
-  .switch { width: 48px; height: 28px; }
-  .switch::before { content: ''; position: absolute; inset: -8px 0; }
-  .switch::after { width: 22px; height: 22px; }
+  .switch {
+    width: 52px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+    background: transparent;
+    border-color: transparent;
+  }
+  .switch::before {
+    content: '';
+    position: absolute;
+    inset: 8px 2px;
+    border-radius: var(--radius-pill);
+    background: var(--interactive-active);
+    border: 1px solid var(--border);
+    transition: background var(--t-fast), border-color var(--t-fast);
+  }
+  .switch[aria-checked="true"] {
+    background: transparent;
+    border-color: transparent;
+  }
+  .switch[aria-checked="true"]::before {
+    background: color-mix(in srgb, var(--primary) 30%, transparent);
+    border-color: var(--primary);
+  }
+  .switch::after { top: 11px; left: 5px; width: 22px; height: 22px; }
   .switch[aria-checked="true"]::after { transform: translateX(20px); }
   input[type="checkbox"], input[type="radio"] {
     min-width: 44px;
