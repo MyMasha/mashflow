@@ -26,12 +26,16 @@ Use --no-auth only on a trusted network.
 from __future__ import annotations
 
 import argparse
+import atexit
 import base64
+import copy
 import ctypes
+import gzip
 import hashlib
 import hmac
 import io
 import json
+import math
 import mimetypes
 import os
 import platform
@@ -45,12 +49,28 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
-APP_VERSION = "1.0.0"
+
+def _detect_app_version() -> str:
+    """Lit la version depuis Cargo.toml à la racine du dépôt, avec repli sur 1.0.33."""
+    try:
+        cargo = Path(__file__).resolve().parent.parent.parent / "Cargo.toml"
+        if cargo.is_file():
+            text = cargo.read_text(encoding="utf-8", errors="replace")
+            match = re.search(r'(?m)^\s*version\s*=\s*"([^"]+)"', text)
+            if match:
+                return match.group(1).strip()
+    except OSError:
+        pass
+    return "1.0.33"
+
+
+APP_VERSION = _detect_app_version()
 BRIDGE_NAME = "mashflow-bridge"
 IS_WINDOWS = platform.system() == "Windows"
 ROOT = Path(__file__).resolve().parent
@@ -146,26 +166,136 @@ def read_json(path: Path, default=None):
         return default
 
 
+_STORE_CACHE_LOCK = threading.Lock()
+_MAX_STORE_CACHE_ENTRIES = 512
+_EVENT_FILES_CACHE: dict[str, tuple[tuple[int, int, int], list[tuple[int, str, Path]]]] = {}
+_EVENT_COUNT_CACHE: dict[str, tuple[tuple[int, int, int], int]] = {}
+_ROOT_CONVS_CACHE: dict[str, tuple[tuple[int, int, int], list[str]]] = {}
+_CONV_META_CACHE: dict[str, tuple[tuple[int, int], dict]] = {}
+
+_PARSED_EVENT_LOCK = threading.Lock()
+_MAX_PARSED_EVENT_CACHE = 4096
+_PARSED_EVENT_CACHE: OrderedDict[tuple[str, int, int], dict] = OrderedDict()
+
+
+def _dir_stamp(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_ctime_ns, st.st_ino)
+    except OSError:
+        return None
+
+
+def _invalidate_conv_cache(conv_dir: Path | None = None) -> None:
+    """Invalide les caches du store après une mutation locale."""
+    with _STORE_CACHE_LOCK:
+        if conv_dir is None:
+            _EVENT_FILES_CACHE.clear()
+            _EVENT_COUNT_CACHE.clear()
+            _ROOT_CONVS_CACHE.clear()
+            _CONV_META_CACHE.clear()
+            return
+        events_key = str(conv_dir / "events")
+        meta_key = str(conv_dir / "meta.json")
+        parent_key = str(conv_dir.parent)
+        _EVENT_FILES_CACHE.pop(events_key, None)
+        _EVENT_COUNT_CACHE.pop(events_key, None)
+        _CONV_META_CACHE.pop(meta_key, None)
+        _ROOT_CONVS_CACHE.pop(parent_key, None)
+
+
+def _read_meta_cached(conv_dir: Path) -> dict:
+    meta_path = conv_dir / "meta.json"
+    meta_key = str(meta_path)
+    try:
+        st = os.stat(meta_path)
+        stamp = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        with _STORE_CACHE_LOCK:
+            _CONV_META_CACHE.pop(meta_key, None)
+        return {}
+    with _STORE_CACHE_LOCK:
+        cached = _CONV_META_CACHE.get(meta_key)
+        if cached is not None and cached[0] == stamp:
+            return dict(cached[1])
+    meta = read_json(meta_path, {})
+    if not isinstance(meta, dict):
+        meta = {}
+    with _STORE_CACHE_LOCK:
+        if len(_CONV_META_CACHE) >= _MAX_STORE_CACHE_ENTRIES:
+            _CONV_META_CACHE.pop(next(iter(_CONV_META_CACHE)))
+        _CONV_META_CACHE[meta_key] = (stamp, meta)
+    return dict(meta)
+
+
+def _read_event_cached(path: Path) -> dict | None:
+    """Cache LRU borné des événements parsés indexé par `(path, mtime_ns, size)`."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    with _PARSED_EVENT_LOCK:
+        cached = _PARSED_EVENT_CACHE.get(key)
+        if cached is not None:
+            _PARSED_EVENT_CACHE.move_to_end(key)
+            return cached
+    ev = read_json(path, None)
+    if not isinstance(ev, dict):
+        return None
+    with _PARSED_EVENT_LOCK:
+        _PARSED_EVENT_CACHE[key] = ev
+        _PARSED_EVENT_CACHE.move_to_end(key)
+        while len(_PARSED_EVENT_CACHE) > _MAX_PARSED_EVENT_CACHE:
+            _PARSED_EVENT_CACHE.popitem(last=False)
+    return ev
+
+
+def _list_root_conv_names(root: Path) -> list[str]:
+    root_key = str(root)
+    stamp = _dir_stamp(root)
+    if stamp is None:
+        with _STORE_CACHE_LOCK:
+            _ROOT_CONVS_CACHE.pop(root_key, None)
+        return []
+    with _STORE_CACHE_LOCK:
+        cached = _ROOT_CONVS_CACHE.get(root_key)
+        if cached is not None and cached[0] == stamp:
+            return list(cached[1])
+    names: list[str] = []
+    try:
+        with os.scandir(root) as it:
+            for entry in it:
+                if entry.name.startswith("."):
+                    continue
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        names.append(entry.name)
+                except OSError:
+                    continue
+    except OSError:
+        return []
+    names.sort()
+    with _STORE_CACHE_LOCK:
+        if len(_ROOT_CONVS_CACHE) >= 64:
+            _ROOT_CONVS_CACHE.pop(next(iter(_ROOT_CONVS_CACHE)))
+        _ROOT_CONVS_CACHE[root_key] = (stamp, names)
+    return list(names)
+
+
 def list_conversations() -> list[dict]:
     seen: set[str] = set()
     out: list[dict] = []
     for root in conversation_roots():
-        try:
-            entries = sorted(root.iterdir(), key=lambda p: p.name)
-        except OSError:
-            continue
-        for entry in entries:
-            if not entry.is_dir() or entry.name.startswith("."):
+        for name in _list_root_conv_names(root):
+            if name in seen:
                 continue
-            if entry.name in seen:
-                continue
-            meta = read_json(entry / "meta.json", {}) or {}
-            if not isinstance(meta, dict):
-                meta = {}
-            seen.add(entry.name)
+            entry = root / name
+            meta = _read_meta_cached(entry)
+            seen.add(name)
             out.append(
                 {
-                    "id": entry.name,
+                    "id": name,
                     "meta": meta,
                     "events": count_events(entry),
                 }
@@ -174,26 +304,54 @@ def list_conversations() -> list[dict]:
     return out
 
 
+_SENSITIVE_QUERY_RE = re.compile(
+    r"([?&](?:token|api[_-]?key|key|secret|auth|access_token|password)=)([^&#\s]*)",
+    re.IGNORECASE,
+)
+
+
 def _redact_url(url) -> str:
-    return re.sub(r"//[^/@\s]+@", "//***@", str(url or ""))
+    text = re.sub(r"//[^/@\s]+@", "//***@", str(url or ""))
+    return _SENSITIVE_QUERY_RE.sub(r"\1***", text)
 
 
 def event_files_with_seq(conv_dir: Path) -> list[tuple[int, str, Path]]:
     """Fichiers d'événements triés par **index numérique** `(seq, filename, path)`."""
     events_dir = conv_dir / "events"
-    if not events_dir.is_dir():
+    events_key = str(events_dir)
+    stamp = _dir_stamp(events_dir)
+    if stamp is None:
+        with _STORE_CACHE_LOCK:
+            _EVENT_FILES_CACHE.pop(events_key, None)
+            _EVENT_COUNT_CACHE.pop(events_key, None)
         return []
+    with _STORE_CACHE_LOCK:
+        cached = _EVENT_FILES_CACHE.get(events_key)
+        if cached is not None and cached[0] == stamp:
+            return list(cached[1])
     found: list[tuple[int, str, Path]] = []
     try:
-        for path in events_dir.iterdir():
-            match = EVENT_RE.match(path.name)
-            if match and path.is_file():
-                seq_str = match.group(1) if match.group(1) is not None else match.group(2)
-                found.append((int(seq_str), path.name, path))
+        with os.scandir(events_dir) as it:
+            for entry in it:
+                match = EVENT_RE.match(entry.name)
+                if match:
+                    try:
+                        if entry.is_file(follow_symlinks=False):
+                            seq_str = match.group(1) if match.group(1) is not None else match.group(2)
+                            found.append((int(seq_str), entry.name, Path(entry.path)))
+                    except OSError:
+                        continue
     except OSError:
         return []
     found.sort()
-    return found
+    with _STORE_CACHE_LOCK:
+        if len(_EVENT_FILES_CACHE) >= _MAX_STORE_CACHE_ENTRIES:
+            _EVENT_FILES_CACHE.pop(next(iter(_EVENT_FILES_CACHE)))
+        _EVENT_FILES_CACHE[events_key] = (stamp, found)
+        if len(_EVENT_COUNT_CACHE) >= _MAX_STORE_CACHE_ENTRIES:
+            _EVENT_COUNT_CACHE.pop(next(iter(_EVENT_COUNT_CACHE)))
+        _EVENT_COUNT_CACHE[events_key] = (stamp, len(found))
+    return list(found)
 
 
 def event_files(conv_dir: Path) -> list[Path]:
@@ -202,22 +360,61 @@ def event_files(conv_dir: Path) -> list[Path]:
 
 
 def count_events(conv_dir: Path) -> int:
-    return len(event_files_with_seq(conv_dir))
+    """Compte les fichiers d'événements matchant EVENT_RE sans parser d'entier ni trier."""
+    events_dir = conv_dir / "events"
+    events_key = str(events_dir)
+    stamp = _dir_stamp(events_dir)
+    if stamp is None:
+        with _STORE_CACHE_LOCK:
+            _EVENT_COUNT_CACHE.pop(events_key, None)
+            _EVENT_FILES_CACHE.pop(events_key, None)
+        return 0
+    with _STORE_CACHE_LOCK:
+        cached_count = _EVENT_COUNT_CACHE.get(events_key)
+        if cached_count is not None and cached_count[0] == stamp:
+            return cached_count[1]
+        cached_files = _EVENT_FILES_CACHE.get(events_key)
+        if cached_files is not None and cached_files[0] == stamp:
+            return len(cached_files[1])
+    total = 0
+    try:
+        with os.scandir(events_dir) as it:
+            for entry in it:
+                if EVENT_RE.match(entry.name):
+                    try:
+                        if entry.is_file(follow_symlinks=False):
+                            total += 1
+                    except OSError:
+                        continue
+    except OSError:
+        return 0
+    with _STORE_CACHE_LOCK:
+        if len(_EVENT_COUNT_CACHE) >= _MAX_STORE_CACHE_ENTRIES:
+            _EVENT_COUNT_CACHE.pop(next(iter(_EVENT_COUNT_CACHE)))
+        _EVENT_COUNT_CACHE[events_key] = (stamp, total)
+    return total
 
 
 MAX_EVENT_LIMIT = 1000
 
 
-def read_conversation_events(conv_dir: Path, after_seq: int | None = None) -> tuple[list[dict], int, int]:
-    """Lit les événements d'une conversation avec filtrage différentiel optionnel `after_seq`."""
+def read_conversation_events(
+    conv_dir: Path,
+    after_seq: int | None = None,
+    limit: int = 200,
+) -> tuple[list[dict], int, int]:
+    """Lit les événements d'une conversation avec filtrage différentiel optionnel `after_seq` et borne `limit`."""
+    limit = max(1, min(int(limit or 200), MAX_EVENT_LIMIT))
     entries = event_files_with_seq(conv_dir)
     total = len(entries)
     last_seq = entries[-1][0] if entries else -1
+    if after_seq is not None:
+        selected = [(seq, name, path) for seq, name, path in entries if seq > after_seq][:limit]
+    else:
+        selected = entries[-limit:] if total > limit else entries
     events: list[dict] = []
-    for seq, _, path in entries:
-        if after_seq is not None and seq <= after_seq:
-            continue
-        ev = read_json(path, None)
+    for _, _, path in selected:
+        ev = _read_event_cached(path)
         if isinstance(ev, dict):
             events.append(ev)
     return events, total, last_seq
@@ -251,12 +448,12 @@ def read_events(
     events = []
     skipped = 0
     for _, _, path in chunk_entries:
-        ev = read_json(path, None)
+        ev = _read_event_cached(path)
         if isinstance(ev, dict):
             events.append(ev)
         else:
             skipped += 1
-    meta = read_json(conv_dir / "meta.json", {}) or {}
+    meta = read_json(conv_dir / "meta.json", {})
     last_seq = entries[-1][0] if entries else -1
     return {
         "start": start,
@@ -270,13 +467,23 @@ def read_events(
     }
 
 
-def workspace_of(meta: dict) -> Path | None:
-    ws = (meta or {}).get("workspace") or {}
-    raw = ws.get("working_dir") or ws.get("workingDir") or ""
+def workspace_of(meta) -> Path | None:
+    if not isinstance(meta, dict):
+        return None
+    ws = meta.get("workspace")
+    if isinstance(ws, str):
+        raw = ws.strip()
+    elif isinstance(ws, dict):
+        raw = str(ws.get("working_dir") or ws.get("workingDir") or "").strip()
+    else:
+        raw = ""
     if not raw:
         return None
-    path = Path(str(raw))
-    return path if path.is_dir() else None
+    try:
+        path = Path(raw)
+        return path if path.is_dir() else None
+    except OSError:
+        return None
 
 
 SKIP_DIRS = {".git", "node_modules", "target", "dist", "__pycache__"}
@@ -368,33 +575,42 @@ def list_dir(root: Path, rel: str = "", limit: int = 400, offset: int = 0) -> di
     if not target.is_dir():
         raise FileNotFoundError(str(target))
     base = root.resolve()
-    all_entries = [
-        e for e in target.iterdir()
-        if e.name not in SKIP_DIRS and not _is_secret_name(e.name)
-    ]
-    all_entries.sort(key=lambda p: (not p.is_dir(), p.name.lower()))
-    window = all_entries[offset : offset + limit]
-    entries = []
-    for entry in window:
-        try:
-            is_dir = entry.is_dir()
-            size = entry.stat().st_size if entry.is_file() else 0
-        except OSError:
-            continue
-        entries.append(
-            {
-                "name": entry.name,
-                "path": str(entry.relative_to(base)).replace("\\", "/"),
-                "is_dir": is_dir,
-                "size": size,
-            }
-        )
+    scanned: list[tuple[bool, str, str, bool, os.DirEntry]] = []
+    with os.scandir(target) as it:
+        for entry in it:
+            name = entry.name
+            if name in SKIP_DIRS or _is_secret_name(name):
+                continue
+            try:
+                if entry.is_symlink():
+                    continue
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+            scanned.append((not is_dir, name.lower(), name, is_dir, entry))
+        scanned.sort(key=lambda item: (item[0], item[1]))
+        window = scanned[offset : offset + limit]
+        entries = []
+        for _, _, name, is_dir, entry in window:
+            try:
+                size = 0 if is_dir else entry.stat(follow_symlinks=False).st_size
+                rel_path = str(Path(entry.path).relative_to(base)).replace("\\", "/")
+            except (OSError, ValueError):
+                continue
+            entries.append(
+                {
+                    "name": name,
+                    "path": rel_path,
+                    "is_dir": is_dir,
+                    "size": size,
+                }
+            )
     return {
         "root": str(base),
         "path": (rel or "").strip().strip("/\\"),
         "entries": entries,
-        "total": len(all_entries),
-        "truncated": offset + len(window) < len(all_entries),
+        "total": len(scanned),
+        "truncated": offset + len(window) < len(scanned),
     }
 
 
@@ -441,10 +657,23 @@ def _redact_command(raw: str) -> str:
     return text
 
 
+_CONFIG_CACHE_LOCK = threading.Lock()
+_CONFIG_CACHE_TTL = 5.0
+_CONFIG_CACHE: dict[tuple[str, str], tuple[float, dict]] = {}
+_SKILL_MAX_BYTES = 4096
+
+
 def config_snapshot() -> dict:
     """What the desktop app has loaded: active provider/model, skills, MCP, plugins."""
     root = data_root()
     legacy = legacy_root()
+    cache_key = (str(root), str(legacy))
+    now = time.monotonic()
+    with _CONFIG_CACHE_LOCK:
+        cached = _CONFIG_CACHE.get(cache_key)
+        if cached is not None and (now - cached[0]) < _CONFIG_CACHE_TTL:
+            return copy.deepcopy(cached[1])
+
     out: dict = {"active": {}, "skills": [], "mcp": [], "plugins": []}
 
     cfg = read_json(root / "config.json", None) or read_json(legacy / "config.json", {}) or {}
@@ -470,20 +699,38 @@ def config_snapshot() -> dict:
     if not skills_root.is_dir():
         skills_root = legacy / "skills"
     if skills_root.is_dir():
-        for entry in sorted(skills_root.iterdir()):
-            if entry.is_dir():
+        try:
+            skills_root_resolved = skills_root.resolve()
+            skill_entries = sorted(
+                (e for e in os.scandir(skills_root) if not e.is_symlink() and e.is_dir(follow_symlinks=False)),
+                key=lambda e: e.name,
+            )
+        except OSError:
+            skills_root_resolved = None
+            skill_entries = []
+        for entry in skill_entries:
+            text = ""
+            skill_file = Path(entry.path) / "SKILL.md"
+            try:
+                if (
+                    skills_root_resolved is not None
+                    and not skill_file.is_symlink()
+                    and skill_file.is_file()
+                ):
+                    resolved_skill = skill_file.resolve()
+                    resolved_skill.relative_to(skills_root_resolved)
+                    with resolved_skill.open("rb") as fh:
+                        text = fh.read(_SKILL_MAX_BYTES).decode("utf-8", errors="replace")[:2000]
+            except (OSError, ValueError):
                 text = ""
-                skill_file = entry / "SKILL.md"
-                if skill_file.is_file():
-                    text = skill_file.read_text(encoding="utf-8", errors="replace")[:2000]
-                title = entry.name
-                description = ""
-                for line in text.splitlines():
-                    if line.startswith("# "):
-                        title = line[2:].strip()
-                    elif line.strip() and not description and not line.startswith("#"):
-                        description = line.strip()
-                out["skills"].append({"slug": entry.name, "name": title, "description": description, "builtin": False})
+            title = entry.name
+            description = ""
+            for line in text.splitlines():
+                if line.startswith("# "):
+                    title = line[2:].strip()
+                elif line.strip() and not description and not line.startswith("#"):
+                    description = line.strip()
+            out["skills"].append({"slug": entry.name, "name": title, "description": description, "builtin": False})
     for builtin in ("code-review", "debugging", "testing", "refactoring", "documentation", "security-audit", "performance", "frontend-design", "planning"):
         out["skills"].append({"slug": builtin, "name": builtin, "description": "skill intégré au harnais", "builtin": True})
 
@@ -509,18 +756,30 @@ def config_snapshot() -> dict:
 
     plugins_root = root / "plugins"
     if plugins_root.is_dir():
-        for entry in sorted(plugins_root.iterdir()):
-            if entry.is_dir():
-                manifest = read_json(entry / "plugin.json", {}) or {}
-                out["plugins"].append(
-                    {
-                        "id": entry.name,
-                        "name": manifest.get("name") or entry.name,
-                        "description": manifest.get("description", ""),
-                        "builtin": bool(manifest.get("builtin")),
-                    }
-                )
-    return out
+        try:
+            plugin_entries = sorted(
+                (e for e in os.scandir(plugins_root) if not e.is_symlink() and e.is_dir(follow_symlinks=False)),
+                key=lambda e: e.name,
+            )
+        except OSError:
+            plugin_entries = []
+        for entry in plugin_entries:
+            manifest = read_json(Path(entry.path) / "plugin.json", {})
+            if not isinstance(manifest, dict):
+                manifest = {}
+            out["plugins"].append(
+                {
+                    "id": entry.name,
+                    "name": manifest.get("name") or entry.name,
+                    "description": manifest.get("description", ""),
+                    "builtin": bool(manifest.get("builtin")),
+                }
+            )
+    with _CONFIG_CACHE_LOCK:
+        if len(_CONFIG_CACHE) >= 16:
+            _CONFIG_CACHE.pop(next(iter(_CONFIG_CACHE)))
+        _CONFIG_CACHE[cache_key] = (time.monotonic(), out)
+    return copy.deepcopy(out)
 
 
 # --------------------------------------------------------------------------- #
@@ -582,6 +841,8 @@ if IS_WINDOWS:
         ctypes.c_uint,
     ]
     user32.IsIconic.argtypes = [ctypes.c_void_p]
+    user32.IsWindow.argtypes = [ctypes.c_void_p]
+    user32.IsWindow.restype = ctypes.c_bool
     user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
     user32.GetWindowTextLengthW.argtypes = [ctypes.c_void_p]
     user32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
@@ -722,6 +983,11 @@ def virtual_screen() -> dict:
     }
 
 
+_WINDOW_CACHE_LOCK = threading.Lock()
+_WINDOW_CACHE_TTL = 0.5
+_WINDOW_CACHE: dict[str | None, tuple[float, dict | None]] = {}
+
+
 def find_app_window(prefer: str | None = None) -> dict | None:
     """Best visible window belonging to the harness.
 
@@ -732,6 +998,31 @@ def find_app_window(prefer: str | None = None) -> dict | None:
     """
     if not IS_WINDOWS:
         return None
+    now = time.monotonic()
+    with _WINDOW_CACHE_LOCK:
+        cached = _WINDOW_CACHE.get(prefer)
+    if cached is not None:
+        ts, win = cached
+        if (now - ts) < _WINDOW_CACHE_TTL:
+            if win is None:
+                return None
+            hwnd_val = win.get("hwnd")
+            try:
+                hwnd_ptr = ctypes.c_void_p(hwnd_val)
+                if hwnd_val and user32.IsWindow(hwnd_ptr) and user32.IsWindowVisible(hwnd_ptr):
+                    rect = RECT()
+                    updated = dict(win)
+                    if user32.GetWindowRect(hwnd_ptr, ctypes.byref(rect)):
+                        updated["x"] = rect.left
+                        updated["y"] = rect.top
+                        updated["w"] = max(0, rect.right - rect.left)
+                        updated["h"] = max(0, rect.bottom - rect.top)
+                    return updated
+            except Exception:
+                pass
+            with _WINDOW_CACHE_LOCK:
+                _WINDOW_CACHE.pop(prefer, None)
+
     matches: list[dict] = []
 
     @WNDENUMPROC
@@ -791,7 +1082,12 @@ def find_app_window(prefer: str | None = None) -> dict | None:
         return value
 
     matches.sort(key=score, reverse=True)
-    return matches[0] if matches else None
+    result = matches[0] if matches else None
+    with _WINDOW_CACHE_LOCK:
+        if len(_WINDOW_CACHE) >= 32:
+            _WINDOW_CACHE.pop(next(iter(_WINDOW_CACHE)))
+        _WINDOW_CACHE[prefer] = (time.monotonic(), dict(result) if result is not None else None)
+    return result
 
 
 # GDI n'est pas réentrant sur les mêmes handles : plusieurs frames simultanées
@@ -906,21 +1202,46 @@ def _guid(text: str) -> "_GUID":
     return g
 
 
-def _encode_jpeg_gdiplus(raw: bytes, width: int, height: int, quality: int) -> bytes:
-    """JPEG fallback for machines without Pillow (GDI+, via a temp file).
+class _GdiplusStartupInput(ctypes.Structure):
+    _fields_ = [
+        ("GdiplusVersion", ctypes.c_uint32),
+        ("DebugEventCallback", ctypes.c_void_p),
+        ("SuppressBackgroundThread", ctypes.c_int),
+        ("SuppressExternalCodecs", ctypes.c_int),
+    ]
 
-    Le paramètre `quality` était ignoré (JPEG 75 figé, alors que le README
-    annonçait un réglage) et un échec renvoyait `b""`, donc une réponse 200 avec
-    0 octet que l'app affichait comme une image cassée.
-    """
-    gdiplus = ctypes.WinDLL("gdiplus")
-    token = ctypes.c_void_p()
-    startup = ctypes.c_ulong(0)
-    if gdiplus.GdiplusStartup(ctypes.byref(token), ctypes.byref(startup), None) != 0:
-        raise RuntimeError("GdiplusStartup failed")
-    bmp = ctypes.c_void_p()
-    tmp = Path(tempfile.gettempdir()) / f"mashflow-frame-{uuid.uuid4().hex}.jpg"
-    try:
+
+_GDIPLUS_LOCK = threading.Lock()
+_GDIPLUS_DLL = None
+_GDIPLUS_TOKEN: ctypes.c_void_p | None = None
+_GDIPLUS_ATEXIT_REGISTERED = False
+
+
+def _shutdown_gdiplus() -> None:
+    global _GDIPLUS_DLL, _GDIPLUS_TOKEN
+    with _GDIPLUS_LOCK:
+        if _GDIPLUS_DLL is not None and _GDIPLUS_TOKEN is not None:
+            try:
+                _GDIPLUS_DLL.GdiplusShutdown(_GDIPLUS_TOKEN)
+            except Exception:
+                pass
+        _GDIPLUS_TOKEN = None
+
+
+def _ensure_gdiplus():
+    """Initialise GDI+ une seule fois pour toute la durée de vie du processus."""
+    global _GDIPLUS_DLL, _GDIPLUS_TOKEN, _GDIPLUS_ATEXIT_REGISTERED
+    with _GDIPLUS_LOCK:
+        if _GDIPLUS_DLL is not None and _GDIPLUS_TOKEN is not None:
+            return _GDIPLUS_DLL
+        gdiplus = ctypes.WinDLL("gdiplus")
+        gdiplus.GdiplusStartup.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(_GdiplusStartupInput),
+            ctypes.c_void_p,
+        ]
+        gdiplus.GdiplusStartup.restype = ctypes.c_int
+        gdiplus.GdiplusShutdown.argtypes = [ctypes.c_void_p]
         gdiplus.GdipCreateBitmapFromScan0.argtypes = [
             ctypes.c_int,
             ctypes.c_int,
@@ -929,6 +1250,100 @@ def _encode_jpeg_gdiplus(raw: bytes, width: int, height: int, quality: int) -> b
             ctypes.c_void_p,
             ctypes.POINTER(ctypes.c_void_p),
         ]
+        gdiplus.GdipCreateBitmapFromScan0.restype = ctypes.c_int
+        gdiplus.GdipSaveImageToStream.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        gdiplus.GdipSaveImageToStream.restype = ctypes.c_int
+        gdiplus.GdipSaveImageToFile.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_wchar_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        gdiplus.GdipSaveImageToFile.restype = ctypes.c_int
+        gdiplus.GdipDisposeImage.argtypes = [ctypes.c_void_p]
+        gdiplus.GdipDisposeImage.restype = ctypes.c_int
+        token = ctypes.c_void_p()
+        startup = _GdiplusStartupInput(GdiplusVersion=1)
+        if gdiplus.GdiplusStartup(ctypes.byref(token), ctypes.byref(startup), None) != 0:
+            raise RuntimeError("GdiplusStartup failed")
+        _GDIPLUS_DLL = gdiplus
+        _GDIPLUS_TOKEN = token
+        if not _GDIPLUS_ATEXIT_REGISTERED:
+            atexit.register(_shutdown_gdiplus)
+            _GDIPLUS_ATEXIT_REGISTERED = True
+        return _GDIPLUS_DLL
+
+
+def _save_gdiplus_bitmap_to_memory(gdiplus, bmp, jpeg_clsid, params) -> bytes | None:
+    """Encode un bitmap GDI+ directement en mémoire via IStream (sans fichier temporaire)."""
+    try:
+        ole32 = ctypes.WinDLL("ole32")
+        ole32.CreateStreamOnHGlobal.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_bool,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        ole32.CreateStreamOnHGlobal.restype = ctypes.c_long
+        ole32.GetHGlobalFromStream.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        ole32.GetHGlobalFromStream.restype = ctypes.c_long
+        kernel32.GlobalSize.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalSize.restype = ctypes.c_size_t
+        kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalLock.restype = ctypes.c_void_p
+        kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalUnlock.restype = ctypes.c_bool
+    except Exception:
+        return None
+
+    istream = ctypes.c_void_p()
+    if ole32.CreateStreamOnHGlobal(None, True, ctypes.byref(istream)) != 0 or not istream.value:
+        return None
+    try:
+        status = gdiplus.GdipSaveImageToStream(
+            bmp, istream, ctypes.byref(jpeg_clsid), ctypes.byref(params)
+        )
+        if status != 0:
+            return None
+        hglobal = ctypes.c_void_p()
+        if ole32.GetHGlobalFromStream(istream, ctypes.byref(hglobal)) != 0 or not hglobal.value:
+            return None
+        size = kernel32.GlobalSize(hglobal)
+        if not size:
+            return None
+        ptr = kernel32.GlobalLock(hglobal)
+        if not ptr:
+            return None
+        try:
+            return ctypes.string_at(ptr, size)
+        finally:
+            kernel32.GlobalUnlock(hglobal)
+    except Exception:
+        return None
+    finally:
+        try:
+            vtable = ctypes.cast(istream, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+            release_fn = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vtable[2])
+            release_fn(istream)
+        except Exception:
+            pass
+
+
+def _encode_jpeg_gdiplus(raw: bytes, width: int, height: int, quality: int) -> bytes:
+    """JPEG fallback for machines without Pillow (GDI+ singleton, flux mémoire prioritaire).
+
+    Le paramètre `quality` était ignoré (JPEG 75 figé, alors que le README
+    annonçait un réglage) et un échec renvoyait `b""`, donc une réponse 200 avec
+    0 octet que l'app affichait comme une image cassée.
+    """
+    gdiplus = _ensure_gdiplus()
+    bmp = ctypes.c_void_p()
+    tmp: Path | None = None
+    try:
         status = gdiplus.GdipCreateBitmapFromScan0(
             width, height, width * 4, 0x26200A, ctypes.c_char_p(raw), ctypes.byref(bmp)
         )
@@ -945,6 +1360,11 @@ def _encode_jpeg_gdiplus(raw: bytes, width: int, height: int, quality: int) -> b
         params.Parameter[0].Type = 1  # EncoderParameterValueTypeLong
         params.Parameter[0].Value = ctypes.cast(ctypes.byref(value), ctypes.c_void_p)
 
+        mem_bytes = _save_gdiplus_bitmap_to_memory(gdiplus, bmp, jpeg_clsid, params)
+        if mem_bytes:
+            return mem_bytes
+
+        tmp = Path(tempfile.gettempdir()) / f"mashflow-frame-{uuid.uuid4().hex}.jpg"
         status = gdiplus.GdipSaveImageToFile(
             bmp, ctypes.c_wchar_p(str(tmp)), ctypes.byref(jpeg_clsid), ctypes.byref(params)
         )
@@ -957,12 +1377,12 @@ def _encode_jpeg_gdiplus(raw: bytes, width: int, height: int, quality: int) -> b
     finally:
         if bmp:
             gdiplus.GdipDisposeImage(bmp)
-        gdiplus.GdiplusShutdown(token)
-        try:
-            if tmp.exists():
-                tmp.unlink()
-        except OSError:
-            pass
+        if tmp is not None:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
 
 
 VK = {
@@ -985,7 +1405,8 @@ VK = {
 }
 
 
-MAX_TEXT_CHARS = 4000
+MAX_TEXT_CHARS = 64_000
+MAX_SEND_INPUT_CHARS = 4000
 VK_SHIFT = 0x10
 
 
@@ -1040,7 +1461,7 @@ def send_text(text: str, newline: str = "shift-enter") -> dict:
     if not IS_WINDOWS:
         raise RuntimeError("input injection is only available on Windows")
     raw = str(text or "")
-    data = raw[:MAX_TEXT_CHARS]
+    data = raw[:MAX_SEND_INPUT_CHARS]
     inputs: list[INPUT] = []
     for ch in data:
         if ch == "\r":
@@ -1219,7 +1640,11 @@ def window_action(action: str) -> dict:
 
 
 MAX_AUTH_FAILURES = 12
+MAX_TRACKED_IPS = 1024
 MAX_BODY_BYTES = 1 << 20  # 1 Mo suffit pour tous les endpoints
+BODY_READ_TIMEOUT = 10.0
+MAX_CONCURRENT_REQUESTS = 64
+_NET_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, socket.timeout, OSError)
 
 
 class TooLarge(Exception):
@@ -1228,6 +1653,10 @@ class TooLarge(Exception):
 
 class ConflictError(Exception):
     """Écriture impossible (verrou du desktop, conflit) -> 409."""
+
+
+class RequestTimeout(Exception):
+    """Lecture du corps trop lente -> 408."""
 
 
 class BridgeState:
@@ -1242,25 +1671,60 @@ class BridgeState:
         self._failures = 0
         self._failures_by_ip: dict[str, int] = {}
         self._blocked_until: dict[str, float] = {}
+        self._last_purge = self.started
+
+    def _purge_tables_locked(self, now: float) -> None:
+        """Purge les entrées expirées et borne les tables par IP."""
+        expired = [ip for ip, until in self._blocked_until.items() if until <= now]
+        for ip in expired:
+            self._blocked_until.pop(ip, None)
+        if len(self._failures_by_ip) > MAX_TRACKED_IPS:
+            for ip in list(self._failures_by_ip.keys()):
+                if ip not in self._blocked_until:
+                    self._failures_by_ip.pop(ip, None)
+                    if len(self._failures_by_ip) <= MAX_TRACKED_IPS // 2:
+                        break
+            while len(self._failures_by_ip) > MAX_TRACKED_IPS:
+                oldest = next(iter(self._failures_by_ip))
+                self._failures_by_ip.pop(oldest, None)
+                self._blocked_until.pop(oldest, None)
+        while len(self._blocked_until) > MAX_TRACKED_IPS:
+            oldest = next(iter(self._blocked_until))
+            self._blocked_until.pop(oldest, None)
+        self._last_purge = now
 
     def check(self, provided: str | None, client_ip: str = "") -> bool:
-        """Comparaison à temps constant + ralentissement par IP après échecs répétés.
+        """Comparaison à temps constant + blocage par IP après échecs répétés.
 
         Un code à 6 chiffres sans limitation se brute-forçait en ~5 minutes
         (3266 requêtes/s sur une seule connexion) et donnait le contrôle
         clavier/souris du PC. Le suivi par IP évite qu'un hôte tiers sur le
-        LAN ne pénalise le téléphone légitime.
+        LAN ne pénalise le téléphone légitime. Pendant la fenêtre de blocage,
+        toute tentative (même avec le bon code) est refusée immédiatement avant
+        `hmac.compare_digest`.
         """
         if not self.auth_enabled:
             return True
+        ip = client_ip or "global"
+        with self.lock:
+            now = time.time()
+            if (
+                (now - self._last_purge) >= 60.0
+                or len(self._failures_by_ip) > MAX_TRACKED_IPS
+                or len(self._blocked_until) > MAX_TRACKED_IPS
+            ):
+                self._purge_tables_locked(now)
+            blocked_until = self._blocked_until.get(ip, 0.0)
+            if now < blocked_until:
+                return False
         if not provided:
             return False
-        ip = client_ip or "global"
-        now = time.time()
         ok = hmac.compare_digest(str(provided), str(self.token))
         with self.lock:
             now = time.time()
             blocked_until = self._blocked_until.get(ip, 0.0)
+            if now < blocked_until:
+                return False
             if ok:
                 self._failures = 0
                 self._failures_by_ip.pop(ip, None)
@@ -1270,21 +1734,16 @@ class BridgeState:
             failures = self._failures_by_ip.get(ip, 0) + 1
             self._failures_by_ip[ip] = failures
             if failures >= MAX_AUTH_FAILURES:
-                step_delay = min(2.0, 0.02 * (2 ** min(failures - MAX_AUTH_FAILURES, 7)))
+                block_sec = min(10.0, 0.5 * (2 ** min(failures - MAX_AUTH_FAILURES, 5)))
                 base_time = max(now, blocked_until)
-                self._blocked_until[ip] = base_time + step_delay
-                delay = min(4.0, self._blocked_until[ip] - now)
-            else:
-                delay = max(0.0, blocked_until - now)
-        if delay > 0:
-            time.sleep(delay)
+                self._blocked_until[ip] = base_time + block_sec
         return False
 
 
 STATE: BridgeState | None = None
 
 
-def allowed_hosts() -> set[str]:
+def allowed_hosts(ip: str | None = None) -> set[str]:
     """Hôtes acceptés dans l'en-tête `Host` (anti DNS-rebinding).
 
     Sans ce contrôle, une page hostile dont le domaine résout vers l'IP du PC
@@ -1292,9 +1751,9 @@ def allowed_hosts() -> set[str]:
     """
     hosts = {"127.0.0.1", "localhost", "::1", "[::1]", "0.0.0.0", socket.gethostname().lower()}
     try:
-        ip = lan_ip()
-        if ip:
-            hosts.add(ip.lower())
+        resolved_ip = ip if ip is not None else lan_ip()
+        if resolved_ip:
+            hosts.add(resolved_ip.lower())
     except Exception:
         pass
     try:
@@ -1306,21 +1765,143 @@ def allowed_hosts() -> set[str]:
 
 
 ALLOWED_HOSTS: set[str] = set()
+_CONV_LOCKS_GUARD = threading.Lock()
+_CONV_LOCKS: dict[str, threading.RLock] = {}
 _IDEMPOTENCY_LOCK = threading.Lock()
 _IDEMPOTENCY_CACHE: dict[tuple[str, str], dict] = {}
+_IDEM_KEYS_BY_CONV: dict[str, set[str]] = {}
 MAX_IDEMPOTENCY_ENTRIES = 2048
+_GIT_LOCK = threading.Lock()
 
 
-def _has_idempotency_event(conv_dir: Path | None, idem_key: str) -> bool:
-    if not conv_dir or not idem_key:
+def _conv_lock(conv_id: str) -> threading.RLock:
+    """Retourne un verrou réentrant dédié à une conversation."""
+    key = str(conv_id or "")
+    with _CONV_LOCKS_GUARD:
+        lock = _CONV_LOCKS.get(key)
+        if lock is None:
+            if len(_CONV_LOCKS) >= 2048:
+                for k in list(_CONV_LOCKS.keys())[:256]:
+                    if k != key:
+                        _CONV_LOCKS.pop(k, None)
+            lock = threading.RLock()
+            _CONV_LOCKS[key] = lock
+        return lock
+
+
+def _get_conv_idem_keys_locked(conv_id: str, conv_dir: Path | None) -> set[str]:
+    """Charge paresseusement (une seule fois par conversation) les clés d'idempotence existantes.
+
+    Doit être appelé sous `_conv_lock(conv_id)`.
+    """
+    keys = _IDEM_KEYS_BY_CONV.get(conv_id)
+    if keys is not None:
+        return keys
+    loaded: set[str] = set()
+    if conv_dir is not None:
+        for _, _, path in event_files_with_seq(conv_dir):
+            ev = _read_event_cached(path)
+            if isinstance(ev, dict):
+                ik = ev.get("idempotency_key")
+                if isinstance(ik, str) and ik:
+                    loaded.add(ik)
+                cmid = ev.get("client_message_id")
+                if isinstance(cmid, str) and cmid:
+                    loaded.add(cmid)
+    if len(_IDEM_KEYS_BY_CONV) >= 512:
+        _IDEM_KEYS_BY_CONV.pop(next(iter(_IDEM_KEYS_BY_CONV)))
+    _IDEM_KEYS_BY_CONV[conv_id] = loaded
+    return loaded
+
+
+def _clear_conv_idem_locked(conv_id: str) -> None:
+    _IDEM_KEYS_BY_CONV.pop(conv_id, None)
+    with _IDEMPOTENCY_LOCK:
+        for k in [key for key in _IDEMPOTENCY_CACHE if key[0] == conv_id]:
+            _IDEMPOTENCY_CACHE.pop(k, None)
+
+
+def _store_idem_resp(conv_id: str, idem_key: str, resp: dict) -> None:
+    if not idem_key:
+        return
+    with _IDEMPOTENCY_LOCK:
+        if len(_IDEMPOTENCY_CACHE) >= MAX_IDEMPOTENCY_ENTRIES:
+            _IDEMPOTENCY_CACHE.pop(next(iter(_IDEMPOTENCY_CACHE)))
+        _IDEMPOTENCY_CACHE[(conv_id, idem_key)] = dict(resp)
+
+
+def _etag_matches(header_val: str, etag: str) -> bool:
+    if not header_val:
         return False
-    for _, _, path in event_files_with_seq(conv_dir):
-        ev = read_json(path, None)
-        if isinstance(ev, dict) and (
-            ev.get("idempotency_key") == idem_key or ev.get("client_message_id") == idem_key
-        ):
+    if header_val.strip() == "*":
+        return True
+    clean_etag = etag.removeprefix("W/").strip()
+    for part in header_val.split(","):
+        candidate = part.strip().removeprefix("W/").strip()
+        if candidate == clean_etag:
             return True
     return False
+
+
+def _parse_finite_float(body: dict, key: str, default: float = 0.0) -> float:
+    if key not in body or body[key] is None:
+        return default
+    val = body[key]
+    if not isinstance(val, (int, float)) or isinstance(val, bool):
+        raise ValueError(f"{key} must be a finite number")
+    num = float(val)
+    if not math.isfinite(num):
+        raise ValueError(f"{key} must be a finite number")
+    return num
+
+
+class BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    """Serveur HTTP multi-thread borné : évite la fuite de threads sur slowloris."""
+
+    request_queue_size = 32
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, server_address, RequestHandlerClass, max_workers: int = MAX_CONCURRENT_REQUESTS):
+        self._worker_sem = threading.BoundedSemaphore(max_workers)
+        super().__init__(server_address, RequestHandlerClass)
+
+    def process_request(self, request, client_address):
+        if not self._worker_sem.acquire(blocking=False):
+            try:
+                request.settimeout(2.0)
+                body = b'{"ok":false,"error":"server busy"}'
+                resp = (
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: application/json; charset=utf-8\r\n"
+                    + f"Content-Length: {len(body)}\r\n".encode("ascii")
+                    + b"Connection: close\r\n\r\n"
+                    + body
+                )
+                request.sendall(resp)
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._worker_sem.release()
+            self.shutdown_request(request)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._worker_sem.release()
+
+    def handle_error(self, request, client_address):
+        exc_type, _, _ = sys.exc_info()
+        if exc_type is not None and issubclass(exc_type, _NET_ERRORS):
+            return
+        if os.environ.get("MASHFLOW_DEBUG"):
+            super().handle_error(request, client_address)
 
 
 def compute_bridge_hmac(
@@ -1372,9 +1953,10 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # quieter console
         if os.environ.get("MASHFLOW_DEBUG"):
             line = re.sub(r"token=[^&\s\"]+", "token=***", fmt % args)
-            sys.stderr.write("%s - %s\n" % (self.address_string(), line))
+            ip = self.client_address[0] if getattr(self, "client_address", None) else "-"
+            sys.stderr.write("%s - %s\n" % (ip, line))
 
-    def cors(self):
+    def cors(self, no_store: bool | None = None):
         # L'app est servie par ce même serveur : aucun en-tête CORS permissif
         # n'est nécessaire, et `*` laissait n'importe quelle page du LAN lire les
         # réponses (donc brute-forcer le code d'appairage en JavaScript).
@@ -1385,22 +1967,37 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Cache-Control", "no-store")
+        if no_store is None:
+            no_store = urlparse(self.path).path.startswith("/api/")
+        if no_store:
+            self.send_header("Cache-Control", "no-store")
 
     def _emit(self, status: int, content_type: str, body: bytes):
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.cors()
-        self.end_headers()
-        # HEAD ne doit jamais envoyer de corps : sinon le client strict lit la
-        # réponse suivante du keep-alive à la place du status-line
-        if self.command == "HEAD":
-            return
+        compressed = False
+        if (
+            len(body) > 1024
+            and not content_type.startswith("image/")
+            and "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+        ):
+            body = gzip.compress(body, compresslevel=6)
+            compressed = True
         try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            if compressed:
+                self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
+            self.cors(no_store=True)
+            self.end_headers()
+            # HEAD ne doit jamais envoyer de corps : sinon le client strict lit la
+            # réponse suivante du keep-alive à la place du status-line
+            if self.command == "HEAD":
+                return
             self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError):
+        except _NET_ERRORS:
             self.close_connection = True
+            return
 
     def send_json(self, payload, status=200):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -1413,7 +2010,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json({"ok": False, "error": message}, status)
 
     def body_json(self) -> dict:
-        """Lit **tout** le corps annoncé, et refuse le reste.
+        """Lit **tout** le corps annoncé dans la deadline stricte, et refuse le reste.
 
         Avant, un JSON malformé renvoyait `{}` avec un effet de bord réel :
         un `POST /api/input/key` tronqué tapait `Enter` dans l'application au
@@ -1435,7 +2032,44 @@ class Handler(BaseHTTPRequestHandler):
             raise TooLarge(f"body larger than {MAX_BODY_BYTES} bytes")
         if length <= 0:
             return {}
-        raw = self.rfile.read(length)
+        deadline = time.monotonic() + BODY_READ_TIMEOUT
+        chunks: list[bytes] = []
+        remaining = length
+        conn = getattr(self, "connection", None)
+        orig_timeout = None
+        if conn is not None:
+            try:
+                orig_timeout = conn.gettimeout()
+            except OSError:
+                conn = None
+        read_fn = getattr(self.rfile, "read1", self.rfile.read)
+        try:
+            while remaining > 0:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    self.close_connection = True
+                    raise RequestTimeout("request body read timed out")
+                if conn is not None:
+                    try:
+                        conn.settimeout(min(left, 5.0))
+                    except OSError:
+                        pass
+                chunk = read_fn(min(remaining, 65536))
+                if not chunk:
+                    self.close_connection = True
+                    raise ValueError("incomplete request body")
+                chunks.append(chunk)
+                remaining -= len(chunk)
+        except (TimeoutError, socket.timeout):
+            self.close_connection = True
+            raise RequestTimeout("request body read timed out")
+        finally:
+            if conn is not None:
+                try:
+                    conn.settimeout(orig_timeout)
+                except OSError:
+                    pass
+        raw = b"".join(chunks)
         try:
             data = json.loads(raw.decode("utf-8"))
         except Exception:
@@ -1465,9 +2099,15 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
         return ok
 
+    def _missing_http11_host(self) -> bool:
+        raw = (self.headers.get("Host") or "").strip()
+        return not raw and getattr(self, "request_version", "") == "HTTP/1.1"
+
     def host_ok(self) -> bool:
         raw = (self.headers.get("Host") or "").strip().lower()
         if not raw:
+            if getattr(self, "request_version", "") == "HTTP/1.1":
+                return False
             return True  # HTTP/1.0 sans Host
         if raw.startswith("["):
             name = raw.split("]")[0].strip("[")
@@ -1477,10 +2117,18 @@ class Handler(BaseHTTPRequestHandler):
 
     # ------------------------------------------------------------------ verbs
     def do_OPTIONS(self):
-        self.send_response(204)
-        self.cors()
-        self.send_header("Content-Length", "0")
-        self.end_headers()
+        if self._missing_http11_host():
+            return self.send_error_json("missing Host header", 400)
+        if not self.host_ok():
+            return self.send_error_json("unknown Host header", 421)
+        try:
+            self.send_response(204)
+            self.cors(no_store=True)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        except _NET_ERRORS:
+            self.close_connection = True
+            return None
 
     def do_GET(self):
         self.handle_any("GET")
@@ -1497,6 +2145,8 @@ class Handler(BaseHTTPRequestHandler):
                 STATE.requests += 1
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
+        if self._missing_http11_host():
+            return self.send_error_json("missing Host header", 400)
         if not self.host_ok():
             return self.send_error_json("unknown Host header", 421)
         query = parse_qs(parsed.query)
@@ -1507,6 +2157,9 @@ class Handler(BaseHTTPRequestHandler):
             if not self.authorized(query, method, path):
                 return self.send_error_json("unauthorized: pairing code required", 401)
             return self.route_api(method, path, query)
+        except RequestTimeout as exc:
+            self.close_connection = True
+            return self.send_error_json(str(exc), 408)
         except PermissionError as exc:
             return self.send_error_json(str(exc), 403)
         except FileNotFoundError as exc:
@@ -1517,7 +2170,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_error_json(str(exc), 409)
         except ValueError as exc:
             return self.send_error_json(str(exc), 400)
-        except (BrokenPipeError, ConnectionResetError):
+        except _NET_ERRORS:
             self.close_connection = True
             return None
         except Exception as exc:  # keep the bridge alive whatever happens
@@ -1582,15 +2235,24 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/input/pointer" and method == "POST":
             body = self.body_json()
-            pointer_event(
-                str(body.get("type") or ""),
-                float(body.get("x") or 0.0),
-                float(body.get("y") or 0.0),
-                str(body.get("button") or "left"),
-                float(body.get("deltaY") or 0.0),
-                float(body.get("deltaX") or 0.0),
-                str(body.get("space") or "win"),
-            )
+            kind = body.get("type")
+            if not isinstance(kind, str) or kind not in ("move", "drag", "click", "down", "up", "scroll"):
+                raise ValueError("invalid pointer type")
+            x = _parse_finite_float(body, "x", 0.0)
+            y = _parse_finite_float(body, "y", 0.0)
+            delta_y = _parse_finite_float(body, "deltaY", 0.0)
+            delta_x = _parse_finite_float(body, "deltaX", 0.0)
+            button = body.get("button", "left")
+            if button is None:
+                button = "left"
+            if not isinstance(button, str):
+                raise ValueError("button must be a string")
+            space = body.get("space", "win")
+            if space is None:
+                space = "win"
+            if not isinstance(space, str):
+                raise ValueError("space must be a string")
+            pointer_event(kind, x, y, button, delta_y, delta_x, space)
             return self.send_json({"ok": True})
 
         if path == "/api/input/key" and method == "POST":
@@ -1606,6 +2268,8 @@ class Handler(BaseHTTPRequestHandler):
             text = body.get("text")
             if not isinstance(text, str):
                 raise ValueError("text must be a string")
+            if len(text) > MAX_TEXT_CHARS:
+                raise ValueError(f"text exceeds maximum length of {MAX_TEXT_CHARS} characters")
             return self.send_json({"ok": True, **send_text(text)})
 
         if path == "/api/pc/window" and method == "POST":
@@ -1617,7 +2281,11 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/pc/prompt" and method == "POST":
             body = self.body_json()
-            text = str(body.get("text") or "")
+            text = body.get("text")
+            if not isinstance(text, str):
+                raise ValueError("text must be a string")
+            if len(text) > MAX_TEXT_CHARS:
+                raise ValueError(f"prompt exceeds maximum length of {MAX_TEXT_CHARS} characters")
             if not text.strip():
                 raise ValueError("empty prompt")
             win = focus_window()
@@ -1647,11 +2315,18 @@ class Handler(BaseHTTPRequestHandler):
                     if after_seq_raw is not None and str(after_seq_raw).strip() != ""
                     else None
                 )
-                events_list, total_events, last_seq = read_conversation_events(conv_dir, after_seq=after_seq)
+                limit_raw = q("limit", 200)
+                limit = max(1, min(int(limit_raw or 200), MAX_EVENT_LIMIT))
+                events_list, total_events, last_seq = read_conversation_events(
+                    conv_dir, after_seq=after_seq, limit=limit
+                )
+                meta = read_json(conv_dir / "meta.json", {})
+                if not isinstance(meta, dict):
+                    meta = {}
                 return self.send_json(
                     {
                         "id": conv_id,
-                        "meta": read_json(conv_dir / "meta.json", {}),
+                        "meta": meta,
                         "events": events_list,
                         "event_count": total_events,
                         "last_seq": last_seq,
@@ -1677,21 +2352,35 @@ class Handler(BaseHTTPRequestHandler):
 
             if rest == "/messages" and method == "POST":
                 body = self.body_json()
-                text = str(body.get("text") or "")
+                text = body.get("text")
+                if not isinstance(text, str):
+                    raise ValueError("text must be a string")
+                if len(text) > MAX_TEXT_CHARS:
+                    raise ValueError(f"message exceeds maximum length of {MAX_TEXT_CHARS} characters")
                 if not text.strip():
                     raise ValueError("empty message")
-                idem_key = (
+                idem_raw = (
                     self.headers.get("X-Idempotency-Key")
-                    or str(body.get("idempotency_key") or body.get("client_message_id") or "")
-                ).strip()
+                    or body.get("idempotency_key")
+                    or body.get("client_message_id")
+                    or ""
+                )
+                if not isinstance(idem_raw, str):
+                    raise ValueError("idempotency_key must be a string")
+                idem_key = idem_raw.strip()
+
+                lock = _conv_lock(conv_id)
                 if idem_key:
-                    with _IDEMPOTENCY_LOCK:
-                        cached = _IDEMPOTENCY_CACHE.get((conv_id, idem_key))
-                        if cached is not None or _has_idempotency_event(conv_dir, idem_key):
+                    dedup_resp: dict | None = None
+                    with lock:
+                        with _IDEMPOTENCY_LOCK:
+                            cached = _IDEMPOTENCY_CACHE.get((conv_id, idem_key))
+                        known_keys = _get_conv_idem_keys_locked(conv_id, conv_dir)
+                        if cached is not None or idem_key in known_keys:
                             base_resp = cached or {"ok": True, "injected": False}
-                            return self.send_json(
-                                {**base_resp, "deduplicated": True, "idempotency_key": idem_key}
-                            )
+                            dedup_resp = {**base_resp, "deduplicated": True, "idempotency_key": idem_key}
+                    if dedup_resp is not None:
+                        return self.send_json(dedup_resp)
 
                 win = focus_window()
                 if win:
@@ -1703,86 +2392,128 @@ class Handler(BaseHTTPRequestHandler):
                     resp = {"ok": True, "injected": True, "deduplicated": False}
                     if idem_key:
                         resp["idempotency_key"] = idem_key
-                        with _IDEMPOTENCY_LOCK:
-                            if len(_IDEMPOTENCY_CACHE) >= MAX_IDEMPOTENCY_ENTRIES:
-                                _IDEMPOTENCY_CACHE.pop(next(iter(_IDEMPOTENCY_CACHE)))
-                            _IDEMPOTENCY_CACHE[(conv_id, idem_key)] = resp
+                        with lock:
+                            _get_conv_idem_keys_locked(conv_id, conv_dir).add(idem_key)
+                            _store_idem_resp(conv_id, idem_key, resp)
                     return self.send_json(resp)
 
                 if conv_dir:
-                    with _IDEMPOTENCY_LOCK:
-                        if idem_key:
-                            cached = _IDEMPOTENCY_CACHE.get((conv_id, idem_key))
-                            if cached is not None or _has_idempotency_event(conv_dir, idem_key):
-                                base_resp = cached or {"ok": True, "injected": False}
-                                return self.send_json(
-                                    {**base_resp, "deduplicated": True, "idempotency_key": idem_key}
-                                )
-                        events_dir = conv_dir / "events"
-                        events_dir.mkdir(parents=True, exist_ok=True)
-                        existing = event_files_with_seq(conv_dir)
-                        next_seq = (existing[-1][0] + 1) if existing else 0
-                        ev_payload = {
-                            "kind": "MessageEvent",
-                            "source": "user",
-                            "llm_message": {
-                                "role": "user",
-                                "content": [{"type": "text", "text": text}],
-                            },
-                        }
-                        if idem_key:
-                            ev_payload["idempotency_key"] = idem_key
-                        ev_path = events_dir / f"event-{next_seq:05d}-{next_seq}.json"
-                        _atomic_write_json(ev_path, ev_payload)
-                        resp = {
-                            "ok": True,
-                            "injected": False,
-                            "queued": True,
-                            "deduplicated": False,
-                            "seq": next_seq,
-                        }
-                        if idem_key:
-                            resp["idempotency_key"] = idem_key
-                            if len(_IDEMPOTENCY_CACHE) >= MAX_IDEMPOTENCY_ENTRIES:
-                                _IDEMPOTENCY_CACHE.pop(next(iter(_IDEMPOTENCY_CACHE)))
-                            _IDEMPOTENCY_CACHE[(conv_id, idem_key)] = resp
-                        return self.send_json(resp)
+                    not_found = False
+                    resp = None
+                    with lock:
+                        meta_path = conv_dir / "meta.json"
+                        if not conv_dir.is_dir() or not meta_path.is_file():
+                            not_found = True
+                        else:
+                            if idem_key:
+                                with _IDEMPOTENCY_LOCK:
+                                    cached = _IDEMPOTENCY_CACHE.get((conv_id, idem_key))
+                                known_keys = _get_conv_idem_keys_locked(conv_id, conv_dir)
+                                if cached is not None or idem_key in known_keys:
+                                    base_resp = cached or {"ok": True, "injected": False}
+                                    resp = {**base_resp, "deduplicated": True, "idempotency_key": idem_key}
+                            if resp is None:
+                                events_dir = conv_dir / "events"
+                                events_dir.mkdir(parents=True, exist_ok=True)
+                                existing = event_files_with_seq(conv_dir)
+                                next_seq = (existing[-1][0] + 1) if existing else 0
+                                now_iso = datetime.now().isoformat(timespec="seconds")
+                                ev_payload = {
+                                    "id": str(uuid.uuid4()),
+                                    "timestamp": now_iso,
+                                    "kind": "MessageEvent",
+                                    "source": "user",
+                                    "llm_message": {
+                                        "role": "user",
+                                        "content": [{"type": "text", "text": text}],
+                                    },
+                                }
+                                if idem_key:
+                                    ev_payload["idempotency_key"] = idem_key
+                                ev_path = events_dir / f"event-{next_seq:05d}-{next_seq}.json"
+                                _atomic_write_json(ev_path, ev_payload)
+                                meta_obj = read_json(meta_path, None)
+                                if isinstance(meta_obj, dict):
+                                    meta_obj["updated_at"] = now_iso
+                                    try:
+                                        _atomic_write_json(meta_path, meta_obj)
+                                    except ConflictError:
+                                        pass
+                                _invalidate_conv_cache(conv_dir)
+                                resp = {
+                                    "ok": True,
+                                    "injected": False,
+                                    "queued": True,
+                                    "deduplicated": False,
+                                    "seq": next_seq,
+                                }
+                                if idem_key:
+                                    resp["idempotency_key"] = idem_key
+                                    _get_conv_idem_keys_locked(conv_id, conv_dir).add(idem_key)
+                                    _store_idem_resp(conv_id, idem_key, resp)
+                    if not_found:
+                        return self.send_error_json("conversation not found", 404)
+                    return self.send_json(resp)
 
                 return self.send_error_json("MashFlow window not found on the PC", 409)
 
             if rest in ("/pin", "/archive", "/delete") and method == "POST":
                 if not conv_dir:
                     return self.send_error_json("conversation not found", 404)
+                lock = _conv_lock(conv_id)
                 meta_path = conv_dir / "meta.json"
                 if rest == "/delete":
-                    trash = conv_dir.parent / ".trash"
-                    try:
-                        trash.mkdir(parents=True, exist_ok=True)
-                    except OSError as exc:
-                        raise ConflictError(f"cannot create the trash folder: {exc}")
-                    # suffixe aléatoire : deux suppressions dans la même seconde
-                    # imbriquaient un dossier dans l'autre
-                    target = trash / f"{conv_dir.name}-{uuid.uuid4().hex[:8]}"
-                    try:
-                        shutil.move(str(conv_dir), str(target))
-                    except OSError as exc:
-                        raise ConflictError(f"conversation is locked by the desktop app: {exc}")
-                    return self.send_json({"ok": True, "moved_to": target.name})
+                    not_found = False
+                    resp = None
+                    with lock:
+                        if not conv_dir.is_dir():
+                            not_found = True
+                        else:
+                            trash = conv_dir.parent / ".trash"
+                            try:
+                                trash.mkdir(parents=True, exist_ok=True)
+                            except OSError as exc:
+                                raise ConflictError(f"cannot create the trash folder: {exc}")
+                            # suffixe aléatoire : deux suppressions dans la même seconde
+                            # imbriquaient un dossier dans l'autre
+                            target = trash / f"{conv_dir.name}-{uuid.uuid4().hex[:8]}"
+                            try:
+                                shutil.move(str(conv_dir), str(target))
+                            except OSError as exc:
+                                raise ConflictError(f"conversation is locked by the desktop app: {exc}")
+                            _invalidate_conv_cache(conv_dir)
+                            _clear_conv_idem_locked(conv_id)
+                            resp = {"ok": True, "moved_to": target.name}
+                    if not_found:
+                        return self.send_error_json("conversation not found", 404)
+                    return self.send_json(resp)
+
                 key = "pinned" if rest == "/pin" else "archived"
-                with _META_LOCK:
-                    meta = read_json(meta_path, None)
-                    if not isinstance(meta, dict):
-                        # ne JAMAIS réécrire un meta.json illisible : on perdait
-                        # le titre, le workspace et l'usage de la conversation
-                        raise ConflictError("meta.json is unreadable — refusing to overwrite it")
-                    meta[key] = not bool(meta.get(key))
-                    _atomic_write_json(meta_path, meta)
-                return self.send_json({"ok": True, "meta": meta})
+                not_found = False
+                resp = None
+                with lock:
+                    if not conv_dir.is_dir():
+                        not_found = True
+                    else:
+                        meta = read_json(meta_path, None)
+                        if not isinstance(meta, dict):
+                            # ne JAMAIS réécrire un meta.json illisible : on perdait
+                            # le titre, le workspace et l'usage de la conversation
+                            raise ConflictError("meta.json is unreadable — refusing to overwrite it")
+                        meta[key] = not bool(meta.get(key))
+                        _atomic_write_json(meta_path, meta)
+                        _invalidate_conv_cache(conv_dir)
+                        resp = {"ok": True, "meta": meta}
+                if not_found:
+                    return self.send_error_json("conversation not found", 404)
+                return self.send_json(resp)
 
             if rest == "/files":
                 if not conv_dir:
                     return self.send_error_json("conversation not found", 404)
-                meta = read_json(conv_dir / "meta.json", {}) or {}
+                meta = read_json(conv_dir / "meta.json", {})
+                if not isinstance(meta, dict):
+                    meta = {}
                 root = workspace_of(meta)
                 if not root:
                     return self.send_error_json("this conversation has no workspace folder", 409)
@@ -1798,7 +2529,9 @@ class Handler(BaseHTTPRequestHandler):
             if rest == "/file":
                 if not conv_dir:
                     return self.send_error_json("conversation not found", 404)
-                meta = read_json(conv_dir / "meta.json", {}) or {}
+                meta = read_json(conv_dir / "meta.json", {})
+                if not isinstance(meta, dict):
+                    meta = {}
                 root = workspace_of(meta)
                 if not root:
                     return self.send_error_json("this conversation has no workspace folder", 409)
@@ -1809,8 +2542,24 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/git/stash" and method == "POST":
             body = self.body_json()
-            action = str(body.get("action") or "push").strip().lower()
-            message = str(body.get("message") or "MashFlow Mobile stash").strip()
+            raw_action = body.get("action")
+            if raw_action is None:
+                action = "push"
+            elif not isinstance(raw_action, str):
+                raise ValueError("action must be a string")
+            else:
+                action = raw_action.strip().lower()
+            if action not in ("push", "pop", "list"):
+                raise ValueError("invalid stash action (expected push, pop, or list)")
+            raw_msg = body.get("message")
+            if raw_msg is None:
+                message = "MashFlow Mobile stash"
+            elif not isinstance(raw_msg, str):
+                raise ValueError("message must be a string")
+            else:
+                message = raw_msg.strip() or "MashFlow Mobile stash"
+            if len(message) > 200:
+                raise ValueError("message exceeds maximum length of 200 characters")
             cwd = ROOT.parent.parent
             if action == "pop":
                 cmd = ["git", "stash", "pop"]
@@ -1818,18 +2567,27 @@ class Handler(BaseHTTPRequestHandler):
                 cmd = ["git", "stash", "list"]
             else:
                 cmd = ["git", "stash", "push", "-m", message]
+            if not _GIT_LOCK.acquire(blocking=False):
+                return self.send_error_json("git operation already in progress", 409)
+            resp = None
+            status_code = 200
             try:
                 proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, timeout=8)
-                return self.send_json(
-                    {
-                        "ok": proc.returncode == 0,
-                        "action": action,
-                        "stdout": (proc.stdout or "").strip(),
-                        "stderr": (proc.stderr or "").strip(),
-                    }
-                )
-            except Exception as exc:
-                return self.send_json({"ok": False, "action": action, "error": str(exc)}, 500)
+                resp = {
+                    "ok": proc.returncode == 0,
+                    "action": action,
+                    "stdout": (proc.stdout or "").strip(),
+                    "stderr": (proc.stderr or "").strip(),
+                }
+            except subprocess.TimeoutExpired:
+                resp = {"ok": False, "action": action, "error": "git stash timed out"}
+                status_code = 504
+            except Exception:
+                resp = {"ok": False, "action": action, "error": "git stash failed"}
+                status_code = 500
+            finally:
+                _GIT_LOCK.release()
+            return self.send_json(resp, status_code)
 
         return self.send_error_json(f"unknown route {path}", 404)
 
@@ -1864,18 +2622,34 @@ class Handler(BaseHTTPRequestHandler):
             ctype = "text/javascript; charset=utf-8"
         if target.suffix == ".css":
             ctype = "text/css; charset=utf-8"
-        data = target.read_bytes()
-        self.send_response(200)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-cache")
-        self.cors()
-        self.end_headers()
-        if method != "HEAD":
+        st = target.stat()
+        etag = f'"{st.st_size:x}-{st.st_mtime_ns:x}"'
+        inm = self.headers.get("If-None-Match") or ""
+        if _etag_matches(inm, etag):
             try:
-                self.wfile.write(data)
-            except (BrokenPipeError, ConnectionResetError):
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "no-cache")
+                self.cors(no_store=False)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            except _NET_ERRORS:
                 self.close_connection = True
+            return None
+        data = target.read_bytes()
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-cache")
+            self.cors(no_store=False)
+            self.end_headers()
+            if method != "HEAD":
+                self.wfile.write(data)
+        except _NET_ERRORS:
+            self.close_connection = True
+            return None
 
 
 _META_LOCK = threading.Lock()
@@ -2004,17 +2778,17 @@ def main(argv=None) -> int:
     if args.token and len(args.token) < 6:
         print("refusé: --token doit faire au moins 6 caractères (un code trop court se devine)", file=sys.stderr)
         return 2
+    ip = lan_ip()
     STATE = BridgeState(token=token, auth=not args.no_auth, port=args.port)
-    ALLOWED_HOSTS = allowed_hosts() | {h.strip().lower() for h in args.allow_host if h.strip()}
+    ALLOWED_HOSTS = allowed_hosts(ip=ip) | {h.strip().lower() for h in args.allow_host if h.strip()}
 
     try:
-        server = ThreadingHTTPServer((args.host, args.port), Handler)
+        server = BoundedThreadingHTTPServer((args.host, args.port), Handler)
     except OSError as exc:
         print(f"port {args.port} indisponible: {exc}", file=sys.stderr)
         print("relance avec --port 8789 (ou arrête l'autre bridge)", file=sys.stderr)
         return 2
     server.daemon_threads = True
-    ip = lan_ip()
     print("=" * 66)
     print("  MashFlow Mobile bridge")
     print("=" * 66)
