@@ -456,8 +456,11 @@ test('(i) solve-issue navigue vers #/chat?id= avec content, merge/cancel demande
   rootIssues.querySelector('[data-action="solve-issue"]').click();
   await wait(20);
   assert.ok(calls.navigate.at(-1)?.startsWith('#/chat?id='), 'navigation vers #/chat?id= (et plus #/c/)');
+  const { loadRecent } = await import('../app/js/lib/state.js');
+  const recent = loadRecent();
+  assert.ok(recent[0]?.messages?.[0]?.content, 'le message utilise la clé content');
   const saved = JSON.parse(window.localStorage.getItem('mashflow.mobile.recent.v1') || '[]');
-  assert.ok(saved[0]?.messages?.[0]?.content, 'le message utilise la clé content');
+  assert.ok(saved[0]?.preview, 'localStorage conserve un aperçu léger');
 
   // 2) merge PR demande confirmation via sheet (Annuler ne fusionne pas, Confirmer fusionne)
   document.getElementById('screen').replaceChildren();
