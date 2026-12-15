@@ -11,6 +11,9 @@ impl DesktopApp {
         let conv_ws = conversation.normalized_workspace().unwrap_or_default();
         if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
             self.chat_search_open = !self.chat_search_open;
+            if self.chat_search_open {
+                self.chat_search_focus_req = true;
+            }
         }
         let rect = ui.max_rect();
         let search_bar_h = if self.chat_search_open { 38.0 } else { 0.0 };
@@ -104,11 +107,14 @@ impl DesktopApp {
             egui::pos2(header.left() + 22.0, header.center().y),
             egui::vec2(28.0, 28.0),
         );
-        let back_resp = ui.interact(
-            back_rect,
-            egui::Id::new("conversation-back"),
-            egui::Sense::click(),
-        );
+        let back_resp = ui
+            .interact(
+                back_rect,
+                egui::Id::new("conversation-back"),
+                egui::Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(self.tr("Back", "Retour"));
         if back_resp.hovered() {
             ui.painter().rect_filled(back_rect, 6.0, SURFACE_RAISED);
         }
@@ -133,9 +139,9 @@ impl DesktopApp {
             conversation.sandbox_status.as_deref(),
         );
         let title_right_limit = if conversation.parent_id.is_some() {
-            header.right() - 280.0
+            header.right() - 250.0
         } else {
-            header.right() - 160.0
+            header.right() - 122.0
         };
         let title_rect = egui::Rect::from_min_max(
             egui::pos2(header.left() + 58.0, header.top() + 8.0),
@@ -145,8 +151,8 @@ impl DesktopApp {
         self.draw_truncated(ui, title_rect, &clean_header_title, 14.0, TEXT);
         if let Some(ref pid) = conversation.parent_id {
             let parent_pill_rect = egui::Rect::from_center_size(
-                egui::pos2(header.right() - 210.0, header.center().y),
-                egui::vec2(112.0, 24.0),
+                egui::pos2(header.right() - 180.0, header.center().y),
+                egui::vec2(112.0, 28.0),
             );
             let parent_pill_resp = ui
                 .interact(
@@ -183,9 +189,10 @@ impl DesktopApp {
             }
         }
 
-        // Search toggle button (Ctrl+F)
+        // UI-CODE-35: Align top-right action buttons evenly (search -> inspector -> panel toggle)
+        // with PointingHand cursor and descriptive tooltips.
         let search_btn_rect = egui::Rect::from_center_size(
-            egui::pos2(header.right() - 128.0, header.center().y),
+            egui::pos2(header.right() - 94.0, header.center().y),
             egui::vec2(28.0, 28.0),
         );
         let search_btn_resp = ui
@@ -194,7 +201,11 @@ impl DesktopApp {
                 egui::Id::new("conversation-search-btn"),
                 egui::Sense::click(),
             )
-            .on_hover_text("Rechercher dans la conversation (Ctrl+F)");
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(self.tr(
+                "Search in conversation (Ctrl+F)",
+                "Rechercher dans la conversation (Ctrl+F)",
+            ));
         if search_btn_resp.hovered() || self.chat_search_open {
             ui.painter().rect_filled(search_btn_rect, 6.0, SURFACE_RAISED);
         }
@@ -213,22 +224,28 @@ impl DesktopApp {
         );
         if search_btn_resp.clicked() {
             self.chat_search_open = !self.chat_search_open;
+            if self.chat_search_open {
+                self.chat_search_focus_req = true;
+            }
         }
 
-        // Top-right buttons. The vertical ellipsis (⋮) entry point was removed: the same
-        // conversation actions are reachable from the right-click menu on a sidebar card.
-
-        // 1. Document / Inspector popover button (middle icon in rounded container)
+        // 1. Document / Inspector popover button
         let inspector_active = matches!(self.popup, Some(Popup::Inspector(_)));
         let doc_rect = egui::Rect::from_center_size(
             egui::pos2(header.right() - 58.0, header.center().y),
             egui::vec2(30.0, 28.0),
         );
-        let doc_resp = ui.interact(
-            doc_rect,
-            egui::Id::new("conversation-inspector-btn"),
-            egui::Sense::click(),
-        );
+        let doc_resp = ui
+            .interact(
+                doc_rect,
+                egui::Id::new("conversation-inspector-btn"),
+                egui::Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(self.tr(
+                "Conversation inspector & actions",
+                "Inspecteur et actions de la conversation",
+            ));
         ui.painter().rect_filled(
             doc_rect,
             7.0,
@@ -278,11 +295,17 @@ impl DesktopApp {
             egui::pos2(header.right() - 22.0, header.center().y),
             egui::vec2(28.0, 28.0),
         );
-        let side_resp = ui.interact(
-            side_rect,
-            egui::Id::new("conversation-right-sidebar-btn"),
-            egui::Sense::click(),
-        );
+        let side_resp = ui
+            .interact(
+                side_rect,
+                egui::Id::new("conversation-right-sidebar-btn"),
+                egui::Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(self.tr(
+                "Toggle Browser & File Explorer panel",
+                "Afficher / masquer le panneau Explorateur & Outils",
+            ));
         if side_resp.hovered() || self.context_open {
             ui.painter().rect_filled(side_rect, 6.0, SURFACE_RAISED);
         }
@@ -300,6 +323,33 @@ impl DesktopApp {
             self.set_right_panel_open(next, true);
         }
 
+        // PERF-05: Precompute chat search matches ONLY when `(events_version, query)` changes.
+        let search_q_lower = if self.chat_search_open {
+            self.chat_search_query.trim().to_ascii_lowercase()
+        } else {
+            String::new()
+        };
+        let search_key = (self.events_version, search_q_lower.clone());
+        if self.cached_search_key != search_key {
+            self.cached_search_matches.clear();
+            if !search_q_lower.is_empty() {
+                for ev in &self.events {
+                    if ev.text.to_ascii_lowercase().contains(&search_q_lower)
+                        || ev.title.to_ascii_lowercase().contains(&search_q_lower)
+                        || ev
+                            .observation
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_ascii_lowercase()
+                            .contains(&search_q_lower)
+                    {
+                        self.cached_search_matches.insert(ev.id.clone());
+                    }
+                }
+            }
+            self.cached_search_key = search_key;
+        }
+
         if self.chat_search_open {
             let sbar = egui::Rect::from_min_size(
                 egui::pos2(rect.left(), header.bottom()),
@@ -311,35 +361,23 @@ impl DesktopApp {
                 sbar.bottom(),
                 egui::Stroke::new(1.0, BORDER),
             );
-            let q_lower = self.chat_search_query.trim().to_ascii_lowercase();
-            let match_count = if q_lower.is_empty() {
-                0
-            } else {
-                self.events
-                    .iter()
-                    .filter(|ev| {
-                        ev.text.to_ascii_lowercase().contains(&q_lower)
-                            || ev.title.to_ascii_lowercase().contains(&q_lower)
-                            || ev
-                                .observation
-                                .as_deref()
-                                .unwrap_or("")
-                                .to_ascii_lowercase()
-                                .contains(&q_lower)
-                    })
-                    .count()
-            };
+            let match_count = self.cached_search_matches.len();
             let mut s_ui = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(sbar.shrink2(egui::vec2(18.0, 5.0)))
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
             );
             s_ui.label(egui::RichText::new("🔍").size(13.0).color(GOLD));
-            s_ui.add(
+            let search_edit_resp = s_ui.add(
                 egui::TextEdit::singleline(&mut self.chat_search_query)
+                    .id(egui::Id::new("chat-search-input"))
                     .hint_text("Rechercher dans la conversation (Ctrl+F)...")
                     .desired_width(280.0),
             );
+            if self.chat_search_focus_req {
+                search_edit_resp.request_focus();
+                self.chat_search_focus_req = false;
+            }
             s_ui.label(
                 egui::RichText::new(format!("{match_count} résultat(s)"))
                     .size(11.5)
@@ -354,7 +392,11 @@ impl DesktopApp {
             {
                 self.chat_search_filter_only = !self.chat_search_filter_only;
             }
-            if s_ui.small_button("✕").clicked() {
+            if s_ui
+                .add(egui::Button::new("✕").min_size(egui::vec2(28.0, 28.0)))
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
                 self.chat_search_open = false;
                 self.chat_search_query.clear();
             }
@@ -368,6 +410,10 @@ impl DesktopApp {
             ),
         );
         let content_width = (chat_rect.width() - 64.0).min(820.0).max(280.0);
+        if (content_width - self.event_heights_width).abs() > 2.0 {
+            self.event_heights.clear();
+            self.event_heights_width = content_width;
+        }
         let mut chat_ui = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(chat_rect)
@@ -422,41 +468,51 @@ impl DesktopApp {
                                 );
                             }
                         }
-                        let search_q = if self.chat_search_open {
-                            self.chat_search_query.trim().to_ascii_lowercase()
-                        } else {
-                            String::new()
-                        };
+                        let search_active = !search_q_lower.is_empty();
+                        let clip = ui.clip_rect();
+                        let cull_top = clip.top() - 400.0;
+                        let cull_bottom = clip.bottom() + 400.0;
                         let mut events = std::mem::take(&mut self.events);
                         let last_reasoning_idx =
                             events.iter().rposition(|ev| ev.kind == ChatKind::Reasoning);
                         let mut index = 0;
                         while index < events.len() {
                             let event_top = ui.cursor().top();
-                            if !search_q.is_empty() {
-                                let matches_search = {
-                                    let event = &events[index];
-                                    event.text.to_ascii_lowercase().contains(&search_q)
-                                        || event.title.to_ascii_lowercase().contains(&search_q)
-                                        || event
-                                            .observation
-                                            .as_deref()
-                                            .unwrap_or("")
-                                            .to_ascii_lowercase()
-                                            .contains(&search_q)
-                                };
-                                if !matches_search && self.chat_search_filter_only {
-                                    index += 1;
-                                    continue;
+                            let matches_search =
+                                search_active && self.cached_search_matches.contains(&events[index].id);
+                            if search_active && !matches_search && self.chat_search_filter_only {
+                                index += 1;
+                                continue;
+                            }
+                            // PERF-05: Viewport culling using cached rendered heights (`event_heights`).
+                            // Items outside `[clip.top() - 400.0, clip.bottom() + 400.0]` with known height
+                            // reserve exact vertical space without invoking CommonMarkViewer.
+                            let is_scroll_anchor = self.scroll_anchor_active
+                                && self.scroll_anchor.as_deref() == Some(events[index].id.as_str());
+                            if !is_scroll_anchor {
+                                if let Some(&known_h) = self.event_heights.get(&events[index].id) {
+                                    if event_top + known_h < cull_top || event_top > cull_bottom {
+                                        ui.add_space(known_h);
+                                        if events[index].kind == ChatKind::Action
+                                            && events[index].observation.is_none()
+                                            && events
+                                                .get(index + 1)
+                                                .is_some_and(|n| n.kind == ChatKind::Observation)
+                                        {
+                                            index += 1;
+                                        }
+                                        index += 1;
+                                        continue;
+                                    }
                                 }
-                                if matches_search {
-                                    ui.add_space(4.0);
-                                    ui.label(
-                                        egui::RichText::new("🔍 Correspondance trouvée")
-                                            .size(10.5)
-                                            .color(GOLD),
-                                    );
-                                }
+                            }
+                            if matches_search {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new("🔍 Correspondance trouvée")
+                                        .size(10.5)
+                                        .color(GOLD),
+                                );
                             }
                             // Move the event out of the list instead of deep-cloning it: a long
                             // conversation used to clone every message (tool outputs included)
@@ -596,13 +652,14 @@ impl DesktopApp {
                                         bubble_rect = inner.response.rect;
                                     });
                                     if bubble_rect.is_finite() {
-                                        let icons_w = 3.0 * 22.0 + 2.0 * 4.0;
+                                        // UI-CODE-20: 28x28 hitboxes and union hover rect eliminate the 4px dead gap.
+                                        let icons_w = 3.0 * 28.0 + 2.0 * 4.0;
                                         let icons_rect = egui::Rect::from_min_size(
                                             egui::pos2(bubble_rect.right() - icons_w, bubble_rect.bottom() + 4.0),
-                                            egui::vec2(icons_w, 20.0),
+                                            egui::vec2(icons_w, 28.0),
                                         );
-                                        let hovered = ui.rect_contains_pointer(bubble_rect)
-                                            || ui.rect_contains_pointer(icons_rect);
+                                        let hover_zone = bubble_rect.union(icons_rect);
+                                        let hovered = ui.rect_contains_pointer(hover_zone);
                                         if hovered {
                                             let actions = [
                                                 ("rewind", 0usize),
@@ -612,10 +669,10 @@ impl DesktopApp {
                                             for (name, index) in actions {
                                                 let rect = egui::Rect::from_min_size(
                                                     egui::pos2(
-                                                        icons_rect.left() + index as f32 * 26.0,
+                                                        icons_rect.left() + index as f32 * 32.0,
                                                         icons_rect.top(),
                                                     ),
-                                                    egui::vec2(22.0, 20.0),
+                                                    egui::vec2(28.0, 28.0),
                                                 );
                                                 let response = ui.interact(
                                                     rect,
@@ -672,30 +729,18 @@ impl DesktopApp {
                                                                 );
                                                             }
                                                         }
-                                                        _ => match store::fork_conversation(
-                                                            &conversation_id,
-                                                            &event.id,
-                                                        ) {
-                                                            Ok(conversation) => {
-                                                                let new_id = conversation.id.clone();
-                                                                self.conversations.insert(0, conversation);
-                                                                self.show_conversation(new_id);
-                                                                self.toast(
-                                                                    self.tr(
-                                                                        "Fork created.",
-                                                                        "Fork cree.",
-                                                                    ),
-                                                                    false,
-                                                                );
-                                                            }
-                                                            Err(error) => self.toast(error, true),
-                                                        },
+                                                        _ => {
+                                                            self.spawn_fork_conversation(
+                                                                conversation_id.clone(),
+                                                                event.id.clone(),
+                                                            );
+                                                        }
                                                     }
                                                 }
                                             }
                                         }
                                     }
-                                    ui.add_space(22.0);
+                                    ui.add_space(28.0);
                                 }
                                 ChatKind::Assistant => {
                                     ui.add_space(18.0);
@@ -1059,25 +1104,7 @@ impl DesktopApp {
                                                     .show(ui, |ui| {
                                                         ui.set_width(ui.available_width());
                                                         for img_path in &tool_images {
-                                                            if !self.image_cache.contains_key(img_path) {
-                                                                if let Ok(bytes) = std::fs::read(img_path) {
-                                                                    if let Ok(dyn_img) = image::load_from_memory(&bytes) {
-                                                                        let rgba = dyn_img.to_rgba8();
-                                                                        let (w, h) = rgba.dimensions();
-                                                                        let color_img = egui::ColorImage::from_rgba_unmultiplied(
-                                                                            [w as usize, h as usize],
-                                                                            &rgba.into_raw(),
-                                                                        );
-                                                                        let tex = ui.ctx().load_texture(
-                                                                            img_path.clone(),
-                                                                            color_img,
-                                                                            egui::TextureOptions::LINEAR,
-                                                                        );
-                                                                        self.image_cache.insert(img_path.clone(), tex);
-                                                                    }
-                                                                }
-                                                            }
-                                                            if let Some(tex) = self.image_cache.get(img_path).cloned() {
+                                                            if let Some(tex) = self.texture_for(ui.ctx(), img_path) {
                                                                 let max_w = ui.available_width().min(480.0);
                                                                 let sz = tex.size_vec2();
                                                                 let scale = (max_w / sz.x.max(1.0)).min(260.0 / sz.y.max(1.0)).min(1.0);
@@ -1195,18 +1222,12 @@ impl DesktopApp {
                                                                     .on_hover_text("Restaurer le fichier avant cette modification (Checkpoint)")
                                                                     .clicked()
                                                                 {
-                                                                    match store::revert_single_file(
-                                                                        &conversation_id,
-                                                                        Some(conv_ws.as_str()),
-                                                                        ft,
-                                                                        Some(&event.id),
-                                                                    ) {
-                                                                        Ok(msg) => {
-                                                                            self.toast(msg, false);
-                                                                            self.refresh_git();
-                                                                        }
-                                                                        Err(err) => self.toast(err, true),
-                                                                    }
+                                                                    self.confirm = Some(ConfirmKind::RevertFile {
+                                                                        conv_id: conversation_id.clone(),
+                                                                        workspace: conv_ws.clone(),
+                                                                        file_path: ft.to_string(),
+                                                                        action_id: Some(event.id.clone()),
+                                                                    });
                                                                 }
                                                             }
                                                         });
@@ -1234,6 +1255,8 @@ impl DesktopApp {
                                     ui.add_space(4.0);
                                 }
                             }
+                            let rendered_h = (ui.cursor().top() - event_top).max(1.0);
+                            self.event_heights.insert(event.id.clone(), rendered_h);
                             if self.scroll_anchor_active {
                                 if self.scroll_anchor.as_deref() == Some(event.id.as_str()) {
                                     let rect = egui::Rect::from_min_size(
@@ -2394,8 +2417,6 @@ impl DesktopApp {
                     "Posez une question ou décrivez une modification…",
                 );
                 let input_font = egui::FontId::proportional(INPUT_FONT_SIZE);
-                let input_wrap_w = (composer_rect.width() - 32.0).max(120.0);
-                let text_px = wrapped_text_height(ui, &self.chat_input, input_font.clone(), input_wrap_w);
                 let text_edit = egui::TextEdit::multiline(&mut self.chat_input)
                     .id(input_id)
                     .frame(egui::Frame::NONE)
@@ -2407,18 +2428,13 @@ impl DesktopApp {
                     .desired_rows(INPUT_MIN_LINES as usize)
                     .desired_width(f32::INFINITY)
                     .font(input_font);
-                if text_px > INPUT_MAX_LINES * INPUT_LINE_H {
-                    // Very long prompt: keep the composer compact and let the text scroll.
-                    egui::ScrollArea::vertical()
-                        .id_salt("chat-input-scroll")
-                        .auto_shrink([false, false])
-                        .max_height(INPUT_MAX_LINES * INPUT_LINE_H)
-                        .show(ui, |ui| {
-                            ui.add(text_edit);
-                        });
-                } else {
-                    ui.add(text_edit);
-                }
+                egui::ScrollArea::vertical()
+                    .id_salt("chat-input-scroll")
+                    .auto_shrink([false, true])
+                    .max_height(INPUT_MAX_LINES * INPUT_LINE_H)
+                    .show(ui, |ui| {
+                        ui.add(text_edit);
+                    });
                 ui.add_space(6.0);
                 let (actions_rect, _) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), 30.0),
@@ -2431,7 +2447,28 @@ impl DesktopApp {
                 );
                 actions.spacing_mut().item_spacing.x = 8.0;
 
-                // ── Left controls: `[+]`, `[Model ▾]`, `[Effort : Élevé ▾]` ──
+                // ── Right controls first to reserve exact right_reserved_w (UI-CODE-19) ──
+                let send_rect = egui::Rect::from_center_size(
+                    egui::pos2(actions_rect.right() - 15.0, actions_rect.center().y),
+                    egui::vec2(30.0, 30.0),
+                );
+                let mic_rect = self.draw_voice_dictation_button(
+                    &mut actions,
+                    "chat-mic-btn",
+                    false,
+                    egui::pos2(send_rect.left() - 22.0, actions_rect.center().y),
+                );
+                let live_rect = self.draw_live_mode_button(
+                    &mut actions,
+                    "chat-live-btn",
+                    mic_rect.left() - 6.0,
+                    actions_rect.center().y,
+                );
+                let right_reserved_w = (actions_rect.right() - live_rect.left() + 8.0).max(0.0);
+                let left_limit_x =
+                    (actions_rect.right() - right_reserved_w).max(actions_rect.left() + 112.0);
+
+                // ── Left controls: `[+]`, `[Model ▾]`, `[Effort : Élevé ▾]`, `[Enhance]` ──
                 let plus_rect = egui::Rect::from_center_size(
                     egui::pos2(actions_rect.left() + 14.0, actions_rect.center().y),
                     egui::vec2(28.0, 28.0),
@@ -2472,24 +2509,42 @@ impl DesktopApp {
                 }
                 self.draw_composer_plus_menu(ui.ctx(), plus_rect);
 
+                let model_left = plus_rect.right() + 8.0;
+                let avail_after_add = (left_limit_x - model_left).max(76.0);
+                let model_max_w = if avail_after_add > 240.0 {
+                    (avail_after_add - 130.0).clamp(110.0, 220.0)
+                } else {
+                    avail_after_add
+                };
                 let model_rect = self.draw_model_selector_pill(
                     &mut actions,
                     "chat-model-pill",
-                    plus_rect.right() + 8.0,
+                    model_left,
                     actions_rect.center().y,
+                    model_max_w,
                 );
+                let effort_left = model_rect.right() + 8.0;
+                let effort_avail = (left_limit_x - effort_left).max(0.0);
                 let effort_rect = self.draw_effort_selector_pill(
                     &mut actions,
                     "chat-effort-pill",
-                    model_rect.right() + 8.0,
+                    effort_left,
                     actions_rect.center().y,
+                    effort_avail,
                 );
+                let enhance_left = if effort_rect.width() > 0.0 {
+                    effort_rect.right() + 8.0
+                } else {
+                    model_rect.right() + 8.0
+                };
+                let enhance_avail = (left_limit_x - enhance_left).max(0.0);
                 let enhance_rect = self.draw_prompt_enhancer_pill(
                     &mut actions,
                     "chat-enhance-pill",
                     false,
-                    effort_rect.right() + 8.0,
+                    enhance_left,
                     actions_rect.center().y,
+                    enhance_avail,
                 );
 
                 let can_send = (!self.chat_input.trim().is_empty()
@@ -2502,55 +2557,48 @@ impl DesktopApp {
                         egui::FontId::proportional(11.5),
                         GOLD,
                     );
-                    let q_btn_rect = egui::Rect::from_min_size(
-                        egui::pos2(enhance_rect.right() + 8.0, actions_rect.center().y - 12.0),
-                        egui::vec2(q_btn_gal.size().x + 16.0, 24.0),
-                    );
-                    let q_btn_resp = actions
-                        .interact(q_btn_rect, egui::Id::new("chat-queue-btn"), egui::Sense::click())
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Ajouter à la file d'attente (Alt+Entrée ou /queue)");
-                    actions.painter().rect_filled(
-                        q_btn_rect,
-                        6.0,
-                        if q_btn_resp.hovered() { SURFACE_RAISED } else { BASE },
-                    );
-                    actions.painter().rect_stroke(
-                        q_btn_rect,
-                        6.0,
-                        egui::Stroke::new(1.0, GOLD),
-                        egui::StrokeKind::Inside,
-                    );
-                    actions.painter().galley(
-                        egui::pos2(
-                            q_btn_rect.left() + 8.0,
-                            q_btn_rect.center().y - q_btn_gal.size().y / 2.0,
-                        ),
-                        q_btn_gal,
-                        GOLD,
-                    );
-                    if q_btn_resp.clicked() {
-                        self.queue_chat_prompt();
+                    let q_left = if enhance_rect.width() > 0.0 {
+                        enhance_rect.right() + 8.0
+                    } else if effort_rect.width() > 0.0 {
+                        effort_rect.right() + 8.0
+                    } else {
+                        model_rect.right() + 8.0
+                    };
+                    let q_w = q_btn_gal.size().x + 16.0;
+                    if q_left + q_w <= left_limit_x {
+                        let q_btn_rect = egui::Rect::from_min_size(
+                            egui::pos2(q_left, actions_rect.center().y - 14.0),
+                            egui::vec2(q_w, 28.0),
+                        );
+                        let q_btn_resp = actions
+                            .interact(q_btn_rect, egui::Id::new("chat-queue-btn"), egui::Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Ajouter à la file d'attente (Alt+Entrée ou /queue)");
+                        actions.painter().rect_filled(
+                            q_btn_rect,
+                            6.0,
+                            if q_btn_resp.hovered() { SURFACE_RAISED } else { BASE },
+                        );
+                        actions.painter().rect_stroke(
+                            q_btn_rect,
+                            6.0,
+                            egui::Stroke::new(1.0, GOLD),
+                            egui::StrokeKind::Inside,
+                        );
+                        actions.painter().galley(
+                            egui::pos2(
+                                q_btn_rect.left() + 8.0,
+                                q_btn_rect.center().y - q_btn_gal.size().y / 2.0,
+                            ),
+                            q_btn_gal,
+                            GOLD,
+                        );
+                        if q_btn_resp.clicked() {
+                            self.queue_chat_prompt();
+                        }
                     }
                 }
 
-                // ── Right controls: Live Mode (`◉ Direct`) + Voice Dictation (`🎤`) + Circular Terracotta `#D97757` `↑` Send / Stop button ──
-                let send_rect = egui::Rect::from_center_size(
-                    egui::pos2(actions_rect.right() - 15.0, actions_rect.center().y),
-                    egui::vec2(30.0, 30.0),
-                );
-                let mic_rect = self.draw_voice_dictation_button(
-                    &mut actions,
-                    "chat-mic-btn",
-                    false,
-                    egui::pos2(send_rect.left() - 22.0, actions_rect.center().y),
-                );
-                let _live_rect = self.draw_live_mode_button(
-                    &mut actions,
-                    "chat-live-btn",
-                    mic_rect.left() - 6.0,
-                    actions_rect.center().y,
-                );
                 if running && !self.chat_input.trim_start().starts_with('/') {
                     let stop_resp = actions
                         .interact(send_rect, egui::Id::new("chat-stop"), egui::Sense::click())
@@ -2596,11 +2644,21 @@ impl DesktopApp {
                         .on_hover_cursor(if can_send {
                             egui::CursorIcon::PointingHand
                         } else {
-                            egui::CursorIcon::Default
+                            egui::CursorIcon::NotAllowed
                         });
-                    actions.painter().circle_filled(send_rect.center(), 15.0, GOLD);
+                    // UI-CODE-35: Paint disabled Send button visibly distinct when `!can_send`.
+                    if can_send {
+                        actions.painter().circle_filled(send_rect.center(), 15.0, GOLD);
+                    } else {
+                        actions.painter().circle_filled(send_rect.center(), 15.0, SURFACE_RAISED);
+                        actions.painter().circle_stroke(
+                            send_rect.center(),
+                            15.0,
+                            egui::Stroke::new(1.0, BORDER),
+                        );
+                    }
                     let c = send_rect.center();
-                    let arrow_stroke = egui::Stroke::new(1.9, BASE);
+                    let arrow_stroke = egui::Stroke::new(1.9, if can_send { BASE } else { DIM });
                     actions.painter().line_segment(
                         [egui::pos2(c.x, c.y + 5.0), egui::pos2(c.x, c.y - 5.0)],
                         arrow_stroke,
