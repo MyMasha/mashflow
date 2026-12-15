@@ -2671,8 +2671,9 @@ mod tests {
         // Safety net of the real migration: secret key + config follow only when absent.
         fs::write(legacy.join("config.json"), "{\"active\":\"deepseek\"}").unwrap();
         fs::write(legacy.join("secret-key.txt"), "legacy-secret").unwrap();
-        copy_file_if_missing(&legacy.join("secret-key.txt"), &target.join("secret-key.txt"));
-        copy_file_if_missing(&legacy.join("config.json"), &target.join("config.json"));
+        copy_file_if_missing(&legacy.join("secret-key.txt"), &target.join("secret-key.txt"))
+            .unwrap();
+        copy_file_if_missing(&legacy.join("config.json"), &target.join("config.json")).unwrap();
         assert_eq!(
             fs::read_to_string(target.join("secret-key.txt")).unwrap(),
             "legacy-secret"

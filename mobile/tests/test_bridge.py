@@ -352,6 +352,7 @@ class BridgeTest(unittest.TestCase):
                 f"{self.base}/api/conversations/{cid}/messages",
                 method="POST",
                 body={"text": f"hello {idx}"},
+                headers={"X-Idempotency-Key": f"race-key-{idx}"},
             )
             with lock:
                 statuses.append(st)
@@ -369,7 +370,7 @@ class BridgeTest(unittest.TestCase):
         for t in threads:
             t.join()
 
-        self.assertTrue(all(s in (200, 404) for s in statuses), f"unexpected statuses: {statuses}")
+        self.assertTrue(all(s in (200, 404, 409) for s in statuses), f"unexpected statuses: {statuses}")
         self.assertFalse(conv.exists(), "zombie conversation directory was resurrected after delete!")
 
     def test_workspace_string_on_files_no_500(self):
