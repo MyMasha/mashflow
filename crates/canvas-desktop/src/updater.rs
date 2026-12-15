@@ -169,21 +169,30 @@ pub fn save_settings(settings: &UpdaterSettings) -> Result<(), String> {
 
 fn http_client(timeout_secs: u64) -> Result<reqwest::blocking::Client, String> {
     reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(timeout_secs))
         .user_agent(USER_AGENT)
         .build()
         .map_err(|e| format!("Client HTTP : {e}"))
 }
 
-/// Resolves an optional organization token from the runtime environment (`MASHFLOW_ORG_TOKEN`,
-/// `GH_TOKEN`, or `GITHUB_TOKEN`). Never embeds hardcoded credentials in the binary.
+/// Resolves an optional organization token from the runtime environment (`MASHFLOW_GITHUB_ORG_TOKEN`,
+/// `MASHFLOW_ORG_TOKEN`, `GH_TOKEN`, or `GITHUB_TOKEN`). Never embeds hardcoded credentials in the binary.
 pub fn default_mymasha_org_token() -> String {
-    std::env::var("MASHFLOW_ORG_TOKEN")
-        .or_else(|_| std::env::var("GH_TOKEN"))
-        .or_else(|_| std::env::var("GITHUB_TOKEN"))
-        .unwrap_or_default()
-        .trim()
-        .to_string()
+    [
+        "MASHFLOW_GITHUB_ORG_TOKEN",
+        "MASHFLOW_ORG_TOKEN",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+    ]
+    .iter()
+    .find_map(|key| {
+        std::env::var(key)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    })
+    .unwrap_or_default()
 }
 
 /// Returns candidate tokens in priority order:
@@ -586,8 +595,13 @@ pub fn download_and_apply_update(
     }
 
     let tokens = candidate_tokens(gh);
-    let update_dir = std::env::temp_dir().join("MashFlow-Update");
-    fs::create_dir_all(&update_dir).map_err(|e| format!("Dossier temporaire : {e}"))?;
+    let update_dir = crate::store::data_dir().join("updates");
+    fs::create_dir_all(&update_dir).map_err(|e| format!("Dossier de mise à jour : {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&update_dir, fs::Permissions::from_mode(0o700));
+    }
 
     match &info.artifact {
         UpdateArtifact::GitBlob {
@@ -715,19 +729,18 @@ pub fn download_and_apply_update(
             if !crate::github::is_valid_full_name(repo) {
                 return Err(format!("Nom de dépôt invalide : « {repo} »."));
             }
-            if branch.is_empty()
-                || branch.starts_with('-')
-                || branch.starts_with('.')
-                || branch.contains("..")
-                || branch.chars().any(|c| c.is_control() || c.is_whitespace())
-            {
+            if !crate::github::is_valid_branch_name(branch) {
                 return Err(format!("Nom de branche invalide : « {branch} »."));
             }
             let src_dir = update_dir.join("repo-main");
             let auth_tok = tokens.iter().flatten().next().cloned().unwrap_or_default();
             let remote_url = format!("https://github.com/{repo}.git");
             let apply_git_auth = |cmd: &mut Command| {
-                cmd.env("GIT_TERMINAL_PROMPT", "0");
+                cmd.stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .env("GIT_TERMINAL_PROMPT", "0")
+                    .env("GCM_INTERACTIVE", "never");
                 if !auth_tok.trim().is_empty() {
                     use base64::Engine as _;
                     let basic = base64::engine::general_purpose::STANDARD
@@ -746,15 +759,34 @@ pub fn download_and_apply_update(
                 apply_git_auth(&mut fetch_cmd);
                 #[cfg(windows)]
                 fetch_cmd.creation_flags(CREATE_NO_WINDOW);
-                let _ = fetch_cmd.output();
+                let fetch_out =
+                    crate::github::run_command_with_timeout(&mut fetch_cmd, Duration::from_secs(60))
+                        .map_err(|e| format!("Échec de git fetch sur {repo}@{branch} : {e}"))?;
+                if !fetch_out.status.success() {
+                    return Err(format!(
+                        "Échec de git fetch sur la branche {branch} depuis {repo}."
+                    ));
+                }
 
                 let mut reset_cmd = Command::new("git");
                 reset_cmd
                     .current_dir(&src_dir)
-                    .args(["reset", "--hard", "FETCH_HEAD"]);
+                    .args(["reset", "--hard", "FETCH_HEAD"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .env("GIT_TERMINAL_PROMPT", "0")
+                    .env("GCM_INTERACTIVE", "never");
                 #[cfg(windows)]
                 reset_cmd.creation_flags(CREATE_NO_WINDOW);
-                let _ = reset_cmd.output();
+                let reset_out =
+                    crate::github::run_command_with_timeout(&mut reset_cmd, Duration::from_secs(30))
+                        .map_err(|e| format!("Échec de git reset --hard : {e}"))?;
+                if !reset_out.status.success() {
+                    return Err(format!(
+                        "Échec de la réinitialisation locale sur {repo}@{branch}."
+                    ));
+                }
             } else {
                 let _ = fs::remove_dir_all(&src_dir);
                 let mut clone_cmd = Command::new("git");
@@ -771,9 +803,11 @@ pub fn download_and_apply_update(
                 apply_git_auth(&mut clone_cmd);
                 #[cfg(windows)]
                 clone_cmd.creation_flags(CREATE_NO_WINDOW);
-                let out = clone_cmd
-                    .output()
-                    .map_err(|e| format!("Impossible d'exécuter git clone : {e}"))?;
+                let out = crate::github::run_command_with_timeout(
+                    &mut clone_cmd,
+                    Duration::from_secs(120),
+                )
+                .map_err(|e| format!("Impossible d'exécuter git clone : {e}"))?;
                 if !out.status.success() {
                     return Err(format!(
                         "Échec du téléchargement de la branche {branch} depuis {repo}."
@@ -816,12 +850,21 @@ pub fn download_and_apply_update(
             let mut cargo_cmd = Command::new("cargo");
             cargo_cmd
                 .current_dir(&src_dir)
-                .args(["build", "--release", "-p", "canvas-desktop"]);
+                .args(["build", "--release", "-p", "canvas-desktop"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GCM_INTERACTIVE", "never");
             #[cfg(windows)]
             cargo_cmd.creation_flags(CREATE_NO_WINDOW);
-            let build_out = cargo_cmd.output().map_err(|e| {
+            let build_out = crate::github::run_command_with_timeout(
+                &mut cargo_cmd,
+                Duration::from_secs(600),
+            )
+            .map_err(|e| {
                 format!(
-                    "Aucun installateur .exe précompilé sur {repo}@{branch} et Cargo n'est pas disponible ({e})."
+                    "Aucun installateur .exe précompilé sur {repo}@{branch} et Cargo n'est pas disponible ou a expiré ({e})."
                 )
             })?;
             if !build_out.status.success() {
@@ -976,7 +1019,13 @@ fn validate_pe_executable(bytes: &[u8]) -> Result<(), String> {
         );
     }
     let pe_offset = u32::from_le_bytes([bytes[0x3C], bytes[0x3D], bytes[0x3E], bytes[0x3F]]) as usize;
-    if pe_offset < 0x40 || pe_offset + 26 > bytes.len() || &bytes[pe_offset..pe_offset + 4] != b"PE\0\0" {
+    let Some(pe_end) = pe_offset.checked_add(26) else {
+        return Err(
+            "Le fichier téléchargé n'est pas un exécutable PE valide (offset PE hors limites)."
+                .to_string(),
+        );
+    };
+    if pe_offset < 0x40 || pe_end > bytes.len() || &bytes[pe_offset..pe_offset + 4] != b"PE\0\0" {
         return Err(
             "Le fichier téléchargé n'est pas un exécutable PE valide (signature PE\\0\\0 absente)."
                 .to_string(),
@@ -1054,7 +1103,7 @@ fn spawn_installer_and_relaunch(installer_path: &std::path::Path) -> Result<(), 
     let _ = fs::rename(&current_exe, &backup_exe);
 
     let esc = |p: &std::path::Path| p.display().to_string().replace('\'', "''");
-    let dir_arg = format!("/DIR={}", target_dir.display()).replace('\'', "''");
+    let dir_arg = format!("/DIR=\"{}\"", target_dir.display()).replace('\'', "''");
 
     let ps_script = format!(
         "Wait-Process -Id {pid} -Timeout 8 -ErrorAction SilentlyContinue; \
@@ -1125,18 +1174,44 @@ fn swap_running_exe_and_relaunch(new_exe_path: &std::path::Path) -> Result<(), S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
-    fn default_mymasha_org_token_decodes_valid_readonly_pat() {
-        if std::env::var("MASHFLOW_ORG_TOKEN").is_err()
-            && std::env::var("GH_TOKEN").is_err()
-            && std::env::var("GITHUB_TOKEN").is_err()
-        {
-            let tok = default_mymasha_org_token();
-            assert_eq!(tok.len(), 40);
-            assert!(tok.starts_with("ghp_UD1t"));
-            assert!(tok.ends_with("0G0vCd"));
-            assert!(crate::github::validate_token(&tok).is_ok());
+    fn default_mymasha_org_token_resolves_from_env_and_defaults_empty() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let keys = [
+            "MASHFLOW_GITHUB_ORG_TOKEN",
+            "MASHFLOW_ORG_TOKEN",
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+        ];
+        let saved: Vec<(&str, Option<String>)> = keys
+            .iter()
+            .map(|&k| (k, std::env::var(k).ok()))
+            .collect();
+
+        for &k in &keys {
+            std::env::remove_var(k);
+        }
+        assert_eq!(
+            default_mymasha_org_token(),
+            "",
+            "must never embed a hardcoded credential when env vars are unset"
+        );
+
+        let synthetic = "ghp_testSyntheticTokenValue1234567890";
+        std::env::set_var("MASHFLOW_GITHUB_ORG_TOKEN", synthetic);
+        assert_eq!(default_mymasha_org_token(), synthetic);
+        assert!(crate::github::validate_token(&default_mymasha_org_token()).is_ok());
+
+        for (k, prev) in saved {
+            if let Some(v) = prev {
+                std::env::set_var(k, v);
+            } else {
+                std::env::remove_var(k);
+            }
         }
     }
 
@@ -1147,6 +1222,10 @@ mod tests {
         fake[1] = b'Z';
         // Write 0xFFFF_FFF0 at 0x3C
         fake[0x3C..0x40].copy_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
+        assert!(validate_pe_executable(&fake).is_err());
+
+        // Also test u32::MAX (0xFFFF_FFFF) for checked_add overflow safety
+        fake[0x3C..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(validate_pe_executable(&fake).is_err());
     }
 }

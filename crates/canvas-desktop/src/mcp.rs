@@ -281,7 +281,9 @@ impl McpConfig {
         if trimmed.is_empty() {
             return Err("Veuillez coller une URL MCP ou un bloc JSON.".into());
         }
-        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            crate::tools::validate_http_url(trimmed)?;
             let name = if !name_hint.trim().is_empty() {
                 name_hint.trim().to_string()
             } else {
@@ -306,6 +308,12 @@ impl McpConfig {
                 "Aucun serveur MCP valide trouvé dans le JSON (attendu: `mcpServers` ou `servers`)."
                     .into(),
             );
+        }
+        for (parsed_name, cfg) in &parsed.servers {
+            if let Some(u) = cfg.effective_url() {
+                crate::tools::validate_http_url(u)
+                    .map_err(|e| format!("URL invalide pour le serveur MCP '{parsed_name}': {e}"))?;
+            }
         }
         let mut imported = Vec::new();
         let single = parsed.servers.len() == 1;
@@ -461,6 +469,11 @@ fn spawn_command(config: &ServerConfig) -> Result<Command, String> {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     Ok(command)
 }
 
@@ -506,18 +519,27 @@ impl McpSession {
         extra_env: &BTreeMap<String, String>,
     ) -> Result<Self, String> {
         if let Some(url) = config.effective_url() {
-            // 1. Try native Streamable HTTP / SSE JSON-RPC transport first.
+            crate::tools::validate_http_url(url)?;
+            // 1. Try native Streamable HTTP / SSE JSON-RPC transport.
             match Self::start_http(name, url, config, extra_env) {
                 Ok(session) => return Ok(session),
                 Err(http_err) => {
-                    // 2. Fallback to `npx -y mcp-remote <url>` stdio bridge for servers
-                    //    requiring interactive OAuth or legacy bidirectional SSE streams (e.g. Figma).
-                    //    Pass secret header values via environment variables rather than raw CLI args.
+                    // 2. Only fall back to `npx -y mcp-remote` when explicitly opted in via config.env.
+                    let allow_bridge = config
+                        .env
+                        .get("MASHFLOW_ALLOW_MCP_REMOTE_BRIDGE")
+                        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                    if !allow_bridge {
+                        return Err(http_err);
+                    }
                     let mut bridge_args =
                         vec!["-y".to_string(), "mcp-remote".to_string(), url.to_string()];
                     let mut bridge_env = config.env.clone();
                     for (idx, (hk, hv)) in config.headers.iter().enumerate() {
-                        if !hk.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+                        if !hk
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                        {
                             continue;
                         }
                         let env_key = format!("MASH_MCP_HEADER_VAL_{idx}");
@@ -548,8 +570,25 @@ impl McpSession {
         config: &ServerConfig,
         extra_env: &BTreeMap<String, String>,
     ) -> Result<Self, String> {
+        crate::tools::validate_http_url(url)?;
         let client = reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 {
+                    return attempt.error(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        "too many redirects",
+                    ));
+                }
+                if crate::tools::is_blocked_remote_url(attempt.url()) {
+                    return attempt.error(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "redirect to a blocked endpoint",
+                    ));
+                }
+                attempt.follow()
+            }))
             .build()
             .map_err(|e| format!("{name}: HTTP client error: {e}"))?;
         let mut headers = config.headers.clone();
@@ -598,17 +637,25 @@ impl McpSession {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        // Scrub sensitive host environment variables unless explicitly passed in config.env (Improvement 59)
-        for sensitive_var in [
-            "OPENAI_API_KEY",
-            "ANTHROPIC_API_KEY",
-            "GEMINI_API_KEY",
-            "MASHFLOW_ORG_TOKEN",
-            "MASHFLOW_GEMINI_CLIENT_SECRET",
-            "AWS_SECRET_ACCESS_KEY",
+        // Clear inherited host environment and re-inject only a safe allowlist plus explicit MCP config/env.
+        command.env_clear();
+        for allowed_var in [
+            "PATH",
+            "HOME",
+            "USERPROFILE",
+            "TEMP",
+            "TMP",
+            "SYSTEMROOT",
+            "COMSPEC",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "LANG",
+            "LC_ALL",
+            "NODE_PATH",
+            "PATHEXT",
         ] {
-            if !config.env.contains_key(sensitive_var) && !extra_env.contains_key(sensitive_var) {
-                command.env_remove(sensitive_var);
+            if let Some(val) = std::env::var_os(allowed_var) {
+                command.env(allowed_var, val);
             }
         }
         for (key, value) in extra_env {
@@ -626,19 +673,38 @@ impl McpSession {
         let stdout = child.stdout.take().ok_or("no stdout")?;
         let (tx, rx) = mpsc::sync_channel::<String>(256);
         std::thread::spawn(move || {
+            const MAX_LINE_BYTES: u64 = 4 * 1024 * 1024;
             let mut reader = BufReader::new(stdout);
             let mut buf = Vec::with_capacity(4096);
             loop {
                 buf.clear();
-                let mut limited = (&mut reader).take(4 * 1024 * 1024);
-                match limited.read_until(b'\n', &mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        let line = String::from_utf8_lossy(&buf).into_owned();
-                        if tx.send(line).is_err() {
-                            break;
+                let n = {
+                    let mut limited = (&mut reader).take(MAX_LINE_BYTES);
+                    match limited.read_until(b'\n', &mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    }
+                };
+                if n as u64 >= MAX_LINE_BYTES && !buf.ends_with(b"\n") {
+                    // Drain the rest of the oversized line until '\n' (or EOF) and drop it.
+                    loop {
+                        match reader.fill_buf() {
+                            Ok([]) | Err(_) => return,
+                            Ok(available) => {
+                                if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+                                    reader.consume(pos + 1);
+                                    break;
+                                }
+                                let len = available.len();
+                                reader.consume(len);
+                            }
                         }
                     }
+                    continue;
+                }
+                let line = String::from_utf8_lossy(&buf).into_owned();
+                if tx.send(line).is_err() {
+                    break;
                 }
             }
         });
@@ -681,6 +747,7 @@ impl McpSession {
             } => {
                 let mut req = client
                     .post(url.as_str())
+                    .timeout(Duration::from_secs(5))
                     .header("Content-Type", "application/json")
                     .header("Accept", "application/json, text/event-stream");
                 if let Some(sid) = session_id.as_deref() {
@@ -736,9 +803,11 @@ impl McpSession {
                 {
                     *session_id = Some(sid.to_string());
                 }
-                let body = resp
-                    .text()
+                let mut raw_bytes = Vec::new();
+                resp.take(4 * 1024 * 1024)
+                    .read_to_end(&mut raw_bytes)
                     .map_err(|e| format!("{}: response read error in {method}: {e}", self.name))?;
+                let body = String::from_utf8_lossy(&raw_bytes).into_owned();
                 let value = parse_http_or_sse_jsonrpc(&body, id).ok_or_else(|| {
                     format!("{}: invalid JSON-RPC/SSE response in {method}", self.name)
                 })?;
@@ -886,7 +955,7 @@ fn parse_http_or_sse_jsonrpc(body: &str, expected_id: u64) -> Option<Value> {
 impl Drop for McpSession {
     fn drop(&mut self) {
         if let McpTransport::Stdio { child, .. } = &mut self.transport {
-            let _ = child.kill();
+            crate::tools::kill_process_tree(child);
             let _ = child.wait();
         }
     }
@@ -910,17 +979,6 @@ pub struct McpPool {
 impl McpPool {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Synchronizes active MCP sessions with disk (`mcp.json` + enabled plugins).
-    /// Returns `(current_tools, newly_occurred_errors)`.
-    #[allow(dead_code)]
-    pub fn sync(
-        &mut self,
-        extra_env: &BTreeMap<String, String>,
-        disabled_plugins: &[String],
-    ) -> (Vec<McpTool>, Vec<String>) {
-        self.sync_with_workspace(extra_env, disabled_plugins, None)
     }
 
     /// Synchronizes active MCP sessions with disk (`mcp.json` + enabled plugins + workspace `.mcp`).

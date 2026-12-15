@@ -182,8 +182,7 @@ pub fn load_settings() -> GitHubSettings {
             None => settings.org_token.clear(),
         }
     }
-    if settings.org_token.trim().is_empty() {
-        settings.org_enabled = true;
+    if settings.org_enabled && settings.org_token.trim().is_empty() {
         settings.org_token = crate::updater::default_mymasha_org_token();
     }
     settings
@@ -261,10 +260,22 @@ fn candidate_tokens_for_repo(settings: &GitHubSettings, full_name: &str) -> Vec<
     out
 }
 
+fn redact_token_and_basic(text: &str, token: &str) -> String {
+    let trimmed = token.trim();
+    if trimmed.len() < 8 {
+        return text.to_string();
+    }
+    use base64::Engine as _;
+    let basic =
+        base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{trimmed}"));
+    let step1 = redact(text, trimmed);
+    redact(&step1, &basic)
+}
+
 pub fn redact_settings(text: &str, settings: &GitHubSettings) -> String {
-    let r1 = redact(text, &settings.token);
-    let r2 = redact(&r1, &settings.org_token);
-    redact(&r2, &crate::updater::default_mymasha_org_token())
+    let r1 = redact_token_and_basic(text, &settings.token);
+    let r2 = redact_token_and_basic(&r1, &settings.org_token);
+    redact_token_and_basic(&r2, &crate::updater::default_mymasha_org_token())
 }
 
 // ──────────────────────────────── token handling ────────────────────────────────
@@ -304,6 +315,7 @@ pub fn validate_token(token: &str) -> Result<(), String> {
 
 fn client() -> Result<reqwest::blocking::Client, String> {
     reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
         .user_agent(USER_AGENT)
         .build()
@@ -635,6 +647,71 @@ pub fn list_all_repos(settings: &GitHubSettings) -> Result<Vec<RemoteRepo>, Stri
 
 // ──────────────────────────────── git plumbing ────────────────────────────────
 
+pub(crate) fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut s) = stdout_pipe {
+            let _ = s.take(8 * 1024 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut s) = stderr_pipe {
+            let _ = s.take(8 * 1024 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if started.elapsed() > timeout {
+                    crate::tools::kill_process_tree(&mut child);
+                    let _ = child.wait();
+                    let _ = out_thread.join();
+                    let _ = err_thread.join();
+                    return Err(format!("timeout après {}s", timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                crate::tools::kill_process_tree(&mut child);
+                let _ = child.wait();
+                let _ = out_thread.join();
+                let _ = err_thread.join();
+                return Err(e.to_string());
+            }
+        }
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn git_timeout_for_args(args: &[&str]) -> Duration {
+    match args.first().copied().unwrap_or("") {
+        "clone" | "pull" | "push" | "fetch" | "ls-remote" => Duration::from_secs(60),
+        _ => Duration::from_secs(15),
+    }
+}
+
 fn git(args: &[&str], cwd: Option<&std::path::Path>, token: Option<&str>) -> CommandOutcome {
     let mut cmd = Command::new("git");
     cmd.args(args)
@@ -647,6 +724,7 @@ fn git(args: &[&str], cwd: Option<&std::path::Path>, token: Option<&str>) -> Com
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
+    let mut basic_header_secret: Option<String> = None;
     if let Some(token) = token.map(str::trim).filter(|value| !value.is_empty()) {
         use base64::Engine as _;
         let basic = base64::engine::general_purpose::STANDARD
@@ -657,16 +735,22 @@ fn git(args: &[&str], cwd: Option<&std::path::Path>, token: Option<&str>) -> Com
             .env("GIT_CONFIG_VALUE_0", "")
             .env("GIT_CONFIG_KEY_1", "http.https://github.com/.extraheader")
             .env("GIT_CONFIG_VALUE_1", format!("AUTHORIZATION: basic {basic}"));
+        basic_header_secret = Some(basic);
     }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    match cmd.output() {
+    let timeout = git_timeout_for_args(args);
+    match run_command_with_timeout(&mut cmd, timeout) {
         Ok(output) => {
             let mut stdout = String::from_utf8_lossy(&output.stdout).into_owned();
             let mut stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            if let Some(ref b64) = basic_header_secret {
+                stdout = redact(&stdout, b64);
+                stderr = redact(&stderr, b64);
+            }
             if let Some(token) = token {
                 stdout = redact(&stdout, token);
                 stderr = redact(&stderr, token);
@@ -677,13 +761,22 @@ fn git(args: &[&str], cwd: Option<&std::path::Path>, token: Option<&str>) -> Com
                 stderr,
             }
         }
-        Err(error) => CommandOutcome {
-            success: false,
-            stdout: String::new(),
-            stderr: format!(
+        Err(error) => {
+            let mut msg = format!(
                 "Impossible d'exécuter « git ». Installez Git pour Windows (https://git-scm.com/download/win). Détail : {error}"
-            ),
-        },
+            );
+            if let Some(ref b64) = basic_header_secret {
+                msg = redact(&msg, b64);
+            }
+            if let Some(token) = token {
+                msg = redact(&msg, token);
+            }
+            CommandOutcome {
+                success: false,
+                stdout: String::new(),
+                stderr: msg,
+            }
+        }
     }
 }
 
@@ -980,11 +1073,39 @@ pub fn is_valid_full_name(full_name: &str) -> bool {
             && value != "."
             && value != ".."
             && !value.starts_with('.')
+            && !value.starts_with('-')
             && value
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     };
     ok(owner) && ok(name)
+}
+
+/// Validates a Git branch name against option injection (`--upload-pack`), traversal (`..`),
+/// whitespace, control characters, reflog syntax (`@{`), and backslashes.
+pub fn is_valid_branch_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed != name
+        || trimmed.len() > 255
+        || trimmed.starts_with('-')
+        || trimmed.starts_with('.')
+        || trimmed.starts_with('/')
+        || trimmed.ends_with('/')
+        || trimmed.ends_with('.')
+        || trimmed.ends_with(".lock")
+        || trimmed.contains("..")
+        || trimmed.contains("//")
+        || trimmed.contains("@{")
+        || trimmed.contains('\\')
+    {
+        return false;
+    }
+    !trimmed.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, '~' | '^' | ':' | '?' | '*' | '[')
+    })
 }
 
 /// Parses `https://github.com/owner/repo(.git)` and `git@github.com:owner/repo.git`.
@@ -1060,22 +1181,23 @@ fn commit_with_identity(dir: &std::path::Path, message: &str, name: &str, email:
         .env("GIT_AUTHOR_EMAIL", email)
         .env("GIT_COMMITTER_NAME", name)
         .env("GIT_COMMITTER_EMAIL", email)
-        .env("GIT_TERMINAL_PROMPT", "0");
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    match cmd.output() {
+    match run_command_with_timeout(&mut cmd, Duration::from_secs(15)) {
         Ok(output) => CommandOutcome {
             success: output.status.success(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: redact(&String::from_utf8_lossy(&output.stderr), token),
+            stdout: redact_token_and_basic(&String::from_utf8_lossy(&output.stdout), token),
+            stderr: redact_token_and_basic(&String::from_utf8_lossy(&output.stderr), token),
         },
         Err(error) => CommandOutcome {
             success: false,
             stdout: String::new(),
-            stderr: error.to_string(),
+            stderr: redact_token_and_basic(&error, token),
         },
     }
 }
@@ -1096,6 +1218,14 @@ pub fn commit_and_push(
     validate_token(first_token)?;
     if !is_valid_full_name(&repo.full_name) {
         return Err(format!("Dépôt invalide : « {} ».", repo.full_name));
+    }
+    let branch = if repo.branch.trim().is_empty() {
+        "main".to_string()
+    } else {
+        repo.branch.trim().to_string()
+    };
+    if !is_valid_branch_name(&branch) {
+        return Err(format!("Nom de branche invalide : « {branch} »."));
     }
     let dir = validate_repo_path(&repo.local_path)?;
     let current = status(repo)?;
@@ -1133,18 +1263,13 @@ pub fn commit_and_push(
         }
     }
 
-    let branch = if repo.branch.trim().is_empty() {
-        "main".to_string()
-    } else {
-        repo.branch.trim().to_string()
-    };
     let mut last_err = String::new();
     for tok in &tokens {
         let Ok(url) = push_url(&repo.full_name, tok) else {
             continue;
         };
         let push = git(
-            &["push", "-u", &url, &format!("HEAD:refs/heads/{branch}")],
+            &["push", "-u", "--", &url, &format!("HEAD:refs/heads/{branch}")],
             Some(&dir),
             Some(tok),
         );
@@ -1163,20 +1288,26 @@ pub fn commit_and_push(
 
 /// `git pull` to bring the local repository up to date with GitHub.
 pub fn pull(settings: &GitHubSettings, repo: &RepoConfig) -> Result<String, String> {
+    if !is_valid_full_name(&repo.full_name) {
+        return Err(format!("Nom de dépôt invalide : « {} ».", repo.full_name));
+    }
     let dir = validate_repo_path(&repo.local_path)?;
     let tokens = candidate_tokens_for_repo(settings, &repo.full_name);
     let branch = if repo.branch.trim().is_empty() {
-        repo.default_branch.clone()
+        repo.default_branch.trim().to_string()
     } else {
-        repo.branch.clone()
+        repo.branch.trim().to_string()
     };
+    if !is_valid_branch_name(&branch) {
+        return Err(format!("Nom de branche invalide : « {branch} »."));
+    }
     let mut last_err = String::new();
     for tok in &tokens {
         let Ok(url) = push_url(&repo.full_name, tok) else {
             continue;
         };
         let outcome = git(
-            &["pull", "--ff-only", &url, &branch],
+            &["pull", "--ff-only", "--", &url, &branch],
             Some(&dir),
             Some(tok),
         );
@@ -1184,7 +1315,7 @@ pub fn pull(settings: &GitHubSettings, repo: &RepoConfig) -> Result<String, Stri
             return Ok("Dépôt mis à jour depuis GitHub.".to_string());
         }
         let outcome_merge = git(
-            &["pull", "--no-rebase", &url, &branch],
+            &["pull", "--no-rebase", "--", &url, &branch],
             Some(&dir),
             Some(tok),
         );
@@ -1192,7 +1323,7 @@ pub fn pull(settings: &GitHubSettings, repo: &RepoConfig) -> Result<String, Stri
             return Ok("Dépôt mis à jour depuis GitHub.".to_string());
         }
         let outcome_autostash = git(
-            &["pull", "--rebase", "--autostash", &url, &branch],
+            &["pull", "--rebase", "--autostash", "--", &url, &branch],
             Some(&dir),
             Some(tok),
         );
@@ -1203,12 +1334,16 @@ pub fn pull(settings: &GitHubSettings, repo: &RepoConfig) -> Result<String, Stri
     }
     // Fallback for public repositories when no token is configured
     let public_url = format!("https://github.com/{}.git", repo.full_name);
-    let outcome = git(&["pull", "--ff-only", &public_url, &branch], Some(&dir), None);
+    let outcome = git(
+        &["pull", "--ff-only", "--", &public_url, &branch],
+        Some(&dir),
+        None,
+    );
     if outcome.success {
         return Ok("Dépôt public mis à jour depuis GitHub.".to_string());
     }
     let outcome_merge = git(
-        &["pull", "--no-rebase", &public_url, &branch],
+        &["pull", "--no-rebase", "--", &public_url, &branch],
         Some(&dir),
         None,
     );
@@ -1216,7 +1351,7 @@ pub fn pull(settings: &GitHubSettings, repo: &RepoConfig) -> Result<String, Stri
         return Ok("Dépôt public mis à jour depuis GitHub.".to_string());
     }
     let outcome_autostash = git(
-        &["pull", "--rebase", "--autostash", &public_url, &branch],
+        &["pull", "--rebase", "--autostash", "--", &public_url, &branch],
         Some(&dir),
         None,
     );
@@ -1269,6 +1404,9 @@ fn copy_project_files(src: &std::path::Path, dst: &std::path::Path) -> Result<us
         let Ok(ft) = entry.file_type() else {
             continue;
         };
+        if ft.is_symlink() {
+            continue;
+        }
         if ft.is_dir() {
             copied += copy_project_files(&src_path, &dst_path)?;
         } else if ft.is_file() {
@@ -1294,9 +1432,8 @@ pub fn clone_or_open_repo(
     clone_or_open_repo_with_source(settings, full_name, default_branch, None)
 }
 
-/// Opens or clones a GitHub repository, and when the remote repository on GitHub is empty (0 commits)
-/// or has local project files from `source_workspace`, automatically copies, commits, and pushes
-/// the local project code to GitHub so the repository on GitHub receives the code immediately.
+/// Opens or clones a GitHub repository into `%APPDATA%\.MashFlow\projects\<repo>`.
+/// Never silently force-checks out over existing local files or auto-pushes on simple open.
 pub fn clone_or_open_repo_with_source(
     settings: &GitHubSettings,
     full_name: &str,
@@ -1316,7 +1453,8 @@ pub fn clone_or_open_repo_with_source(
 
     let repo_short = full_name.split('/').nth(1).unwrap_or(full_name);
     let base_dir = store::projects_dir();
-    let _ = fs::create_dir_all(&base_dir);
+    fs::create_dir_all(&base_dir)
+        .map_err(|e| format!("Création du dossier projets impossible : {e}"))?;
     let target_dir = existing_cfg
         .as_ref()
         .map(|c| PathBuf::from(crate::model::normalize_workspace_path(&c.local_path)))
@@ -1331,6 +1469,9 @@ pub fn clone_or_open_repo_with_source(
     } else {
         default_branch.trim().to_string()
     };
+    if !is_valid_branch_name(&branch) {
+        return Err(format!("Nom de branche invalide : « {branch} »."));
+    }
 
     let tokens = candidate_tokens_for_repo(settings, full_name);
     let clean_url = format!("https://github.com/{full_name}.git");
@@ -1342,7 +1483,7 @@ pub fn clone_or_open_repo_with_source(
         if validate_token(tok).is_err() {
             continue;
         }
-        let ls = git(&["ls-remote", "--heads", &clean_url], None, Some(tok));
+        let ls = git(&["ls-remote", "--heads", "--", &clean_url], None, Some(tok));
         if ls.success {
             remote_checked = true;
             remote_has_commits = !ls.stdout.trim().is_empty();
@@ -1350,7 +1491,7 @@ pub fn clone_or_open_repo_with_source(
         }
     }
     if !remote_checked {
-        let ls = git(&["ls-remote", "--heads", &clean_url], None, None);
+        let ls = git(&["ls-remote", "--heads", "--", &clean_url], None, None);
         if ls.success {
             remote_checked = true;
             remote_has_commits = !ls.stdout.trim().is_empty();
@@ -1358,7 +1499,7 @@ pub fn clone_or_open_repo_with_source(
     }
 
     // 2. If `source_workspace` has project files and either `target_dir` is empty or the GitHub repo is empty,
-    // copy the project files into `target_dir` so they can be committed and pushed to GitHub.
+    // copy the project files into `target_dir`.
     if let Some(src_raw) = source_workspace.map(str::trim).filter(|s| !s.is_empty()) {
         let src_path = PathBuf::from(src_raw);
         let same_folder = fs::canonicalize(&src_path)
@@ -1373,7 +1514,7 @@ pub fn clone_or_open_repo_with_source(
             && dir_has_project_files(&src_path)
             && (!dir_has_project_files(&target_dir) || (remote_checked && !remote_has_commits))
         {
-            let _ = copy_project_files(&src_path, &target_dir);
+            copy_project_files(&src_path, &target_dir)?;
         }
     }
 
@@ -1383,7 +1524,7 @@ pub fn clone_or_open_repo_with_source(
         let mut cloned = false;
         let mut last_err = String::new();
 
-        // Only run `git clone` into `target_dir` if `target_dir` doesn't already have local files to push
+        // Only run `git clone` into `target_dir` if `target_dir` doesn't already have local files
         if !dir_has_project_files(&target_dir) {
             for tok in &tokens {
                 if validate_token(tok).is_err() {
@@ -1406,40 +1547,94 @@ pub fn clone_or_open_repo_with_source(
             }
         }
 
-        // If `target_dir` already existed with files (or was populated from `source_workspace`), initialize git in-place
+        // If `target_dir` already existed with files (or was populated from `source_workspace`),
+        // initialize git in-place WITHOUT destructive `checkout -f`.
         if !cloned && target_dir.is_dir() {
-            let _ = git(&["init"], Some(&target_dir), None);
+            let init_out = git(&["init"], Some(&target_dir), None);
+            if !init_out.success {
+                return Err(format!(
+                    "Échec de git init dans {} : {}",
+                    target_dir.display(),
+                    init_out.error_text()
+                ));
+            }
             let _ = git(&["remote", "remove", "origin"], Some(&target_dir), None);
-            let _ = git(&["remote", "add", "origin", &clean_url], Some(&target_dir), None);
+            let add_remote = git(
+                &["remote", "add", "origin", &clean_url],
+                Some(&target_dir),
+                None,
+            );
+            if !add_remote.success {
+                return Err(format!(
+                    "Échec de configuration du remote origin : {}",
+                    add_remote.error_text()
+                ));
+            }
             if remote_has_commits {
+                let mut fetched = false;
                 for tok in &tokens {
                     if validate_token(tok).is_err() {
                         continue;
                     }
-                    let fetch = git(&["fetch", "origin", &branch], Some(&target_dir), Some(tok));
+                    let fetch = git(
+                        &["fetch", "--", "origin", &branch],
+                        Some(&target_dir),
+                        Some(tok),
+                    );
                     if fetch.success {
-                        let _ = git(
-                            &["checkout", "-f", "-B", &branch, "FETCH_HEAD"],
-                            Some(&target_dir),
-                            None,
-                        );
-                        cloned = true;
+                        fetched = true;
                         break;
                     }
+                    last_err = redact_settings(&fetch.error_text(), settings);
                 }
-                if !cloned {
-                    let fetch = git(&["fetch", "origin", &branch], Some(&target_dir), None);
+                if !fetched {
+                    let fetch = git(&["fetch", "--", "origin", &branch], Some(&target_dir), None);
                     if fetch.success {
-                        let _ = git(
-                            &["checkout", "-f", "-B", &branch, "FETCH_HEAD"],
-                            Some(&target_dir),
-                            None,
-                        );
-                        cloned = true;
+                        fetched = true;
+                    } else {
+                        last_err = redact_settings(&fetch.error_text(), settings);
                     }
                 }
+                if !fetched {
+                    return Err(format!(
+                        "Échec de récupération de {full_name} ({branch}) : {last_err}"
+                    ));
+                }
+                if dir_has_project_files(&target_dir) {
+                    // Preserve existing non-empty local files: switch HEAD to the target branch without `-f`.
+                    let sym = git(
+                        &["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")],
+                        Some(&target_dir),
+                        None,
+                    );
+                    if !sym.success {
+                        return Err(format!(
+                            "Impossible de préparer la branche {branch} sans écraser les fichiers locaux : {}",
+                            sym.error_text()
+                        ));
+                    }
+                } else {
+                    let co = git(
+                        &["checkout", "-B", &branch, "FETCH_HEAD", "--"],
+                        Some(&target_dir),
+                        None,
+                    );
+                    if !co.success {
+                        return Err(format!(
+                            "Échec du checkout sur {branch} : {}",
+                            co.error_text()
+                        ));
+                    }
+                }
+                cloned = target_dir.join(".git").exists();
             } else {
-                let _ = git(&["checkout", "-B", &branch], Some(&target_dir), None);
+                let co = git(&["checkout", "-B", &branch, "--"], Some(&target_dir), None);
+                if !co.success {
+                    return Err(format!(
+                        "Échec de création de la branche {branch} : {}",
+                        co.error_text()
+                    ));
+                }
                 cloned = target_dir.join(".git").exists();
             }
         }
@@ -1453,12 +1648,12 @@ pub fn clone_or_open_repo_with_source(
     let detected_branch = {
         let out = git(&["symbolic-ref", "--short", "HEAD"], Some(&target_dir), None);
         let b = out.stdout.trim();
-        if out.success && !b.is_empty() && b != "HEAD" {
+        if out.success && !b.is_empty() && b != "HEAD" && is_valid_branch_name(b) {
             b.to_string()
         } else {
             let rev = git(&["rev-parse", "--abbrev-ref", "HEAD"], Some(&target_dir), None);
             let rb = rev.stdout.trim();
-            if rev.success && !rb.is_empty() && rb != "HEAD" {
+            if rev.success && !rb.is_empty() && rb != "HEAD" && is_valid_branch_name(rb) {
                 rb.to_string()
             } else {
                 branch
@@ -1467,13 +1662,13 @@ pub fn clone_or_open_repo_with_source(
     };
 
     let local_path = target_dir.to_string_lossy().into_owned();
-    let mut cfg = RepoConfig {
+    let cfg = RepoConfig {
         id: full_name.to_string(),
         full_name: full_name.to_string(),
         local_path: local_path.clone(),
         default_branch: detected_branch.clone(),
         branch: detected_branch.clone(),
-        auto_push: existing_cfg.as_ref().map(|c| c.auto_push).unwrap_or(true),
+        auto_push: existing_cfg.as_ref().map(|c| c.auto_push).unwrap_or(false),
         author_name: existing_cfg
             .as_ref()
             .map(|c| c.author_name.clone())
@@ -1485,64 +1680,19 @@ pub fn clone_or_open_repo_with_source(
     };
 
     // 3. If the remote GitHub repository is EMPTY (0 commits on GitHub):
-    //    - If we have local project files in `target_dir`, stage, commit, and PUSH them to GitHub!
-    //    - If there are no local project files either, return an explicit error instead of claiming success on an empty repo!
+    //    - Verify local files exist (do not silently push or force auto_push = true on simple open).
     if remote_checked && !remote_has_commits {
         if !dir_has_project_files(&target_dir) {
             return Err(format!(
-                "Le dépôt GitHub {full_name} est vide sur GitHub (aucun code) et aucun fichier local n'a été trouvé à pousser."
+                "Le dépôt GitHub {full_name} est vide sur GitHub (aucun code) et aucun fichier local n'a été trouvé."
             ));
         }
-        let _ = git(&["checkout", "-B", &detected_branch], Some(&target_dir), None);
-        let _ = git(&["add", "-A"], Some(&target_dir), None);
-        let first_tok = tokens.first().map(String::as_str).unwrap_or("");
-        let (name, email) = resolve_author(&cfg, settings);
-        let _ = commit_with_identity(
-            &target_dir,
-            "Initial commit — synchronisé depuis MashFlow",
-            &name,
-            &email,
-            first_tok,
-        );
-        let mut pushed = false;
-        let mut last_push_err = String::new();
-        for tok in &tokens {
-            if validate_token(tok).is_err() {
-                continue;
-            }
-            let push = git(
-                &[
-                    "push",
-                    "-u",
-                    &clean_url,
-                    &format!("HEAD:refs/heads/{detected_branch}"),
-                ],
-                Some(&target_dir),
-                Some(tok),
-            );
-            if push.success {
-                pushed = true;
-                break;
-            }
-            last_push_err = redact_settings(&push.error_text(), settings);
-        }
-        if !pushed {
-            return Err(format!(
-                "Échec de l'envoi (git push) du code vers {full_name} : {last_push_err}"
-            ));
-        }
-        cfg.auto_push = true;
         return Ok((local_path, cfg));
     }
 
-    // 4. Otherwise (remote has commits): pull latest changes, and if there are local uncommitted/unpushed changes, push them too
+    // 4. Otherwise (remote has commits): pull latest changes and propagate any error (never auto-push on open).
     if already_had_git {
-        let _ = pull(settings, &cfg);
-    }
-    if let Ok(st) = status(&cfg) {
-        if !st.clean || st.ahead > 0 {
-            let _ = commit_and_push(settings, &cfg, "");
-        }
+        pull(settings, &cfg)?;
     }
 
     Ok((local_path, cfg))
@@ -1652,7 +1802,7 @@ pub fn execute_tool(name: &str, args: &Value) -> Option<Result<String, String>> 
                     if files.is_empty() { state.summary } else { files }
                 )
             })
-            .map_err(|error| redact(&error, &settings.token)),
+            .map_err(|error| redact_settings(&error, &settings)),
         "github_diff" => {
             let staged = args
                 .get("staged")
@@ -1672,7 +1822,7 @@ pub fn execute_tool(name: &str, args: &Value) -> Option<Result<String, String>> 
                         )
                     }
                 })
-                .map_err(|error| redact(&error, &settings.token))
+                .map_err(|error| redact_settings(&error, &settings))
         }
         _ => {
             if !repo.auto_push {
@@ -1684,7 +1834,7 @@ pub fn execute_tool(name: &str, args: &Value) -> Option<Result<String, String>> 
             }
             let message = args.get("message").and_then(Value::as_str).unwrap_or("");
             commit_and_push(&settings, &repo, message)
-                .map_err(|error| redact(&error, &settings.token))
+                .map_err(|error| redact_settings(&error, &settings))
         }
     })
 }
@@ -1821,5 +1971,58 @@ mod tests {
         }];
         let summary = generate_conventional_commit_summary(std::path::Path::new("."), &files);
         assert!(summary.starts_with("fix(billing): update billing.rs"));
+    }
+
+    #[test]
+    fn branch_name_validation_rejects_option_injection_and_invalid_refs() {
+        assert!(is_valid_branch_name("main"));
+        assert!(is_valid_branch_name("feature/hardening-05"));
+        assert!(is_valid_branch_name("release-1.2.3"));
+
+        assert!(!is_valid_branch_name(""));
+        assert!(!is_valid_branch_name("   "));
+        assert!(!is_valid_branch_name("--upload-pack=evil"));
+        assert!(!is_valid_branch_name("-b"));
+        assert!(!is_valid_branch_name("main..dev"));
+        assert!(!is_valid_branch_name("feat branch"));
+        assert!(!is_valid_branch_name("main@{0}"));
+        assert!(!is_valid_branch_name("dir\\branch"));
+        assert!(!is_valid_branch_name("main\n--flag"));
+    }
+
+    #[test]
+    fn pull_rejects_invalid_repo_and_branch_names() {
+        let settings = GitHubSettings::default();
+        let bad_repo = RepoConfig {
+            full_name: "--upload-pack=sh".into(),
+            local_path: std::env::temp_dir().to_string_lossy().into_owned(),
+            branch: "main".into(),
+            ..Default::default()
+        };
+        assert!(pull(&settings, &bad_repo).is_err());
+
+        let bad_branch = RepoConfig {
+            full_name: "MyMasha/mashflow".into(),
+            local_path: std::env::temp_dir().to_string_lossy().into_owned(),
+            branch: "--upload-pack=id".into(),
+            ..Default::default()
+        };
+        assert!(pull(&settings, &bad_branch).is_err());
+    }
+
+    #[test]
+    fn redact_settings_masks_raw_and_base64_basic_tokens() {
+        use base64::Engine as _;
+        let tok = "ghp_SuperSecretTokenValue12345678";
+        let basic =
+            base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{tok}"));
+        let settings = GitHubSettings {
+            token: tok.into(),
+            ..Default::default()
+        };
+        let leaked = format!("AUTHORIZATION: basic {basic} and raw {tok}");
+        let cleaned = redact_settings(&leaked, &settings);
+        assert!(!cleaned.contains(tok));
+        assert!(!cleaned.contains(&basic));
     }
 }

@@ -264,7 +264,14 @@ impl StaticSite {
         if out.is_dir() {
             out.push("index.html");
         }
-        out.is_file().then_some(out)
+        if !out.is_file() {
+            return None;
+        }
+        let canonical_root = std::fs::canonicalize(&self.dir).ok()?;
+        let canonical_out = std::fs::canonicalize(&out).ok()?;
+        canonical_out
+            .starts_with(&canonical_root)
+            .then_some(canonical_out)
     }
 
     async fn serve_file(
@@ -379,7 +386,8 @@ impl StaticSite {
         if is_get_or_head {
             if let Some(file) = self.resolve_file(&mounted_path) {
                 if file.file_name().and_then(|n| n.to_str()) == Some("index.html")
-                    && file.parent() == Some(self.dir.as_path())
+                    && (file.parent() == Some(self.dir.as_path())
+                        || std::fs::canonicalize(&self.dir).ok().as_deref() == file.parent())
                 {
                     if let Some(resp) = self.serve_injected_index_html(method, accept_encoding).await {
                         return resp;

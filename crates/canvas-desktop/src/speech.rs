@@ -13,7 +13,9 @@ use crate::providers::LlmConfig;
 use base64::Engine as _;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+#[cfg(windows)]
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1203,25 +1205,28 @@ fn transcribe_via_configured_llm_fallback(
         }
     }
 
-    // 2. If Groq or OpenAI key is configured, use `/v1/audio/transcriptions`
-    if let Some(groq_key) = llm.api_key_for("groq") {
-        if let Ok(text) = transcribe_via_openai_compatible_asr(
-            client,
-            "https://api.groq.com/openai/v1",
-            Some(&groq_key),
-            "whisper-large-v3-turbo",
-            wav_bytes,
-            lang,
-        ) {
-            if !text.is_empty() {
-                return Ok(text);
+    // 2. If Groq (via GROQ_API_KEY env var only) or ChatGPT/OpenAI key is configured, use `/v1/audio/transcriptions`
+    if let Ok(groq_key) = std::env::var("GROQ_API_KEY") {
+        let groq_key = groq_key.trim();
+        if !groq_key.is_empty() {
+            if let Ok(text) = transcribe_via_openai_compatible_asr(
+                client,
+                "https://api.groq.com/openai/v1",
+                Some(groq_key),
+                "whisper-large-v3-turbo",
+                wav_bytes,
+                lang,
+            ) {
+                if !text.is_empty() {
+                    return Ok(text);
+                }
             }
         }
     }
-    if let Some(openai_key) = llm.api_key_for("openai") {
+    if let Some(openai_key) = llm.api_key_for("chatgpt") {
         if let Ok(text) = transcribe_via_openai_compatible_asr(
             client,
-            &llm.base_url_for("openai"),
+            &llm.base_url_for("chatgpt"),
             Some(&openai_key),
             "gpt-4o-mini-transcribe",
             wav_bytes,
@@ -1502,8 +1507,7 @@ fn transcribe_via_local_python_kyutai_stt(
         format!("{model_id}-trfs")
     };
 
-    let py_script = format!(
-        r#"
+    let py_script = r#"
 import sys
 try:
     import torch
@@ -1512,27 +1516,28 @@ try:
 except Exception:
     sys.exit(2)
 
+trfs_id = sys.argv[1]
+wav_path = sys.argv[2]
 device = "cuda:0" if torch.cuda.is_available() else "cpu"
-processor = KyutaiSpeechToTextProcessor.from_pretrained("{trfs_id}")
-model = KyutaiSpeechToTextForConditionalGeneration.from_pretrained("{trfs_id}", device_map=device)
-audio, _ = librosa.load("{wav_path_str}", sr=24000, mono=True)
+processor = KyutaiSpeechToTextProcessor.from_pretrained(trfs_id)
+model = KyutaiSpeechToTextForConditionalGeneration.from_pretrained(trfs_id, device_map=device)
+audio, _ = librosa.load(wav_path, sr=24000, mono=True)
 inputs = processor(audio).to(device)
 out_tokens = model.generate(**inputs)
 text = processor.batch_decode(out_tokens, skip_special_tokens=True)[0]
 print("KYUTAI_STT_OUT:" + str(text).strip(), flush=True)
-"#
-    );
+"#;
 
-    let out = Command::new("python")
-        .args(["-c", &py_script])
+    let mut cmd = Command::new("python");
+    cmd.args(["-c", py_script, &trfs_id, &wav_path_str])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+        .creation_flags(CREATE_NO_WINDOW);
+    let out = crate::github::run_command_with_timeout(&mut cmd, Duration::from_secs(60));
 
     let _ = std::fs::remove_file(&temp_wav);
-    let output = out.map_err(|e| e.to_string())?;
+    let output = out?;
     if !output.status.success() {
         return Err("kyutai transformers non disponible".into());
     }
@@ -2437,25 +2442,47 @@ fn execute_single_live_pc_action(
             if target.is_empty() {
                 return None;
             }
-            if crate::tools::is_dangerous_command(target).is_some() {
-                return None;
-            }
+            let allowed_exe = match target.to_ascii_lowercase().as_str() {
+                "notepad" | "notepad.exe" | "bloc-notes" => "notepad.exe",
+                "calc" | "calc.exe" | "calculator" | "calculatrice" => "calc.exe",
+                "mspaint" | "paint" | "mspaint.exe" => "mspaint.exe",
+                "explorer" | "explorer.exe" | "explorateur" => "explorer.exe",
+                "code" | "vscode" | "vs code" => "code",
+                "spotify" => "spotify",
+                "discord" => "discord",
+                "chrome" | "google chrome" => "chrome",
+                "firefox" => "firefox",
+                "msedge" | "edge" => "msedge",
+                "winword" | "word" => "winword",
+                "excel" => "excel",
+                "powerpnt" | "powerpoint" => "powerpnt",
+                "outlook" => "outlook",
+                "snippingtool" | "capture" => "snippingtool.exe",
+                "taskmgr" | "gestionnaire des taches" => "taskmgr.exe",
+                _ => {
+                    return Some(LiveActionOutcome {
+                        summary: format!("Application non autorisée par sécurité : {target}"),
+                        tool_output: Some(
+                            "Erreur : cette application ne figure pas dans la liste blanche autorisée."
+                                .to_string(),
+                        ),
+                    });
+                }
+            };
 
             #[cfg(windows)]
             {
-                let target_esc = target.replace('\'', "''");
-                let ps_cmd = format!("Start-Process '{target_esc}'");
-                let _ = Command::new("powershell")
-                    .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
+                let _ = Command::new(allowed_exe)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .creation_flags(CREATE_NO_WINDOW)
                     .spawn();
             }
+            #[cfg(not(windows))]
+            let _ = allowed_exe;
 
             Some(LiveActionOutcome {
-                summary: format!("Application Windows ouverte : {target}"),
+                summary: format!("Application Windows ouverte : {allowed_exe}"),
                 tool_output: None,
             })
         }
@@ -2468,18 +2495,26 @@ fn execute_single_live_pc_action(
             if raw_url.is_empty() {
                 return None;
             }
-            let url = if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
+            let lower = raw_url.to_ascii_lowercase();
+            let candidate = if lower.starts_with("http://") || lower.starts_with("https://") {
                 raw_url.to_string()
             } else {
                 format!("https://{raw_url}")
             };
+            let validated = match crate::tools::validate_http_url(&candidate) {
+                Ok(u) => u.to_string(),
+                Err(reason) => {
+                    return Some(LiveActionOutcome {
+                        summary: format!("URL bloquée par sécurité ({reason})"),
+                        tool_output: Some(format!("Erreur : URL refusée ({reason})")),
+                    });
+                }
+            };
 
             #[cfg(windows)]
             {
-                let url_esc = url.replace('\'', "''");
-                let ps_cmd = format!("Start-Process '{url_esc}'");
-                let _ = Command::new("powershell")
-                    .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
+                let _ = Command::new("cmd")
+                    .args(["/d", "/c", "start", "", &validated])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -2488,7 +2523,7 @@ fn execute_single_live_pc_action(
             }
 
             Some(LiveActionOutcome {
-                summary: format!("URL ouverte dans le navigateur : {url}"),
+                summary: format!("URL ouverte dans le navigateur : {validated}"),
                 tool_output: None,
             })
         }
@@ -2497,54 +2532,36 @@ fn execute_single_live_pc_action(
             if cmd.is_empty() {
                 return None;
             }
-            if let Some(reason) = crate::tools::is_dangerous_command(cmd) {
-                return Some(LiveActionOutcome {
-                    summary: format!("Commande bloquée par sécurité ({reason})"),
-                    tool_output: Some(format!("Erreur : commande bloquée ({reason})")),
-                });
-            }
-
-            #[cfg(windows)]
-            {
-                if let Ok(out) = Command::new("powershell")
-                    .args(["-NoProfile", "-NonInteractive", "-Command", cmd])
-                    .current_dir(&cwd)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output()
-                {
-                    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                    let combined = if stdout.is_empty() {
-                        stderr
-                    } else if stderr.is_empty() {
-                        stdout
-                    } else {
-                        format!("{stdout}\n{stderr}")
-                    };
-                    let clipped: String = combined.chars().take(2000).collect();
-                    return Some(LiveActionOutcome {
-                        summary: format!("Commande exécutée : `{cmd}`"),
-                        tool_output: Some(if clipped.is_empty() {
-                            "Commande exécutée avec succès (aucune sortie texte).".to_string()
-                        } else {
-                            clipped
-                        }),
-                    });
-                }
-            }
-
+            let policy = crate::tools::ToolPolicy {
+                restrict_to_workspace: true,
+                ..crate::tools::ToolPolicy::default()
+            };
+            let cancel = AtomicBool::new(false);
+            let res = crate::tools::execute_with_policy(
+                "terminal",
+                &json!({ "command": cmd }),
+                &cwd,
+                &cancel,
+                &policy,
+            );
+            let clipped: String = res.text.chars().take(2000).collect();
             Some(LiveActionOutcome {
-                summary: format!("Commande exécutée : `{cmd}`"),
-                tool_output: None,
+                summary: if res.is_error {
+                    format!("Commande refusée ou échouée : `{cmd}`")
+                } else {
+                    format!("Commande exécutée : `{cmd}`")
+                },
+                tool_output: Some(if clipped.trim().is_empty() {
+                    "Commande exécutée avec succès (aucune sortie texte).".to_string()
+                } else {
+                    clipped
+                }),
             })
         }
         "write_file" | "read_file" | "edit_file" | "list_directory" | "glob" | "grep"
         | "web_search" | "browse_url" => {
             let policy = crate::tools::ToolPolicy {
-                restrict_to_workspace: false,
+                restrict_to_workspace: true,
                 ..crate::tools::ToolPolicy::default()
             };
             let cancel = AtomicBool::new(false);
@@ -3337,7 +3354,7 @@ pub fn run_live_voice_session(
 
     #[cfg(not(windows))]
     {
-        let _ = (&skip_turn_signal, &mut history);
+        let _ = (&stop_signal, &skip_turn_signal, &mut history);
         emit(LiveVoiceEvent::Error(
             "Le Mode en Direct vocal nécessite Windows.".into(),
         ));

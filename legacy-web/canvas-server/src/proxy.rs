@@ -101,7 +101,16 @@ impl Proxy {
         };
         let mut req = self.client.request(method.clone(), upstream.clone());
         for (name, value) in headers.iter() {
-            if HOP_BY_HOP.contains(&name.as_str()) {
+            let n = name.as_str();
+            if HOP_BY_HOP.contains(&n)
+                || matches!(
+                    n,
+                    "x-forwarded-for"
+                        | "x-forwarded-proto"
+                        | "x-forwarded-host"
+                        | "x-forwarded-port"
+                )
+            {
                 continue;
             }
             req = req.header(name, value);
@@ -110,12 +119,7 @@ impl Proxy {
             req = req.header("x-forwarded-for", addr.ip().to_string());
             req = req.header("x-forwarded-port", addr.port().to_string());
         }
-        let forwarded_proto = headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .filter(|s| *s == "https" || *s == "http")
-            .unwrap_or("http");
-        req = req.header("x-forwarded-proto", forwarded_proto);
+        req = req.header("x-forwarded-proto", "http");
         if let Some(host) = original_host {
             req = req.header("x-forwarded-host", host);
         }
