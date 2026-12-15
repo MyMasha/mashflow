@@ -8,7 +8,7 @@ export function escapeHtml(input) {
 
 /** Inline markdown for a single line already escaped. */
 function inline(text) {
-  let out = escapeHtml(text);
+  let out = escapeHtml(text).replace(/\u0000/g, '');
   // inline code and generated HTML tags are stashed so their attributes/content
   // are never mutated by subsequent emphasis rules (*, _, ~)
   const tokens = [];
@@ -32,7 +32,15 @@ function inline(text) {
     .replace(/(^|\W)\*([^*\n]+)\*(?=\W|$)/g, '$1<em>$2</em>')
     .replace(/(^|\W)_([^_\n]+)_(?=\W|$)/g, '$1<em>$2</em>')
     .replace(/~~([^~]+)~~/g, '<del>$1</del>');
-  return out.replace(/\u0000(\d+)\u0000/g, (_m, i) => tokens[Number(i)]);
+  for (let pass = 0; pass < 8 && out.includes('\u0000'); pass += 1) {
+    const next = out.replace(/\u0000(\d+)\u0000/g, (m, i) => {
+      const idx = Number(i);
+      return idx >= 0 && idx < tokens.length ? tokens[idx] : m;
+    });
+    if (next === out) break;
+    out = next;
+  }
+  return out;
 }
 
 /**

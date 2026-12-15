@@ -400,3 +400,426 @@ test('les erreurs GitHub incluent la route fautive', async () => {
     (err) => err.status === 404 && err.message.includes('/repos/o/r/actions/workflows/x.yml/runs'),
   );
 });
+
+/* ------------------------------------------- security, perf & chaos fixes --- */
+
+test('[SECU-01] updater.js has no hardcoded PAT and wires verifySha256Hex', async () => {
+  const { promises: fs } = await import('node:fs');
+  const updater = await import('../app/js/lib/updater.js');
+  const src = await fs.readFile(new URL('../app/js/lib/updater.js', import.meta.url), 'utf8');
+
+  assert.equal(updater.defaultUpdateToken(), '', 'defaultUpdateToken must return empty string');
+  assert.ok(!src.includes('UPDATE_TOKEN_XOR_KEY'), 'no XOR key in updater.js');
+  assert.ok(!src.includes('UPDATE_TOKEN_MASKED'), 'no masked PAT bytes in updater.js');
+  assert.ok(!/ghp_[A-Za-z0-9]{10,}/.test(src), 'no hardcoded ghp_ token in updater.js');
+
+  // verifySha256Hex wired in hotReloadWebBundle rejects mismatched payload
+  const badReload = await updater.hotReloadWebBundle(
+    { updateRepo: 'MyMasha/mashflow' },
+    {
+      fetchImpl: async () => jsonResponse([], 200),
+      manifest: { sha256: '0'.repeat(64) },
+      payload: 'tampered-bundle',
+    },
+  );
+  assert.equal(badReload.ok, false);
+  assert.equal(badReload.verification.ok, false);
+
+  // verifySha256Hex wired in verifyReleaseAsset passes on valid SHA-256
+  const emptySha = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+  const assetOk = await updater.verifyReleaseAsset(
+    { url: 'https://api.github.com/repos/o/r/releases/assets/1', sha256: emptySha },
+    {
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => new Uint8Array(0).buffer,
+      }),
+    },
+  );
+  assert.equal(assetOk.ok, true);
+});
+
+test('[CHAOS-18] updater.js getJson handles malformed JSON safely', async () => {
+  const updater = await import('../app/js/lib/updater.js');
+  const res = await updater.checkForUpdate(
+    { updateRepo: 'MyMasha/mashflow', updateBranch: 'mobile', githubToken: 'tok' },
+    {
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => {
+          throw new SyntaxError('Unexpected end of JSON input');
+        },
+      }),
+    },
+  );
+  assert.equal(res.ok, false);
+  assert.match(res.error, /JSON.*invalide/i);
+});
+
+test('[SECU-08] state.js encrypted backup requires WebCrypto, uses 600000 iterations, and rejects XOR-FALLBACK', async () => {
+  const state = await import('../app/js/lib/state.js');
+  const { promises: fs } = await import('node:fs');
+  const src = await fs.readFile(new URL('../app/js/lib/state.js', import.meta.url), 'utf8');
+  assert.ok(!src.includes('xorStreamBytes'), 'xorStreamBytes must be completely removed');
+  assert.ok(!src.includes('XOR-FALLBACK'), 'XOR-FALLBACK must be completely removed');
+
+  const blob = await state.exportEncryptedBackup({ ...state.defaultSettings(), githubOrgToken: 'ghp_org123' }, 'StrongPass!');
+  const parsed = JSON.parse(blob);
+  assert.equal(parsed.alg, 'AES-GCM-PBKDF2');
+  assert.equal(parsed.iterations, 600000);
+
+  const restored = await state.importEncryptedBackup(blob, 'StrongPass!');
+  assert.equal(restored.githubOrgToken, 'ghp_org123');
+
+  // Rejects legacy XOR-FALLBACK envelopes
+  const fakeXor = JSON.stringify({
+    app: 'mashflow-mobile',
+    kind: 'encrypted-backup',
+    alg: 'XOR-FALLBACK',
+    salt: 'AAAA',
+    ciphertext: 'AAAA',
+  });
+  await assert.rejects(() => state.importEncryptedBackup(fakeXor, 'StrongPass!'), /non sécurisé|AES-GCM-PBKDF2/i);
+
+  // Explicit error when crypto.subtle is unavailable (HTTP non-secure context)
+  const origCrypto = globalThis.crypto;
+  Object.defineProperty(globalThis, 'crypto', { value: { getRandomValues: origCrypto.getRandomValues.bind(origCrypto) }, configurable: true });
+  try {
+    await assert.rejects(() => state.exportEncryptedBackup(state.defaultSettings(), 'StrongPass!'), /WebCrypto indisponible/i);
+  } finally {
+    Object.defineProperty(globalThis, 'crypto', { value: origCrypto, configurable: true });
+  }
+});
+
+test('[SECU-17] state.js preserves githubOrgToken & disabledExtensions and masks secrets on export', async () => {
+  const state = await import('../app/js/lib/state.js');
+  const def = state.defaultSettings();
+  assert.equal(def.githubOrgToken, '');
+  assert.deepEqual(def.disabledExtensions, []);
+
+  const clean = state.sanitizeSettings({
+    githubOrgToken: '  ghp_org_secret  ',
+    appLockPin: '1234',
+    disabledExtensions: ['ext-a', 'ext-b', 'ext-a', ''],
+  });
+  assert.equal(clean.githubOrgToken, 'ghp_org_secret');
+  assert.equal(clean.appLockPin, '1234');
+  assert.deepEqual(clean.disabledExtensions, ['ext-a', 'ext-b']);
+
+  const exportedSafe = JSON.parse(
+    state.exportSettings(
+      {
+        ...clean,
+        githubToken: 'ghp_user',
+        aiApiKey: 'sk-123456',
+        bridgeToken: 'bridge-sec',
+      },
+      { withSecrets: false },
+    ),
+  );
+  assert.equal(exportedSafe.settings.githubToken, '');
+  assert.equal(exportedSafe.settings.githubOrgToken, '');
+  assert.equal(exportedSafe.settings.aiApiKey, '');
+  assert.equal(exportedSafe.settings.bridgeToken, '');
+  assert.equal(exportedSafe.settings.appLockPin, '');
+  assert.deepEqual(exportedSafe.settings.disabledExtensions, ['ext-a', 'ext-b']);
+});
+
+test('[PERF-17] state.js pushRecent stores only lightweight metadata in localStorage and openIdb caches singleton', async () => {
+  const state = await import('../app/js/lib/state.js');
+  const store = new Map();
+  const fakeLs = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: (k) => store.delete(k),
+    clear: () => store.clear(),
+  };
+  let openCalls = 0;
+  let fakeDb = null;
+  const fakeIdb = {
+    open() {
+      openCalls += 1;
+      const req = {};
+      queueMicrotask(() => {
+        fakeDb = {
+          objectStoreNames: { contains: () => true },
+          transaction: () => ({
+            objectStore: () => ({
+              put: () => {},
+              delete: () => {},
+              getAll: () => {
+                const r = {};
+                queueMicrotask(() => r.onsuccess && r.onsuccess());
+                return r;
+              },
+            }),
+            set oncomplete(fn) {
+              queueMicrotask(() => fn());
+            },
+          }),
+          close() {},
+        };
+        req.result = fakeDb;
+        if (req.onsuccess) req.onsuccess();
+      });
+      return req;
+    },
+  };
+  const prevWin = globalThis.window;
+  const prevIdb = globalThis.indexedDB;
+  globalThis.window = { localStorage: fakeLs };
+  globalThis.indexedDB = fakeIdb;
+  try {
+    const hugeEvents = Array.from({ length: 100 }, (_, i) => ({ id: i, text: 'x'.repeat(200) }));
+    state.pushRecent({
+      id: 'conv-light',
+      title: 'Heavy Conv',
+      workingDir: 'MyMasha/mashflow',
+      status: 'finished',
+      pinned: true,
+      model: 'gpt-4o-mini',
+      events: hugeEvents,
+      messages: [{ role: 'user', content: 'Hello world' }],
+    });
+    const rawLs = JSON.parse(fakeLs.getItem('mashflow.mobile.recent.v1'));
+    assert.equal(rawLs.length, 1);
+    assert.equal(rawLs[0].id, 'conv-light');
+    assert.equal(rawLs[0].pinned, true);
+    assert.equal(rawLs[0].events, undefined, 'events must NOT be copied into localStorage');
+    assert.equal(rawLs[0].messages, undefined, 'messages must NOT be copied into localStorage');
+
+    await state.idbSaveConversation({ id: 'a' });
+    await state.idbSaveConversation({ id: 'b' });
+    assert.equal(openCalls, 1, 'openIdb must cache the singleton promise');
+    // Reset on db.onclose
+    fakeDb.onclose();
+    await state.idbSaveConversation({ id: 'c' });
+    assert.equal(openCalls, 2, 'openIdb must reopen after onclose');
+  } finally {
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+    if (prevIdb === undefined) delete globalThis.indexedDB;
+    else globalThis.indexedDB = prevIdb;
+  }
+});
+
+test('[SECU-22] ai.js blocks external calls in fetchProviderModels under localOnlyMode, computes S256 PKCE without crypto.subtle, and adds state to OpenRouter OAuth', async () => {
+  const ai = await import('../app/js/lib/ai.js');
+  let fetched = 0;
+  const models = await ai.fetchProviderModels(
+    { aiProvider: 'openai', aiApiKey: 'sk-test', localOnlyMode: true },
+    {
+      fetchImpl: async () => {
+        fetched += 1;
+        return jsonResponse({ data: [{ id: 'gpt-4o' }] });
+      },
+    },
+  );
+  assert.deepEqual(models, []);
+  assert.equal(fetched, 0, 'localOnlyMode must make 0 external fetch calls');
+
+  // OpenRouter OAuth URL must include state and real S256 challenge even without crypto.subtle
+  const origCrypto = globalThis.crypto;
+  Object.defineProperty(globalThis, 'crypto', {
+    value: { getRandomValues: origCrypto.getRandomValues.bind(origCrypto) },
+    configurable: true,
+  });
+  const store = new Map();
+  const prevLs = globalThis.localStorage;
+  globalThis.localStorage = {
+    getItem: (k) => store.get(k) ?? null,
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: (k) => store.delete(k),
+  };
+  try {
+    const authUrl = await ai.buildProviderOAuthUrl('openrouter');
+    const u = new URL(authUrl);
+    assert.equal(u.searchParams.get('code_challenge_method'), 'S256');
+    assert.ok(u.searchParams.get('state') && u.searchParams.get('state').length >= 16, 'OpenRouter OAuth must include random state');
+    const pkce = JSON.parse(store.get('mashflow.mobile.oauth_pkce'));
+    assert.notEqual(pkce.challenge, pkce.verifier, 'PKCE S256 challenge must be hashed even without crypto.subtle');
+    assert.equal(u.searchParams.get('code_challenge'), pkce.challenge);
+  } finally {
+    Object.defineProperty(globalThis, 'crypto', { value: origCrypto, configurable: true });
+    if (prevLs === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = prevLs;
+  }
+});
+
+test('[CHAOS-18] ai.js callChatCompletion aborts on both caller signal and timeout (including stalled body)', async () => {
+  const ai = await import('../app/js/lib/ai.js');
+
+  // Caller signal aborts in-flight fetch
+  const callerCtrl = new AbortController();
+  const p = ai.callChatCompletion(
+    { aiProvider: 'openai', aiApiKey: 'sk-test' },
+    {
+      messages: [{ role: 'user', content: 'hi' }],
+      timeout: 5000,
+      maxRetries: 0,
+      signal: callerCtrl.signal,
+      fetchImpl: (_url, init) =>
+        new Promise((_resolve, reject) => {
+          init.signal.addEventListener('abort', () => {
+            reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+          });
+        }),
+    },
+  );
+  setTimeout(() => callerCtrl.abort(), 15);
+  await assert.rejects(p, (err) => err instanceof ai.AIError && err.hint === 'network');
+
+  // Timeout aborts when body read stalls
+  await assert.rejects(
+    ai.callChatCompletion(
+      { aiProvider: 'openai', aiApiKey: 'sk-test' },
+      {
+        messages: [{ role: 'user', content: 'hi' }],
+        timeout: 25,
+        maxRetries: 0,
+        fetchImpl: async (_url, init) => ({
+          ok: true,
+          status: 200,
+          json: () =>
+            new Promise((_resolve, reject) => {
+              init.signal.addEventListener('abort', () => {
+                reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+              });
+            }),
+        }),
+      },
+    ),
+    (err) => err instanceof ai.AIError && /délai dépassé/i.test(err.message),
+  );
+});
+
+test('[SECU-26] GitHubClient rejects cross-origin absolute URLs before sending Bearer token', async () => {
+  const f = mockFetch(() => jsonResponse({ ok: true }));
+  const gh = new GitHubClient({ token: 'ghp_secret', fetchImpl: f });
+  await assert.rejects(
+    () => gh.request('https://evil.example.com/steal'),
+    (err) => err instanceof GitHubError && err.status === 403 && /cross-origin/i.test(err.message),
+  );
+  assert.equal(f.calls.length, 0, 'fetch must never be invoked for cross-origin URLs');
+
+  // Same-origin absolute URL is permitted
+  const ok = await gh.request('https://api.github.com/user');
+  assert.deepEqual(ok, { ok: true });
+  assert.equal(f.calls.length, 1);
+});
+
+test('[SECU-26] native.openExternalUrl rejects non-http(s) protocols and allows https', async () => {
+  const native = await import('../app/js/lib/native.js');
+  const opened = [];
+  const prevWin = globalThis.window;
+  globalThis.window = {
+    open: (url) => opened.push(url),
+    MashFlowNative: {
+      openExternalUrl: (url) => {
+        opened.push(`native:${url}`);
+        return true;
+      },
+    },
+  };
+  try {
+    assert.equal(native.openExternalUrl('javascript:alert(1)'), false);
+    assert.equal(native.openExternalUrl('file:///etc/passwd'), false);
+    assert.equal(native.openExternalUrl('intent://scan/#Intent;end'), false);
+    assert.equal(native.openExternalUrl('data:text/html,<h1>x</h1>'), false);
+    assert.equal(opened.length, 0);
+
+    assert.equal(native.openExternalUrl('https://github.com/MyMasha/mashflow'), true);
+    assert.deepEqual(opened, ['native:https://github.com/MyMasha/mashflow']);
+  } finally {
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+  }
+});
+
+test('[SECU-26] format.renderMarkdown resolves nested code-in-link without leaving NUL bytes', () => {
+  const html = renderMarkdown('Voir [`code`](https://example.com) ici');
+  assert.ok(!html.includes('\u0000'), `NUL byte leaked in: ${JSON.stringify(html)}`);
+  assert.ok(html.includes('<a href="https://example.com" target="_blank" rel="noopener noreferrer"><code>code</code></a>'), html);
+});
+
+test('[PERF-08/16][CHAOS-17/21] PcClient bindListeners, health timeout, probeBridge cleanup, and flushOutbox status handling', async () => {
+  const state = await import('../app/js/lib/state.js');
+  let added = 0;
+  let removed = 0;
+  const prevWin = globalThis.window;
+  globalThis.window = {
+    addEventListener: () => { added += 1; },
+    removeEventListener: () => { removed += 1; },
+  };
+  try {
+    const noBind = new PcClient({ baseUrl: 'http://127.0.0.1:8788', timeout: 500, bindListeners: false, fetchImpl: mockFetch(() => jsonResponse({ ok: true })) });
+    assert.equal(added, 0, 'bindListeners:false must not register window listeners');
+
+    // probeBridge must not leak listeners and uses default 1200ms timeout
+    const probed = await probeBridge('http://127.0.0.1:8788', 'tok', mockFetch(() => jsonResponse({ ok: true, app: 'mashflow-bridge' })));
+    assert.ok(probed && probed.health.ok);
+    assert.equal(added, 0, 'probeBridge must pass bindListeners:false');
+    assert.equal(probed.client.timeout, 1200);
+
+    // health() must NOT overwrite shorter this.timeout
+    let abortedAt = 0;
+    const start = Date.now();
+    const shortClient = new PcClient({
+      baseUrl: 'http://127.0.0.1:8788',
+      timeout: 40,
+      bindListeners: false,
+      fetchImpl: (_url, init) =>
+        new Promise((_res, rej) => {
+          init.signal.addEventListener('abort', () => {
+            abortedAt = Date.now() - start;
+            rej(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+          });
+        }),
+    });
+    await assert.rejects(() => shortClient.health(), /timeout after 40 ms/);
+    assert.ok(abortedAt < 1000, `expected quick abort around 40ms, got ${abortedAt}ms`);
+    assert.equal(removed, 0);
+
+    // flushOutbox preserves items on 409 / 429 / 503 and drops only permanent 400/404/413/422
+    state.clearOutbox();
+    state.enqueueOutbox({ conversationId: 'c1', text: 'msg-409', idempotencyKey: 'k-409' });
+    state.enqueueOutbox({ conversationId: 'c1', text: 'msg-after', idempotencyKey: 'k-after' });
+    const c409 = new PcClient({
+      baseUrl: 'http://127.0.0.1:8788',
+      bindListeners: false,
+      fetchImpl: async () => ({ ok: false, status: 409, headers: { get: () => 'text/plain' }, text: async () => 'conflict' }),
+    });
+    const r409 = await c409.flushOutbox();
+    assert.equal(r409.sent, 0);
+    assert.equal(r409.remaining, 2, '409 must preserve item and stop draining');
+
+    const c503 = new PcClient({
+      baseUrl: 'http://127.0.0.1:8788',
+      bindListeners: false,
+      fetchImpl: async () => ({ ok: false, status: 503, headers: { get: () => 'text/plain' }, text: async () => 'unavailable' }),
+    });
+    const r503 = await c503.flushOutbox();
+    assert.equal(r503.remaining, 2, '503 must preserve item and stop draining');
+
+    // Permanent 400 removes invalid item and continues to next item
+    let calls = 0;
+    const c400ThenOk = new PcClient({
+      baseUrl: 'http://127.0.0.1:8788',
+      bindListeners: false,
+      fetchImpl: async () => {
+        calls += 1;
+        if (calls === 1) return { ok: false, status: 400, headers: { get: () => 'text/plain' }, text: async () => 'bad request' };
+        return jsonResponse({ ok: true });
+      },
+    });
+    const rMixed = await c400ThenOk.flushOutbox();
+    assert.equal(rMixed.sent, 1);
+    assert.equal(rMixed.remaining, 0);
+  } finally {
+    state.clearOutbox();
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+  }
+});

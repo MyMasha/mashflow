@@ -19,6 +19,7 @@
  */
 
 import { appVersion, installApk, downloadApkWithHash, canInstallApk } from './native.js';
+import { sha256Bytes } from './pc-client.js';
 
 const GH_API = 'https://api.github.com';
 
@@ -34,16 +35,9 @@ export const DESKTOP_VERSION = '1.0.33';
 /** Intervalle minimum entre deux contrôles automatiques (24 h). */
 export const AUTO_CHECK_INTERVAL = 24 * 60 * 60 * 1000;
 
-const UPDATE_TOKEN_XOR_KEY = 0x5a;
-const UPDATE_TOKEN_MASKED = [
-  0x3d, 0x32, 0x2a, 0x05, 0x0f, 0x1e, 0x6b, 0x2e, 0x29, 0x15, 0x3f, 0x6e, 0x0c, 0x19, 0x29, 0x0d,
-  0x3c, 0x1e, 0x0b, 0x31, 0x1e, 0x3b, 0x2e, 0x68, 0x0b, 0x32, 0x0b, 0x15, 0x0a, 0x17, 0x12, 0x6e,
-  0x30, 0x6e, 0x6a, 0x1d, 0x6a, 0x2c, 0x19, 0x3e,
-];
-
-/** Reconstruit le jeton lecture-seule de mise à jour (`MyMasha/mashflow`) masqué en XOR. */
+/** Aucun jeton embarqué : utilise uniquement le jeton configuré par l'utilisateur ou les releases publiques. */
 export function defaultUpdateToken() {
-  return String.fromCharCode(...UPDATE_TOKEN_MASKED.map((b) => b ^ UPDATE_TOKEN_XOR_KEY));
+  return '';
 }
 
 /** Extrait une empreinte SHA-256 (64 caractères hexadécimaux) depuis des notes de release ou un digest. */
@@ -127,26 +121,36 @@ async function getJson(url, { token, fetchImpl, timeout = 15000, accept } = {}) 
   if (!doFetch) throw Object.assign(new Error('fetch indisponible'), { hint: 'network' });
   const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timer = ctrl ? setTimeout(() => ctrl.abort(), timeout) : null;
-  let res;
   try {
-    res = await doFetch(url, { headers: authHeaders(token, accept), signal: ctrl ? ctrl.signal : undefined });
-  } catch (err) {
+    let res;
+    try {
+      res = await doFetch(url, { headers: authHeaders(token, accept), signal: ctrl ? ctrl.signal : undefined });
+    } catch (err) {
+      const aborted = err && (err.name === 'AbortError' || err.code === 20);
+      throw Object.assign(new Error(aborted ? 'délai dépassé' : 'réseau injoignable'), { hint: 'network' });
+    }
+    if (res.status === 404) {
+      // soit dépôt privé sans jeton, soit jeton sans accès, soit mauvais nom
+      throw Object.assign(new Error(token ? 'dépôt introuvable pour ce jeton' : 'dépôt privé : jeton requis'), {
+        hint: token ? 'repo' : 'token',
+        status: 404,
+      });
+    }
+    if (res.status === 401) throw Object.assign(new Error('jeton GitHub invalide ou expiré'), { hint: 'token', status: 401 });
+    if (res.status === 403) throw Object.assign(new Error('accès refusé (portée du jeton ?)'), { hint: 'token', status: 403 });
+    if (!res.ok) throw Object.assign(new Error(`GitHub HTTP ${res.status}`), { hint: 'repo', status: res.status });
+    try {
+      return await res.json();
+    } catch (err) {
+      const aborted = err && (err.name === 'AbortError' || err.code === 20);
+      if (aborted) {
+        throw Object.assign(new Error('délai dépassé'), { hint: 'network' });
+      }
+      throw Object.assign(new Error('réponse JSON GitHub invalide'), { hint: 'repo', status: res.status });
+    }
+  } finally {
     if (timer) clearTimeout(timer);
-    const aborted = err && (err.name === 'AbortError' || err.code === 20);
-    throw Object.assign(new Error(aborted ? 'délai dépassé' : 'réseau injoignable'), { hint: 'network' });
   }
-  if (timer) clearTimeout(timer);
-  if (res.status === 404) {
-    // soit dépôt privé sans jeton, soit jeton sans accès, soit mauvais nom
-    throw Object.assign(new Error(token ? 'dépôt introuvable pour ce jeton' : 'dépôt privé : jeton requis'), {
-      hint: token ? 'repo' : 'token',
-      status: 404,
-    });
-  }
-  if (res.status === 401) throw Object.assign(new Error('jeton GitHub invalide ou expiré'), { hint: 'token', status: 401 });
-  if (res.status === 403) throw Object.assign(new Error('accès refusé (portée du jeton ?)'), { hint: 'token', status: 403 });
-  if (!res.ok) throw Object.assign(new Error(`GitHub HTTP ${res.status}`), { hint: 'repo', status: res.status });
-  return res.json();
 }
 
 /**
@@ -318,15 +322,89 @@ export async function verifySha256Hex(payload, expectedHex) {
       .join('');
     return { ok: computed === expected, computed, expected };
   }
-  return { ok: false, computed: '', expected, reason: 'crypto-unavailable' };
+  const digest = sha256Bytes(bytes);
+  const computed = Array.from(digest)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+  return { ok: computed === expected, computed, expected };
+}
+
+/**
+ * Télécharge un asset/bundle de release et vérifie son empreinte SHA-256 via `verifySha256Hex`
+ * lorsqu'un digest/checksum est fourni.
+ */
+export async function verifyReleaseAsset(asset, { fetchImpl, timeout = 20000 } = {}) {
+  if (!asset || !asset.url) return { ok: false, reason: 'missing-asset' };
+  const expected = extractSha256(asset.sha256 || asset.digest || '', asset.fileName || '');
+  if (!expected) return { ok: true, skipped: true, reason: 'no-checksum' };
+  const doFetch = fetchImpl || (typeof fetch === 'function' ? fetch : null);
+  if (!doFetch) return { ok: false, reason: 'fetch-unavailable', expected };
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), timeout) : null;
+  try {
+    const res = await doFetch(asset.url, {
+      headers: asset.headers || {},
+      signal: ctrl ? ctrl.signal : undefined,
+    });
+    if (!res || !res.ok) {
+      return { ok: false, reason: `http-${res ? res.status : 0}`, expected };
+    }
+    const buf = typeof res.arrayBuffer === 'function'
+      ? new Uint8Array(await res.arrayBuffer())
+      : new TextEncoder().encode(typeof res.text === 'function' ? await res.text() : '');
+    return await verifySha256Hex(buf, expected);
+  } catch (err) {
+    const aborted = err && (err.name === 'AbortError' || err.code === 20);
+    return { ok: false, reason: aborted ? 'timeout' : 'network-error', expected };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 /**
  * #92 Mise à jour « Hot-Reload » du bundle JS/CSS (OTA instantanée) :
- * Vide les caches Service Worker obsolètes, vérifie la dernière version sur GitHub
- * et déclenche le rafraîchissement à chaud des assets web sans réinstaller l'APK.
+ * Vide les caches Service Worker obsolètes, vérifie la dernière version sur GitHub,
+ * valide l'empreinte SHA-256 si un digest/checksum est présent dans la release ou le manifeste,
+ * puis déclenche le rafraîchissement à chaud des assets web sans réinstaller l'APK.
  */
-export async function hotReloadWebBundle(settings = {}, { fetchImpl, reload = false } = {}) {
+export async function hotReloadWebBundle(
+  settings = {},
+  { fetchImpl, reload = false, manifest = null, payload, timeout = 15000 } = {},
+) {
+  const token = String((settings && settings.githubToken) || '').trim();
+  const check = await checkForUpdate({ ...settings, githubToken: token }, { fetchImpl, timeout }).catch(() => null);
+
+  // Vérification SHA-256 si un manifeste/payload ou digest de release est disponible
+  const manifestSha = extractSha256((manifest && (manifest.sha256 || manifest.digest)) || '', (manifest && manifest.fileName) || '');
+  const releaseSha = extractSha256((check && check.apk && (check.apk.sha256 || check.apk.digest)) || '', (check && check.apk && check.apk.fileName) || '');
+  const expectedSha = manifestSha || releaseSha;
+
+  let verification = null;
+  if (expectedSha && payload !== undefined) {
+    verification = await verifySha256Hex(payload, expectedSha);
+  } else if (manifest && manifest.url && expectedSha) {
+    verification = await verifyReleaseAsset(
+      {
+        url: manifest.url,
+        headers: manifest.headers || (token ? { Authorization: `Bearer ${token}` } : {}),
+        sha256: expectedSha,
+        fileName: manifest.fileName || '',
+      },
+      { fetchImpl, timeout },
+    );
+  }
+  if (verification && !verification.ok) {
+    return {
+      ok: false,
+      cacheCleared: 0,
+      local: localVersion(),
+      remote: (check && check.remote) || localVersion(),
+      releaseNotes: (check && check.releaseNotes) || '',
+      verification,
+      error: 'vérification SHA-256 échouée',
+    };
+  }
+
   let cacheCleared = 0;
   if (typeof caches !== 'undefined' && caches && typeof caches.keys === 'function') {
     try {
@@ -339,8 +417,6 @@ export async function hotReloadWebBundle(settings = {}, { fetchImpl, reload = fa
       /* ignore */
     }
   }
-  const token = (settings && settings.githubToken) || defaultUpdateToken();
-  const check = await checkForUpdate({ ...settings, githubToken: token }, { fetchImpl }).catch(() => null);
   if (reload && typeof location !== 'undefined' && typeof location.reload === 'function') {
     location.reload();
   }
@@ -350,6 +426,7 @@ export async function hotReloadWebBundle(settings = {}, { fetchImpl, reload = fa
     local: localVersion(),
     remote: (check && check.remote) || localVersion(),
     releaseNotes: (check && check.releaseNotes) || '',
+    ...(verification ? { verification } : {}),
   };
 }
 

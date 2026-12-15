@@ -23,7 +23,7 @@ export class PcError extends Error {
 }
 
 export class PcClient {
-  constructor({ baseUrl = '', token = '', timeout = 8000, fetchImpl, onHealthChange } = {}) {
+  constructor({ baseUrl = '', token = '', timeout = 8000, fetchImpl, onHealthChange, bindListeners = true } = {}) {
     this.baseUrl = normalizeBase(baseUrl);
     this.token = token || '';
     this.timeout = timeout;
@@ -32,7 +32,9 @@ export class PcClient {
     this._fetch = fetchImpl || (typeof fetch !== 'undefined' ? fetch.bind(globalThis) : null);
     this._flushingOutbox = false;
     this._unbindNetwork = null;
-    this.bindNetworkListeners();
+    if (bindListeners) {
+      this.bindNetworkListeners();
+    }
   }
 
   bindNetworkListeners() {
@@ -150,7 +152,8 @@ export class PcClient {
   /* ------------------------------------------------------------ endpoints */
 
   health(opts) {
-    return this.request('/api/health', { timeout: 3000, ...(opts || {}) });
+    const timeout = opts && opts.timeout !== undefined ? opts.timeout : Math.min(this.timeout, 3000);
+    return this.request('/api/health', { ...(opts || {}), timeout });
   }
 
   /** Relance immédiatement un check de santé du pont PC et draine la file hors-ligne si disponible. */
@@ -298,11 +301,15 @@ export class PcClient {
           removeOutboxItem(item.idempotencyKey);
           sent += 1;
         } catch (err) {
-          if (err instanceof PcError && err.status === 0) {
-            break; // Toujours hors-ligne : on arrête le drainage
+          const status = err instanceof PcError ? Number(err.status) || 0 : 0;
+          if (status === 400 || status === 404 || status === 413 || status === 422) {
+            // Erreur client définitive : on retire l'élément invalide pour ne pas bloquer la file
+            removeOutboxItem(item.idempotencyKey);
+          } else {
+            // Hors-ligne (0), conflit (409), rate-limit (429), erreur serveur (>= 500) ou auth :
+            // on conserve l'élément et on stoppe le drainage
+            break;
           }
-          // Erreur applicative (400/404) : on retire l'élément invalide pour ne pas bloquer la file
-          removeOutboxItem(item.idempotencyKey);
         }
       }
       return { sent, remaining: loadOutbox().length };
@@ -360,7 +367,7 @@ function rotr(n, x) {
   return (x >>> n) | (x << (32 - n));
 }
 
-function sha256Bytes(msgBytes) {
+export function sha256Bytes(msgBytes) {
   const l = msgBytes.length;
   const bitLen = l * 8;
   const padLen = ((l + 9 + 63) & ~63);
@@ -428,14 +435,16 @@ export function computeBridgeHmac(token, timestamp, method = 'GET', path = '/') 
 }
 
 /** Probe a candidate bridge; returns the health payload or null. */
-export async function probeBridge(baseUrl, token, fetchImpl) {
+export async function probeBridge(baseUrl, token, fetchImpl, { timeout = 1200 } = {}) {
+  const client = new PcClient({ baseUrl, token, timeout, fetchImpl, bindListeners: false });
   try {
-    const client = new PcClient({ baseUrl, token, timeout: 2500, fetchImpl });
-    const health = await client.health();
+    const health = await client.health({ timeout });
     if (health && (health.ok || health.app === 'mashflow-bridge')) return { client, health };
     return null;
   } catch {
     return null;
+  } finally {
+    client.destroy();
   }
 }
 
