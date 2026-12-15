@@ -48,6 +48,58 @@ impl DesktopApp {
         )
     }
 
+    pub(super) fn draw_screen_back_button(&mut self, ui: &mut egui::Ui, id: &str) {
+        let label = self.tr("Back", "Retour");
+        let font = theme::semibold(12.0);
+        let text_w = ui
+            .painter()
+            .layout_no_wrap(label.clone(), font.clone(), TEXT)
+            .size()
+            .x;
+        let (rect, resp) = ui.allocate_exact_size(
+            egui::vec2((text_w + 34.0).max(76.0), 28.0),
+            egui::Sense::click(),
+        );
+        let resp = resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(self.tr("Return to previous screen", "Revenir à l'écran précédent"));
+        let bg = if resp.hovered() {
+            SURFACE_RAISED
+        } else {
+            egui::Color32::from_rgb(0x1C, 0x1C, 0x1A)
+        };
+        let stroke = if resp.hovered() { BORDER_STRONG } else { BORDER };
+        let fg = if resp.hovered() { TEXT } else { TEXT_SOFT };
+        ui.painter().rect_filled(rect, 7.0, bg);
+        ui.painter().rect_stroke(
+            rect,
+            7.0,
+            egui::Stroke::new(1.0, stroke),
+            egui::StrokeKind::Inside,
+        );
+        theme::back_arrow(
+            ui.painter(),
+            egui::pos2(rect.left() + 14.0, rect.center().y),
+            12.0,
+            fg,
+        );
+        ui.painter().text(
+            egui::pos2(rect.left() + 26.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            font,
+            fg,
+        );
+        let _ = id;
+        if resp.clicked() {
+            if !self.nav_back.is_empty() {
+                self.go_back();
+            } else {
+                self.navigate_to(Screen::Home);
+            }
+        }
+    }
+
     pub(super) fn draw_history(&mut self, ui: &mut egui::Ui) {
         let mut open_id: Option<String> = None;
         let mut delete_item: Option<(String, String)> = None;
@@ -66,8 +118,10 @@ impl DesktopApp {
                     ui.vertical(|ui| {
                         ui.set_width(content_w);
 
-                        // Header row: "Projets & conversations" + "+ Ouvrir un dossier"
+                        // Header row: Back + "Projets & conversations" + "+ Ouvrir un dossier"
                         ui.horizontal(|ui| {
+                            self.draw_screen_back_button(ui, "history-back");
+                            ui.add_space(10.0);
                             ui.label(
                                 egui::RichText::new(self.tr(
                                     "Projects & conversations",
@@ -91,7 +145,10 @@ impl DesktopApp {
                                     .corner_radius(7.0);
                                     if ui.add(btn).clicked() {
                                         let ctx_clone = ui.ctx().clone();
-                                        self.open_folder_picker(&ctx_clone, false);
+                                        self.open_folder_picker(
+                                            &ctx_clone,
+                                            FolderPickTarget::Workspace,
+                                        );
                                     }
                                 },
                             );
@@ -115,9 +172,17 @@ impl DesktopApp {
                             egui::Stroke::new(1.0, egui::Color32::from_rgb(0x28, 0x28, 0x25)),
                             egui::StrokeKind::Inside,
                         );
+                        let has_query = !self.history_query.is_empty();
+                        let clear_reserve = if has_query { 34.0 } else { 0.0 };
                         let mut search_ui = ui.new_child(
                             egui::UiBuilder::new()
-                                .max_rect(search_rect.shrink2(egui::vec2(14.0, 8.0)))
+                                .max_rect(egui::Rect::from_min_max(
+                                    egui::pos2(search_rect.left() + 14.0, search_rect.top() + 8.0),
+                                    egui::pos2(
+                                        search_rect.right() - 14.0 - clear_reserve,
+                                        search_rect.bottom() - 8.0,
+                                    ),
+                                ))
                                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
                         );
                         let search_hint = self.tr(
@@ -127,7 +192,7 @@ impl DesktopApp {
                         search_ui.add(
                             egui::TextEdit::singleline(&mut self.history_query)
                                 .frame(egui::Frame::NONE)
-                                .desired_width(content_w - 32.0)
+                                .desired_width((content_w - 32.0 - clear_reserve).max(120.0))
                                 .font(egui::FontId::proportional(13.0))
                                 .text_color(TEXT)
                                 .hint_text(
@@ -136,6 +201,32 @@ impl DesktopApp {
                                         .color(DIM),
                                 ),
                         );
+                        if has_query {
+                            let clear_rect = egui::Rect::from_center_size(
+                                egui::pos2(search_rect.right() - 20.0, search_rect.center().y),
+                                egui::vec2(28.0, 28.0),
+                            );
+                            let clear_resp = ui
+                                .interact(
+                                    clear_rect,
+                                    egui::Id::new("history-search-clear"),
+                                    egui::Sense::click(),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(self.tr("Clear search", "Effacer la recherche"));
+                            if clear_resp.hovered() {
+                                ui.painter().rect_filled(clear_rect, 6.0, SURFACE_RAISED);
+                            }
+                            theme::x(
+                                ui.painter(),
+                                clear_rect.center(),
+                                8.0,
+                                if clear_resp.hovered() { TEXT } else { MUTED },
+                            );
+                            if clear_resp.clicked() {
+                                self.history_query.clear();
+                            }
+                        }
 
                         ui.add_space(28.0);
 
@@ -154,26 +245,7 @@ impl DesktopApp {
                             egui::Stroke::new(1.0, BORDER),
                         );
 
-                        let q = self.history_query.trim().to_lowercase();
-                        let mut filtered: Vec<Conversation> = self
-                            .conversations
-                            .iter()
-                            .filter(|c| {
-                                if !q.is_empty() {
-                                    let in_title = c.title.to_lowercase().contains(&q);
-                                    let in_ws = c
-                                        .normalized_workspace()
-                                        .map(|w| w.to_lowercase().contains(&q))
-                                        .unwrap_or(false);
-                                    if !in_title && !in_ws {
-                                        return false;
-                                    }
-                                }
-                                true
-                            })
-                            .cloned()
-                            .collect();
-                        filtered.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+                        let filtered = self.filtered_history_conversations();
 
                         if filtered.is_empty() {
                             ui.add_space(24.0);
@@ -200,8 +272,8 @@ impl DesktopApp {
                             );
                             let row_resp = row_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                             let del_rect = egui::Rect::from_center_size(
-                                egui::pos2(row_rect.right() - 14.0, row_rect.center().y),
-                                egui::vec2(22.0, 22.0),
+                                egui::pos2(row_rect.right() - 16.0, row_rect.center().y),
+                                egui::vec2(28.0, 28.0),
                             );
                             let del_resp = ui
                                 .interact(
@@ -235,12 +307,12 @@ impl DesktopApp {
 
                             let ws_rect = egui::Rect::from_min_max(
                                 egui::pos2(ws_x, row_rect.top() + 8.0),
-                                egui::pos2(row_rect.right() - 78.0, row_rect.bottom() - 8.0),
+                                egui::pos2(row_rect.right() - 84.0, row_rect.bottom() - 8.0),
                             );
                             self.draw_truncated(ui, ws_rect, &proj_label, 12.5, DIM);
 
                             let time_right = if row_resp.hovered() || del_resp.hovered() {
-                                row_rect.right() - 32.0
+                                row_rect.right() - 36.0
                             } else {
                                 row_rect.right() - 6.0
                             };
@@ -408,11 +480,10 @@ impl DesktopApp {
             &self.prefs.disabled_plugins,
         );
         let tools_defs = crate::tools::definitions();
-        let mut mcp_config =
-            crate::mcp::McpConfig::load_with_plugins(&self.prefs.disabled_plugins);
+        let mut mcp_config = self.cached_mcp_config();
         let mut mcp_changed = false;
-        let plugins_list = store::installed_folder("plugins");
-        let extensions_list = store::installed_folder("extensions");
+        let plugins_list = self.cached_installed_plugins();
+        let extensions_list = self.cached_installed_extensions();
         let total_plugins = 1 + plugins_list.len() + extensions_list.len();
 
         let tab_id = egui::Id::new("customize-active-tab");
@@ -464,8 +535,10 @@ impl DesktopApp {
                     ui.vertical(|ui| {
                         ui.set_width(content_w);
 
-                        // ── Header: Title + Subtitle on left, Action buttons on right ──
+                        // ── Header: Back + Title + Subtitle on left, Action buttons on right ──
                         ui.horizontal(|ui| {
+                            self.draw_screen_back_button(ui, "customize-back");
+                            ui.add_space(10.0);
                             ui.vertical(|ui| {
                                 ui.label(
                                     egui::RichText::new(self.tr("Extensions", "Extensions"))
@@ -1290,10 +1363,10 @@ impl DesktopApp {
                                             if !skill.builtin {
                                                 let del_rect = egui::Rect::from_center_size(
                                                     egui::pos2(
-                                                        toggle_rect.left() - 16.0,
+                                                        toggle_rect.left() - 18.0,
                                                         toggle_rect.center().y,
                                                     ),
-                                                    egui::vec2(22.0, 22.0),
+                                                    egui::vec2(28.0, 28.0),
                                                 );
                                                 let del_resp = ui
                                                     .interact(
@@ -1322,15 +1395,15 @@ impl DesktopApp {
                                                 if del_resp.clicked() {
                                                     delete_skill = Some(skill.name.clone());
                                                 }
-                                                right_actions_w += 26.0;
+                                                right_actions_w += 32.0;
 
                                                 if let Some(ref folder) = skill.folder {
                                                     let fld_rect = egui::Rect::from_center_size(
                                                         egui::pos2(
-                                                            del_rect.left() - 14.0,
+                                                            del_rect.left() - 16.0,
                                                             toggle_rect.center().y,
                                                         ),
-                                                        egui::vec2(22.0, 22.0),
+                                                        egui::vec2(28.0, 28.0),
                                                     );
                                                     let fld_resp = ui
                                                         .interact(
@@ -1783,10 +1856,10 @@ impl DesktopApp {
 
                                                     let del_rect = egui::Rect::from_center_size(
                                                         egui::pos2(
-                                                            toggle_rect.left() - 16.0,
+                                                            toggle_rect.left() - 18.0,
                                                             toggle_rect.center().y,
                                                         ),
-                                                        egui::vec2(22.0, 22.0),
+                                                        egui::vec2(28.0, 28.0),
                                                     );
                                                     let del_resp = ui
                                                         .interact(
@@ -1860,6 +1933,7 @@ impl DesktopApp {
                                     if let Err(err) = mcp_config.save() {
                                         self.toast(err, true);
                                     } else {
+                                        self.invalidate_customize_cache();
                                         self.toast(
                                             self.tr(
                                                 "MCP config saved (live reloaded).",
@@ -2192,10 +2266,10 @@ impl DesktopApp {
                                             } else if let Some(ref dir) = p_dir {
                                                 let fld_rect = egui::Rect::from_center_size(
                                                     egui::pos2(
-                                                        p_tog.left() - 16.0,
+                                                        p_tog.left() - 18.0,
                                                         p_tog.center().y,
                                                     ),
-                                                    egui::vec2(22.0, 22.0),
+                                                    egui::vec2(28.0, 28.0),
                                                 );
                                                 let fld_resp = ui
                                                     .interact(
@@ -2320,7 +2394,7 @@ impl DesktopApp {
     pub(super) fn draw_automations(&mut self, ui: &mut egui::Ui) {
         self.refresh_automations();
         let mut run: Option<String> = None;
-        let mut remove: Option<String> = None;
+        let mut remove: Option<(String, String)> = None;
         let mut toggle: Option<(String, bool)> = None;
         let mut create = false;
         let card_bg = egui::Color32::from_rgb(0x18, 0x18, 0x16);
@@ -2340,6 +2414,8 @@ impl DesktopApp {
                     ui.vertical(|ui| {
                         ui.set_width(content_w);
                         ui.horizontal(|ui| {
+                            self.draw_screen_back_button(ui, "automations-back");
+                            ui.add_space(10.0);
                             ui.vertical(|ui| {
                                 ui.label(
                                     egui::RichText::new(
@@ -2422,16 +2498,22 @@ impl DesktopApp {
                                             |ui| {
                                                 ui.spacing_mut().item_spacing.x = 8.0;
                                                 if ui
-                                                    .small_button(
-                                                        egui::RichText::new(self.tr(
-                                                            "Delete",
-                                                            "Supprimer",
-                                                        ))
-                                                        .color(RED),
+                                                    .add(
+                                                        egui::Button::new(
+                                                            egui::RichText::new(self.tr(
+                                                                "Delete",
+                                                                "Supprimer",
+                                                            ))
+                                                            .color(RED),
+                                                        )
+                                                        .min_size(egui::vec2(28.0, 28.0)),
                                                     )
                                                     .clicked()
                                                 {
-                                                    remove = Some(automation.id.clone());
+                                                    remove = Some((
+                                                        automation.id.clone(),
+                                                        automation.name.clone(),
+                                                    ));
                                                 }
                                                 if Self::gold_button(
                                                     ui,
@@ -2466,9 +2548,8 @@ impl DesktopApp {
             let _ = store::set_automation_enabled(&id, enabled);
             self.refresh_automations();
         }
-        if let Some(id) = remove {
-            let _ = store::delete_automation(&id);
-            self.refresh_automations();
+        if let Some((id, name)) = remove {
+            self.confirm = Some(ConfirmKind::DeleteAutomation { id, name });
         }
         if let Some(prompt) = run {
             let working_dir = self.selected_workspace.as_ref().map(|w| w.path.clone());
@@ -2484,9 +2565,13 @@ impl DesktopApp {
             return;
         }
         let mut open = true;
+        if draw_modal_backdrop(ctx, "automation-modal-backdrop") {
+            open = false;
+        }
         egui::Window::new(self.tr("New automation", "Nouvelle automatisation"))
             .collapsible(false)
             .resizable(false)
+            .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .open(&mut open)
             .show(ctx, |ui| {
@@ -2568,8 +2653,12 @@ impl DesktopApp {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(title).font(theme::semibold(17.0)).color(TEXT));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (rect, response) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
+                let (rect, response) =
+                    ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
                 let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                if response.hovered() {
+                    ui.painter().rect_filled(rect, 6.0, SURFACE_RAISED);
+                }
                 theme::x(
                     ui.painter(),
                     rect.center(),
@@ -2621,12 +2710,16 @@ impl DesktopApp {
                     ui.vertical(|ui| {
                         ui.set_width(content_w);
 
-                        // Title & Subtitle matching 04 · Paramètres (image_4.png)
-                        ui.label(
-                            egui::RichText::new(self.tr("Settings", "Paramètres"))
-                                .font(theme::semibold(20.0))
-                                .color(TEXT),
-                        );
+                        // Back + Title & Subtitle matching 04 · Paramètres (image_4.png)
+                        ui.horizontal(|ui| {
+                            self.draw_screen_back_button(ui, "settings-back");
+                            ui.add_space(10.0);
+                            ui.label(
+                                egui::RichText::new(self.tr("Settings", "Paramètres"))
+                                    .font(theme::semibold(20.0))
+                                    .color(TEXT),
+                            );
+                        });
                         ui.add_space(6.0);
                         ui.label(
                             egui::RichText::new(self.tr(
@@ -3535,67 +3628,9 @@ impl DesktopApp {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
                                     if active_p == "local" {
-                                        // 1. Test local connection button
-                                        let is_testing = self.testing_connection;
-                                        let (test_r, test_resp) = ui.allocate_exact_size(
-                                            egui::vec2(action_w, 34.0),
-                                            egui::Sense::click(),
-                                        );
                                         let effective_url = self.llm.base_url_for("local");
-                                        let test_resp = test_resp
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .on_hover_text(format!(
-                                                "{} ({effective_url}/chat/completions)",
-                                                self.tr(
-                                                    "Send a ping to verify the local server",
-                                                    "Envoyer un ping pour tester le serveur local",
-                                                )
-                                            ));
-                                        ui.painter().rect_filled(
-                                            test_r,
-                                            7.0,
-                                            if test_resp.hovered() || is_testing {
-                                                egui::Color32::from_rgb(0x25, 0x23, 0x20)
-                                            } else {
-                                                box_bg
-                                            },
-                                        );
-                                        ui.painter().rect_stroke(
-                                            test_r,
-                                            7.0,
-                                            egui::Stroke::new(
-                                                1.0,
-                                                if test_resp.hovered() || is_testing {
-                                                    GOLD
-                                                } else {
-                                                    box_border
-                                                },
-                                            ),
-                                            egui::StrokeKind::Inside,
-                                        );
-                                        theme::provider_icon(
-                                            ui.painter(),
-                                            "local",
-                                            egui::pos2(test_r.left() + 14.0, test_r.center().y),
-                                            12.0,
-                                            brand_col,
-                                        );
-                                        ui.painter().text(
-                                            egui::pos2(test_r.left() + 26.0, test_r.center().y),
-                                            egui::Align2::LEFT_CENTER,
-                                            if is_testing {
-                                                self.tr("Testing…", "Test en cours…")
-                                            } else {
-                                                self.tr("Test Connection", "Tester connexion")
-                                            },
-                                            theme::semibold(11.0),
-                                            if is_testing { GOLD } else { TEXT },
-                                        );
-                                        if test_resp.clicked() && !is_testing {
-                                            self.trigger_connection_test("local");
-                                        }
 
-                                        // 2. Open local /health URL in browser
+                                        // 1. Open local /health URL in browser
                                         let health_url =
                                             providers::local_health_url(&effective_url);
                                         let (hlth_r, hlth_resp) = ui.allocate_exact_size(
@@ -3900,6 +3935,66 @@ impl DesktopApp {
                                         }
                                     }
 
+                                    // Test connection button (available for ALL providers)
+                                    let is_testing = self.testing_connection;
+                                    let (test_r, test_resp) = ui.allocate_exact_size(
+                                        egui::vec2(action_w, 34.0),
+                                        egui::Sense::click(),
+                                    );
+                                    let test_resp = test_resp
+                                        .on_hover_cursor(if is_testing {
+                                            egui::CursorIcon::Progress
+                                        } else {
+                                            egui::CursorIcon::PointingHand
+                                        })
+                                        .on_hover_text(self.tr(
+                                            "Verify API credentials and connectivity for this provider",
+                                            "Vérifier la connexion et les identifiants API pour ce fournisseur",
+                                        ));
+                                    ui.painter().rect_filled(
+                                        test_r,
+                                        7.0,
+                                        if test_resp.hovered() || is_testing {
+                                            egui::Color32::from_rgb(0x25, 0x23, 0x20)
+                                        } else {
+                                            box_bg
+                                        },
+                                    );
+                                    ui.painter().rect_stroke(
+                                        test_r,
+                                        7.0,
+                                        egui::Stroke::new(
+                                            1.0,
+                                            if test_resp.hovered() || is_testing {
+                                                GOLD
+                                            } else {
+                                                box_border
+                                            },
+                                        ),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    theme::provider_icon(
+                                        ui.painter(),
+                                        &active_p,
+                                        egui::pos2(test_r.left() + 14.0, test_r.center().y),
+                                        12.0,
+                                        brand_col,
+                                    );
+                                    ui.painter().text(
+                                        egui::pos2(test_r.left() + 26.0, test_r.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        if is_testing {
+                                            self.tr("Testing…", "Test en cours…")
+                                        } else {
+                                            self.tr("Test Connection", "Tester connexion")
+                                        },
+                                        theme::semibold(11.0),
+                                        if is_testing { GOLD } else { TEXT },
+                                    );
+                                    if test_resp.clicked() && !is_testing {
+                                        self.trigger_connection_test(&active_p);
+                                    }
+
                                     // Fetch live models via API (/v1/models or /v1beta/models)
                                     let is_fetching_api = self.fetching_models_for.contains(&active_p);
                                     let (api_r, api_resp) = ui.allocate_exact_size(
@@ -3960,7 +4055,20 @@ impl DesktopApp {
                                         self.refresh_provider_models(&active_p, false);
                                     }
                                 });
-                                if let Some((ok, ref msg)) = self.connection_status {
+                                if self.testing_connection {
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        ui.add(egui::Spinner::new().size(13.0).color(GOLD));
+                                        ui.label(
+                                            egui::RichText::new(self.tr(
+                                                "Testing connection…",
+                                                "Test de connexion en cours…",
+                                            ))
+                                            .size(11.5)
+                                            .color(GOLD),
+                                        );
+                                    });
+                                } else if let Some((ok, ref msg)) = self.connection_status {
                                     ui.add_space(6.0);
                                     ui.label(
                                         egui::RichText::new(msg)

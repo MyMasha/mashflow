@@ -596,28 +596,62 @@ pub(crate) fn list_explorer_tree(
     if !start_dir.exists() || !start_dir.is_dir() {
         return Err("404 Not Found: dossier courant introuvable.".to_string());
     }
+    // PERF-03: Canonicalize workspace_root ONCE outside the loop so entries compute relative
+    // paths via pure `strip_prefix` without calling `canonicalize` per file.
+    let canon_root =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
     let filter_lower = filter_query.trim().to_lowercase();
     let mut out = Vec::new();
+    let mut remaining_budget = 600usize;
     collect_explorer_entries(
         workspace_root,
+        &canon_root,
         &start_dir,
         0,
         expanded_dirs,
         &filter_lower,
+        &mut remaining_budget,
         &mut out,
     )?;
     Ok(out)
 }
 
+fn fast_rel_path(
+    workspace_root: &std::path::Path,
+    canon_root: &std::path::Path,
+    path: &std::path::Path,
+) -> Option<String> {
+    let rel = path
+        .strip_prefix(canon_root)
+        .or_else(|_| path.strip_prefix(workspace_root))
+        .ok()?;
+    let rel_str = rel
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    if rel_str.is_empty() {
+        None
+    } else {
+        Some(rel_str)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_explorer_entries(
     workspace_root: &std::path::Path,
+    canon_root: &std::path::Path,
     dir: &std::path::Path,
     depth: usize,
     expanded_dirs: &std::collections::HashSet<String>,
     filter_lower: &str,
+    remaining_budget: &mut usize,
     out: &mut Vec<ExplorerEntry>,
 ) -> Result<(), String> {
-    if depth > 8 || out.len() >= 600 {
+    if depth > 8 || *remaining_budget == 0 {
         return Ok(());
     }
     let read = std::fs::read_dir(dir)
@@ -634,7 +668,7 @@ fn collect_explorer_entries(
         })
     });
     for entry in entries {
-        if out.len() >= 600 {
+        if *remaining_budget == 0 {
             break;
         }
         let path = entry.path();
@@ -642,7 +676,7 @@ fn collect_explorer_entries(
         if name == ".git" || name == "target" || name == "node_modules" {
             continue;
         }
-        let Some(rel_path) = to_workspace_rel_path(workspace_root, &path) else {
+        let Some(rel_path) = fast_rel_path(workspace_root, canon_root, &path) else {
             continue;
         };
         let meta = entry.metadata().ok();
@@ -661,13 +695,16 @@ fn collect_explorer_entries(
                 let mut child_entries = Vec::new();
                 let _ = collect_explorer_entries(
                     workspace_root,
+                    canon_root,
                     &path,
                     depth + 1,
                     expanded_dirs,
                     filter_lower,
+                    remaining_budget,
                     &mut child_entries,
                 );
-                if matches_self || !child_entries.is_empty() {
+                if (matches_self || !child_entries.is_empty()) && *remaining_budget > 0 {
+                    *remaining_budget = remaining_budget.saturating_sub(1);
                     out.push(ExplorerEntry {
                         rel_path,
                         name,
@@ -678,7 +715,8 @@ fn collect_explorer_entries(
                     });
                     out.extend(child_entries);
                 }
-            } else if matches_self {
+            } else if matches_self && *remaining_budget > 0 {
+                *remaining_budget = remaining_budget.saturating_sub(1);
                 out.push(ExplorerEntry {
                     rel_path,
                     name,
@@ -690,6 +728,7 @@ fn collect_explorer_entries(
             }
         } else {
             let is_expanded = expanded_dirs.contains(&rel_path);
+            *remaining_budget = remaining_budget.saturating_sub(1);
             out.push(ExplorerEntry {
                 rel_path: rel_path.clone(),
                 name,
@@ -698,13 +737,15 @@ fn collect_explorer_entries(
                 modified_label,
                 depth,
             });
-            if is_dir && is_expanded {
+            if is_dir && is_expanded && *remaining_budget > 0 {
                 let _ = collect_explorer_entries(
                     workspace_root,
+                    canon_root,
                     &path,
                     depth + 1,
                     expanded_dirs,
                     filter_lower,
+                    remaining_budget,
                     out,
                 );
             }
@@ -798,6 +839,7 @@ impl DesktopApp {
     /// Drops the memoized context-token estimate; call it whenever the event list changes.
     pub(super) fn invalidate_context_tokens(&mut self) {
         self.context_tokens_cache = None;
+        self.events_version = self.events_version.wrapping_add(1);
     }
 
     pub(super) fn context_tokens(&mut self) -> u64 {
@@ -1082,8 +1124,8 @@ impl DesktopApp {
 
                     // Close `×` button on browser tab
                     let x_rect = egui::Rect::from_center_size(
-                        egui::pos2(b_rect.right() - 11.0, b_rect.center().y),
-                        egui::vec2(14.0, 14.0),
+                        egui::pos2(b_rect.right() - 14.0, b_rect.center().y),
+                        egui::vec2(28.0, 28.0),
                     );
                     let x_resp = ui
                         .interact(
@@ -1110,8 +1152,8 @@ impl DesktopApp {
 
                 // `+` button to open a new browser tab
                 let plus_rect = egui::Rect::from_center_size(
-                    egui::pos2(cursor_x + 12.0, tab_bar_rect.center().y),
-                    egui::vec2(22.0, 22.0),
+                    egui::pos2(cursor_x + 14.0, tab_bar_rect.center().y),
+                    egui::vec2(28.0, 28.0),
                 );
                 let plus_resp = ui
                     .interact(
@@ -1166,101 +1208,112 @@ impl DesktopApp {
                 ];
                 let right_icons_reserve =
                     if ws_dir.as_ref().is_some_and(|d| !d.trim().is_empty()) {
-                        58.0
+                        68.0
                     } else {
-                        32.0
+                        36.0
                     };
-                for (tab, label) in tabs {
-                    let active = self.right_panel_tab == tab;
-                    let is_ctx_tab = tab == RightPanelTab::Overview;
-                    let font = if active {
-                        theme::semibold(11.0)
-                    } else {
-                        egui::FontId::proportional(11.0)
-                    };
-                    let galley = ui.painter().layout_no_wrap(
-                        label.clone(),
-                        font.clone(),
-                        if active { TEXT } else { MUTED },
-                    );
-                    let pill_w = if is_ctx_tab {
-                        galley.size().x + 28.0
-                    } else {
-                        galley.size().x + 14.0
-                    };
-                    if cursor_x + pill_w > tab_bar_rect.right() - right_icons_reserve {
-                        break;
-                    }
-                    let pill_rect = egui::Rect::from_min_size(
-                        egui::pos2(cursor_x, tab_bar_rect.center().y - 13.0),
-                        egui::vec2(pill_w, 26.0),
-                    );
-                    let resp = ui
-                        .interact(
-                            pill_rect,
-                            egui::Id::new(("right-tab-pill", label.clone())),
-                            egui::Sense::click(),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-
-                    if active {
-                        ui.painter().rect_filled(
-                            pill_rect,
-                            6.0,
-                            egui::Color32::from_rgb(0x1E, 0x1E, 0x1E),
-                        );
-                        ui.painter().rect_stroke(
-                            pill_rect,
-                            6.0,
-                            egui::Stroke::new(1.0, BORDER_STRONG),
-                            egui::StrokeKind::Inside,
-                        );
-                    } else if resp.hovered() {
-                        ui.painter().rect_filled(pill_rect, 6.0, SURFACE);
-                    }
-
-                    let mut text_x = pill_rect.left() + 7.0;
-                    if is_ctx_tab {
-                        let ring_c = egui::pos2(pill_rect.left() + 11.0, pill_rect.center().y);
-                        theme::context_ring(
-                            ui.painter(),
-                            ring_c,
-                            5.0,
-                            fraction,
-                            if fraction >= 0.9 {
-                                RED
-                            } else if active {
-                                TEXT
+                // UI-CODE-18: Wrap right-panel tabs in a horizontal ScrollArea so Review/Files/Terminal
+                // remain accessible at every panel width instead of disappearing behind `break;`.
+                let tabs_area_rect = egui::Rect::from_min_max(
+                    egui::pos2(cursor_x, tab_bar_rect.top()),
+                    egui::pos2(
+                        (tab_bar_rect.right() - right_icons_reserve).max(cursor_x + 40.0),
+                        tab_bar_rect.bottom(),
+                    ),
+                );
+                let mut tabs_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(tabs_area_rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                egui::ScrollArea::horizontal()
+                    .id_salt("right-panel-tabs-scroll")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(&mut tabs_ui, |ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        for (tab, label) in tabs {
+                            let active = self.right_panel_tab == tab;
+                            let is_ctx_tab = tab == RightPanelTab::Overview;
+                            let font = if active {
+                                theme::semibold(11.0)
                             } else {
-                                MUTED
-                            },
-                        );
-                        text_x = pill_rect.left() + 20.0;
-                    }
-                    ui.painter().text(
-                        egui::pos2(text_x, pill_rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        &label,
-                        font,
-                        if active || resp.hovered() { TEXT } else { MUTED },
-                    );
+                                egui::FontId::proportional(11.0)
+                            };
+                            let galley = ui.painter().layout_no_wrap(
+                                label.clone(),
+                                font.clone(),
+                                if active { TEXT } else { MUTED },
+                            );
+                            let pill_w = if is_ctx_tab {
+                                galley.size().x + 28.0
+                            } else {
+                                galley.size().x + 14.0
+                            };
+                            let (pill_rect, resp) = ui.allocate_exact_size(
+                                egui::vec2(pill_w, 28.0),
+                                egui::Sense::click(),
+                            );
+                            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
 
-                    if resp.clicked() {
-                        if self.right_panel_tab != tab {
-                            self.right_tab_anim_start = Instant::now();
-                        }
-                        self.right_panel_tab = tab;
-                        if tab == RightPanelTab::Review {
-                            self.refresh_git();
-                        }
-                    }
-                    cursor_x = pill_rect.right() + 3.0;
-                }
+                            if active {
+                                ui.painter().rect_filled(
+                                    pill_rect,
+                                    6.0,
+                                    egui::Color32::from_rgb(0x1E, 0x1E, 0x1E),
+                                );
+                                ui.painter().rect_stroke(
+                                    pill_rect,
+                                    6.0,
+                                    egui::Stroke::new(1.0, BORDER_STRONG),
+                                    egui::StrokeKind::Inside,
+                                );
+                            } else if resp.hovered() {
+                                ui.painter().rect_filled(pill_rect, 6.0, SURFACE);
+                            }
 
-                // Right side of tab bar: Folder icon + Close X
+                            let mut text_x = pill_rect.left() + 7.0;
+                            if is_ctx_tab {
+                                let ring_c =
+                                    egui::pos2(pill_rect.left() + 11.0, pill_rect.center().y);
+                                theme::context_ring(
+                                    ui.painter(),
+                                    ring_c,
+                                    5.0,
+                                    fraction,
+                                    if fraction >= 0.9 {
+                                        RED
+                                    } else if active {
+                                        TEXT
+                                    } else {
+                                        MUTED
+                                    },
+                                );
+                                text_x = pill_rect.left() + 20.0;
+                            }
+                            ui.painter().text(
+                                egui::pos2(text_x, pill_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                &label,
+                                font,
+                                if active || resp.hovered() { TEXT } else { MUTED },
+                            );
+
+                            if resp.clicked() {
+                                if self.right_panel_tab != tab {
+                                    self.right_tab_anim_start = Instant::now();
+                                }
+                                self.right_panel_tab = tab;
+                                if tab == RightPanelTab::Review {
+                                    self.refresh_git();
+                                }
+                            }
+                        }
+                    });
+
+                // Right side of tab bar: Folder icon + Close X (28x28 hitboxes - UI-CODE-22)
                 let close_rect = egui::Rect::from_center_size(
-                    egui::pos2(tab_bar_rect.right() - 16.0, tab_bar_rect.center().y),
-                    egui::vec2(22.0, 22.0),
+                    egui::pos2(tab_bar_rect.right() - 18.0, tab_bar_rect.center().y),
+                    egui::vec2(28.0, 28.0),
                 );
                 let close_resp = ui
                     .interact(
@@ -1281,8 +1334,8 @@ impl DesktopApp {
 
                 if let Some(ref dir) = ws_dir.clone().filter(|d| !d.trim().is_empty()) {
                     let folder_btn = egui::Rect::from_center_size(
-                        egui::pos2(tab_bar_rect.right() - 42.0, tab_bar_rect.center().y),
-                        egui::vec2(24.0, 22.0),
+                        egui::pos2(tab_bar_rect.right() - 48.0, tab_bar_rect.center().y),
+                        egui::vec2(28.0, 28.0),
                     );
                     let f_resp = ui
                         .interact(
@@ -2204,19 +2257,13 @@ impl DesktopApp {
                                 self.toast(format!("Modification conservée : {path} ✓"), false);
                             }
                             if let Some(path) = revert_target {
-                                let cid = review_conv_id.as_deref().unwrap_or("");
-                                match store::revert_single_file(
-                                    cid,
-                                    Some(review_ws.as_str()),
-                                    &path,
-                                    None,
-                                ) {
-                                    Ok(msg) => {
-                                        self.toast(msg, false);
-                                        self.refresh_git();
-                                    }
-                                    Err(err) => self.toast(err, true),
-                                }
+                                let cid = review_conv_id.as_deref().unwrap_or("").to_string();
+                                self.confirm = Some(ConfirmKind::RevertFile {
+                                    conv_id: cid,
+                                    workspace: review_ws.clone(),
+                                    file_path: path,
+                                    action_id: None,
+                                });
                             }
                         }
                     }
@@ -2228,7 +2275,9 @@ impl DesktopApp {
                         let running_count =
                             subagents.iter().filter(|s| s.status == "running").count();
                         if running_count > 0 {
-                            body_ui.ctx().request_repaint();
+                            body_ui
+                                .ctx()
+                                .request_repaint_after(Duration::from_millis(120));
                         }
 
                         if subagents.is_empty() {
@@ -2975,7 +3024,7 @@ impl DesktopApp {
                                 let bar_y = comp_rect.bottom() - 17.0;
                                 let plus_btn = egui::Rect::from_center_size(
                                     egui::pos2(comp_rect.left() + 18.0, bar_y),
-                                    egui::vec2(20.0, 20.0),
+                                    egui::vec2(28.0, 28.0),
                                 );
                                 let plus_r = body_ui
                                     .interact(
@@ -2992,7 +3041,7 @@ impl DesktopApp {
                                 );
                                 if plus_r.clicked() {
                                     let ctx_c = body_ui.ctx().clone();
-                                    self.open_folder_picker(&ctx_c, true);
+                                    self.open_folder_picker(&ctx_c, FolderPickTarget::AgentShare);
                                 }
 
                                 // Sub-agent role badge (`👤 <role>`)
@@ -3004,7 +3053,7 @@ impl DesktopApp {
                                     };
                                     ellipsize(&r.to_lowercase().replace(' ', "-"), 22)
                                 };
-                                let p_center = egui::pos2(comp_rect.left() + 38.0, bar_y);
+                                let p_center = egui::pos2(comp_rect.left() + 42.0, bar_y);
                                 body_ui.painter().circle_stroke(
                                     egui::pos2(p_center.x, p_center.y - 2.6),
                                     2.4,
@@ -3027,8 +3076,8 @@ impl DesktopApp {
 
                                 // Mic button (`🎤`)
                                 let mic_btn = egui::Rect::from_center_size(
-                                    egui::pos2(comp_rect.right() - 44.0, bar_y),
-                                    egui::vec2(20.0, 20.0),
+                                    egui::pos2(comp_rect.right() - 48.0, bar_y),
+                                    egui::vec2(28.0, 28.0),
                                 );
                                 let mic_r = body_ui
                                     .interact(
@@ -3047,7 +3096,7 @@ impl DesktopApp {
                                 // Circular Send button (`→`)
                                 let send_btn = egui::Rect::from_center_size(
                                     egui::pos2(comp_rect.right() - 18.0, bar_y),
-                                    egui::vec2(22.0, 22.0),
+                                    egui::vec2(28.0, 28.0),
                                 );
                                 let send_r = body_ui
                                     .interact(
@@ -3605,7 +3654,7 @@ impl DesktopApp {
                     .clicked()
                 {
                     let ctx = ui.ctx().clone();
-                    self.open_folder_picker(&ctx, false);
+                    self.open_folder_picker(&ctx, FolderPickTarget::Workspace);
                 }
             });
             return;
@@ -3613,12 +3662,15 @@ impl DesktopApp {
 
         let root_key = root_path.to_string_lossy().to_string();
         if self.explorer_last_workspace.as_deref() != Some(root_key.as_str()) {
-            self.explorer_last_workspace = Some(root_key);
+            self.explorer_last_workspace = Some(root_key.clone());
             self.explorer_current_dir.clear();
             self.expanded_explorer_dirs.clear();
             self.explorer_preview = None;
             self.explorer_error = None;
             self.explorer_drag_source = None;
+            self.explorer_tree_cache = None;
+            self.explorer_tree_key = None;
+            self.explorer_tree_inflight_key = None;
         }
 
         let workspace_name = crate::model::workspace_label(&root_path.to_string_lossy());
@@ -3639,6 +3691,7 @@ impl DesktopApp {
                             .size(12.5)
                             .color(if can_up { TEXT } else { DIM }),
                     )
+                    .min_size(egui::vec2(28.0, 28.0))
                     .fill(SURFACE)
                     .corner_radius(6.0),
                 )
@@ -3655,7 +3708,7 @@ impl DesktopApp {
 
             // Root (Home) button with vector home_icon
             let (home_rect, home_resp) =
-                ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
+                ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
             let home_resp = home_resp
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(self.tr("Project root", "Racine du projet"));
@@ -3684,17 +3737,31 @@ impl DesktopApp {
                 self.explorer_error = None;
             }
 
-            // Upload / Import button with vector upload_icon
-            let up_lbl = self.tr("Upload", "Importer");
+            // Upload / Import button with vector upload_icon (UI-CODE-15: disabled while OS dialog open)
+            let up_picking = self.explorer_upload_picking;
+            let up_lbl = if up_picking {
+                self.tr("Picking…", "Sélection…")
+            } else {
+                self.tr("Upload", "Importer")
+            };
+            let up_col = if up_picking { MUTED } else { GOLD };
             let up_galley = ui
                 .painter()
-                .layout_no_wrap(up_lbl, theme::semibold(11.5), GOLD);
+                .layout_no_wrap(up_lbl, theme::semibold(11.5), up_col);
             let (up_rect, up_resp) = ui.allocate_exact_size(
-                egui::vec2(up_galley.size().x + 32.0, 26.0),
-                egui::Sense::click(),
+                egui::vec2(up_galley.size().x + 32.0, 28.0),
+                if up_picking {
+                    egui::Sense::hover()
+                } else {
+                    egui::Sense::click()
+                },
             );
             let up_resp = up_resp
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_cursor(if up_picking {
+                    egui::CursorIcon::Progress
+                } else {
+                    egui::CursorIcon::PointingHand
+                })
                 .on_hover_text(self.tr(
                     "Import 1 or multiple files into the current folder (or drag & drop from OS)",
                     "Importer 1 ou plusieurs fichiers dans le dossier courant (ou glisser-déposer depuis l'OS)",
@@ -3702,7 +3769,7 @@ impl DesktopApp {
             ui.painter().rect_filled(
                 up_rect,
                 6.0,
-                if up_resp.hovered() {
+                if !up_picking && up_resp.hovered() {
                     SURFACE_RAISED
                 } else {
                     SURFACE
@@ -3711,7 +3778,14 @@ impl DesktopApp {
             ui.painter().rect_stroke(
                 up_rect,
                 6.0,
-                egui::Stroke::new(1.0, if up_resp.hovered() { GOLD } else { BORDER_STRONG }),
+                egui::Stroke::new(
+                    1.0,
+                    if !up_picking && up_resp.hovered() {
+                        GOLD
+                    } else {
+                        BORDER_STRONG
+                    },
+                ),
                 egui::StrokeKind::Inside,
             );
             theme::upload_icon(
@@ -3720,7 +3794,7 @@ impl DesktopApp {
                     egui::pos2(up_rect.left() + 13.0, up_rect.center().y),
                     egui::vec2(13.0, 13.0),
                 ),
-                GOLD,
+                up_col,
             );
             ui.painter().galley(
                 egui::pos2(
@@ -3728,9 +3802,10 @@ impl DesktopApp {
                     up_rect.center().y - up_galley.size().y / 2.0,
                 ),
                 up_galley,
-                GOLD,
+                up_col,
             );
-            if up_resp.clicked() {
+            if !up_picking && up_resp.clicked() {
+                self.explorer_upload_picking = true;
                 let title = self.tr(
                     "Select file(s) to upload",
                     "Sélectionner le(s) fichier(s) à importer",
@@ -3741,23 +3816,22 @@ impl DesktopApp {
                 let ctx = self.ctx.clone();
                 std::thread::spawn(move || {
                     let files = crate::folder_picker::pick_files_blocking(title);
-                    if !files.is_empty() {
-                        deliver(
-                            &tx,
-                            &ctx,
-                            Msg::FilesPickedForExplorer {
-                                root_path: root_path_bg,
-                                cur_dir: cur_dir_bg,
-                                files,
-                            },
-                        );
-                    }
+                    // Always deliver so `explorer_upload_picking` resets to false even when cancelled.
+                    deliver(
+                        &tx,
+                        &ctx,
+                        Msg::FilesPickedForExplorer {
+                            root_path: root_path_bg,
+                            cur_dir: cur_dir_bg,
+                            files,
+                        },
+                    );
                 });
             }
 
             // New File button with vector file_plus_icon
             let (nf_rect, nf_resp) =
-                ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
+                ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
             let nf_resp = nf_resp
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(self.tr("New file", "Nouveau fichier"));
@@ -3787,7 +3861,7 @@ impl DesktopApp {
 
             // New Folder button with vector folder_plus
             let (nd_rect, nd_resp) =
-                ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
+                ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
             let nd_resp = nd_resp
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(self.tr("New folder", "Nouveau dossier"));
@@ -3817,7 +3891,7 @@ impl DesktopApp {
 
             // Refresh button with vector refresh_icon
             let (rf_rect, rf_resp) =
-                ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
+                ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
             let rf_resp = rf_resp
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(self.tr("Refresh explorer", "Rafraîchir l'explorateur"));
@@ -3843,6 +3917,7 @@ impl DesktopApp {
             );
             if rf_resp.clicked() {
                 self.explorer_error = None;
+                self.explorer_refresh_nonce = self.explorer_refresh_nonce.wrapping_add(1);
                 if let Some(prev) = self.explorer_preview.as_ref().map(|p| p.rel_path.clone()) {
                     self.open_explorer_preview(&root_path, &prev);
                 }
@@ -3992,20 +4067,24 @@ impl DesktopApp {
                             "Filter files by name or path...",
                             "Filtrer les fichiers par nom ou chemin...",
                         );
-                        ui.add(
+                        let filter_resp = ui.add(
                             egui::TextEdit::singleline(&mut self.explorer_filter)
                                 .frame(egui::Frame::NONE)
                                 .hint_text(egui::RichText::new(hint).size(11.5).color(DIM))
                                 .desired_width((filter_w - 64.0).max(60.0))
                                 .font(egui::FontId::proportional(11.5)),
                         );
+                        if filter_resp.changed() {
+                            self.explorer_filter_dirty_at = Some(Instant::now());
+                        }
                         if !self.explorer_filter.is_empty()
                             && ui
-                                .small_button("✕")
+                                .add(egui::Button::new("✕").min_size(egui::vec2(28.0, 28.0)))
                                 .on_hover_text(self.tr("Clear filter", "Effacer le filtre"))
                                 .clicked()
                         {
                             self.explorer_filter.clear();
+                            self.explorer_filter_dirty_at = None;
                         }
                     });
                 });
@@ -4083,6 +4162,8 @@ impl DesktopApp {
                             Ok(()) => {
                                 self.explorer_new_item_mode = None;
                                 self.explorer_error = None;
+                                self.explorer_refresh_nonce =
+                                    self.explorer_refresh_nonce.wrapping_add(1);
                                 if !is_folder {
                                     self.open_explorer_preview(&root_path, &rel_target);
                                 }
@@ -4132,6 +4213,8 @@ impl DesktopApp {
                                 .clicked()
                             {
                                 self.explorer_error = None;
+                                self.explorer_refresh_nonce =
+                                    self.explorer_refresh_nonce.wrapping_add(1);
                                 if validate_explorer_path(&root_path, &self.explorer_current_dir).is_err()
                                 {
                                     self.explorer_current_dir.clear();
@@ -4144,7 +4227,7 @@ impl DesktopApp {
 
         body_ui.add_space(6.0);
 
-        // ── 6. Tree Listing + Preview Split ──
+        // ── 6. Tree Listing + Preview Split (PERF-03: async worker + 150ms filter debounce) ──
         let has_preview = self.explorer_preview.is_some();
         let avail_h = body_ui.available_height().max(160.0);
         let tree_max_h = if has_preview {
@@ -4153,12 +4236,45 @@ impl DesktopApp {
             (avail_h - 8.0).max(120.0)
         };
 
-        let tree_result = list_explorer_tree(
-            &root_path,
-            &self.explorer_current_dir,
-            &self.expanded_explorer_dirs,
-            &self.explorer_filter,
-        );
+        let mut expanded_sorted: Vec<String> = self.expanded_explorer_dirs.iter().cloned().collect();
+        expanded_sorted.sort();
+        let desired_key = ExplorerTreeKey {
+            root: root_key.clone(),
+            current_dir: self.explorer_current_dir.clone(),
+            expanded: expanded_sorted,
+            filter: self.explorer_filter.clone(),
+            nonce: self.explorer_refresh_nonce,
+        };
+        let debounce_waiting = self
+            .explorer_filter_dirty_at
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(150));
+        if debounce_waiting {
+            body_ui
+                .ctx()
+                .request_repaint_after(Duration::from_millis(50));
+        } else {
+            self.explorer_filter_dirty_at = None;
+            if self.explorer_tree_key.as_ref() != Some(&desired_key)
+                && self.explorer_tree_inflight_key.as_ref() != Some(&desired_key)
+            {
+                self.explorer_tree_inflight_key = Some(desired_key.clone());
+                let ws_bg = root_path.clone();
+                let cur_bg = self.explorer_current_dir.clone();
+                let exp_bg = self.expanded_explorer_dirs.clone();
+                let filt_bg = self.explorer_filter.clone();
+                let key_bg = desired_key;
+                let tx = self.tx.clone();
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    let result = list_explorer_tree(&ws_bg, &cur_bg, &exp_bg, &filt_bg);
+                    deliver(&tx, &ctx, Msg::ExplorerTreeLoaded { key: key_bg, result });
+                });
+            }
+        }
+        let tree_result: Result<Vec<ExplorerEntry>, String> = self
+            .explorer_tree_cache
+            .clone()
+            .unwrap_or_else(|| Ok(Vec::new()));
 
         let mut drop_move_action: Option<(String, String)> = None;
         let mut valid_drop_hovered = false;
@@ -4448,15 +4564,15 @@ impl DesktopApp {
                                 if is_hov && active_drag.is_none() {
                                     let del_rect = egui::Rect::from_center_size(
                                         egui::pos2(inner_rect.right() - 16.0, inner_rect.center().y),
-                                        egui::vec2(20.0, 20.0),
+                                        egui::vec2(28.0, 28.0),
                                     );
                                     let ins_rect = egui::Rect::from_center_size(
-                                        egui::pos2(inner_rect.right() - 38.0, inner_rect.center().y),
-                                        egui::vec2(20.0, 20.0),
+                                        egui::pos2(inner_rect.right() - 46.0, inner_rect.center().y),
+                                        egui::vec2(28.0, 28.0),
                                     );
                                     let at_rect = egui::Rect::from_center_size(
-                                        egui::pos2(inner_rect.right() - 60.0, inner_rect.center().y),
-                                        egui::vec2(20.0, 20.0),
+                                        egui::pos2(inner_rect.right() - 76.0, inner_rect.center().y),
+                                        egui::vec2(28.0, 28.0),
                                     );
                                     let at_resp = ui
                                         .interact(
@@ -4612,6 +4728,7 @@ impl DesktopApp {
             match move_explorer_entry(&root_path, &src_rel, &dst_dir_rel) {
                 Ok(new_rel) => {
                     self.explorer_error = None;
+                    self.explorer_refresh_nonce = self.explorer_refresh_nonce.wrapping_add(1);
                     if self
                         .explorer_preview
                         .as_ref()
@@ -4662,6 +4779,8 @@ impl DesktopApp {
                     };
                     match res {
                         Ok(()) => {
+                            self.explorer_refresh_nonce =
+                                self.explorer_refresh_nonce.wrapping_add(1);
                             if self
                                 .explorer_preview
                                 .as_ref()
@@ -5061,7 +5180,7 @@ impl DesktopApp {
 
         let back_r = egui::Rect::from_center_size(
             egui::pos2(nav_pill.left() + 15.0, nav_pill.center().y),
-            egui::vec2(24.0, 24.0),
+            egui::vec2(28.0, 28.0),
         );
         let back_resp = ui
             .interact(back_r, egui::Id::new("browser-nav-back"), egui::Sense::click())
@@ -5080,7 +5199,7 @@ impl DesktopApp {
 
         let fwd_r = egui::Rect::from_center_size(
             egui::pos2(nav_pill.center().x, nav_pill.center().y),
-            egui::vec2(24.0, 24.0),
+            egui::vec2(28.0, 28.0),
         );
         let fwd_resp = ui
             .interact(fwd_r, egui::Id::new("browser-nav-fwd"), egui::Sense::click())
@@ -5102,7 +5221,7 @@ impl DesktopApp {
 
         let reload_r = egui::Rect::from_center_size(
             egui::pos2(nav_pill.right() - 15.0, nav_pill.center().y),
-            egui::vec2(24.0, 24.0),
+            egui::vec2(28.0, 28.0),
         );
         let reload_resp = ui
             .interact(
@@ -5566,33 +5685,38 @@ impl DesktopApp {
             egui::vec2(disp_w, disp_h),
         );
 
-        // Load or update screenshot texture when version changes
+        // PERF-04: Load or update screenshot texture asynchronously when version changes
         let tex_key = format!("browser_live_{}", active_tab.id);
         if let Some(ref shot_path) = active_tab.screenshot_path {
-            if self.browser_tex_version != active_tab.screenshot_version
-                || !self.image_cache.contains_key(&tex_key)
-            {
-                if let Ok(bytes) = std::fs::read(shot_path) {
-                    if let Ok(dyn_img) = image::load_from_memory(&bytes) {
-                        let rgba = dyn_img.to_rgba8();
-                        let (w, h) = rgba.dimensions();
-                        let color_img = egui::ColorImage::from_rgba_unmultiplied(
-                            [w as usize, h as usize],
-                            &rgba.into_raw(),
-                        );
-                        let tex = ui.ctx().load_texture(
-                            tex_key.clone(),
-                            color_img,
-                            egui::TextureOptions::LINEAR,
-                        );
-                        self.cache_texture(tex_key.clone(), tex);
-                        self.browser_tex_version = active_tab.screenshot_version;
-                    }
+            let needs_decode = self.browser_tex_version != active_tab.screenshot_version
+                || !self.image_cache.contains_key(&tex_key);
+            if needs_decode {
+                self.browser_tex_version = active_tab.screenshot_version;
+                let key_bg = tex_key.clone();
+                let path_bg = shot_path.clone();
+                let tx = self.tx.clone();
+                let ctx = self.ctx.clone();
+                // Keep existing Ready texture visible while decoding the updated frame
+                if !matches!(self.image_cache.get(&tex_key), Some(TextureEntry::Ready(_))) {
+                    self.cache_texture_entry(tex_key.clone(), TextureEntry::Loading);
                 }
+                std::thread::spawn(move || {
+                    let result = (|| -> Result<(usize, usize, Vec<u8>), String> {
+                        let img = image::open(&path_bg).map_err(|e| e.to_string())?;
+                        let resized = if img.width() > 1024 || img.height() > 1024 {
+                            img.thumbnail(1024, 1024)
+                        } else {
+                            img
+                        };
+                        let rgba = resized.to_rgba8();
+                        Ok((rgba.width() as usize, rgba.height() as usize, rgba.into_raw()))
+                    })();
+                    deliver(&tx, &ctx, Msg::TextureDecoded { key: key_bg, result });
+                });
             }
         }
 
-        if let Some(tex) = self.image_cache.get(&tex_key) {
+        if let Some(TextureEntry::Ready(tex)) = self.image_cache.get(&tex_key) {
             ui.painter().image(
                 tex.id(),
                 img_rect,

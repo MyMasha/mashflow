@@ -240,6 +240,13 @@ pub struct FlowyWidget {
     pixel_buf: Vec<Color32>,
     composite_buf: Vec<Color32>,
     tex_dim: usize,
+    cached_idle_open: Option<egui::ColorImage>,
+    cached_idle_blink: Option<egui::ColorImage>,
+    cached_idle_dim: usize,
+    last_uploaded_idle_blink: Option<bool>,
+    #[cfg(windows)]
+    last_presented_overlay_rect: Option<(i32, i32, usize)>,
+    sdf_eval_count: u64,
     screen_drag_anchor: Option<(Pos2, f32, f32, Pos2)>,
     prev_left_down: bool,
     prev_right_down: bool,
@@ -301,6 +308,13 @@ impl FlowyWidget {
             pixel_buf: vec![Color32::TRANSPARENT; tex_dim * tex_dim],
             composite_buf: vec![Color32::TRANSPARENT; tex_dim * tex_dim],
             tex_dim,
+            cached_idle_open: None,
+            cached_idle_blink: None,
+            cached_idle_dim: 0,
+            last_uploaded_idle_blink: None,
+            #[cfg(windows)]
+            last_presented_overlay_rect: None,
+            sdf_eval_count: 0,
             screen_drag_anchor: None,
             prev_left_down: false,
             prev_right_down: false,
@@ -318,9 +332,11 @@ impl FlowyWidget {
         self.prev_left_down = false;
         self.prev_right_down = false;
         self.in_window_tex = None;
+        self.last_uploaded_idle_blink = None;
         #[cfg(windows)]
         {
             self.win32_overlay = None;
+            self.last_presented_overlay_rect = None;
         }
     }
 
@@ -341,6 +357,7 @@ impl FlowyWidget {
             self.state_changed_at = Instant::now();
             self.poke_wave = 0.14;
             self.vel_y += 0.016;
+            self.last_uploaded_idle_blink = None;
         }
     }
 
@@ -348,6 +365,120 @@ impl FlowyWidget {
         self.poke_wave = 1.0;
         self.vel_y += 0.07;
         self.vel_x += 0.035;
+        self.last_uploaded_idle_blink = None;
+    }
+
+    /// Returns true when Flowy is in `Idle` with settled spring physics, no hover/drag/poke,
+    /// and settled rim/aura interpolation — allowing full cached-image reuse with zero SDF work.
+    pub(crate) fn is_idle_at_rest(&self, cursor_over_mascot: bool) -> bool {
+        if self.state != FlowyState::Idle
+            || cursor_over_mascot
+            || self.screen_drag_anchor.is_some()
+            || self.studio_popup_open
+            || self.poke_wave > 0.005
+            || (self.vel_x.abs() + self.vel_y.abs()) > 0.0005
+            || (self.pos_x.abs() + self.pos_y.abs()) > 0.0005
+        {
+            return false;
+        }
+        let target_rim = FlowyState::Idle.rim_strength();
+        if (self.current_rim - target_rim).abs() > 0.002 {
+            return false;
+        }
+        let target_aura = FlowyState::Idle.aura_rgb();
+        for c in 0..3 {
+            if (self.current_aura[c] - target_aura[c]).abs() > 0.002 {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn is_idle_blinking(&self, t: f32) -> bool {
+        let elapsed_state = self.state_changed_at.elapsed().as_secs_f32();
+        self.state == FlowyState::Idle
+            && elapsed_state > 2.0
+            && ((t * 0.85) % 4.8) > 4.68
+    }
+
+    /// Computes and caches the canonical resting `Idle` `ColorImage` (open eyes or blinking),
+    /// avoiding 40,000 SDF evaluations per frame while idle.
+    pub(crate) fn ensure_idle_cache(&mut self, blink: bool) -> &egui::ColorImage {
+        if self.cached_idle_dim != self.tex_dim {
+            self.cached_idle_open = None;
+            self.cached_idle_blink = None;
+            self.cached_idle_dim = self.tex_dim;
+        }
+        let needs_build = if blink {
+            self.cached_idle_blink.is_none()
+        } else {
+            self.cached_idle_open.is_none()
+        };
+        if needs_build {
+            let dim = self.tex_dim;
+            if self.pixel_buf.len() != dim * dim {
+                self.pixel_buf.resize(dim * dim, Color32::TRANSPARENT);
+            }
+            if self.composite_buf.len() != dim * dim {
+                self.composite_buf.resize(dim * dim, Color32::TRANSPARENT);
+            }
+            let saved_pos = (self.pos_x, self.pos_y);
+            let saved_rim = self.current_rim;
+            let saved_aura = self.current_aura;
+            self.pos_x = 0.0;
+            self.pos_y = 0.0;
+            self.current_rim = FlowyState::Idle.rim_strength();
+            self.current_aura = FlowyState::Idle.aura_rgb();
+            let resting_pose = MascotPose {
+                lobes: POSE_2580_5LOBES,
+                body_offset: [0.0, 0.0],
+                body_tilt: 0.0,
+                body_scale: [1.0, 1.0],
+                eye_look: [0.0, 0.0],
+                eye_mode: if blink { 1.0 } else { 0.0 },
+            };
+            self.rasterize_sdf_mascot(&resting_pose);
+            self.composite_buf.copy_from_slice(&self.pixel_buf);
+            self.pos_x = saved_pos.0;
+            self.pos_y = saved_pos.1;
+            self.current_rim = saved_rim;
+            self.current_aura = saved_aura;
+            let img = egui::ColorImage {
+                size: [dim, dim],
+                source_size: Vec2::splat(dim as f32),
+                pixels: self.composite_buf.clone(),
+            };
+            if blink {
+                self.cached_idle_blink = Some(img);
+            } else {
+                self.cached_idle_open = Some(img);
+            }
+        }
+        if blink {
+            self.cached_idle_blink.as_ref().expect("idle blink cache populated")
+        } else {
+            self.cached_idle_open.as_ref().expect("idle open cache populated")
+        }
+    }
+
+    /// Computes the next repaint delay for Flowy:
+    /// - Active animations / interactions: capped at 40 ms (~25 FPS) instead of forcing 60 FPS.
+    /// - Resting `Idle`: NO perpetual repaint loop; only schedules a finite repaint if a blink
+    ///   is currently in progress so eyes reopen cleanly.
+    pub(crate) fn next_repaint_delay(
+        &self,
+        t: f32,
+        cursor_over_mascot: bool,
+    ) -> Option<std::time::Duration> {
+        if !self.is_idle_at_rest(cursor_over_mascot) {
+            // Cap active mascot animation at ~25 FPS (40 ms, within 33-50 ms budget)
+            Some(std::time::Duration::from_millis(40))
+        } else if self.is_idle_blinking(t) {
+            // Finite repaint solely to finish the current eye blink
+            Some(std::time::Duration::from_millis(160))
+        } else {
+            None
+        }
     }
 
     /// Synchronises Flowy's state and sub-agent count from the live MashFlow desktop state.
@@ -611,29 +742,60 @@ impl FlowyWidget {
             self.target_y = 0.0;
         }
 
-        // Step soft-body spring-damper physics
+        // Step soft-body spring-damper physics (snap tiny residuals to 0 so Idle can truly rest)
         let stiffness = 0.14;
         let damping = 0.80;
         self.vel_x = (self.vel_x + (self.target_x - self.pos_x) * stiffness) * damping;
         self.vel_y = (self.vel_y + (self.target_y - self.pos_y) * stiffness) * damping;
         self.pos_x += self.vel_x;
         self.pos_y += self.vel_y;
-        if self.poke_wave > 0.001 {
+        if self.poke_wave > 0.005 {
             self.poke_wave *= 0.91;
+        } else {
+            self.poke_wave = 0.0;
+        }
+        if !cursor_over_mascot
+            && self.screen_drag_anchor.is_none()
+            && self.vel_x.abs() + self.vel_y.abs() <= 0.0005
+            && self.pos_x.abs() + self.pos_y.abs() <= 0.0005
+        {
+            self.vel_x = 0.0;
+            self.vel_y = 0.0;
+            self.pos_x = 0.0;
+            self.pos_y = 0.0;
         }
 
-        // Smoothly interpolate rim strength and aura RGB
+        // Smoothly interpolate rim strength and aura RGB (snap when converged)
         let target_rim = self.state.rim_strength();
-        self.current_rim += (target_rim - self.current_rim) * 0.12;
+        if (target_rim - self.current_rim).abs() <= 0.002 {
+            self.current_rim = target_rim;
+        } else {
+            self.current_rim += (target_rim - self.current_rim) * 0.12;
+        }
         let target_aura = self.state.aura_rgb();
         for c in 0..3 {
-            self.current_aura[c] += (target_aura[c] - self.current_aura[c]) * 0.12;
+            if (target_aura[c] - self.current_aura[c]).abs() <= 0.002 {
+                self.current_aura[c] = target_aura[c];
+            } else {
+                self.current_aura[c] += (target_aura[c] - self.current_aura[c]) * 0.12;
+            }
         }
 
+        let idle_at_rest = self.is_idle_at_rest(cursor_over_mascot);
+        let idle_blink = idle_at_rest && self.is_idle_blinking(t);
+
         // Compute current 3D SDF pose, rasterize 2580.png shader, and composite active state props
-        let pose = self.compute_pose(t);
-        self.rasterize_sdf_mascot(&pose);
-        self.composite_desktop_frame(t, &pose);
+        // ONLY when not resting in Idle (where we reuse the cached ColorImage directly).
+        let needs_upload = if idle_at_rest {
+            let _ = self.ensure_idle_cache(idle_blink);
+            self.last_uploaded_idle_blink != Some(idle_blink) || self.in_window_tex.is_none()
+        } else {
+            let pose = self.compute_pose(t);
+            self.rasterize_sdf_mascot(&pose);
+            self.composite_desktop_frame(t, &pose);
+            self.last_uploaded_idle_blink = None;
+            true
+        };
 
         // Present Flowy on the Windows desktop using a native Win32 32-bit per-pixel alpha
         // UpdateLayeredWindow (ULW_ALPHA) overlay at the bottom-right of the screen
@@ -645,29 +807,54 @@ impl FlowyWidget {
             let x_px = (mascot_min.x * ppp).round() as i32;
             let y_px = (mascot_min.y * ppp).round() as i32;
             let size_px = (self.widget_size * ppp).round().clamp(96.0, 384.0) as usize;
+            let rect_changed = self.last_presented_overlay_rect != Some((x_px, y_px, size_px));
             if self.win32_overlay.is_none() {
                 self.win32_overlay = Win32LayeredOverlay::new(x_px, y_px, size_px);
             }
             if let Some(ref mut overlay) = self.win32_overlay {
-                overlay.present(x_px, y_px, size_px, &self.composite_buf, self.tex_dim);
+                if !idle_at_rest || rect_changed || self.last_uploaded_idle_blink != Some(idle_blink) {
+                    let pixels: &[Color32] = if idle_at_rest {
+                        if idle_blink {
+                            &self.cached_idle_blink.as_ref().expect("idle blink cache").pixels
+                        } else {
+                            &self.cached_idle_open.as_ref().expect("idle open cache").pixels
+                        }
+                    } else {
+                        &self.composite_buf
+                    };
+                    overlay.present(x_px, y_px, size_px, pixels, self.tex_dim);
+                    self.last_presented_overlay_rect = Some((x_px, y_px, size_px));
+                    if idle_at_rest {
+                        self.last_uploaded_idle_blink = Some(idle_blink);
+                    }
+                }
                 presented_native_overlay = true;
             }
         }
         if !presented_native_overlay {
             let _ = ppp;
-            let img = egui::ColorImage {
-                size: [self.tex_dim, self.tex_dim],
-                source_size: Vec2::splat(self.tex_dim as f32),
-                pixels: self.composite_buf.clone(),
-            };
-            match &mut self.in_window_tex {
-                Some(tex) => tex.set(img, egui::TextureOptions::LINEAR),
-                None => {
-                    self.in_window_tex = Some(ctx.load_texture(
-                        "flowy-3d-sdf-mascot-tex",
-                        img,
-                        egui::TextureOptions::LINEAR,
-                    ));
+            if needs_upload {
+                let img = if idle_at_rest {
+                    self.ensure_idle_cache(idle_blink).clone()
+                } else {
+                    egui::ColorImage {
+                        size: [self.tex_dim, self.tex_dim],
+                        source_size: Vec2::splat(self.tex_dim as f32),
+                        pixels: self.composite_buf.clone(),
+                    }
+                };
+                match &mut self.in_window_tex {
+                    Some(tex) => tex.set(img, egui::TextureOptions::LINEAR),
+                    None => {
+                        self.in_window_tex = Some(ctx.load_texture(
+                            "flowy-3d-sdf-mascot-tex",
+                            img,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                }
+                if idle_at_rest {
+                    self.last_uploaded_idle_blink = Some(idle_blink);
                 }
             }
             if let Some(ref tex) = self.in_window_tex {
@@ -842,26 +1029,15 @@ impl FlowyWidget {
                                 }
                             });
                     });
-                v_ctx.request_repaint_after(std::time::Duration::from_millis(33));
+                v_ctx.request_repaint_after(std::time::Duration::from_millis(40));
             });
         }
 
-        // Adaptive repaint interval (Bug 3.2 & Improvement 34):
-        // 60 FPS (16 ms) when actively animating/streaming/poked, 12 FPS (80 ms) when Idle & focused,
-        // and 4 FPS (250 ms) when Idle & unfocused to save battery and prevent thermal throttling.
-        let is_focused = ctx.input(|i| i.focused);
-        let repaint_ms = if self.state != FlowyState::Idle
-            || self.poke_wave > 0.005
-            || self.studio_popup_open
-            || (self.vel_x.abs() + self.vel_y.abs()) > 0.001
-        {
-            16
-        } else if is_focused {
-            80
-        } else {
-            250
-        };
-        ctx.request_repaint_after(std::time::Duration::from_millis(repaint_ms));
+        // PERF-06: No perpetual repaint timer while resting in Idle; active animations
+        // are capped at 40 ms (~25 FPS) instead of forcing the entire app to 60 FPS.
+        if let Some(delay) = self.next_repaint_delay(t, cursor_over_mascot) {
+            ctx.request_repaint_after(delay);
+        }
     }
 
     fn compute_pose(&self, t: f32) -> MascotPose {
@@ -1077,6 +1253,7 @@ impl FlowyWidget {
 
     /// Evaluates the calibrated 3D SDF fragment shader into `self.pixel_buf` with premultiplied alpha.
     fn rasterize_sdf_mascot(&mut self, pose: &MascotPose) {
+        self.sdf_eval_count = self.sdf_eval_count.saturating_add(1);
         let dim = self.tex_dim;
         let inv_dim = 1.0 / (dim as f32);
         let jiggle = [self.pos_x, self.pos_y];
@@ -2704,5 +2881,55 @@ mod tests {
         let out_path = std::env::temp_dir().join("flowy_2580_verify.png");
         img.save(&out_path).expect("save preview png");
         let _ = std::fs::remove_file(&out_path);
+    }
+
+    #[test]
+    fn flowy_idle_cache_avoids_redundant_sdf_evals() {
+        let mut widget = FlowyWidget::new();
+        widget.state = FlowyState::Idle;
+        widget.tex_dim = 64;
+        widget.pixel_buf = vec![Color32::TRANSPARENT; 64 * 64];
+        widget.composite_buf = vec![Color32::TRANSPARENT; 64 * 64];
+        assert!(widget.is_idle_at_rest(false));
+        assert_eq!(widget.sdf_eval_count, 0);
+
+        let img1 = widget.ensure_idle_cache(false).clone();
+        assert_eq!(widget.sdf_eval_count, 1);
+        assert_eq!(img1.size, [64, 64]);
+
+        // Subsequent resting Idle frames must hit the cache with 0 extra SDF evaluations
+        for _ in 0..20 {
+            let img_cached = widget.ensure_idle_cache(false);
+            assert_eq!(img_cached.size, [64, 64]);
+        }
+        assert_eq!(widget.sdf_eval_count, 1);
+
+        // Blink frame rasterizes once and caches separately
+        let _ = widget.ensure_idle_cache(true);
+        assert_eq!(widget.sdf_eval_count, 2);
+        let _ = widget.ensure_idle_cache(true);
+        assert_eq!(widget.sdf_eval_count, 2);
+    }
+
+    #[test]
+    fn flowy_idle_has_no_perpetual_repaint_and_active_is_capped() {
+        let mut widget = FlowyWidget::new();
+        widget.state = FlowyState::Idle;
+        assert!(widget.is_idle_at_rest(false));
+        // At rest in Idle (not blinking), no perpetual repaint timer is scheduled
+        assert_eq!(widget.next_repaint_delay(0.5, false), None);
+
+        // Hovering or poking schedules a capped active repaint (33-50 ms, never 16 ms)
+        let hover_delay = widget.next_repaint_delay(0.5, true).expect("hover repaint");
+        assert!(hover_delay.as_millis() >= 33 && hover_delay.as_millis() <= 50);
+
+        widget.poke();
+        assert!(!widget.is_idle_at_rest(false));
+        let poke_delay = widget.next_repaint_delay(0.5, false).expect("poke repaint");
+        assert!(poke_delay.as_millis() >= 33 && poke_delay.as_millis() <= 50);
+
+        widget.set_state(FlowyState::Thinking, None, None);
+        let active_delay = widget.next_repaint_delay(0.5, false).expect("active repaint");
+        assert!(active_delay.as_millis() >= 33 && active_delay.as_millis() <= 50);
     }
 }

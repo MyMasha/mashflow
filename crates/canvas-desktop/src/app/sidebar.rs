@@ -24,11 +24,12 @@ impl DesktopApp {
         let header = egui::Rect::from_min_size(rect.left_top(), egui::vec2(width, 48.0));
         let hovered = ui.rect_contains_pointer(header);
         if collapsed {
-            if hovered {
-                let toggle = egui::Rect::from_center_size(header.center(), egui::vec2(28.0, 28.0));
-                let response = ui
-                    .interact(toggle, egui::Id::new("expand-sidebar"), egui::Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+            let toggle = egui::Rect::from_center_size(header.center(), egui::vec2(28.0, 28.0));
+            let response = ui
+                .interact(toggle, egui::Id::new("expand-sidebar"), egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(self.tr("Expand sidebar", "Déplier la barre latérale"));
+            if hovered || response.hovered() {
                 if response.hovered() {
                     ui.painter().rect_filled(toggle, 6.0, SURFACE_RAISED);
                 }
@@ -37,10 +38,6 @@ impl DesktopApp {
                     egui::Rect::from_center_size(toggle.center(), egui::vec2(16.0, 14.0)),
                     if response.hovered() { TEXT } else { MUTED },
                 );
-                if response.clicked() {
-                    self.prefs.collapsed = false;
-                    self.save_prefs();
-                }
             } else {
                 let logo_rect = egui::Rect::from_center_size(header.center(), egui::vec2(22.0, 22.0));
                 ui.put(
@@ -50,6 +47,10 @@ impl DesktopApp {
                     ))
                     .fit_to_exact_size(egui::vec2(22.0, 22.0)),
                 );
+            }
+            if response.clicked() {
+                self.prefs.collapsed = false;
+                self.save_prefs();
             }
         } else {
             let logo_rect = egui::Rect::from_min_size(
@@ -71,27 +72,25 @@ impl DesktopApp {
                 TEXT,
             );
 
-            if hovered {
-                let btn_size = egui::vec2(24.0, 24.0);
-                let cy = header.center().y;
-                let toggle_rect =
-                    egui::Rect::from_center_size(egui::pos2(header.right() - 22.0, cy), btn_size);
-                let toggle_resp = ui
-                    .interact(toggle_rect, egui::Id::new("collapse-sidebar"), egui::Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(self.tr("Toggle sidebar", "Réduire la barre latérale"));
-                if toggle_resp.hovered() {
-                    ui.painter().rect_filled(toggle_rect, 6.0, SURFACE_RAISED);
-                }
-                theme::sidebar_toggle(
-                    ui.painter(),
-                    egui::Rect::from_center_size(toggle_rect.center(), egui::vec2(15.0, 13.0)),
-                    if toggle_resp.hovered() { TEXT } else { MUTED },
-                );
-                if toggle_resp.clicked() {
-                    self.prefs.collapsed = true;
-                    self.save_prefs();
-                }
+            let btn_size = egui::vec2(28.0, 28.0);
+            let cy = header.center().y;
+            let toggle_rect =
+                egui::Rect::from_center_size(egui::pos2(header.right() - 20.0, cy), btn_size);
+            let toggle_resp = ui
+                .interact(toggle_rect, egui::Id::new("collapse-sidebar"), egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(self.tr("Toggle sidebar", "Réduire la barre latérale"));
+            if toggle_resp.hovered() {
+                ui.painter().rect_filled(toggle_rect, 6.0, SURFACE_RAISED);
+            }
+            theme::sidebar_toggle(
+                ui.painter(),
+                egui::Rect::from_center_size(toggle_rect.center(), egui::vec2(15.0, 13.0)),
+                if toggle_resp.hovered() { TEXT } else { MUTED },
+            );
+            if toggle_resp.clicked() {
+                self.prefs.collapsed = true;
+                self.save_prefs();
             }
         }
         y += 52.0;
@@ -525,11 +524,15 @@ impl DesktopApp {
             ),
         ];
         let mut close = false;
+        if draw_modal_backdrop(ctx, "onboarding-modal-backdrop") {
+            close = true;
+        }
         egui::Window::new(self.tr("Getting started", "Premiers pas"))
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
-            .fixed_size([300.0, 206.0])
+            .order(egui::Order::Foreground)
+            .fixed_size([310.0, 218.0])
             .anchor(egui::Align2::LEFT_BOTTOM, [16.0, -52.0])
             .frame(
                 egui::Frame::popup(&ctx.style_of(egui::Theme::Dark))
@@ -538,11 +541,9 @@ impl DesktopApp {
                     .inner_margin(12.0),
             )
             .show(ctx, |ui| {
-                ui.label(
-                    egui::RichText::new(self.tr("Getting started", "Premiers pas"))
-                        .font(theme::semibold(16.0))
-                        .color(TEXT),
-                );
+                if Self::dialog_header(ui, &self.tr("Getting started", "Premiers pas")) {
+                    close = true;
+                }
                 ui.add_space(10.0);
                 for (done, label) in steps {
                     ui.horizontal(|ui| {
@@ -577,7 +578,7 @@ impl DesktopApp {
                     }
                 });
             });
-        if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if close {
             self.onboarding_open = false;
         }
     }
@@ -777,8 +778,8 @@ impl DesktopApp {
         );
 
         let filter_rect = egui::Rect::from_center_size(
-            egui::pos2(header_rect.right() - 48.0, header_rect.center().y),
-            egui::vec2(24.0, 24.0),
+            egui::pos2(header_rect.right() - 50.0, header_rect.center().y),
+            egui::vec2(28.0, 28.0),
         );
         let filter_resp = ui
             .interact(filter_rect, egui::Id::new("filter-panel"), egui::Sense::click())
@@ -792,7 +793,7 @@ impl DesktopApp {
         }
         theme::filter(
             ui.painter(),
-            filter_rect,
+            egui::Rect::from_center_size(filter_rect.center(), egui::vec2(20.0, 20.0)),
             if filter_resp.hovered() { TEXT } else { MUTED },
         );
         if filter_resp.clicked() || badge_resp.clicked() {
@@ -801,8 +802,8 @@ impl DesktopApp {
         }
 
         let new_proj_rect = egui::Rect::from_center_size(
-            egui::pos2(header_rect.right() - 20.0, header_rect.center().y),
-            egui::vec2(24.0, 24.0),
+            egui::pos2(header_rect.right() - 18.0, header_rect.center().y),
+            egui::vec2(28.0, 28.0),
         );
         let new_proj_resp = ui
             .interact(
@@ -817,12 +818,12 @@ impl DesktopApp {
         }
         theme::folder_plus(
             ui.painter(),
-            new_proj_rect,
+            egui::Rect::from_center_size(new_proj_rect.center(), egui::vec2(20.0, 20.0)),
             if new_proj_resp.hovered() { TEXT } else { MUTED },
         );
         if new_proj_resp.clicked() {
             let ctx = ui.ctx().clone();
-            self.open_folder_picker(&ctx, false);
+            self.open_folder_picker(&ctx, FolderPickTarget::Workspace);
         } else if new_proj_resp.secondary_clicked() {
             self.open_project_menu(new_proj_resp.rect.left_bottom(), None);
         }
@@ -934,7 +935,7 @@ impl DesktopApp {
 
                 let plus_rect = egui::Rect::from_center_size(
                     egui::pos2(row_rect.right() - 14.0, row_rect.center().y),
-                    egui::vec2(20.0, 20.0),
+                    egui::vec2(28.0, 28.0),
                 );
                 let plus_resp = ui
                     .interact(
@@ -1113,8 +1114,8 @@ impl DesktopApp {
                 MUTED,
             );
             let add_conv_rect = egui::Rect::from_center_size(
-                egui::pos2(conv_hdr.right() - 20.0, conv_hdr.center().y),
-                egui::vec2(22.0, 22.0),
+                egui::pos2(conv_hdr.right() - 18.0, conv_hdr.center().y),
+                egui::vec2(28.0, 28.0),
             );
             let add_conv_resp = ui
                 .interact(
@@ -1344,7 +1345,7 @@ impl DesktopApp {
             egui::pos2(text_left, row_rect.top() + 4.0),
             egui::pos2(
                 if hovered {
-                    row_rect.right() - 52.0
+                    row_rect.right() - 62.0
                 } else {
                     row_rect.right() - 36.0
                 },
@@ -1382,18 +1383,20 @@ impl DesktopApp {
         let mut over_action_btn = false;
         if hovered {
             let pin_rect = egui::Rect::from_center_size(
-                egui::pos2(row_rect.right() - 38.0, row_rect.center().y),
-                egui::vec2(20.0, 20.0),
+                egui::pos2(row_rect.right() - 44.0, row_rect.center().y),
+                egui::vec2(28.0, 28.0),
             );
-            let pin_resp = ui.interact(
-                pin_rect,
-                egui::Id::new(("pin", &conversation.id)),
-                egui::Sense::click(),
-            );
+            let pin_resp = ui
+                .interact(
+                    pin_rect,
+                    egui::Id::new(("pin", &conversation.id)),
+                    egui::Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
             if pin_resp.hovered() {
                 over_action_btn = true;
                 ui.painter()
-                    .rect_filled(pin_rect, 4.0, egui::Color32::from_white_alpha(18));
+                    .rect_filled(pin_rect, 5.0, egui::Color32::from_white_alpha(18));
             }
             let pinned = self.prefs.pinned.iter().any(|p| p == &conversation.id);
             theme::pin(
@@ -1410,18 +1413,20 @@ impl DesktopApp {
             });
 
             let menu_rect = egui::Rect::from_center_size(
-                egui::pos2(row_rect.right() - 16.0, row_rect.center().y),
-                egui::vec2(20.0, 20.0),
+                egui::pos2(row_rect.right() - 14.0, row_rect.center().y),
+                egui::vec2(28.0, 28.0),
             );
-            let menu_resp = ui.interact(
-                menu_rect,
-                egui::Id::new(("menu", &conversation.id)),
-                egui::Sense::click(),
-            );
+            let menu_resp = ui
+                .interact(
+                    menu_rect,
+                    egui::Id::new(("menu", &conversation.id)),
+                    egui::Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
             if menu_resp.hovered() {
                 over_action_btn = true;
                 ui.painter()
-                    .rect_filled(menu_rect, 4.0, egui::Color32::from_white_alpha(18));
+                    .rect_filled(menu_rect, 5.0, egui::Color32::from_white_alpha(18));
             }
             theme::more(
                 ui.painter(),
@@ -1758,7 +1763,7 @@ impl DesktopApp {
                     let has_any_input = !self.github_token_input.trim().is_empty()
                         || (self.github.org_enabled && !self.github_org_token_input.trim().is_empty());
                     if ui
-                        .add_enabled(has_any_input, egui::Button::new(save_label))
+                        .add_enabled(!self.github_busy && has_any_input, egui::Button::new(save_label))
                         .clicked()
                     {
                         let token = self.github_token_input.trim().to_string();
@@ -1808,17 +1813,7 @@ impl DesktopApp {
                             .button(self.tr("Remove token", "Supprimer le jeton"))
                             .clicked()
                     {
-                        self.github.token.clear();
-                        self.github.org_token.clear();
-                        self.github.login.clear();
-                        self.github_remotes.clear();
-                        self.github_repos_fetched_once = false;
-                        match crate::github::save_settings(&self.github) {
-                            Ok(()) => {
-                                self.toast(self.tr("GitHub token removed.", "Jeton GitHub supprimé."), false)
-                            }
-                            Err(err) => self.toast(err, true),
-                        }
+                        self.confirm = Some(ConfirmKind::RemoveGitHubToken { is_org: false });
                     }
                     if crate::github::is_configured(&self.github)
                         && ui
@@ -1846,7 +1841,7 @@ impl DesktopApp {
         ui.add_space(16.0);
 
         // ── 2. Registered repositories ───────────────────────────────────────────
-        let mut to_remove: Option<String> = None;
+        let mut to_remove: Option<(String, String)> = None;
         let mut action: Option<(String, &'static str)> = None;
         egui::Frame::NONE
             .fill(SURFACE)
@@ -1894,11 +1889,18 @@ impl DesktopApp {
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             if ui
-                                                .small_button(self.tr("Remove", "Retirer"))
+                                                .add(
+                                                    egui::Button::new(
+                                                        self.tr("Remove", "Retirer"),
+                                                    )
+                                                    .min_size(egui::vec2(28.0, 28.0)),
+                                                )
                                                 .clicked()
                                             {
-                                                to_remove =
-                                                    Some(self.github.repos[index].id.clone());
+                                                to_remove = Some((
+                                                    self.github.repos[index].id.clone(),
+                                                    self.github.repos[index].full_name.clone(),
+                                                ));
                                             }
                                         },
                                     );
@@ -2040,7 +2042,10 @@ impl DesktopApp {
                     if ui.button(self.tr("Browse…", "Parcourir…")).clicked() {
                         // A native dialog started inside `update()` deadlocks the winit loop,
                         // so the picker runs on its own thread and is collected later.
-                        self.open_folder_picker(&self.ctx.clone(), false);
+                        self.open_folder_picker(
+                            &self.ctx.clone(),
+                            FolderPickTarget::GitHubRepoLocalPath,
+                        );
                     }
                 });
                 ui.add_space(12.0);
@@ -2236,12 +2241,8 @@ impl DesktopApp {
                 });
             });
 
-        if let Some(id) = to_remove {
-            self.github.repos.retain(|r| r.id != id);
-            match crate::github::save_settings(&self.github) {
-                Ok(()) => self.toast(self.tr("Repository removed.", "Dépôt retiré."), false),
-                Err(err) => self.toast(err, true),
-            }
+        if let Some((id, full_name)) = to_remove {
+            self.confirm = Some(ConfirmKind::RemoveGitHubRepo { id, full_name });
         }
 
         // Run the network/git work outside the paint pass: it must not block the UI.

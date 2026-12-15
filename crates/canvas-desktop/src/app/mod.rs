@@ -238,11 +238,51 @@ enum Backend {
 
 #[derive(Clone)]
 #[allow(dead_code)]
-enum ConfirmKind {
+pub(super) enum ConfirmKind {
     Rewind { id: String, event_id: String },
     Delete { id: String, title: String },
     Archive { id: String, title: String },
     Stop { id: String },
+    DeleteAutomation { id: String, name: String },
+    RevertFile {
+        conv_id: String,
+        workspace: String,
+        file_path: String,
+        action_id: Option<String>,
+    },
+    RemoveGitHubToken { is_org: bool },
+    RemoveGitHubRepo { id: String, full_name: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FolderPickTarget {
+    Workspace,
+    AgentShare,
+    GitHubRepoLocalPath,
+}
+
+#[derive(Clone)]
+pub(super) enum TextureEntry {
+    Loading,
+    Ready(egui::TextureHandle),
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ExplorerTreeKey {
+    pub root: String,
+    pub current_dir: String,
+    pub expanded: Vec<String>,
+    pub filter: String,
+    pub nonce: u64,
+}
+
+pub(super) struct InitialStatePayload {
+    pub conversations: Vec<Conversation>,
+    pub chat_drafts: std::collections::HashMap<String, String>,
+    pub migrated_conversations: usize,
+    pub empty_github_repos: Vec<(String, String)>,
+    pub crash_recovery_ready: Vec<(String, String, Option<String>)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -315,13 +355,43 @@ enum Msg {
     Engine(EngineMsg),
     Speech(crate::speech::SpeechUpdate),
     LiveVoice(crate::speech::LiveVoiceEvent),
+    LiveTtsFinished(u64),
     Git(Vec<(String, String)>),
     GitDiff(String, String),
     ConnectionTest(Result<u128, String>),
     PromptEnhanced(EnhanceTarget, Result<String, String>),
     ContextCondensed(String, Result<(usize, bool), String>),
     SkillImported(Result<Vec<String>, String>),
-    BtwAnswer(Result<String, String>),
+    BtwAnswer {
+        generation: u64,
+        result: Result<String, String>,
+    },
+    /// Async cold-start payload (PERF-07): legacy migration, conversation listing, crash recovery prep.
+    InitialStateLoaded(Box<InitialStatePayload>),
+    /// Async file explorer tree listing (PERF-03).
+    ExplorerTreeLoaded {
+        key: ExplorerTreeKey,
+        result: Result<Vec<ExplorerEntry>, String>,
+    },
+    /// Async image decoding + resizing (PERF-04).
+    TextureDecoded {
+        key: String,
+        result: Result<(usize, usize, Vec<u8>), String>,
+    },
+    /// Async directory mtime lookup for project sorting (PERF-14).
+    DirMtimesLoaded(Vec<(String, String)>),
+    /// Async single-file revert result (PERF-18).
+    FileReverted {
+        file_path: String,
+        result: Result<String, String>,
+    },
+    /// Async conversation fork result (PERF-18).
+    ConversationForked(Result<Conversation, String>),
+    /// Async clipboard PNG encoding result (PERF-18).
+    ClipboardImageSaved {
+        composer_key: String,
+        result: Result<String, String>,
+    },
     /// GitHub plugin: token verification result (`login`, display name).
     GitHubVerified(Result<(String, String), String>),
     /// GitHub plugin: repositories available to the stored token.
@@ -446,7 +516,7 @@ pub struct DesktopApp {
     stream_reasonings: std::collections::HashMap<String, String>,
     scroll_at_bottom: bool,
     scroll_to_bottom_request: bool,
-    image_cache: std::collections::HashMap<String, egui::TextureHandle>,
+    image_cache: std::collections::HashMap<String, TextureEntry>,
     image_order: std::collections::VecDeque<String>,
     /// Attached images, keyed like [`Self::chat_drafts`] (`HOME_DRAFT_KEY` = Home composer),
     /// so images attached in one conversation never leak into another screen.
@@ -481,6 +551,9 @@ pub struct DesktopApp {
     live_audio_level: f32,
     live_cancel: Arc<AtomicBool>,
     live_skip_turn: Arc<AtomicBool>,
+    live_tts_cancel: Option<Arc<AtomicBool>>,
+    live_tts_gen: u64,
+    live_tts_playing: bool,
     live_turns: Vec<LiveTurn>,
     live_pending_user: Option<String>,
     live_error: Option<String>,
@@ -510,8 +583,12 @@ pub struct DesktopApp {
     btw_loading: bool,
     btw_question: String,
     btw_answer: Option<Result<String, String>>,
+    btw_cancel: Option<Arc<AtomicBool>>,
+    btw_gen: u64,
     stream_started_at: std::collections::HashMap<String, Instant>,
     stream_char_counts: std::collections::HashMap<String, usize>,
+    stream_text_chars: std::collections::HashMap<String, usize>,
+    stream_reasoning_chars: std::collections::HashMap<String, usize>,
     /// Sliding-window samples `(captured_at, output_chars)` used to display a *live*
     /// generation speed instead of a cumulative average over the whole stream.
     stream_rate_samples: std::collections::HashMap<String, std::collections::VecDeque<(Instant, usize)>>,
@@ -525,6 +602,8 @@ pub struct DesktopApp {
     pending_messages: std::collections::HashMap<String, String>,
     queued_prompts: std::collections::HashMap<String, Vec<String>>,
     chat_search_open: bool,
+    chat_search_focus_req: bool,
+    rename_focus_req: bool,
     tasks: Vec<store::TaskItem>,
     tasks_collapsed: bool,
     /// Active question asked by the AI or Director AI (2..=5 AI options + 1 free-form user prompt).
@@ -548,6 +627,12 @@ pub struct DesktopApp {
     scroll_anchor_active: bool,
     chat_search_query: String,
     chat_search_filter_only: bool,
+    /// Viewport culling height cache & precomputed search matches (PERF-05).
+    event_heights: std::collections::HashMap<String, f32>,
+    event_heights_width: f32,
+    events_version: u64,
+    cached_search_key: (u64, String),
+    cached_search_matches: std::collections::HashSet<String>,
     mode_menu_open: Option<egui::Pos2>,
     /// Anchor of the composer "+" menu (attachments / folder grants).
     composer_menu_open: Option<egui::Pos2>,
@@ -560,13 +645,13 @@ pub struct DesktopApp {
     folder_path_dialog: Option<String>,
     /// Native folder picker currently open in the background (see `folder_picker`).
     folder_pick: Option<crate::folder_picker::FolderPicker>,
-    /// Whether the folder being picked should be shared with the agent (the composer's
-    /// "Add a folder for the agent"), as opposed to a plain project folder.
-    folder_pick_for_agent: bool,
+    /// Destination for the active native folder picker (UI-CODE-16).
+    folder_pick_target: FolderPickTarget,
     expanded_events: std::collections::HashSet<String>,
     workspace_pick: Option<String>,
     workspace_menu_open: bool,
     settings_api_key: String,
+    last_exchanged_claude_code: Option<String>,
     new_profile_name: String,
     new_secret_key: String,
     new_secret_value: String,
@@ -601,14 +686,30 @@ pub struct DesktopApp {
     expanded_folders: HashSet<String>,
     collapsed_subagents: HashSet<String>,
     expanded_subagents: HashSet<String>,
-    /// Cached project-folder mtimes (10s TTL): the sidebar used to stat every project
-    /// directory on every single frame, which stutters with many projects.
+    /// Cached project-folder mtimes (120s TTL, fetched asynchronously off UI thread - PERF-14).
     dir_mtime_cache: std::collections::HashMap<String, (Instant, String)>,
+    dir_mtime_inflight: HashSet<String>,
+    conversations_version: u64,
+    cached_project_groups: Option<(u64, Vec<(String, String, Vec<Conversation>, String)>)>,
+    cached_history_key: (u64, String, String, String),
+    cached_history_list: Vec<Conversation>,
+    /// Cached customize disk reads (TTL 5 s + invalidation on mutation - PERF-12).
+    mcp_config_cache: Option<(Instant, crate::mcp::McpConfig)>,
+    plugins_folder_cache: Option<(Instant, Vec<String>)>,
+    extensions_folder_cache: Option<(Instant, Vec<String>)>,
+    /// Anti-spam cooldown for `create_conversation` (UI-CODE-09).
+    last_conversation_created_at: Option<Instant>,
 
     /// File Explorer (`RightPanelTab::Files`) state:
     explorer_current_dir: String,
     expanded_explorer_dirs: HashSet<String>,
     explorer_filter: String,
+    explorer_filter_dirty_at: Option<Instant>,
+    explorer_tree_cache: Option<Result<Vec<ExplorerEntry>, String>>,
+    explorer_tree_key: Option<ExplorerTreeKey>,
+    explorer_tree_inflight_key: Option<ExplorerTreeKey>,
+    explorer_refresh_nonce: u64,
+    explorer_upload_picking: bool,
     explorer_preview: Option<ExplorerPreview>,
     explorer_drag_source: Option<String>,
     explorer_new_item_mode: Option<(bool, String)>,
@@ -806,8 +907,6 @@ fn collect_git_branches_blocking(
 
 impl DesktopApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        store::ensure_initialized();
-        crate::updater::cleanup_old_exe_backups();
         theme::install(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
         let prefs = Prefs::load();
@@ -827,7 +926,7 @@ impl DesktopApp {
             backend: Backend::Connecting,
             conversations: Vec::new(),
             workspaces: Vec::new(),
-            loading: false,
+            loading: true,
             composer: String::new(),
             is_creating: false,
             selected_workspace: None,
@@ -857,7 +956,7 @@ impl DesktopApp {
             events_obs_count: 0,
             events_error: None,
             chat_input: String::new(),
-            chat_drafts: store::load_chat_drafts(),
+            chat_drafts: std::collections::HashMap::new(),
             sending: false,
             llm,
             engines: std::collections::HashMap::new(),
@@ -898,6 +997,9 @@ impl DesktopApp {
             live_audio_level: 0.0,
             live_cancel: Arc::new(AtomicBool::new(false)),
             live_skip_turn: Arc::new(AtomicBool::new(false)),
+            live_tts_cancel: None,
+            live_tts_gen: 0,
+            live_tts_playing: false,
             live_turns: Vec::new(),
             live_pending_user: None,
             live_error: None,
@@ -922,8 +1024,12 @@ impl DesktopApp {
             btw_loading: false,
             btw_question: String::new(),
             btw_answer: None,
+            btw_cancel: None,
+            btw_gen: 0,
             stream_started_at: std::collections::HashMap::new(),
             stream_char_counts: std::collections::HashMap::new(),
+            stream_text_chars: std::collections::HashMap::new(),
+            stream_reasoning_chars: std::collections::HashMap::new(),
             stream_rate_samples: std::collections::HashMap::new(),
             live_tokens_per_sec: None,
             last_tokens_per_sec: 0.0,
@@ -934,6 +1040,7 @@ impl DesktopApp {
             workspace_pick: None,
             workspace_menu_open: false,
             settings_api_key: String::new(),
+            last_exchanged_claude_code: None,
             settings_provider: String::new(),
             settings_model: String::new(),
             settings_base_url: String::new(),
@@ -974,9 +1081,24 @@ impl DesktopApp {
             collapsed_subagents: HashSet::new(),
             expanded_subagents: HashSet::new(),
             dir_mtime_cache: std::collections::HashMap::new(),
+            dir_mtime_inflight: HashSet::new(),
+            conversations_version: 1,
+            cached_project_groups: None,
+            cached_history_key: (0, String::new(), String::new(), String::new()),
+            cached_history_list: Vec::new(),
+            mcp_config_cache: None,
+            plugins_folder_cache: None,
+            extensions_folder_cache: None,
+            last_conversation_created_at: None,
             explorer_current_dir: String::new(),
             expanded_explorer_dirs: HashSet::new(),
             explorer_filter: String::new(),
+            explorer_filter_dirty_at: None,
+            explorer_tree_cache: None,
+            explorer_tree_key: None,
+            explorer_tree_inflight_key: None,
+            explorer_refresh_nonce: 0,
+            explorer_upload_picking: false,
             explorer_preview: None,
             explorer_drag_source: None,
             explorer_new_item_mode: None,
@@ -1024,6 +1146,8 @@ impl DesktopApp {
             drag_hovered_project: None,
             queued_prompts: std::collections::HashMap::new(),
             chat_search_open: false,
+            chat_search_focus_req: false,
+            rename_focus_req: false,
             tasks: Vec::new(),
             tasks_collapsed: false,
             pending_question: None,
@@ -1039,12 +1163,17 @@ impl DesktopApp {
             scroll_anchor_active: false,
             chat_search_query: String::new(),
             chat_search_filter_only: false,
+            event_heights: std::collections::HashMap::new(),
+            event_heights_width: 0.0,
+            events_version: 1,
+            cached_search_key: (0, String::new()),
+            cached_search_matches: std::collections::HashSet::new(),
             mode_menu_open: None,
             composer_menu_open: None,
             composer_menu_action: None,
             folder_path_dialog: None,
             folder_pick: None,
-            folder_pick_for_agent: true,
+            folder_pick_target: FolderPickTarget::AgentShare,
             home_draft_model: None,
             flowy: crate::flowy::FlowyWidget::new(),
             show_3d_mascot: std::env::var("MASHFLOW_SHOW_3D_MASCOT").as_deref() == Ok("1"),
@@ -1052,8 +1181,6 @@ impl DesktopApp {
             rx,
         };
         app.start_initial();
-        // Restore the Home prompt that was typed but never sent before the last close.
-        app.composer = app.chat_drafts.remove(HOME_DRAFT_KEY).unwrap_or_default();
         match std::env::var("AGENT_CANVAS_OPEN_SCREEN").as_deref() {
             Ok("customize") => app.screen = Screen::Customize,
             Ok("history") => app.screen = Screen::History,
@@ -1432,8 +1559,108 @@ impl DesktopApp {
         }
     }
 
-    fn save_prefs(&self) {
+    pub(super) fn bump_conversations_version(&mut self) {
+        self.conversations_version = self.conversations_version.wrapping_add(1);
+        self.cached_project_groups = None;
+    }
+
+    pub(super) fn invalidate_customize_cache(&mut self) {
+        self.mcp_config_cache = None;
+        self.plugins_folder_cache = None;
+        self.extensions_folder_cache = None;
+    }
+
+    pub(super) fn cached_mcp_config(&mut self) -> crate::mcp::McpConfig {
+        if let Some((at, ref cfg)) = self.mcp_config_cache {
+            if at.elapsed() < Duration::from_secs(5) {
+                return cfg.clone();
+            }
+        }
+        let cfg = crate::mcp::McpConfig::load_with_plugins(&self.prefs.disabled_plugins);
+        self.mcp_config_cache = Some((Instant::now(), cfg.clone()));
+        cfg
+    }
+
+    pub(super) fn cached_installed_plugins(&mut self) -> Vec<String> {
+        if let Some((at, ref list)) = self.plugins_folder_cache {
+            if at.elapsed() < Duration::from_secs(5) {
+                return list.clone();
+            }
+        }
+        let list = store::installed_folder("plugins");
+        self.plugins_folder_cache = Some((Instant::now(), list.clone()));
+        list
+    }
+
+    pub(super) fn cached_installed_extensions(&mut self) -> Vec<String> {
+        if let Some((at, ref list)) = self.extensions_folder_cache {
+            if at.elapsed() < Duration::from_secs(5) {
+                return list.clone();
+            }
+        }
+        let list = store::installed_folder("extensions");
+        self.extensions_folder_cache = Some((Instant::now(), list.clone()));
+        list
+    }
+
+    pub(super) fn cancel_btw(&mut self) {
+        if let Some(cancel) = self.btw_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.btw_gen = self.btw_gen.wrapping_add(1);
+        self.btw_loading = false;
+    }
+
+    pub(super) fn stop_live_tts(&mut self) {
+        if let Some(cancel) = self.live_tts_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.live_tts_gen = self.live_tts_gen.wrapping_add(1);
+        self.live_tts_playing = false;
+    }
+
+    pub(super) fn stop_live_mode(&mut self) {
+        self.live_cancel.store(true, Ordering::Relaxed);
+        self.live_running = false;
+        self.live_phase = crate::speech::LiveVoicePhase::Idle;
+        self.live_audio_level = 0.0;
+        self.stop_live_tts();
+    }
+
+    pub(super) fn spawn_revert_single_file(
+        &mut self,
+        conv_id: String,
+        workspace: String,
+        file_path: String,
+        action_id: Option<String>,
+    ) {
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let ws_opt = (!workspace.trim().is_empty()).then_some(workspace.as_str());
+            let result = store::revert_single_file(
+                &conv_id,
+                ws_opt,
+                &file_path,
+                action_id.as_deref(),
+            );
+            deliver(&tx, &ctx, Msg::FileReverted { file_path, result });
+        });
+    }
+
+    pub(super) fn spawn_fork_conversation(&mut self, conv_id: String, up_to_event_id: String) {
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let result = store::fork_conversation(&conv_id, &up_to_event_id);
+            deliver(&tx, &ctx, Msg::ConversationForked(result));
+        });
+    }
+
+    fn save_prefs(&mut self) {
         self.prefs.save();
+        self.bump_conversations_version();
+        self.invalidate_customize_cache();
     }
 
     /// Opens/closes the right side panel (Browser & Tools).
@@ -1569,6 +1796,7 @@ impl DesktopApp {
         }
         list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         self.workspaces = list;
+        self.bump_conversations_version();
     }
 
     fn add_project_folder(&mut self, raw_path: &str) {
@@ -2219,6 +2447,11 @@ impl DesktopApp {
         if code.is_empty() {
             return;
         }
+        // UI-CODE-14: Prevent duplicate OAuth code exchange when both `changed()` and `lost_focus()` fire.
+        if self.last_exchanged_claude_code.as_deref() == Some(code.as_str()) {
+            return;
+        }
+        self.last_exchanged_claude_code = Some(code.clone());
         crate::providers::cancel_pending_oauth();
         self.oauth_in_progress_for = Some("claude".to_string());
         self.toast(
@@ -2243,21 +2476,126 @@ impl DesktopApp {
         });
     }
 
+    /// PERF-07: Offloads all blocking cold-start disk I/O (legacy migration, conversation list,
+    /// model backfill, crash-recovery preparation) to a background thread so Frame 1 renders in < 100 ms.
     fn start_initial(&mut self) {
-        self.conversations = crate::store::list_conversations();
+        self.loading = true;
+        self.backend = Backend::Connecting;
+
+        // Spawn network preloads immediately in parallel without waiting on disk scan
+        if self.updater.auto_check {
+            self.trigger_update_check(false);
+        }
+        {
+            let tx = self.tx.clone();
+            let ctx = self.ctx.clone();
+            std::thread::spawn(move || {
+                let res = crate::llm::fetch_public_catalog_all_providers();
+                deliver(&tx, &ctx, Msg::PublicCatalogFetched(res));
+            });
+        }
+        let active_p = self.llm.active.clone();
+        self.refresh_provider_models(&active_p, true);
+        for p in crate::providers::PROVIDERS {
+            if p.id != active_p && self.llm.api_key_for(p.id).is_some() {
+                self.refresh_provider_models(p.id, true);
+            }
+        }
+        if crate::github::is_configured(&self.github) {
+            self.ensure_github_repos_loaded(false);
+        }
+
         let default_spec = self
             .llm
             .format_conversation_model_spec(&self.llm.active, &self.llm.model());
-        for conv in &mut self.conversations {
-            if conv
-                .llm_model
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .is_none()
-            {
-                conv.llm_model = Some(default_spec.clone());
-                let _ = crate::store::set_conversation_model(&conv.id, &default_spec);
+        let github_configured = crate::github::is_configured(&self.github);
+        let github_repos = self.github.repos.clone();
+        let should_resume = self.screenshot_path.is_none()
+            && self.prefs.auto_resume_interrupted
+            && (self.llm.api_key().is_some() || crate::providers::is_local_provider(&self.llm.active));
+        let prefs_snapshot = self.prefs.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+
+        std::thread::spawn(move || {
+            store::ensure_initialized();
+            crate::updater::cleanup_old_exe_backups();
+            let chat_drafts = store::load_chat_drafts();
+            let mut conversations = crate::store::list_conversations();
+            for conv in &mut conversations {
+                if conv
+                    .llm_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+                {
+                    conv.llm_model = Some(default_spec.clone());
+                    let _ = crate::store::set_conversation_model(&conv.id, &default_spec);
+                }
+            }
+            let migrated_conversations = crate::store::take_migrated_conversations();
+            let empty_github_repos: Vec<(String, String)> = if github_configured {
+                github_repos
+                    .iter()
+                    .filter(|r| {
+                        let p = std::path::Path::new(&r.local_path);
+                        p.is_dir() && !crate::github::dir_has_project_files(p)
+                    })
+                    .map(|r| (r.full_name.clone(), r.default_branch.clone()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut crash_recovery_ready: Vec<(String, String, Option<String>)> = Vec::new();
+            if should_resume {
+                let mut interrupted: Vec<(String, String, Option<String>, String)> = conversations
+                    .iter()
+                    .filter(|c| {
+                        matches!(
+                            c.execution_status.as_deref(),
+                            Some("running" | "interrupted")
+                        )
+                    })
+                    .map(|c| {
+                        (
+                            c.id.clone(),
+                            c.title.clone(),
+                            c.normalized_workspace(),
+                            c.updated_at.clone(),
+                        )
+                    })
+                    .collect();
+                interrupted.sort_by(|a, b| b.3.cmp(&a.3));
+                for (id, title, ws_opt, _) in interrupted {
+                    if engine::prepare_crash_recovery(&id, &prefs_snapshot).unwrap_or(false) {
+                        crash_recovery_ready.push((id, title, ws_opt));
+                    }
+                }
+            }
+            deliver(
+                &tx,
+                &ctx,
+                Msg::InitialStateLoaded(Box::new(InitialStatePayload {
+                    conversations,
+                    chat_drafts,
+                    migrated_conversations,
+                    empty_github_repos,
+                    crash_recovery_ready,
+                })),
+            );
+        });
+    }
+
+    fn apply_initial_state(&mut self, payload: InitialStatePayload) {
+        self.conversations = payload.conversations;
+        for (k, v) in payload.chat_drafts {
+            if k == HOME_DRAFT_KEY {
+                if self.composer.is_empty() {
+                    self.composer = v;
+                }
+            } else {
+                self.chat_drafts.entry(k).or_insert(v);
             }
         }
         self.sync_workspaces();
@@ -2268,18 +2606,7 @@ impl DesktopApp {
                 .find(|w| std::path::Path::new(&w.path).is_dir());
         }
         if crate::github::is_configured(&self.github) {
-            self.ensure_github_repos_loaded(false);
-            let empty_repos: Vec<(String, String)> = self
-                .github
-                .repos
-                .iter()
-                .filter(|r| {
-                    let p = std::path::Path::new(&r.local_path);
-                    p.is_dir() && !crate::github::dir_has_project_files(p)
-                })
-                .map(|r| (r.full_name.clone(), r.default_branch.clone()))
-                .collect();
-            for (full_name, branch) in empty_repos {
+            for (full_name, branch) in payload.empty_github_repos {
                 let owner = full_name
                     .split('/')
                     .next()
@@ -2300,32 +2627,10 @@ impl DesktopApp {
                 });
             }
         }
-        if self.updater.auto_check {
-            self.trigger_update_check(false);
-        }
-        // Preload public model catalog (`openrouter.ai/api/v1/models` + `models.dev/api.json` + `litellm`)
-        // for all providers in a single background task, plus direct `/v1/models` for configured keys
-        {
-            let tx = self.tx.clone();
-            let ctx = self.ctx.clone();
-            std::thread::spawn(move || {
-                let res = crate::llm::fetch_public_catalog_all_providers();
-                deliver(&tx, &ctx, Msg::PublicCatalogFetched(res));
-            });
-        }
-        let active_p = self.llm.active.clone();
-        self.refresh_provider_models(&active_p, true);
-        for p in crate::providers::PROVIDERS {
-            if p.id != active_p && self.llm.api_key_for(p.id).is_some() {
-                self.refresh_provider_models(p.id, true);
-            }
-        }
         self.backend = Backend::Local;
         self.loading = false;
-        // The rename `.MashNey` -> `.MashFlow` merges the old folder on every launch. Tell the
-        // user how many conversations were recovered instead of silently showing a new list.
-        let recovered = crate::store::take_migrated_conversations();
-        if recovered > 0 {
+        if payload.migrated_conversations > 0 {
+            let recovered = payload.migrated_conversations;
             self.toast(
                 self.tr(
                     &format!("{recovered} conversation(s) restored from the previous version."),
@@ -2352,70 +2657,42 @@ impl DesktopApp {
                 self.show_conversation(id);
             }
         }
-        if self.screenshot_path.is_none() {
-            self.resume_interrupted_conversations();
+        if self.screenshot_path.is_none() && !payload.crash_recovery_ready.is_empty() {
+            self.spawn_prepared_crash_recovery(payload.crash_recovery_ready);
         }
     }
 
-    /// Automatically resumes conversations that were still running when the app closed or crashed.
-    fn resume_interrupted_conversations(&mut self) {
-        if !self.prefs.auto_resume_interrupted {
-            return;
-        }
-        if self.llm.api_key().is_none() && !crate::providers::is_local_provider(&self.llm.active) {
-            return;
-        }
-        let mut interrupted: Vec<(String, String, Option<String>, String)> = self
-            .conversations
-            .iter()
-            .filter(|c| {
-                matches!(
-                    c.execution_status.as_deref(),
-                    Some("running" | "interrupted")
-                ) && !self.engines.contains_key(&c.id)
-            })
-            .map(|c| {
-                (
-                    c.id.clone(),
-                    c.title.clone(),
-                    c.normalized_workspace(),
-                    c.updated_at.clone(),
-                )
-            })
-            .collect();
-        if interrupted.is_empty() {
-            return;
-        }
-        interrupted.sort_by(|a, b| b.3.cmp(&a.3));
-
+    /// Spawns engine loops for conversations already prepared by `prepare_crash_recovery` on the init worker.
+    fn spawn_prepared_crash_recovery(&mut self, ready: Vec<(String, String, Option<String>)>) {
         let mut first_resumed: Option<(String, String)> = None;
-        for (id, title, ws_opt, _) in interrupted {
-            if engine::prepare_crash_recovery(&id, &self.prefs).unwrap_or(false) {
-                let workspace = ws_opt
-                    .map(std::path::PathBuf::from)
-                    .filter(|path| path.is_dir())
-                    .unwrap_or_else(|| store::vm_sandbox_dir(&id));
-                let cancel = Arc::new(AtomicBool::new(false));
-                self.engines.insert(id.clone(), cancel.clone());
-                if let Some(conversation) = self.conversations.iter_mut().find(|c| c.id == id) {
-                    conversation.execution_status = Some("running".into());
-                }
-                let conv_llm = self.llm_for_conversation(&id);
-                let tx = self.tx.clone();
-                let ctx = self.ctx.clone();
-                engine::spawn_with_prefs(
-                    id.clone(),
-                    workspace,
-                    conv_llm,
-                    self.prefs.clone(),
-                    cancel,
-                    move |msg| {
-                        deliver(&tx, &ctx, Msg::Engine(msg));
-                    },
-                );
-                if first_resumed.is_none() {
-                    first_resumed = Some((id, title));
-                }
+        for (id, title, ws_opt) in ready {
+            if self.engines.contains_key(&id) {
+                continue;
+            }
+            let workspace = ws_opt
+                .map(std::path::PathBuf::from)
+                .filter(|path| path.is_dir())
+                .unwrap_or_else(|| store::vm_sandbox_dir(&id));
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.engines.insert(id.clone(), cancel.clone());
+            if let Some(conversation) = self.conversations.iter_mut().find(|c| c.id == id) {
+                conversation.execution_status = Some("running".into());
+            }
+            let conv_llm = self.llm_for_conversation(&id);
+            let tx = self.tx.clone();
+            let ctx = self.ctx.clone();
+            engine::spawn_with_prefs(
+                id.clone(),
+                workspace,
+                conv_llm,
+                self.prefs.clone(),
+                cancel,
+                move |msg| {
+                    deliver(&tx, &ctx, Msg::Engine(msg));
+                },
+            );
+            if first_resumed.is_none() {
+                first_resumed = Some((id, title));
             }
         }
         if let Some((id, title)) = first_resumed {
@@ -2513,10 +2790,32 @@ impl DesktopApp {
         Some(self.active_conversation_provider_and_model().1)
     }
 
+    /// UI-CODE-09: Returns true if a new conversation may be created (not already creating and
+    /// outside the 400 ms anti-spam cooldown window).
+    pub(crate) fn can_create_conversation(
+        is_creating: bool,
+        last_created: Option<Instant>,
+        now: Instant,
+    ) -> bool {
+        if is_creating {
+            return false;
+        }
+        if let Some(prev) = last_created {
+            if now.saturating_duration_since(prev) < Duration::from_millis(400) {
+                return false;
+            }
+        }
+        true
+    }
+
     fn create_conversation(&mut self, query: Option<String>, working_dir: Option<String>) {
-        if self.is_creating {
+        let now = Instant::now();
+        if !Self::can_create_conversation(self.is_creating, self.last_conversation_created_at, now)
+        {
             return;
         }
+        self.is_creating = true;
+        self.last_conversation_created_at = Some(now);
         let working_dir = working_dir
             .map(|w| crate::model::normalize_workspace_path(&w))
             .filter(|w| !w.is_empty());
@@ -2558,6 +2857,7 @@ impl DesktopApp {
             }
             Err(error) => self.toast(error.to_string(), true),
         }
+        self.is_creating = false;
     }
 
     /// Runs a composer "+" menu choice outside of the menu's paint closure.
@@ -2575,7 +2875,7 @@ impl DesktopApp {
                 // The Explorer window is opened on a worker thread: calling the blocking
                 // dialog from inside `update()` deadlocked the winit message loop, so the
                 // picker never showed up and the button looked dead.
-                self.open_folder_picker(ctx, true);
+                self.open_folder_picker(ctx, FolderPickTarget::AgentShare);
             }
         }
     }
@@ -2583,22 +2883,25 @@ impl DesktopApp {
     /// Opens the native "select a folder" window without blocking the UI.
     ///
     /// The result is collected by `poll_folder_picker` on a later frame.
-    fn open_folder_picker(&mut self, ctx: &egui::Context, for_agent: bool) {
+    pub(super) fn open_folder_picker(&mut self, ctx: &egui::Context, target: FolderPickTarget) {
         if self.folder_pick.is_some() {
             return;
         }
-        let title = if for_agent {
-            self.tr(
+        let title = match target {
+            FolderPickTarget::AgentShare => self.tr(
                 "Choose a folder to share with the agent",
                 "Choisir un dossier à partager avec l'agent",
-            )
-        } else {
-            self.tr("Choose a folder", "Choisir un dossier")
+            ),
+            FolderPickTarget::GitHubRepoLocalPath => self.tr(
+                "Choose a local folder for the GitHub repository",
+                "Choisir le dossier local du dépôt GitHub",
+            ),
+            FolderPickTarget::Workspace => self.tr("Choose a folder", "Choisir un dossier"),
         };
         // Hand the focus back to the app first so the picker opens above it instead of
         // being hidden behind a window the OS still considers "modal".
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        self.folder_pick_for_agent = for_agent;
+        self.folder_pick_target = target;
         self.folder_pick = Some(crate::folder_picker::FolderPicker::spawn(title));
         ctx.request_repaint();
     }
@@ -2614,26 +2917,28 @@ impl DesktopApp {
             return;
         };
         self.folder_pick = None;
-        let for_agent = self.folder_pick_for_agent;
+        let target = self.folder_pick_target;
         match result {
             Some(path) if std::path::Path::new(&path).is_dir() => {
                 let path = std::path::PathBuf::from(path);
-                if for_agent {
-                    self.add_folder_to_conversation(path);
-                } else {
-                    let norm = crate::model::normalize_workspace_path(&path.to_string_lossy());
-                    self.add_project_folder(&norm);
-                    self.workspace_pick = Some(norm.clone());
-                    self.selected_workspace = Some(Workspace {
-                        id: norm.clone(),
-                        name: crate::model::workspace_label(&norm),
-                        path: norm.clone(),
-                        parent_path: None,
-                    });
-                    if matches!(self.screen, Screen::Settings)
-                        && self.github_local_path.trim().is_empty()
-                    {
+                match target {
+                    FolderPickTarget::AgentShare => {
+                        self.add_folder_to_conversation(path);
+                    }
+                    FolderPickTarget::GitHubRepoLocalPath => {
+                        let norm = crate::model::normalize_workspace_path(&path.to_string_lossy());
                         self.github_local_path = norm;
+                    }
+                    FolderPickTarget::Workspace => {
+                        let norm = crate::model::normalize_workspace_path(&path.to_string_lossy());
+                        self.add_project_folder(&norm);
+                        self.workspace_pick = Some(norm.clone());
+                        self.selected_workspace = Some(Workspace {
+                            id: norm.clone(),
+                            name: crate::model::workspace_label(&norm),
+                            path: norm,
+                            parent_path: None,
+                        });
                     }
                 }
             }
@@ -2651,7 +2956,7 @@ impl DesktopApp {
             // Cancelled, or the native dialog is unavailable: always offer the manual entry
             // so the feature can never be a dead end.
             None => {
-                if for_agent {
+                if target == FolderPickTarget::AgentShare {
                     self.folder_path_dialog = Some(String::new());
                 }
             }
@@ -2783,6 +3088,7 @@ impl DesktopApp {
                 if let Some(conversation) = self.conversations.iter_mut().find(|c| c.id == id) {
                     conversation.title = title.trim().to_string();
                 }
+                self.bump_conversations_version();
             }
             Err(error) => self.toast(error.to_string(), true),
         }
@@ -2807,6 +3113,8 @@ impl DesktopApp {
         self.stream_reasonings.remove(&id);
         self.stream_started_at.remove(&id);
         self.stream_char_counts.remove(&id);
+        self.stream_text_chars.remove(&id);
+        self.stream_reasoning_chars.remove(&id);
         if matches!(&self.screen, Screen::Conversation(curr) if curr == &id) {
             self.stream_text.clear();
             self.stream_reasoning.clear();
@@ -2815,6 +3123,7 @@ impl DesktopApp {
         if let Some(conversation) = self.conversations.iter_mut().find(|c| c.id == id) {
             conversation.execution_status = Some("paused".into());
         }
+        self.bump_conversations_version();
         self.pull_new_events(&id);
     }
 
@@ -2837,6 +3146,7 @@ impl DesktopApp {
         let previous = self.screen.clone();
         let same_conversation = matches!(&previous, Screen::Conversation(prev) if prev == &id);
         if !same_conversation {
+            self.event_heights.clear();
             self.screen_anim_start = Instant::now();
             if previous == Screen::Home {
                 self.composer_morph_from = self.last_composer_rect.map(|r| (r, Instant::now()));
@@ -2978,6 +3288,7 @@ impl DesktopApp {
             } else {
                 self.conversations.insert(0, fresh);
             }
+            self.bump_conversations_version();
         }
     }
 
@@ -3223,12 +3534,12 @@ impl DesktopApp {
         });
     }
 
-    /// Appends the text of a picked file to the composer.
-    fn cache_texture(&mut self, key: String, texture: egui::TextureHandle) {
-        self.image_cache.insert(key.clone(), texture);
+    /// PERF-04: Bounded LRU texture cache (`MAX_TEXTURES = 64`) storing `Loading`, `Ready`, or `Failed`.
+    pub(super) fn cache_texture_entry(&mut self, key: String, entry: TextureEntry) {
+        self.image_cache.insert(key.clone(), entry);
         self.image_order.retain(|existing| existing != &key);
         self.image_order.push_back(key);
-        const MAX_TEXTURES: usize = 12;
+        const MAX_TEXTURES: usize = 64;
         while self.image_order.len() > MAX_TEXTURES {
             if let Some(oldest) = self.image_order.pop_front() {
                 self.image_cache.remove(&oldest);
@@ -3236,27 +3547,59 @@ impl DesktopApp {
         }
     }
 
-    fn touch_texture(&mut self, key: &str) {
+    pub(super) fn cache_texture(&mut self, key: String, texture: egui::TextureHandle) {
+        self.cache_texture_entry(key, TextureEntry::Ready(texture));
+    }
+
+    pub(super) fn touch_texture(&mut self, key: &str) {
         if self.image_cache.contains_key(key) {
             self.image_order.retain(|existing| existing != key);
             self.image_order.push_back(key.to_string());
         }
     }
-    fn texture_for(&mut self, ctx: &egui::Context, path: &str) -> Option<egui::TextureHandle> {
-        if let Some(texture) = self.image_cache.get(path) {
-            let texture = texture.clone();
-            self.touch_texture(path);
-            return Some(texture);
+
+    /// PERF-04: Non-blocking image texture loader. Returns the cached `TextureHandle` immediately
+    /// if ready, or spawns a background decode + resize (max 1024 px) worker on first request.
+    /// Failed paths are negatively cached (`TextureEntry::Failed`) to avoid repeated disk reads.
+    pub(super) fn texture_for(
+        &mut self,
+        _ctx: &egui::Context,
+        path: &str,
+    ) -> Option<egui::TextureHandle> {
+        match self.image_cache.get(path) {
+            Some(TextureEntry::Ready(texture)) => {
+                let texture = texture.clone();
+                self.touch_texture(path);
+                return Some(texture);
+            }
+            Some(TextureEntry::Loading) | Some(TextureEntry::Failed) => {
+                return None;
+            }
+            None => {}
         }
-        let image = image::open(path).ok()?;
-        let rgba = image.to_rgba8();
-        let size = [rgba.width() as usize, rgba.height() as usize];
-        let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-        let texture = ctx.load_texture(path, color, egui::TextureOptions::LINEAR);
-        self.cache_texture(path.to_string(), texture.clone());
-        Some(texture)
+        let key = path.to_string();
+        self.cache_texture_entry(key.clone(), TextureEntry::Loading);
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<(usize, usize, Vec<u8>), String> {
+                let img = image::open(&key).map_err(|e| e.to_string())?;
+                let resized = if img.width() > 1024 || img.height() > 1024 {
+                    img.thumbnail(1024, 1024)
+                } else {
+                    img
+                };
+                let rgba = resized.to_rgba8();
+                let w = rgba.width() as usize;
+                let h = rgba.height() as usize;
+                Ok((w, h, rgba.into_raw()))
+            })();
+            deliver(&tx, &ctx, Msg::TextureDecoded { key, result });
+        });
+        None
     }
-    fn copy_image_to_clipboard(&mut self, path: &str) {
+
+    pub(super) fn copy_image_to_clipboard(&mut self, path: &str) {
         let Ok(dyn_img) = image::open(path) else {
             self.toast(
                 self.tr(
@@ -3372,6 +3715,38 @@ impl DesktopApp {
         out.trim().to_string()
     }
 
+    fn spawn_encode_clipboard_rgba(&self, w: u32, h: u32, raw: Vec<u8>) {
+        let dir = self.attachments_dir();
+        let composer_key = self.composer_key();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<String, String> {
+                let buffer = image::RgbaImage::from_raw(w, h, raw)
+                    .ok_or_else(|| "Invalid RGBA image buffer".to_string())?;
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                let name = format!(
+                    "clipboard-{}.png",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0)
+                );
+                let path = dir.join(name);
+                buffer.save(&path).map_err(|e| e.to_string())?;
+                Ok(path.display().to_string())
+            })();
+            deliver(
+                &tx,
+                &ctx,
+                Msg::ClipboardImageSaved {
+                    composer_key,
+                    result,
+                },
+            );
+        });
+    }
+
     fn save_and_attach_color_image(&mut self, color_image: &egui::ColorImage) -> bool {
         let [w, h] = color_image.size;
         if w == 0 || h == 0 {
@@ -3381,41 +3756,8 @@ impl DesktopApp {
         for px in &color_image.pixels {
             raw.extend_from_slice(&px.to_array());
         }
-        let Some(buffer) = image::RgbaImage::from_raw(w as u32, h as u32, raw) else {
-            return false;
-        };
-        let dir = self.attachments_dir();
-        if std::fs::create_dir_all(&dir).is_err() {
-            return false;
-        }
-        let name = format!(
-            "clipboard-{}.png",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0)
-        );
-        let path = dir.join(name);
-        if buffer.save(&path).is_ok() {
-            self.attach_image_path(path.display().to_string());
-            self.toast(
-                self.tr(
-                    "Image pasted from clipboard (Ctrl+V).",
-                    "Image collée depuis le presse-papiers (Ctrl+V).",
-                ),
-                false,
-            );
-            true
-        } else {
-            self.toast(
-                self.tr(
-                    "Could not save the pasted image.",
-                    "Impossible d'enregistrer l'image collée.",
-                ),
-                true,
-            );
-            false
-        }
+        self.spawn_encode_clipboard_rgba(w as u32, h as u32, raw);
+        true
     }
 
     fn paste_clipboard_image(&mut self) -> bool {
@@ -3423,33 +3765,11 @@ impl DesktopApp {
             return false;
         };
         if let Ok(image) = clipboard.get_image() {
-            if let Some(buffer) = image::RgbaImage::from_raw(
-                image.width as u32,
-                image.height as u32,
-                image.bytes.into_owned(),
-            ) {
-                let dir = self.attachments_dir();
-                if std::fs::create_dir_all(&dir).is_ok() {
-                    let name = format!(
-                        "clipboard-{}.png",
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_millis())
-                            .unwrap_or(0)
-                    );
-                    let path = dir.join(name);
-                    if buffer.save(&path).is_ok() {
-                        self.attach_image_path(path.display().to_string());
-                        self.toast(
-                            self.tr(
-                                "Image pasted from clipboard (Ctrl+V).",
-                                "Image collée depuis le presse-papiers (Ctrl+V).",
-                            ),
-                            false,
-                        );
-                        return true;
-                    }
-                }
+            let w = image.width as u32;
+            let h = image.height as u32;
+            if w > 0 && h > 0 {
+                self.spawn_encode_clipboard_rgba(w, h, image.bytes.into_owned());
+                return true;
             }
         }
         if let Ok(files) = clipboard.get().file_list() {
@@ -3489,24 +3809,29 @@ impl DesktopApp {
                 return true;
             }
         }
-        // 2. Check if the OS clipboard holds an image alongside the text (e.g. browser "Copy image")
+        // 2. PERF-18: Test `looks_like_image_copy` BEFORE calling `clipboard.get_image()`,
+        // and encode the already-fetched image on a worker thread (never reading twice).
+        let looks_like_image_copy = paste_texts.iter().all(|t| {
+            let s = t.trim();
+            s.is_empty()
+                || s.starts_with("http://")
+                || s.starts_with("https://")
+                || s.starts_with("data:image/")
+                || s.ends_with(".png")
+                || s.ends_with(".jpg")
+                || s.ends_with(".jpeg")
+                || s.ends_with(".webp")
+                || s.ends_with(".gif")
+        });
         if let Ok(mut clipboard) = arboard::Clipboard::new() {
-            if clipboard.get_image().is_ok() {
-                // Only hijack text paste if the clipboard image is accompanied by a URL/empty string or data URI
-                let looks_like_image_copy = paste_texts.iter().all(|t| {
-                    let s = t.trim();
-                    s.is_empty()
-                        || s.starts_with("http://")
-                        || s.starts_with("https://")
-                        || s.starts_with("data:image/")
-                        || s.ends_with(".png")
-                        || s.ends_with(".jpg")
-                        || s.ends_with(".jpeg")
-                        || s.ends_with(".webp")
-                        || s.ends_with(".gif")
-                });
-                if looks_like_image_copy {
-                    return self.paste_clipboard_image();
+            if looks_like_image_copy {
+                if let Ok(image) = clipboard.get_image() {
+                    let w = image.width as u32;
+                    let h = image.height as u32;
+                    if w > 0 && h > 0 {
+                        self.spawn_encode_clipboard_rgba(w, h, image.bytes.into_owned());
+                        return true;
+                    }
                 }
             }
             if let Ok(files) = clipboard.get().file_list() {
@@ -4123,6 +4448,12 @@ impl DesktopApp {
         );
     }
 
+    /// SECU-23: Escapes PowerShell single quotes (`'` -> `''`) and strips `\r`/`\n`
+    /// so notification titles/bodies (including French apostrophes like `l'agent`) are safe.
+    pub(crate) fn sanitize_ps_notification_text(raw: &str) -> String {
+        raw.replace(['\r', '\n'], " ").replace('\'', "''")
+    }
+
     /// Shows an interactive top-right completion notification (clickable to jump to the conversation)
     /// and plays a subtle completion sound on Windows when `sound_notifications` is enabled.
     fn trigger_completion_notification(&mut self, conv_id: &str, conv_title: &str, is_error: bool) {
@@ -4158,8 +4489,10 @@ impl DesktopApp {
         if !self.prefs.sound_notifications {
             return;
         }
-        let os_title = format!("MashFlow — {title}");
-        let os_body = body.replace('\'', " ");
+        // SECU-23: Sanitize single quotes & CR/LF AND pass values via env vars ($env:MASH_TITLE / $env:MASH_BODY)
+        // so untrusted text can never inject PowerShell code.
+        let os_title = Self::sanitize_ps_notification_text(&format!("MashFlow — {title}"));
+        let os_body = Self::sanitize_ps_notification_text(&body);
         std::thread::spawn(move || {
             let _ = (&os_title, &os_body);
             #[cfg(windows)]
@@ -4176,13 +4509,15 @@ try {{ \
   [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
   $t = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); \
   $n = $t.GetElementsByTagName('text'); \
-  $n.Item(0).AppendChild($t.CreateTextNode('{os_title}')) > $null; \
-  $n.Item(1).AppendChild($t.CreateTextNode('{os_body}')) > $null; \
+  $n.Item(0).AppendChild($t.CreateTextNode($env:MASH_TITLE)) > $null; \
+  $n.Item(1).AppendChild($t.CreateTextNode($env:MASH_BODY)) > $null; \
   $toast = [Windows.UI.Notifications.ToastNotification]::new($t); \
   [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Windows PowerShell').Show($toast); \
 }} catch {{}}"
                 );
                 let _ = std::process::Command::new("powershell")
+                    .env("MASH_TITLE", &os_title)
+                    .env("MASH_BODY", &os_body)
                     .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps_script])
                     .creation_flags(0x0800_0000)
                     .spawn();
@@ -4361,9 +4696,10 @@ try {{ \
         {
             self.trigger_update_check(false);
         }
+        // PERF-15: Poll GitHub every 300s (5 min) instead of 20s to eliminate constant background traffic.
         if crate::github::is_configured(&self.github)
             && !self.github_busy
-            && self.github_last_poll.elapsed() > Duration::from_secs(20)
+            && self.github_last_poll.elapsed() > Duration::from_secs(300)
         {
             self.ensure_github_repos_loaded_ex(true, true);
         }
@@ -4383,6 +4719,7 @@ try {{ \
                     }
                     if chunk.is_empty() {
                         self.stream_texts.remove(&id);
+                        self.stream_text_chars.remove(&id);
                         self.stream_started_at.remove(&id);
                         self.stream_char_counts.remove(&id);
                         if matches!(&self.screen, Screen::Conversation(curr) if curr == &id) {
@@ -4390,16 +4727,18 @@ try {{ \
                         }
                         continue;
                     }
+                    // PERF-15: O(1) incremental character counting instead of O(N²) full-string recount per chunk.
+                    let chunk_chars = chunk.chars().count();
                     self.stream_texts
                         .entry(id.clone())
                         .or_default()
                         .push_str(&chunk);
-                    let text_len = self.stream_texts.get(&id).map(|s| s.chars().count()).unwrap_or(0);
-                    let reason_len = self
-                        .stream_reasonings
-                        .get(&id)
-                        .map(|s| s.chars().count())
-                        .unwrap_or(0);
+                    let text_len = {
+                        let e = self.stream_text_chars.entry(id.clone()).or_insert(0);
+                        *e += chunk_chars;
+                        *e
+                    };
+                    let reason_len = self.stream_reasoning_chars.get(&id).copied().unwrap_or(0);
                     let total_chars = text_len + reason_len;
                     self.stream_char_counts.insert(id.clone(), total_chars);
                     self.update_stream_rate(&id, total_chars);
@@ -4419,6 +4758,7 @@ try {{ \
                     }
                     if chunk.is_empty() {
                         self.stream_reasonings.remove(&id);
+                        self.stream_reasoning_chars.remove(&id);
                         if matches!(&self.screen, Screen::Conversation(curr) if curr == &id) {
                             self.stream_reasoning.clear();
                             self.live_reasoning_expanded = false;
@@ -4428,16 +4768,17 @@ try {{ \
                         }
                         continue;
                     }
+                    let chunk_chars = chunk.chars().count();
                     self.stream_reasonings
                         .entry(id.clone())
                         .or_default()
                         .push_str(&chunk);
-                    let stream_len = self.stream_texts.get(&id).map(|s| s.chars().count()).unwrap_or(0);
-                    let reason_len = self
-                        .stream_reasonings
-                        .get(&id)
-                        .map(|s| s.chars().count())
-                        .unwrap_or(0);
+                    let reason_len = {
+                        let e = self.stream_reasoning_chars.entry(id.clone()).or_insert(0);
+                        *e += chunk_chars;
+                        *e
+                    };
+                    let stream_len = self.stream_text_chars.get(&id).copied().unwrap_or(0);
                     let total_chars = stream_len + reason_len;
                     self.stream_char_counts.insert(id.clone(), total_chars);
                     self.update_stream_rate(&id, total_chars);
@@ -4827,11 +5168,111 @@ try {{ \
                         Err(err) => self.toast(err, true),
                     }
                 }
-                Msg::BtwAnswer(result) => {
-                    self.btw_loading = false;
-                    self.btw_open = true;
-                    self.btw_answer = Some(result);
+                Msg::BtwAnswer { generation, result } => {
+                    if generation == self.btw_gen {
+                        self.btw_loading = false;
+                        self.btw_cancel = None;
+                        self.btw_open = true;
+                        self.btw_answer = Some(result);
+                    }
                 }
+                Msg::LiveTtsFinished(generation) => {
+                    if generation == self.live_tts_gen {
+                        self.live_tts_playing = false;
+                        self.live_tts_cancel = None;
+                    }
+                }
+                Msg::InitialStateLoaded(payload) => {
+                    self.apply_initial_state(*payload);
+                }
+                Msg::ExplorerTreeLoaded { key, result } => {
+                    if self.explorer_tree_inflight_key.as_ref() == Some(&key) {
+                        self.explorer_tree_inflight_key = None;
+                    }
+                    self.explorer_tree_key = Some(key);
+                    self.explorer_tree_cache = Some(result);
+                }
+                Msg::TextureDecoded { key, result } => match result {
+                    Ok((w, h, rgba)) => {
+                        let color = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+                        let tex = self
+                            .ctx
+                            .load_texture(&key, color, egui::TextureOptions::LINEAR);
+                        self.cache_texture_entry(key, TextureEntry::Ready(tex));
+                    }
+                    Err(_) => {
+                        self.cache_texture_entry(key, TextureEntry::Failed);
+                    }
+                },
+                Msg::DirMtimesLoaded(items) => {
+                    let now = Instant::now();
+                    let mut changed = false;
+                    for (path, ts) in items {
+                        self.dir_mtime_inflight.remove(&path);
+                        let prev = self.dir_mtime_cache.get(&path).map(|(_, s)| s.as_str());
+                        if prev != Some(ts.as_str()) {
+                            changed = true;
+                        }
+                        self.dir_mtime_cache.insert(path, (now, ts));
+                    }
+                    if changed {
+                        self.bump_conversations_version();
+                    }
+                }
+                Msg::FileReverted { file_path, result } => match result {
+                    Ok(action) => {
+                        self.toast(
+                            self.tr(
+                                &format!("Reverted {file_path} ({action})."),
+                                &format!("{file_path} restauré ({action})."),
+                            ),
+                            false,
+                        );
+                        self.refresh_git();
+                        self.explorer_refresh_nonce = self.explorer_refresh_nonce.wrapping_add(1);
+                    }
+                    Err(err) => self.toast(err, true),
+                },
+                Msg::ConversationForked(result) => match result {
+                    Ok(forked) => {
+                        let fid = forked.id.clone();
+                        self.conversations.insert(0, forked);
+                        self.sync_workspaces();
+                        self.show_conversation(fid);
+                        self.toast(
+                            self.tr("Branched conversation created.", "Branche créée."),
+                            false,
+                        );
+                    }
+                    Err(err) => self.toast(err, true),
+                },
+                Msg::ClipboardImageSaved {
+                    composer_key,
+                    result,
+                } => match result {
+                    Ok(path) => {
+                        let list = self.composer_images.entry(composer_key).or_default();
+                        if !list.contains(&path) {
+                            list.push(path);
+                        }
+                        self.toast(
+                            self.tr(
+                                "Image pasted from clipboard (Ctrl+V).",
+                                "Image collée depuis le presse-papiers (Ctrl+V).",
+                            ),
+                            false,
+                        );
+                    }
+                    Err(_) => {
+                        self.toast(
+                            self.tr(
+                                "Could not save the pasted image.",
+                                "Impossible d'enregistrer l'image collée.",
+                            ),
+                            true,
+                        );
+                    }
+                },
                 Msg::FilesPickedForComposer(paths) => {
                     if !paths.is_empty() {
                         self.attach_paths(paths);
@@ -5085,6 +5526,7 @@ try {{ \
                     cur_dir,
                     files,
                 } => {
+                    self.explorer_upload_picking = false;
                     if !files.is_empty() {
                         match import_files_to_workspace_dir(
                             &root_path,
@@ -5094,6 +5536,8 @@ try {{ \
                         ) {
                             Ok(rels) => {
                                 self.explorer_error = None;
+                                self.explorer_refresh_nonce =
+                                    self.explorer_refresh_nonce.wrapping_add(1);
                                 if let Some(last) = rels.last() {
                                     self.open_explorer_preview(&root_path, last);
                                 }
@@ -5123,6 +5567,8 @@ try {{ \
                     self.stream_reasonings.remove(&id);
                     self.stream_started_at.remove(&id);
                     self.stream_char_counts.remove(&id);
+                    self.stream_text_chars.remove(&id);
+                    self.stream_reasoning_chars.remove(&id);
                     self.stream_rate_samples.remove(&id);
                     self.live_tokens_per_sec = None;
                     if matches!(&self.screen, Screen::Conversation(curr) if curr == &id) {
@@ -5201,27 +5647,56 @@ try {{ \
             .collect()
     }
 
-    /// Modification time of a project folder, memoized for 120s so the sidebar does not
-    /// hit the filesystem on every frame.
-    fn dir_mtime(&mut self, path: &str) -> String {
+    /// PERF-14: Returns the cached modification time of a project folder without blocking the UI.
+    /// Any stale/missing paths are batched into a single background `std::fs::metadata` worker.
+    fn dir_mtime_cached_or_queue(&mut self, path: &str, pending_fetch: &mut Vec<String>) -> String {
         if let Some((computed_at, ts)) = self.dir_mtime_cache.get(path) {
             if computed_at.elapsed() < Duration::from_secs(120) {
                 return ts.clone();
             }
         }
-        let ts = std::fs::metadata(path)
-            .and_then(|m| m.modified())
-            .ok()
-            .map(|mtime| chrono::DateTime::<chrono::Utc>::from(mtime).to_rfc3339())
-            .unwrap_or_default();
+        if !self.dir_mtime_inflight.contains(path) {
+            self.dir_mtime_inflight.insert(path.to_string());
+            pending_fetch.push(path.to_string());
+        }
         self.dir_mtime_cache
-            .insert(path.to_string(), (Instant::now(), ts.clone()));
-        ts
+            .get(path)
+            .map(|(_, ts)| ts.clone())
+            .unwrap_or_default()
+    }
+
+    fn spawn_dir_mtime_worker(&self, paths: Vec<String>) {
+        if paths.is_empty() {
+            return;
+        }
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let results: Vec<(String, String)> = paths
+                .into_iter()
+                .map(|path| {
+                    let ts = std::fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .map(|mtime| chrono::DateTime::<chrono::Utc>::from(mtime).to_rfc3339())
+                        .unwrap_or_default();
+                    (path, ts)
+                })
+                .collect();
+            deliver(&tx, &ctx, Msg::DirMtimesLoaded(results));
+        });
     }
 
     /// Returns `(group_key, project_name, conversations, project_path)` for all projects,
     /// sorted with the most recently modified/active projects at the top.
+    /// PERF-14: Memoized behind `conversations_version` (invalidated when conversations, prefs,
+    /// workspaces, or async `dir_mtime` results change).
     fn project_groups(&mut self) -> Vec<(String, String, Vec<Conversation>, String)> {
+        if let Some((ver, ref cached)) = self.cached_project_groups {
+            if ver == self.conversations_version {
+                return cached.clone();
+            }
+        }
         let mut map: BTreeMap<String, (String, Vec<Conversation>, String)> = BTreeMap::new();
         for ws in &self.workspaces {
             let norm = crate::model::normalize_workspace_path(&ws.path);
@@ -5242,6 +5717,7 @@ try {{ \
                 entry.1.push(conversation);
             }
         }
+        let mut pending_mtimes: Vec<String> = Vec::new();
         let mut decorated: Vec<(
             String,
             String,
@@ -5258,7 +5734,7 @@ try {{ \
                     .first()
                     .map(|c| c.updated_at.clone())
                     .unwrap_or_default();
-                let fs_ts = self.dir_mtime(&path);
+                let fs_ts = self.dir_mtime_cached_or_queue(&path, &mut pending_mtimes);
                 let recency_ts = if chat_ts >= fs_ts { chat_ts } else { fs_ts };
                 let pin_idx = self
                     .prefs
@@ -5279,16 +5755,76 @@ try {{ \
                 (key, label, list, path, recency_ts, order_idx, pin_idx)
             })
             .collect();
+        self.spawn_dir_mtime_worker(pending_mtimes);
         decorated.sort_by(|a, b| {
             a.6.cmp(&b.6)
                 .then_with(|| b.4.cmp(&a.4))
                 .then_with(|| a.5.cmp(&b.5))
                 .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
         });
-        decorated
+        let out: Vec<(String, String, Vec<Conversation>, String)> = decorated
             .into_iter()
             .map(|(key, label, list, path, _, _, _)| (key, label, list, path))
-            .collect()
+            .collect();
+        self.cached_project_groups = Some((self.conversations_version, out.clone()));
+        out
+    }
+
+    /// PERF-14: Memoized filtered history list keyed by `(conversations_version, query, project, status)`.
+    pub(super) fn filtered_history_conversations(&mut self) -> Vec<Conversation> {
+        let key = (
+            self.conversations_version,
+            self.history_query.clone(),
+            self.history_project_filter.clone(),
+            self.history_status_filter.clone(),
+        );
+        if self.cached_history_key == key {
+            return self.cached_history_list.clone();
+        }
+        let q = self.history_query.trim().to_lowercase();
+        let proj_filter = self.history_project_filter.clone();
+        let status_filter = self.history_status_filter.clone();
+        let mut list: Vec<Conversation> = self
+            .conversations
+            .iter()
+            .filter(|c| c.parent_id.is_none())
+            .filter(|c| {
+                if !q.is_empty() {
+                    let in_title = c.title.to_lowercase().contains(&q);
+                    let in_ws = c
+                        .normalized_workspace()
+                        .map(|w| w.to_lowercase().contains(&q))
+                        .unwrap_or(false);
+                    if !in_title && !in_ws {
+                        return false;
+                    }
+                }
+                if !proj_filter.is_empty() {
+                    let norm = c.normalized_workspace().unwrap_or_default();
+                    if !norm.eq_ignore_ascii_case(&proj_filter) {
+                        return false;
+                    }
+                }
+                match status_filter.as_str() {
+                    "running" => {
+                        self.engines.contains_key(&c.id)
+                            || c.execution_status.as_deref() == Some("running")
+                    }
+                    "finished" => c.execution_status.as_deref() == Some("finished"),
+                    "error" => matches!(
+                        c.execution_status.as_deref(),
+                        Some("error" | "stuck")
+                    ),
+                    "pinned" => self.prefs.pinned.iter().any(|p| p == &c.id),
+                    _ => true,
+                }
+            })
+            .cloned()
+            .collect();
+        list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        self.cached_history_key = key;
+        self.cached_history_list = list.clone();
+        list
     }
 
     /// Returns visible conversations that are not assigned to any project folder.
@@ -5563,6 +6099,28 @@ fn ellipsize(text: &str, max: usize) -> String {
         format!("{}…", text.chars().take(max).collect::<String>())
     }
 }
+/// UI-CODE-02: Paints a clickable modal dimming backdrop at `Order::Middle` (alpha 160).
+/// Returns `true` when the user clicks outside the modal window (on the backdrop).
+pub(super) fn draw_modal_backdrop(ctx: &egui::Context, id: &str) -> bool {
+    let screen_rect = ctx.content_rect();
+    let mut clicked = false;
+    egui::Area::new(egui::Id::new(id))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen_rect.min)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
+            ui.painter().rect_filled(
+                rect,
+                0.0,
+                egui::Color32::from_rgba_unmultiplied(0, 0, 0, 160),
+            );
+            if resp.clicked() {
+                clicked = true;
+            }
+        });
+    clicked
+}
+
 fn menu_row(ui: &mut egui::Ui, label: &str, selected: bool) -> bool {
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
@@ -5727,33 +6285,73 @@ impl eframe::App for DesktopApp {
         self.poll();
         self.refresh_tasks_if_running();
         self.popup_just_opened = false;
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            if let Screen::Conversation(id) = self.screen.clone() {
+        // UI-CODE-01: Global Escape handler in strict Z-index order (popups/menus -> search/btw ->
+        // all modals -> pause running agent ONLY as last resort, NEVER returning early before painting).
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            if self.notifications_open {
+                self.notifications_open = false;
+            } else if self.project_menu_open.is_some() {
+                self.project_menu_open = None;
+                self.project_submenu = None;
+            } else if self.branch_menu_open.is_some() {
+                self.branch_menu_open = None;
+            } else if self.model_menu_open.is_some() {
+                self.model_menu_open = None;
+            } else if self.effort_menu_open.is_some() {
+                self.effort_menu_open = None;
+            } else if self.mode_menu_open.is_some() {
+                self.mode_menu_open = None;
+            } else if self.composer_menu_open.is_some() {
+                self.composer_menu_open = None;
+            } else if self.workspace_menu_open {
+                self.workspace_menu_open = false;
+            } else if self.popup.is_some() {
+                self.popup = None;
+            } else if self.chat_search_open {
+                self.chat_search_open = false;
+                self.chat_search_query.clear();
+            } else if self.btw_open {
+                self.cancel_btw();
+                self.btw_open = false;
+            } else if self.command_menu_open {
+                self.command_menu_open = false;
+            } else if self.onboarding_open {
+                self.onboarding_open = false;
+            } else if self.welcome_modal_open {
+                self.welcome_modal_open = false;
+            } else if self.folder_path_dialog.is_some() {
+                self.folder_path_dialog = None;
+            } else if self.live_mode_open {
+                self.stop_live_mode();
+                self.live_mode_open = false;
+            } else if self.confirm.is_some() {
+                self.confirm = None;
+            } else if self.rename.is_some() {
+                self.rename = None;
+            } else if self.workspace_dialog {
+                self.workspace_dialog = false;
+                self.workspace_menu_open = false;
+            } else if self.plugins_dialog {
+                self.plugins_dialog = false;
+            } else if self.tools_dialog {
+                self.tools_dialog = false;
+            } else if self.speech_help_open {
+                self.speech_help_open = false;
+            } else if self.about_open {
+                self.about_open = false;
+            } else if self.automation_dialog {
+                self.automation_dialog = false;
+            } else if self.skill_dialog_open {
+                self.skill_dialog_open = false;
+            } else if self.github_connect_modal_open {
+                self.github_connect_modal_open = false;
+            } else if let Screen::Conversation(id) = self.screen.clone() {
                 if self.engines.contains_key(&id) {
                     self.pause(id);
                     self.toast(
                         self.tr("Stopping conversation.", "Arrêt de la conversation."),
                         false,
                     );
-                    return;
-                }
-            }
-            if self.notifications_open {
-                self.notifications_open = false;
-            } else if self.project_menu_open.is_some() {
-                self.project_menu_open = None;
-                self.project_submenu = None;
-            } else if self.github_connect_modal_open {
-                self.github_connect_modal_open = false;
-            } else if self.popup.is_some() {
-                self.popup = None;
-            } else if self.workspace_dialog {
-                self.workspace_dialog = false;
-            } else if self.confirm.is_some() {
-                self.confirm = None;
-            } else if let Screen::Conversation(id) = self.screen.clone() {
-                if self.engines.contains_key(&id) {
-                    self.pause(id);
                 }
             }
         }
@@ -6270,6 +6868,55 @@ mod tests {
         ));
         assert!(!crate::model::is_internal_sandbox_workspace(
             "C:\\Users\\rawsq\\Documents\\OpenHands-main"
+        ));
+    }
+
+    #[test]
+    fn powershell_notification_escaping_handles_french_apostrophes_and_newlines() {
+        assert_eq!(
+            DesktopApp::sanitize_ps_notification_text("Question de l'agent en attente"),
+            "Question de l''agent en attente"
+        );
+        assert_eq!(
+            DesktopApp::sanitize_ps_notification_text("Erreur d'exécution\r\nL'agent a échoué"),
+            "Erreur d''exécution  L''agent a échoué"
+        );
+        // Attempted PowerShell quote-break injection stays safely doubled and single-line
+        let payload = "foo'); calc.exe; #\nbar";
+        let sanitized = DesktopApp::sanitize_ps_notification_text(payload);
+        assert!(!sanitized.contains('\n'));
+        assert!(!sanitized.contains('\r'));
+        assert_eq!(sanitized, "foo''); calc.exe; # bar");
+    }
+
+    #[test]
+    fn conversation_create_cooldown_blocks_rapid_spam() {
+        let t0 = Instant::now();
+        // First creation allowed
+        assert!(DesktopApp::can_create_conversation(false, None, t0));
+        // Blocked while is_creating is true
+        assert!(!DesktopApp::can_create_conversation(true, None, t0));
+        // Blocked within 400 ms cooldown after creation
+        assert!(!DesktopApp::can_create_conversation(
+            false,
+            Some(t0),
+            t0 + Duration::from_millis(50)
+        ));
+        assert!(!DesktopApp::can_create_conversation(
+            false,
+            Some(t0),
+            t0 + Duration::from_millis(399)
+        ));
+        // Allowed once 400 ms have elapsed
+        assert!(DesktopApp::can_create_conversation(
+            false,
+            Some(t0),
+            t0 + Duration::from_millis(400)
+        ));
+        assert!(DesktopApp::can_create_conversation(
+            false,
+            Some(t0),
+            t0 + Duration::from_millis(500)
         ));
     }
 }

@@ -9,7 +9,7 @@ impl DesktopApp {
         );
         let toggle_rect = egui::Rect::from_center_size(
             egui::pos2(hdr_rect.right() - 22.0, hdr_rect.center().y),
-            egui::vec2(28.0, 26.0),
+            egui::vec2(28.0, 28.0),
         );
         let toggle_resp = ui
             .interact(
@@ -138,9 +138,6 @@ impl DesktopApp {
                 "Posez une question ou décrivez une modification…",
             );
             let home_font = egui::FontId::proportional(HOME_INPUT_FONT_SIZE);
-            let home_wrap_w = (width - 36.0).max(120.0);
-            let home_text_px =
-                wrapped_text_height(ui, &self.composer, home_font.clone(), home_wrap_w);
             let home_edit = egui::TextEdit::multiline(&mut self.composer)
                 .id(id)
                 .frame(egui::Frame::NONE)
@@ -148,17 +145,15 @@ impl DesktopApp {
                 .desired_rows(3)
                 .desired_width(f32::INFINITY)
                 .font(home_font);
-            if home_text_px > HOME_INPUT_MAX_LINES * HOME_INPUT_LINE_H {
-                egui::ScrollArea::vertical()
-                    .id_salt("home-input-scroll")
-                    .auto_shrink([false, false])
-                    .max_height(HOME_INPUT_MAX_LINES * HOME_INPUT_LINE_H)
-                    .show(ui, |ui| {
-                        ui.add(home_edit);
-                    });
-            } else {
-                ui.add(home_edit);
-            }
+            // UI-CODE-34: Always wrap TextEdit in a constant ScrollArea so crossing max-lines
+            // never changes widget hierarchy or drops text focus/cursor position.
+            egui::ScrollArea::vertical()
+                .id_salt("home-input-scroll")
+                .auto_shrink([false, true])
+                .max_height(HOME_INPUT_MAX_LINES * HOME_INPUT_LINE_H)
+                .show(ui, |ui| {
+                    ui.add(home_edit);
+                });
             ui.add_space(10.0);
             let can_send = (!self.composer.trim().is_empty() || !self.current_images().is_empty())
                 && !self.is_creating;
@@ -166,7 +161,27 @@ impl DesktopApp {
             let (rect, _) =
                 ui.allocate_exact_size(egui::vec2(actions, 30.0), egui::Sense::hover());
 
-            // ── Left controls: `[+]`, `[Model ▾]`, `[Effort : Élevé ▾]` ──
+            // ── Right controls first to reserve exact right_reserved_w (UI-CODE-19) ──
+            let send_rect = egui::Rect::from_center_size(
+                egui::pos2(rect.right() - 15.0, rect.center().y),
+                egui::vec2(30.0, 30.0),
+            );
+            let mic_rect = self.draw_voice_dictation_button(
+                ui,
+                "home-mic-btn",
+                true,
+                egui::pos2(send_rect.left() - 22.0, rect.center().y),
+            );
+            let live_rect = self.draw_live_mode_button(
+                ui,
+                "home-live-btn",
+                mic_rect.left() - 6.0,
+                rect.center().y,
+            );
+            let right_reserved_w = (rect.right() - live_rect.left() + 8.0).max(0.0);
+            let left_limit_x = (rect.right() - right_reserved_w).max(rect.left() + 112.0);
+
+            // ── Left controls: `[+]`, `[Model ▾]`, `[Effort : Élevé ▾]`, `[Enhance]` ──
             let add_rect = egui::Rect::from_center_size(
                 egui::pos2(rect.left() + 14.0, rect.center().y),
                 egui::vec2(28.0, 28.0),
@@ -207,43 +222,44 @@ impl DesktopApp {
             }
             self.draw_composer_plus_menu(ui.ctx(), add_rect);
 
+            let model_left = add_rect.right() + 8.0;
+            let avail_after_add = (left_limit_x - model_left).max(76.0);
+            let model_max_w = if avail_after_add > 240.0 {
+                (avail_after_add - 130.0).clamp(110.0, 220.0)
+            } else {
+                avail_after_add
+            };
             let model_rect = self.draw_model_selector_pill(
                 ui,
                 "home-model-pill",
-                add_rect.right() + 8.0,
+                model_left,
                 rect.center().y,
+                model_max_w,
             );
+            let effort_left = model_rect.right() + 8.0;
+            let effort_avail = (left_limit_x - effort_left).max(0.0);
             let effort_rect = self.draw_effort_selector_pill(
                 ui,
                 "home-effort-pill",
-                model_rect.right() + 8.0,
+                effort_left,
                 rect.center().y,
+                effort_avail,
             );
+            let enhance_left = if effort_rect.width() > 0.0 {
+                effort_rect.right() + 8.0
+            } else {
+                model_rect.right() + 8.0
+            };
+            let enhance_avail = (left_limit_x - enhance_left).max(0.0);
             let _enhance_rect = self.draw_prompt_enhancer_pill(
                 ui,
                 "home-enhance-pill",
                 true,
-                effort_rect.right() + 8.0,
+                enhance_left,
                 rect.center().y,
+                enhance_avail,
             );
 
-            // ── Right controls: Live Mode (`◉ Direct`) + Voice Dictation (`🎤`) + Circular Terracotta `#D97757` `↑` Send button ──
-            let send_rect = egui::Rect::from_center_size(
-                egui::pos2(rect.right() - 15.0, rect.center().y),
-                egui::vec2(30.0, 30.0),
-            );
-            let mic_rect = self.draw_voice_dictation_button(
-                ui,
-                "home-mic-btn",
-                true,
-                egui::pos2(send_rect.left() - 22.0, rect.center().y),
-            );
-            let _live_rect = self.draw_live_mode_button(
-                ui,
-                "home-live-btn",
-                mic_rect.left() - 6.0,
-                rect.center().y,
-            );
             if self.is_creating {
                 theme::spinner(
                     ui.painter(),
@@ -258,11 +274,21 @@ impl DesktopApp {
                     .on_hover_cursor(if can_send {
                         egui::CursorIcon::PointingHand
                     } else {
-                        egui::CursorIcon::Default
+                        egui::CursorIcon::NotAllowed
                     });
-                ui.painter().circle_filled(send_rect.center(), 15.0, GOLD);
+                // UI-CODE-35: Paint disabled Send button visibly distinct when `!can_send`.
+                if can_send {
+                    ui.painter().circle_filled(send_rect.center(), 15.0, GOLD);
+                } else {
+                    ui.painter().circle_filled(send_rect.center(), 15.0, SURFACE_RAISED);
+                    ui.painter().circle_stroke(
+                        send_rect.center(),
+                        15.0,
+                        egui::Stroke::new(1.0, BORDER),
+                    );
+                }
                 let c = send_rect.center();
-                let arrow_stroke = egui::Stroke::new(1.9, BASE);
+                let arrow_stroke = egui::Stroke::new(1.9, if can_send { BASE } else { DIM });
                 ui.painter().line_segment(
                     [egui::pos2(c.x, c.y + 5.0), egui::pos2(c.x, c.y - 5.0)],
                     arrow_stroke,

@@ -1377,15 +1377,23 @@ impl DesktopApp {
         id_salt: &str,
         left_x: f32,
         center_y: f32,
+        max_width: f32,
     ) -> egui::Rect {
         let (active_prov_id, raw_model) = self.active_conversation_provider_and_model();
-        let display_model = ellipsize(&raw_model, 26);
         let font = theme::semibold(12.0);
         let is_open = self.model_menu_open.is_some();
+        let clamped_max = max_width.max(76.0);
+        let display_model = truncate_str_to_px(
+            ui.painter(),
+            &ellipsize(&raw_model, 26),
+            font.clone(),
+            (clamped_max - 50.0).max(24.0),
+        );
         let gal = ui.painter().layout_no_wrap(display_model, font, TEXT);
+        let pill_w = (gal.size().x + 50.0).min(clamped_max);
         let pill_rect = egui::Rect::from_min_size(
             egui::pos2(left_x, center_y - 14.0),
-            egui::vec2(gal.size().x + 50.0, 28.0),
+            egui::vec2(pill_w, 28.0),
         );
         let pill_id = egui::Id::new(id_salt);
         let resp = ui
@@ -1766,7 +1774,11 @@ impl DesktopApp {
         id_salt: &str,
         left_x: f32,
         center_y: f32,
+        max_width: f32,
     ) -> egui::Rect {
+        if max_width < 56.0 {
+            return egui::Rect::from_min_size(egui::pos2(left_x, center_y - 14.0), egui::vec2(0.0, 28.0));
+        }
         let current_effort =
             crate::llm::normalize_reasoning_effort(&self.prefs.reasoning_effort);
         let is_auto = current_effort == "auto";
@@ -1781,12 +1793,18 @@ impl DesktopApp {
         let is_open = self.effort_menu_open.is_some();
         let font = theme::semibold(12.0);
         let text_col = if is_open || is_auto { GOLD } else { TEXT_SOFT };
+        let display_label = truncate_str_to_px(
+            ui.painter(),
+            &effort_label_fr,
+            font.clone(),
+            (max_width - 34.0).max(20.0),
+        );
         let gal = ui
             .painter()
-            .layout_no_wrap(effort_label_fr, font, text_col);
+            .layout_no_wrap(display_label, font, text_col);
         let pill_rect = egui::Rect::from_min_size(
             egui::pos2(left_x, center_y - 14.0),
-            egui::vec2(gal.size().x + 34.0, 28.0),
+            egui::vec2((gal.size().x + 34.0).min(max_width), 28.0),
         );
         let pill_id = egui::Id::new(id_salt);
         let resp = ui
@@ -2005,7 +2023,11 @@ impl DesktopApp {
         is_home: bool,
         left_x: f32,
         center_y: f32,
+        max_width: f32,
     ) -> egui::Rect {
+        if max_width < 56.0 {
+            return egui::Rect::from_min_size(egui::pos2(left_x, center_y - 14.0), egui::vec2(0.0, 28.0));
+        }
         let enhancing = self.is_enhancing(is_home);
         let has_text = if is_home {
             !self.composer.trim().is_empty()
@@ -2025,10 +2047,16 @@ impl DesktopApp {
         } else {
             MUTED
         };
-        let gal = ui.painter().layout_no_wrap(label, font, text_col);
+        let display_label = truncate_str_to_px(
+            ui.painter(),
+            &label,
+            font.clone(),
+            (max_width - 34.0).max(20.0),
+        );
+        let gal = ui.painter().layout_no_wrap(display_label, font, text_col);
         let pill_rect = egui::Rect::from_min_size(
             egui::pos2(left_x, center_y - 14.0),
-            egui::vec2(gal.size().x + 34.0, 28.0),
+            egui::vec2((gal.size().x + 34.0).min(max_width), 28.0),
         );
         let pill_id = egui::Id::new(id_salt);
         let resp = ui
@@ -2568,6 +2596,11 @@ impl DesktopApp {
     }
 
     pub(super) fn run_btw_query(&mut self, question: String) {
+        // UI-CODE-12: Cancel any previous in-flight /btw request before starting a new one.
+        self.cancel_btw();
+        let generation = self.btw_gen;
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.btw_cancel = Some(cancel_flag.clone());
         self.btw_question = question.clone();
         self.btw_loading = true;
         self.btw_answer = None;
@@ -2601,7 +2634,10 @@ impl DesktopApp {
                     deliver(
                         &tx,
                         &ctx,
-                        Msg::BtwAnswer(Err("Clé API manquante dans Paramètres -> Modèle.".into())),
+                        Msg::BtwAnswer {
+                            generation,
+                            result: Err("Clé API manquante dans Paramètres -> Modèle.".into()),
+                        },
                     );
                     return;
                 }
@@ -2620,7 +2656,6 @@ impl DesktopApp {
                 serde_json::json!({"role": "system", "content": sys}),
                 serde_json::json!({"role": "user", "content": user_msg}),
             ];
-            let cancel_flag = AtomicBool::new(false);
             let res = crate::llm::complete_streaming_with_effort(
                 &base_url,
                 &key,
@@ -2632,9 +2667,10 @@ impl DesktopApp {
                 &mut |_| {},
                 &mut |_| {},
             )
-            .map(|r| r.text)
-            .map_err(|e| e);
-            deliver(&tx, &ctx, Msg::BtwAnswer(res));
+            .map(|r| r.text);
+            if !cancel_flag.load(Ordering::Relaxed) {
+                deliver(&tx, &ctx, Msg::BtwAnswer { generation, result: res });
+            }
         });
     }
 
@@ -2655,12 +2691,44 @@ impl DesktopApp {
                                 .color(GOLD),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("✕").clicked() {
+                            if ui
+                                .add(
+                                    egui::Button::new(egui::RichText::new("✕").size(12.0))
+                                        .min_size(egui::vec2(28.0, 28.0)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.cancel_btw();
                                 self.btw_open = false;
+                            }
+                            if self.btw_loading {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(self.tr("Stop", "Arrêter"))
+                                                .size(11.5)
+                                                .color(RED),
+                                        )
+                                        .min_size(egui::vec2(52.0, 28.0)),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    self.cancel_btw();
+                                    self.btw_answer = Some(Err(self.tr(
+                                        "Cancelled.",
+                                        "Annulé.",
+                                    )));
+                                }
                             }
                             if let Some(Ok(ref ans)) = self.btw_answer {
                                 if ui
-                                    .small_button(self.tr("Copy", "Copier"))
+                                    .add(
+                                        egui::Button::new(self.tr("Copy", "Copier"))
+                                            .min_size(egui::vec2(52.0, 28.0)),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .clicked()
                                 {
                                     ui.ctx().copy_text(ans.clone());
@@ -3037,7 +3105,7 @@ impl DesktopApp {
                 // Top-right Notification Bell button + unread badge
                 let bell_rect = egui::Rect::from_center_size(
                     egui::pos2(close.left() - 22.0, y),
-                    egui::vec2(26.0, 24.0),
+                    egui::vec2(28.0, 28.0),
                 );
                 let bell_resp = ui
                     .interact(

@@ -475,7 +475,7 @@ impl DesktopApp {
                 }
                 Action::NewThread(path) => self.create_conversation(None, path),
                 Action::AddProjectFolder => {
-                    self.open_folder_picker(ctx, false);
+                    self.open_folder_picker(ctx, FolderPickTarget::Workspace);
                 }
                 Action::Rename(id) => {
                     let current = self
@@ -486,6 +486,7 @@ impl DesktopApp {
                         .unwrap_or_default();
                     self.rename_text = current.clone();
                     self.rename = Some((id, current));
+                    self.rename_focus_req = true;
                 }
                 Action::TogglePin(id) => self.toggle_pin(id),
                 Action::TogglePinProject(ws) => self.toggle_pin_project(ws),
@@ -520,11 +521,16 @@ impl DesktopApp {
             return;
         }
         let mut open = true;
+        let mut close_clicked = false;
+        if draw_modal_backdrop(ctx, "command-menu-backdrop") {
+            open = false;
+        }
         let mut action: Option<CommandAction> = None;
         egui::Window::new(self.t("COMMAND_MENU$ARIA_LABEL"))
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
+            .order(egui::Order::Foreground)
             .fixed_size([620.0, 420.0])
             .anchor(egui::Align2::CENTER_TOP, [0.0, 90.0])
             .open(&mut open)
@@ -537,18 +543,40 @@ impl DesktopApp {
             .show(ctx, |ui| {
                 let input_id = egui::Id::new("command-input");
                 let placeholder = self.t("COMMAND_MENU$PLACEHOLDER");
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut self.command_query)
-                        .id(input_id)
-                        .frame(egui::Frame::NONE)
-                        .hint_text(egui::RichText::new(placeholder).color(DIM))
-                        .desired_width(f32::INFINITY)
-                        .font(egui::FontId::proportional(16.0)),
-                );
-                if self.command_focus {
-                    response.request_focus();
-                    self.command_focus = false;
-                }
+                ui.horizontal(|ui| {
+                    let input_w = (ui.available_width() - 34.0).max(160.0);
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut self.command_query)
+                            .id(input_id)
+                            .frame(egui::Frame::NONE)
+                            .hint_text(egui::RichText::new(placeholder).color(DIM))
+                            .desired_width(input_w)
+                            .font(egui::FontId::proportional(16.0)),
+                    );
+                    if self.command_focus {
+                        response.request_focus();
+                        self.command_focus = false;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (x_rect, x_resp) =
+                            ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+                        let x_resp = x_resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(self.i18n.t("BUTTON$CLOSE"));
+                        if x_resp.hovered() {
+                            ui.painter().rect_filled(x_rect, 6.0, SURFACE_RAISED);
+                        }
+                        theme::x(
+                            ui.painter(),
+                            x_rect.center(),
+                            8.5,
+                            if x_resp.hovered() { TEXT } else { MUTED },
+                        );
+                        if x_resp.clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                });
                 ui.add_space(8.0);
                 ui.painter().hline(
                     ui.max_rect().x_range(),
@@ -639,7 +667,7 @@ impl DesktopApp {
                         }
                     });
             });
-        if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if !open || close_clicked {
             self.command_menu_open = false;
         }
         if let Some(action) = action {
@@ -670,10 +698,18 @@ impl DesktopApp {
                 self.workspace_pick = self.selected_workspace.as_ref().map(|w| w.path.clone());
             }
             let mut open = true;
+            if draw_modal_backdrop(ctx, "workspace-modal-backdrop") {
+                if self.workspace_menu_open {
+                    self.workspace_menu_open = false;
+                } else {
+                    open = false;
+                }
+            }
             egui::Window::new(self.tr("Open workspace", "Ouvrir l'espace de travail"))
                 .title_bar(false)
                 .collapsible(false)
                 .resizable(false)
+                .order(egui::Order::Foreground)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .frame(egui::Frame::NONE.fill(SURFACE).corner_radius(14.0).inner_margin(20.0))
                 .show(ctx, |ui| {
@@ -732,8 +768,10 @@ impl DesktopApp {
                         MUTED,
                         theme::Chevron::Down,
                     );
+                    let mut just_toggled_menu = false;
                     if field_resp.clicked() {
                         self.workspace_menu_open = !self.workspace_menu_open;
+                        just_toggled_menu = true;
                     }
 
                     let missing = self
@@ -799,9 +837,9 @@ impl DesktopApp {
                     if self.workspace_menu_open {
                         let mut picked: Option<String> = None;
                         let mut add_folder = false;
-                        egui::Area::new(egui::Id::new("workspace-menu"))
+                        let menu_area = egui::Area::new(egui::Id::new("workspace-menu"))
                             .fixed_pos(field.left_bottom() + egui::vec2(0.0, 6.0))
-                            .order(egui::Order::Foreground)
+                            .order(egui::Order::Tooltip)
                             .show(ctx, |ui| {
                                 egui::Frame::popup(ui.style())
                                     .fill(SURFACE)
@@ -828,12 +866,21 @@ impl DesktopApp {
                                         }
                                     });
                             });
+                        let menu_rect = menu_area.response.rect;
+                        let clicked_outside_menu = !just_toggled_menu
+                            && ctx.input(|i| i.pointer.any_pressed())
+                            && ctx.input(|i| {
+                                i.pointer
+                                    .interact_pos()
+                                    .is_some_and(|p| !menu_rect.contains(p) && !field.contains(p))
+                            });
                         if let Some(path) = picked {
                             self.workspace_pick = if path.is_empty() { None } else { Some(path) };
                             self.workspace_menu_open = false;
-                        }
-                        if add_folder {
-                            self.open_folder_picker(ctx, false);
+                        } else if add_folder {
+                            self.open_folder_picker(ctx, FolderPickTarget::Workspace);
+                            self.workspace_menu_open = false;
+                        } else if clicked_outside_menu {
                             self.workspace_menu_open = false;
                         }
                     }
@@ -845,10 +892,16 @@ impl DesktopApp {
         }
         if self.plugins_dialog {
             let mut open = true;
+            if draw_modal_backdrop(ctx, "plugins-modal-backdrop") {
+                open = false;
+            }
+            let cached_plugins = self.cached_installed_plugins();
+            let cached_extensions = self.cached_installed_extensions();
             egui::Window::new(self.tr("Add plugins", "Ajouter des plugins"))
                 .title_bar(false)
                 .collapsible(false)
                 .resizable(false)
+                .order(egui::Order::Foreground)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .frame(egui::Frame::NONE.fill(SURFACE).corner_radius(12.0).inner_margin(16.0).stroke(egui::Stroke::new(1.0, BORDER)))
                 .show(ctx, |ui| {
@@ -878,14 +931,14 @@ impl DesktopApp {
                     ui.add_space(10.0);
                     let query = self.plugin_query.to_lowercase();
                     let mut all_plugins = vec!["github".to_string()];
-                    for p in store::installed_folder("plugins") {
-                        if !all_plugins.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
-                            all_plugins.push(p);
+                    for p in &cached_plugins {
+                        if !all_plugins.iter().any(|x| x.eq_ignore_ascii_case(p)) {
+                            all_plugins.push(p.clone());
                         }
                     }
-                    for e in store::installed_folder("extensions") {
-                        if !all_plugins.iter().any(|x| x.eq_ignore_ascii_case(&e)) {
-                            all_plugins.push(e);
+                    for e in &cached_extensions {
+                        if !all_plugins.iter().any(|x| x.eq_ignore_ascii_case(e)) {
+                            all_plugins.push(e.clone());
                         }
                     }
                     let items: Vec<String> = all_plugins
@@ -905,23 +958,28 @@ impl DesktopApp {
                         });
                         ui.add_space(30.0);
                     } else {
-                        for name in items {
-                            if name == "github" {
-                                let mut checked = self.github.enabled;
-                                if ui.checkbox(&mut checked, "github (GitHub API & Repo Tools)").changed() {
-                                    gh_toggle = Some(checked);
+                        egui::ScrollArea::vertical()
+                            .id_salt("plugins-dialog-scroll")
+                            .max_height(340.0)
+                            .show(ui, |ui| {
+                                for name in items {
+                                    if name == "github" {
+                                        let mut checked = self.github.enabled;
+                                        if ui.checkbox(&mut checked, "github (GitHub API & Repo Tools)").changed() {
+                                            gh_toggle = Some(checked);
+                                        }
+                                    } else {
+                                        let mut checked = !self
+                                            .prefs
+                                            .disabled_plugins
+                                            .iter()
+                                            .any(|p| p.eq_ignore_ascii_case(&name));
+                                        if ui.checkbox(&mut checked, &name).changed() {
+                                            plugin_changes.push((name.clone(), checked));
+                                        }
+                                    }
                                 }
-                            } else {
-                                let mut checked = !self
-                                    .prefs
-                                    .disabled_plugins
-                                    .iter()
-                                    .any(|p| p.eq_ignore_ascii_case(&name));
-                                if ui.checkbox(&mut checked, &name).changed() {
-                                    plugin_changes.push((name.clone(), checked));
-                                }
-                            }
-                        }
+                            });
                     }
                     if let Some(on) = gh_toggle {
                         self.github.enabled = on;
@@ -975,10 +1033,14 @@ impl DesktopApp {
 
         if self.tools_dialog {
             let mut open = true;
+            if draw_modal_backdrop(ctx, "tools-modal-backdrop") {
+                open = false;
+            }
             egui::Window::new(self.tr("Configure tools", "Configurer les outils"))
                 .title_bar(false)
                 .collapsible(false)
                 .resizable(false)
+                .order(egui::Order::Foreground)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .frame(egui::Frame::NONE.fill(SURFACE).corner_radius(12.0).inner_margin(16.0).stroke(egui::Stroke::new(1.0, BORDER)))
                 .show(ctx, |ui| {
@@ -996,12 +1058,101 @@ impl DesktopApp {
                         .color(MUTED),
                     );
                     ui.add_space(8.0);
+                    let all_defs = crate::tools::definitions();
+                    let all_names: Vec<String> = all_defs
+                        .iter()
+                        .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+                        .filter(|n| n != "finish")
+                        .collect();
+                    let is_readonly_tool = |n: &str| {
+                        let l = n.to_ascii_lowercase();
+                        l.contains("read")
+                            || l.contains("list")
+                            || l.contains("search")
+                            || l.contains("grep")
+                            || l.contains("glob")
+                            || l.contains("find")
+                            || l.contains("web")
+                            || l.contains("fetch")
+                            || l.contains("status")
+                            || l.contains("diff")
+                            || l.contains("log")
+                    };
+                    let is_minimal_tool = |n: &str| {
+                        matches!(
+                            n,
+                            "read_file"
+                                | "list_directory"
+                                | "search_files"
+                                | "grep"
+                                | "glob"
+                                | "find_files"
+                        )
+                    };
+                    let preset_label = if self.prefs.disabled_tools.is_empty() {
+                        self.tr("All tools", "Tous les outils")
+                    } else if all_names
+                        .iter()
+                        .all(|n| self.prefs.disabled_tools.contains(n) != is_readonly_tool(n))
+                    {
+                        self.tr("Read-only", "Lecture seule")
+                    } else if all_names
+                        .iter()
+                        .all(|n| self.prefs.disabled_tools.contains(n) != is_minimal_tool(n))
+                    {
+                        self.tr("Minimal", "Minimal")
+                    } else {
+                        self.tr("Custom", "Personnalisé")
+                    };
+                    let mut apply_preset: Option<u8> = None;
                     egui::ComboBox::from_id_salt("tools-preset")
                         .width(ui.available_width())
-                        .selected_text(self.tr("Standard tools", "Outils standard"))
+                        .selected_text(&preset_label)
                         .show_ui(ui, |ui| {
-                            let _ = ui.selectable_label(true, self.tr("Standard tools", "Outils standard"));
+                            if ui
+                                .selectable_label(
+                                    self.prefs.disabled_tools.is_empty(),
+                                    self.tr("All tools", "Tous les outils"),
+                                )
+                                .clicked()
+                            {
+                                apply_preset = Some(0);
+                            }
+                            if ui
+                                .selectable_label(
+                                    preset_label == self.tr("Read-only", "Lecture seule"),
+                                    self.tr("Read-only", "Lecture seule"),
+                                )
+                                .clicked()
+                            {
+                                apply_preset = Some(1);
+                            }
+                            if ui
+                                .selectable_label(
+                                    preset_label == self.tr("Minimal", "Minimal"),
+                                    self.tr("Minimal", "Minimal"),
+                                )
+                                .clicked()
+                            {
+                                apply_preset = Some(2);
+                            }
                         });
+                    if let Some(preset) = apply_preset {
+                        self.prefs.disabled_tools = match preset {
+                            0 => Vec::new(),
+                            1 => all_names
+                                .iter()
+                                .filter(|n| !is_readonly_tool(n))
+                                .cloned()
+                                .collect(),
+                            _ => all_names
+                                .iter()
+                                .filter(|n| !is_minimal_tool(n))
+                                .cloned()
+                                .collect(),
+                        };
+                        self.save_prefs();
+                    }
                     ui.add_space(8.0);
                     ui.label(
                         egui::RichText::new(self.tr(
@@ -1013,27 +1164,32 @@ impl DesktopApp {
                     );
                     ui.add_space(10.0);
                     let mut changes: Vec<(String, bool)> = Vec::new();
-                    for tool in crate::tools::definitions() {
-                        let name = tool["function"]["name"].as_str().unwrap_or("").to_string();
-                        if name == "finish" {
-                            continue;
-                        }
-                        let description = tool["function"]["description"].as_str().unwrap_or("");
-                        let mut enabled = !self.prefs.disabled_tools.contains(&name);
-                        ui.horizontal(|ui| {
-                            ui.add_space(2.0);
-                            if Self::toggle_switch(ui, &mut enabled) {
-                                changes.push((name.clone(), enabled));
+                    egui::ScrollArea::vertical()
+                        .id_salt("tools-dialog-scroll")
+                        .max_height(340.0)
+                        .show(ui, |ui| {
+                            for tool in &all_defs {
+                                let name = tool["function"]["name"].as_str().unwrap_or("").to_string();
+                                if name == "finish" {
+                                    continue;
+                                }
+                                let description = tool["function"]["description"].as_str().unwrap_or("");
+                                let mut enabled = !self.prefs.disabled_tools.contains(&name);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(2.0);
+                                    if Self::toggle_switch(ui, &mut enabled) {
+                                        changes.push((name.clone(), enabled));
+                                    }
+                                    ui.add_space(10.0);
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        ui.label(egui::RichText::new(&name).size(12.5).monospace().color(TEXT));
+                                        ui.label(egui::RichText::new(description).size(11.5).color(MUTED));
+                                    });
+                                });
+                                ui.add_space(10.0);
                             }
-                            ui.add_space(10.0);
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                ui.label(egui::RichText::new(&name).size(12.5).monospace().color(TEXT));
-                                ui.label(egui::RichText::new(description).size(11.5).color(MUTED));
-                            });
                         });
-                        ui.add_space(10.0);
-                    }
                     for (name, enabled) in changes {
                         if enabled {
                             self.prefs.disabled_tools.retain(|n| n != &name);
@@ -1046,8 +1202,12 @@ impl DesktopApp {
                     ui.separator();
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
+                        let enabled_count = all_names
+                            .iter()
+                            .filter(|n| !self.prefs.disabled_tools.contains(n))
+                            .count();
                         ui.label(
-                            egui::RichText::new(self.tr("Standard tools", "Outils standard"))
+                            egui::RichText::new(format!("{enabled_count} / {}", all_names.len()))
                                 .size(12.0)
                                 .color(MUTED),
                         );
@@ -1064,9 +1224,13 @@ impl DesktopApp {
         }
         if self.speech_help_open {
             let mut open = true;
+            if draw_modal_backdrop(ctx, "speech-help-backdrop") {
+                open = false;
+            }
             egui::Window::new(self.tr("Voice input", "Saisie vocale"))
                 .collapsible(false)
                 .resizable(false)
+                .order(egui::Order::Foreground)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .open(&mut open)
                 .show(ctx, |ui| {
@@ -1107,9 +1271,13 @@ impl DesktopApp {
 
         if self.about_open {
             let mut open = true;
+            if draw_modal_backdrop(ctx, "about-modal-backdrop") {
+                open = false;
+            }
             egui::Window::new(self.tr("About", "A propos"))
                 .collapsible(false)
                 .resizable(false)
+                .order(egui::Order::Foreground)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .open(&mut open)
                 .show(ctx, |ui| {
@@ -1165,16 +1333,10 @@ impl DesktopApp {
             }
         }
         if let Some((id, _)) = self.rename.clone() {
-            let screen_rect = ctx.content_rect();
-            egui::Area::new(egui::Id::new("rename-modal-backdrop"))
-                .fixed_pos(screen_rect.min)
-                .order(egui::Order::Middle)
-                .show(ctx, |ui| {
-                    let (rect, _) = ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
-                    ui.painter()
-                        .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(150));
-                });
             let mut close = false;
+            if draw_modal_backdrop(ctx, "rename-modal-backdrop") {
+                close = true;
+            }
             egui::Window::new(" mashflow-rename-dialog ")
                 .title_bar(false)
                 .collapsible(false)
@@ -1196,9 +1358,14 @@ impl DesktopApp {
                     ui.add_space(12.0);
                     let response = ui.add(
                         egui::TextEdit::singleline(&mut self.rename_text)
+                            .id(egui::Id::new("rename-dialog-input"))
                             .desired_width(f32::INFINITY)
                             .margin(egui::vec2(10.0, 9.0)),
                     );
+                    if self.rename_focus_req {
+                        response.request_focus();
+                        self.rename_focus_req = false;
+                    }
                     if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         let title = self.rename_text.trim().to_string();
                         self.rename(id.clone(), title);
@@ -1217,8 +1384,9 @@ impl DesktopApp {
                         }
                     });
                 });
-            if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if close {
                 self.rename = None;
+                self.rename_focus_req = false;
             }
         }
 
@@ -1265,23 +1433,78 @@ impl DesktopApp {
                     self.tr("Rewind chat only", "Rembobiner uniquement le chat"),
                     false,
                 ),
+                ConfirmKind::DeleteAutomation { name, .. } => (
+                    self.tr("Delete automation", "Supprimer l'automatisation"),
+                    format!(
+                        "{} « {} » ?",
+                        self.tr(
+                            "Are you sure you want to permanently delete the automation",
+                            "Voulez-vous vraiment supprimer définitivement l'automatisation",
+                        ),
+                        name
+                    ),
+                    self.tr("Delete", "Supprimer"),
+                    true,
+                ),
+                ConfirmKind::RevertFile { file_path, .. } => (
+                    self.tr("Revert file changes", "Annuler les modifications du fichier"),
+                    format!(
+                        "{} « {} » ?",
+                        self.tr(
+                            "Restore the previous version of",
+                            "Rétablir la version précédente de",
+                        ),
+                        file_path
+                    ),
+                    self.tr("Revert file", "Rétablir le fichier"),
+                    true,
+                ),
+                ConfirmKind::RemoveGitHubToken { is_org } => (
+                    if *is_org {
+                        self.tr(
+                            "Remove Organization GitHub token",
+                            "Supprimer la clé API Organisation GitHub",
+                        )
+                    } else {
+                        self.tr("Remove GitHub tokens", "Supprimer les clés API GitHub")
+                    },
+                    if *is_org {
+                        self.tr(
+                            "This will clear your saved GitHub organization token.",
+                            "Cela effacera la clé API GitHub de votre organisation.",
+                        )
+                    } else {
+                        self.tr(
+                            "This will clear your saved GitHub personal and organization API tokens.",
+                            "Cela effacera vos clés API GitHub enregistrées (compte et organisation).",
+                        )
+                    },
+                    self.tr("Remove", "Supprimer"),
+                    true,
+                ),
+                ConfirmKind::RemoveGitHubRepo { full_name, .. } => (
+                    self.tr("Remove GitHub repository", "Retirer le dépôt GitHub"),
+                    format!(
+                        "{} « {} » ? {}",
+                        self.tr(
+                            "Remove this repository from MashFlow:",
+                            "Retirer ce dépôt de MashFlow :",
+                        ),
+                        full_name,
+                        self.tr(
+                            "(Local files on disk are kept.)",
+                            "(Les fichiers locaux sur disque sont conservés.)",
+                        )
+                    ),
+                    self.tr("Remove", "Retirer"),
+                    true,
+                ),
             };
 
-            let screen_rect = ctx.content_rect();
-            egui::Area::new(egui::Id::new("confirm-modal-backdrop"))
-                .fixed_pos(screen_rect.min)
-                .order(egui::Order::Middle)
-                .show(ctx, |ui| {
-                    let (rect, backdrop_resp) =
-                        ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
-                    ui.painter()
-                        .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(175));
-                    if backdrop_resp.clicked() {
-                        self.confirm = None;
-                    }
-                });
-
             let mut close = false;
+            if draw_modal_backdrop(ctx, "confirm-modal-backdrop") {
+                close = true;
+            }
             egui::Window::new(" mashflow-confirm-dialog ")
                 .title_bar(false)
                 .collapsible(false)
@@ -1539,6 +1762,65 @@ impl DesktopApp {
                                     ConfirmKind::Archive { id, .. } => self.archive(id),
                                     ConfirmKind::Stop { id } => self.pause(id),
                                     ConfirmKind::Rewind { .. } => {}
+                                    ConfirmKind::DeleteAutomation { id, name } => {
+                                        let _ = store::delete_automation(&id);
+                                        self.refresh_automations();
+                                        self.toast(
+                                            format!(
+                                                "{} « {} ».",
+                                                self.tr(
+                                                    "Deleted automation",
+                                                    "Automatisation supprimée :"
+                                                ),
+                                                name
+                                            ),
+                                            false,
+                                        );
+                                    }
+                                    ConfirmKind::RevertFile {
+                                        conv_id,
+                                        workspace,
+                                        file_path,
+                                        action_id,
+                                    } => {
+                                        self.spawn_revert_single_file(
+                                            conv_id, workspace, file_path, action_id,
+                                        );
+                                    }
+                                    ConfirmKind::RemoveGitHubToken { is_org } => {
+                                        if is_org {
+                                            self.github.org_token.clear();
+                                            self.github_org_token_input.clear();
+                                        } else {
+                                            self.github.token.clear();
+                                            self.github.org_token.clear();
+                                            self.github.login.clear();
+                                            self.github_token_input.clear();
+                                            self.github_org_token_input.clear();
+                                            self.github_remotes.clear();
+                                            self.github_repos_fetched_once = false;
+                                        }
+                                        let _ = crate::github::save_settings(&self.github);
+                                        self.toast(
+                                            self.tr(
+                                                "GitHub token removed.",
+                                                "Clé API GitHub supprimée.",
+                                            ),
+                                            false,
+                                        );
+                                    }
+                                    ConfirmKind::RemoveGitHubRepo { id, full_name } => {
+                                        self.github.repos.retain(|r| r.id != id);
+                                        let _ = crate::github::save_settings(&self.github);
+                                        self.toast(
+                                            format!(
+                                                "{} « {} ».",
+                                                self.tr("Removed repository", "Dépôt retiré :"),
+                                                full_name
+                                            ),
+                                            false,
+                                        );
+                                    }
                                 }
                                 close = true;
                             }
@@ -1549,7 +1831,7 @@ impl DesktopApp {
                         });
                     }
                 });
-            if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if close {
                 self.confirm = None;
             }
         }
@@ -1565,12 +1847,16 @@ impl DesktopApp {
             return;
         };
         let mut open = true;
+        if draw_modal_backdrop(ctx, "folder-path-backdrop") {
+            open = false;
+        }
         let mut submit = false;
         let mut browse = false;
         egui::Window::new(self.tr("Add a folder for the agent", "Ajouter un dossier pour l'agent"))
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
+            .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .frame(egui::Frame::NONE.fill(SURFACE).corner_radius(14.0).inner_margin(20.0))
             .show(ctx, |ui| {
@@ -1645,7 +1931,7 @@ impl DesktopApp {
         if browse {
             // Same non-blocking picker as the "+" menu: a synchronous dialog here froze the
             // frame for as long as the Explorer window stayed open.
-            self.open_folder_picker(ctx, true);
+            self.open_folder_picker(ctx, FolderPickTarget::AgentShare);
             return;
         }
         if submit && open {
@@ -1665,10 +1951,14 @@ impl DesktopApp {
             return;
         }
         let mut close = false;
+        if draw_modal_backdrop(ctx, "welcome-modal-backdrop") {
+            close = true;
+        }
         egui::Window::new(self.tr("Welcome to MashFlow", "Bienvenue sur MashFlow"))
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
+            .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .frame(
                 egui::Frame::NONE
@@ -2758,114 +3048,79 @@ impl DesktopApp {
                                                 }
                                             }
                                         } else {
-                                            let sample_repos: [(&str, &str, bool, bool); 3] = [
-                                                (
-                                                    "MyMasha/mashflow",
-                                                    "Org · Public · main",
-                                                    true,
-                                                    true,
-                                                ),
-                                                (
-                                                    "MyMasha/core-agent",
-                                                    "Org · Privé · main",
-                                                    false,
-                                                    true,
-                                                ),
-                                                (
-                                                    "user/mon-projet",
-                                                    "Compte · Public · main",
-                                                    false,
-                                                    false,
-                                                ),
-                                            ];
-                                            for (rname, rmeta, is_cloned, is_org) in sample_repos {
-                                                let (r, resp) = ui.allocate_exact_size(
-                                                    egui::vec2(324.0, 40.0),
-                                                    egui::Sense::click(),
-                                                );
-                                                let resp = resp.on_hover_cursor(
-                                                    egui::CursorIcon::PointingHand,
-                                                );
-                                                if is_cloned || resp.hovered() {
-                                                    ui.painter().rect_filled(r, 6.0, hover_row_bg);
-                                                }
-                                                ui.painter().text(
-                                                    egui::pos2(r.left() + 8.0, r.top() + 11.5),
-                                                    egui::Align2::LEFT_CENTER,
-                                                    rname,
-                                                    if is_cloned {
-                                                        theme::semibold(11.5)
-                                                    } else {
-                                                        egui::FontId::proportional(11.5)
-                                                    },
-                                                    if is_cloned { TEXT } else { TEXT_SOFT },
-                                                );
-                                                let icon_rect = egui::Rect::from_center_size(
-                                                    egui::pos2(r.left() + 13.5, r.bottom() - 10.5),
-                                                    egui::vec2(11.5, 11.5),
-                                                );
-                                                if is_org {
-                                                    theme::building_org_icon(
-                                                        ui.painter(),
-                                                        icon_rect,
-                                                        GOLD,
-                                                    );
+                                            ui.add_space(18.0);
+                                            let has_filter = self.github_repo_filter != 0
+                                                || !self.project_menu_search.trim().is_empty();
+                                            let has_token = !self.github.token.trim().is_empty()
+                                                || (self.github.org_enabled
+                                                    && !self.github.org_token.trim().is_empty());
+                                            ui.vertical_centered(|ui| {
+                                                let empty_msg = if has_filter {
+                                                    self.tr(
+                                                        "No repository matches the active filter.",
+                                                        "Aucun dépôt ne correspond au filtre actif.",
+                                                    )
+                                                } else if has_token {
+                                                    self.tr(
+                                                        "No GitHub repositories found for this account.",
+                                                        "Aucun dépôt GitHub trouvé pour ce compte.",
+                                                    )
                                                 } else {
-                                                    theme::user_account_icon(
-                                                        ui.painter(),
-                                                        icon_rect,
-                                                        MUTED,
-                                                    );
-                                                }
-                                                ui.painter().text(
-                                                    egui::pos2(r.left() + 23.0, r.bottom() - 10.5),
-                                                    egui::Align2::LEFT_CENTER,
-                                                    rmeta,
-                                                    egui::FontId::proportional(10.0),
-                                                    if is_org { GOLD } else { DIM },
+                                                    self.tr(
+                                                        "Connect your GitHub account to browse your repositories.",
+                                                        "Connectez votre compte GitHub pour parcourir vos dépôts.",
+                                                    )
+                                                };
+                                                ui.label(
+                                                    egui::RichText::new(empty_msg)
+                                                        .size(11.5)
+                                                        .color(MUTED),
                                                 );
-                                                let badge_rect = egui::Rect::from_center_size(
-                                                    egui::pos2(r.right() - 34.0, r.center().y),
-                                                    egui::vec2(56.0, 21.0),
-                                                );
-                                                ui.painter().rect_filled(
-                                                    badge_rect,
-                                                    5.0,
-                                                    if is_cloned {
-                                                        GREEN.gamma_multiply(0.14)
-                                                    } else {
-                                                        BASE
-                                                    },
-                                                );
-                                                ui.painter().rect_stroke(
-                                                    badge_rect,
-                                                    5.0,
-                                                    egui::Stroke::new(
-                                                        1.0,
-                                                        if is_cloned {
-                                                            GREEN.gamma_multiply(0.45)
-                                                        } else {
-                                                            BORDER
-                                                        },
-                                                    ),
-                                                    egui::StrokeKind::Inside,
-                                                );
-                                                ui.painter().text(
-                                                    badge_rect.center(),
-                                                    egui::Align2::CENTER_CENTER,
-                                                    if is_cloned { "Cloné ✓" } else { "Cloner" },
-                                                    if is_cloned {
-                                                        theme::semibold(10.0)
-                                                    } else {
-                                                        egui::FontId::proportional(10.0)
-                                                    },
-                                                    if is_cloned { GREEN } else { TEXT_SOFT },
-                                                );
-                                                if resp.clicked() {
-                                                    clone_url_request = Some(rname.to_string());
+                                                ui.add_space(8.0);
+                                                if has_filter {
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                egui::RichText::new(self.tr(
+                                                                    "Clear filter",
+                                                                    "Effacer le filtre",
+                                                                ))
+                                                                .size(11.5)
+                                                                .color(TEXT),
+                                                            )
+                                                            .fill(SURFACE_RAISED)
+                                                            .stroke(egui::Stroke::new(1.0, BORDER))
+                                                            .corner_radius(6.0)
+                                                            .min_size(egui::vec2(128.0, 28.0)),
+                                                        )
+                                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                        .clicked()
+                                                    {
+                                                        self.github_repo_filter = 0;
+                                                        self.project_menu_search.clear();
+                                                    }
+                                                } else if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            egui::RichText::new(self.tr(
+                                                                "Connect GitHub",
+                                                                "Connecter GitHub",
+                                                            ))
+                                                            .font(theme::semibold(11.5))
+                                                            .color(BASE),
+                                                        )
+                                                        .fill(GOLD)
+                                                        .corner_radius(6.0)
+                                                        .min_size(egui::vec2(140.0, 28.0)),
+                                                    )
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .clicked()
+                                                {
+                                                    open_github_connect = true;
                                                     close_menu = true;
                                                 }
-                                            }
+                                            });
+                                            ui.add_space(18.0);
                                         }
                                     });
 
@@ -2921,7 +3176,7 @@ impl DesktopApp {
 
                                 ui.add_space(2.0);
                                 let (cl_r, cl_resp) = ui.allocate_exact_size(
-                                    egui::vec2(332.0, 24.0),
+                                    egui::vec2(332.0, 28.0),
                                     egui::Sense::click(),
                                 );
                                 let cl_resp =
@@ -2962,7 +3217,7 @@ impl DesktopApp {
             self.select_project_workspace(choice);
         }
         if trigger_new_project {
-            self.open_folder_picker(ctx, false);
+            self.open_folder_picker(ctx, FolderPickTarget::Workspace);
         }
         if open_github_connect {
             self.github_token_input = self.github.token.clone();
@@ -2987,7 +3242,7 @@ impl DesktopApp {
             });
         self.project_menu_just_opened = false;
 
-        if close_menu || clicked_outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if close_menu || clicked_outside {
             self.project_menu_open = None;
             self.project_submenu = None;
         }
@@ -3045,15 +3300,22 @@ impl DesktopApp {
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let (rf_r, rf_resp) = ui.allocate_exact_size(
-                                    egui::vec2(20.0, 18.0),
+                                    egui::vec2(28.0, 28.0),
                                     egui::Sense::click(),
                                 );
                                 let rf_resp = rf_resp
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .on_hover_text(self.tr("Refresh branches", "Actualiser les branches"));
+                                if rf_resp.hovered() {
+                                    ui.painter().rect_filled(rf_r, 6.0, hover_row_bg);
+                                }
+                                let rf_icon_rect = egui::Rect::from_center_size(
+                                    rf_r.center(),
+                                    egui::vec2(16.0, 16.0),
+                                );
                                 theme::refresh_icon(
                                     ui.painter(),
-                                    rf_r,
+                                    rf_icon_rect,
                                     if rf_resp.hovered() { GOLD } else { MUTED },
                                 );
                                 if rf_resp.clicked() {
@@ -3215,11 +3477,15 @@ impl DesktopApp {
             return;
         }
         let mut close = false;
+        if draw_modal_backdrop(ctx, "github-connect-backdrop") {
+            close = true;
+        }
         let mut clone_url_now: Option<String> = None;
         egui::Window::new(self.tr("Connect to GitHub", "Connexion à GitHub"))
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
+            .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .frame(
                 egui::Frame::NONE
@@ -3342,7 +3608,6 @@ impl DesktopApp {
                 {
                     let gh_url = "https://github.com/settings/tokens/new?scopes=repo&description=MashFlow-Private-Repos";
                     providers::open_browser_url(gh_url);
-                    ctx.open_url(egui::OpenUrl::new_tab(gh_url));
                 }
 
                 ui.add_space(10.0);
@@ -3396,7 +3661,6 @@ impl DesktopApp {
                     {
                         let gh_url = "https://github.com/settings/personal-access-tokens/new";
                         providers::open_browser_url(gh_url);
-                        ctx.open_url(egui::OpenUrl::new_tab(gh_url));
                     }
                     ui.add_space(2.0);
                     if ui
@@ -3412,13 +3676,23 @@ impl DesktopApp {
                     {
                         let gh_url = "https://github.com/settings/tokens/new?scopes=repo,read:org&description=MashFlow-Organization";
                         providers::open_browser_url(gh_url);
-                        ctx.open_url(egui::OpenUrl::new_tab(gh_url));
                     }
                 }
 
                 ui.add_space(16.0);
                 ui.horizontal(|ui| {
-                    if Self::gold_button(ui, &self.tr("Save API Keys", "Enregistrer les clés API")) {
+                    let save_label = if self.github_busy {
+                        self.tr("Verifying…", "Vérification…")
+                    } else {
+                        self.tr("Save API Keys", "Enregistrer les clés API")
+                    };
+                    let mut save_clicked = false;
+                    ui.add_enabled_ui(!self.github_busy, |ui| {
+                        if Self::gold_button(ui, &save_label) {
+                            save_clicked = true;
+                        }
+                    });
+                    if save_clicked {
                         let token = self.github_token_input.trim().to_string();
                         let org_token = self.github_org_token_input.trim().to_string();
                         let has_primary = !token.is_empty();
@@ -3816,8 +4090,8 @@ impl DesktopApp {
 
                     // Close `×` button
                     let close_rect = egui::Rect::from_center_size(
-                        egui::pos2(hdr_rect.right() - 12.0, hdr_rect.center().y),
-                        egui::vec2(24.0, 24.0),
+                        egui::pos2(hdr_rect.right() - 14.0, hdr_rect.center().y),
+                        egui::vec2(28.0, 28.0),
                     );
                     let close_resp = ui
                         .interact(
@@ -4062,6 +4336,9 @@ impl DesktopApp {
         }
 
         let mut close_modal = false;
+        if draw_modal_backdrop(ctx, "live-ai-backdrop") {
+            close_modal = true;
+        }
         let mut toggle_live = false;
         let mut skip_current_step = false;
         let mut replay_text: Option<String> = None;
@@ -4071,6 +4348,7 @@ impl DesktopApp {
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
+            .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .frame(
                 egui::Frame::NONE
@@ -4138,7 +4416,7 @@ impl DesktopApp {
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let (x_rect, x_resp) =
-                            ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::click());
+                            ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
                         let x_resp = x_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                         if x_resp.hovered() {
                             ui.painter().rect_filled(x_rect, 6.0, SURFACE_RAISED);
@@ -4635,7 +4913,11 @@ impl DesktopApp {
                                             .color(GOLD),
                                         );
                                         if ui
-                                            .small_button("🔊")
+                                            .add_enabled(
+                                                !self.live_tts_playing,
+                                                egui::Button::new("🔊")
+                                                    .min_size(egui::vec2(28.0, 28.0)),
+                                            )
                                             .on_hover_text(self.tr(
                                                 "Replay voice (TTS)",
                                                 "Réécouter la voix (TTS)",
@@ -4679,6 +4961,8 @@ impl DesktopApp {
                     "Ou écrivez un message en direct pour entendre LFM3-1.7B / DeepSeek répondre à voix haute…",
                 );
                 let speak_btn_label = self.tr("Speak 🔊", "Parler 🔊");
+                let can_speak = !self.live_text_input.trim().is_empty()
+                    && self.live_pending_user.is_none();
                 ui.horizontal(|ui| {
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.live_text_input)
@@ -4686,22 +4970,25 @@ impl DesktopApp {
                             .desired_width(ui.available_width() - 96.0)
                             .font(egui::FontId::proportional(13.0)),
                     );
-                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    if can_speak
+                        && resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    {
                         trigger_send_text = true;
                     }
                     let send_btn = egui::Button::new(
                         egui::RichText::new(speak_btn_label)
                             .font(theme::semibold(12.0))
-                            .color(BASE),
+                            .color(if can_speak { BASE } else { DIM }),
                     )
-                    .fill(GOLD)
+                    .fill(if can_speak { GOLD } else { SURFACE_RAISED })
                     .corner_radius(7.0)
                     .min_size(egui::vec2(86.0, 28.0));
-                    if ui.add(send_btn).clicked() {
+                    if ui.add_enabled(can_speak, send_btn).clicked() {
                         trigger_send_text = true;
                     }
                 });
-                if trigger_send_text {
+                if trigger_send_text && can_speak {
                     self.send_live_text_turn();
                 }
             });
@@ -4721,16 +5008,20 @@ impl DesktopApp {
             }
         }
         if let Some(txt) = replay_text {
+            self.stop_live_tts();
             let voice_model = if self.prefs.live_voice_model.trim().is_empty() {
                 "gradium/phonon-40m-multilingual".to_string()
             } else {
                 self.prefs.live_voice_model.trim().to_string()
             };
             let lang = self.tr("en", "fr");
-            let cancel = self.live_cancel.clone();
-            let skip = self.live_skip_turn.clone();
-            cancel.store(false, Ordering::Relaxed);
-            skip.store(false, Ordering::Relaxed);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let skip = Arc::new(AtomicBool::new(false));
+            self.live_tts_cancel = Some(cancel.clone());
+            self.live_tts_playing = true;
+            let generation = self.live_tts_gen;
+            let tx = self.tx.clone();
+            let ctx_clone = self.ctx.clone();
             std::thread::spawn(move || {
                 let _ = crate::speech::speak_with_phonon_or_fallback(
                     &txt,
@@ -4739,6 +5030,7 @@ impl DesktopApp {
                     &cancel,
                     &skip,
                 );
+                deliver(&tx, &ctx_clone, Msg::LiveTtsFinished(generation));
             });
         }
         if let Some(prompt) = inject_prompt {
@@ -4756,6 +5048,7 @@ impl DesktopApp {
             );
         }
         if close_modal {
+            self.stop_live_tts();
             self.stop_live_session();
             self.live_mode_open = false;
         }
