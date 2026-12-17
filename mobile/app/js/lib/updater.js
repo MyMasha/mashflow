@@ -172,14 +172,17 @@ export async function findApk(repo, version, { token, branch = 'main', fetchImpl
       const hit =
         assets.find((a) => String(a.name || '').toLowerCase().includes(wanted)) ||
         (relPath !== 'latest' ? assets[0] : null);
-      if (hit && hit.url) {
+      if (hit && (hit.url || hit.browser_download_url)) {
         const fileName = hit.name || `MashFlow-Mobile-${wanted}.apk`;
         const sha256 =
           extractSha256(hit.digest || '', fileName) ||
           extractSha256((data && (data.body || data.name)) || '', fileName);
+        const publicCdn = !token && hit.browser_download_url;
         return {
-          url: hit.url,
-          headers: { Accept: 'application/octet-stream', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+          url: publicCdn ? hit.browser_download_url : (hit.url || hit.browser_download_url),
+          headers: publicCdn
+            ? { Accept: 'application/octet-stream' }
+            : { Accept: 'application/octet-stream', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
           fileName,
           sha256,
           size: Number(hit.size) || 0,

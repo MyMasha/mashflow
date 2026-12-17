@@ -5293,7 +5293,7 @@ try {{ \
                     match result {
                         Ok(info) => {
                             let avail = info.update_available;
-                            let short = info.short_sha.clone();
+                            let ver = info.remote_version.clone();
                             let msg_line = info.commit_message.clone();
                             self.updater_error = None;
                             self.updater_last_check = Some(info);
@@ -5303,17 +5303,18 @@ try {{ \
                                 } else {
                                     self.toast(
                                         self.tr(
-                                            &format!("Update available on main ({short}): {msg_line}"),
-                                            &format!("Mise à jour disponible sur main ({short}) : {msg_line}"),
+                                            &format!("Update v{ver} available (GitHub Release): {msg_line}"),
+                                            &format!("Mise à jour v{ver} disponible (Release GitHub) : {msg_line}"),
                                         ),
                                         false,
                                     );
                                 }
                             } else if manual {
+                                let cur = crate::updater::CURRENT_VERSION;
                                 self.toast(
                                     self.tr(
-                                        &format!("MashFlow is up to date (main · {short})."),
-                                        &format!("MashFlow est à jour (main · {short})."),
+                                        &format!("MashFlow v{cur} is up to date (latest release: v{ver})."),
+                                        &format!("MashFlow v{cur} est à jour (dernière release : v{ver})."),
                                     ),
                                     false,
                                 );

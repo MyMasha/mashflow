@@ -1,7 +1,9 @@
-//! Native GitHub Auto-Updater for MashFlow targeting `https://github.com/MyMasha/mashflow` (`main` branch).
+//! Native GitHub Releases Auto-Updater for MashFlow targeting `https://github.com/MyMasha/mashflow`.
 //!
-//! Supports public, private, and organization (`MyMasha`) repositories by automatically
-//! authenticating with the configured Organization token (`org_token`) or Personal token (`token`).
+//! Works out of the box with zero GitHub token on the public repository by querying
+//! `/releases/latest` (with a zero-rate-limit `github.com/.../releases/latest` web redirect
+//! fallback) and downloading the compiled Windows `.exe` installer directly from GitHub's
+//! public release CDN (`browser_download_url`), verifying size, SHA-256 digest, and PE headers.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -20,6 +22,7 @@ pub const DEFAULT_UPDATE_REPO: &str = "MyMasha/mashflow";
 pub const DEFAULT_UPDATE_BRANCH: &str = "main";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const GITHUB_API_BASE: &str = "https://api.github.com";
+const GITHUB_WEB_BASE: &str = "https://github.com";
 const USER_AGENT: &str = "MashFlow-AutoUpdater/1.0";
 
 pub fn parse_semver(raw: &str) -> (u32, u32, u32) {
@@ -40,7 +43,7 @@ fn extract_setup_version(path_or_name: &str) -> (u32, u32, u32) {
     if let Some(idx) = lower.find("mashflow-setup-") {
         let rest = &lower[idx + "mashflow-setup-".len()..];
         let ver_str = rest.trim_end_matches(".exe");
-        // Ignore legacy 1.26.3 alias so real 1.0.x versions are preferred
+        // Ignore legacy 1.26.3 alias so real 1.x versions are preferred
         if ver_str == "1.26.3" {
             return (0, 0, 1);
         }
@@ -52,19 +55,19 @@ fn extract_setup_version(path_or_name: &str) -> (u32, u32, u32) {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UpdaterSettings {
-    /// Automatically check for updates on `MyMasha/mashflow` (`main`) at startup and every 30 min.
+    /// Automatically check GitHub Releases on `MyMasha/mashflow` at startup and every 30 min.
     pub auto_check: bool,
     /// Automatically download and install updates as soon as they are detected.
     pub auto_install: bool,
     /// Target GitHub repository (`owner/repo`). Defaults to `MyMasha/mashflow`.
     pub repo: String,
-    /// Target Git branch. Defaults to `main`.
+    /// Legacy branch setting kept for backwards-compatible deserialization of existing `updater.json`.
     pub branch: String,
-    /// Last semantic version installed (`1.0.10`, etc.).
+    /// Last semantic version installed (`1.0.0`, etc.).
     pub installed_version: String,
-    /// Last commit SHA installed by the updater.
+    /// Last release tag / commit identifier installed by the updater.
     pub installed_commit_sha: String,
-    /// Last binary blob SHA installed by the updater.
+    /// Last asset digest / blob SHA installed by the updater.
     pub installed_blob_sha: String,
     /// Last check timestamp (RFC3339 or human readable).
     pub last_checked_at: String,
@@ -87,18 +90,11 @@ impl Default for UpdaterSettings {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum UpdateArtifact {
-    /// Prebuilt `.exe` installer or binary stored in the branch tree on GitHub.
-    GitBlob {
-        repo: String,
-        branch: String,
-        path: String,
-        blob_sha: String,
-        size: u64,
-        is_installer: bool,
-    },
-    /// Prebuilt `.exe` attached to a GitHub Release.
+    /// Prebuilt `.exe` installer or executable attached to a GitHub Release.
     ReleaseAsset {
         repo: String,
+        #[serde(default)]
+        tag_name: String,
         asset_api_url: String,
         browser_download_url: String,
         name: String,
@@ -106,12 +102,6 @@ pub enum UpdateArtifact {
         is_installer: bool,
         #[serde(default)]
         expected_sha256: Option<String>,
-    },
-    /// Source-only update on `main` (uses `git pull` / tarball + `cargo build --release`).
-    SourceBranch {
-        repo: String,
-        branch: String,
-        commit_sha: String,
     },
 }
 
@@ -145,9 +135,8 @@ pub fn load_settings() -> UpdaterSettings {
     if cfg.branch.trim().is_empty() {
         cfg.branch = DEFAULT_UPDATE_BRANCH.to_string();
     }
-    if parse_semver(&cfg.installed_version) < parse_semver(CURRENT_VERSION) {
-        cfg.installed_version = CURRENT_VERSION.to_string();
-    }
+    // Always sync `installed_version` to the running binary's compiled version.
+    cfg.installed_version = CURRENT_VERSION.to_string();
     cfg
 }
 
@@ -195,13 +184,14 @@ pub fn default_mymasha_org_token() -> String {
     .unwrap_or_default()
 }
 
-/// Returns candidate tokens in priority order:
-/// 1. Organization token (`org_token`)
-/// 2. Personal token (`token`)
-/// 3. Environment variable (`MASHFLOW_ORG_TOKEN` / `GH_TOKEN` / `GITHUB_TOKEN`)
-/// 4. `None` (unauthenticated access for public repos)
-fn candidate_tokens(gh: &crate::github::GitHubSettings) -> Vec<Option<String>> {
+/// Returns candidate tokens. For the public default repository (`MyMasha/mashflow`), unauthenticated
+/// access (`None`) is attempted FIRST so stale/unrelated user tokens never interfere, falling back
+/// to configured tokens if the anonymous IP hits GitHub's 60 req/hr API rate limit.
+fn candidate_tokens(gh: &crate::github::GitHubSettings, public_first: bool) -> Vec<Option<String>> {
     let mut out: Vec<Option<String>> = Vec::new();
+    if public_first {
+        out.push(None);
+    }
     let mut push_unique = |tok: String| {
         let t = tok.trim().to_string();
         if !t.is_empty() && !out.iter().any(|existing| existing.as_deref() == Some(t.as_str())) {
@@ -218,7 +208,9 @@ fn candidate_tokens(gh: &crate::github::GitHubSettings) -> Vec<Option<String>> {
     if !env_tok.is_empty() {
         push_unique(env_tok);
     }
-    out.push(None);
+    if !public_first {
+        out.push(None);
+    }
     out
 }
 
@@ -259,327 +251,360 @@ fn get_json_with_tokens(
     Err(last_err)
 }
 
-/// Checks `https://github.com/MyMasha/mashflow` (branch `main` + latest release) for updates.
+fn extract_sha256_from_text(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let lower = line.to_ascii_lowercase();
+        if !lower.contains("sha256") && !lower.contains("sha-256") {
+            continue;
+        }
+        for token in line.split(|c: char| !c.is_ascii_hexdigit()) {
+            if token.len() == 64 {
+                return Some(token.to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug)]
+struct ParsedRelease {
+    tag_name: String,
+    version_str: String,
+    version_tuple: (u32, u32, u32),
+    title: String,
+    published_at: String,
+    author: String,
+    artifact: UpdateArtifact,
+}
+
+/// Extracts the Windows `.exe` installer (or standalone executable) from a single GitHub Release JSON.
+/// Returns `None` if the release is a draft, prerelease, or has no `.exe` asset attached yet.
+fn extract_release_exe(repo: &str, rel_json: &Value) -> Option<ParsedRelease> {
+    if rel_json.get("draft").and_then(Value::as_bool) == Some(true)
+        || rel_json.get("prerelease").and_then(Value::as_bool) == Some(true)
+    {
+        return None;
+    }
+
+    let raw_tag = rel_json
+        .get("tag_name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let tag_clean = raw_tag
+        .trim_start_matches('v')
+        .trim_start_matches('V')
+        .to_string();
+    let tag_tuple = if tag_clean.is_empty() {
+        (0, 0, 0)
+    } else {
+        parse_semver(&tag_clean)
+    };
+
+    let assets = rel_json.get("assets").and_then(Value::as_array)?;
+    let body_sha = rel_json
+        .get("body")
+        .and_then(Value::as_str)
+        .and_then(extract_sha256_from_text);
+
+    // Prefer `MashFlow-Setup-*.exe` installer over any raw `.exe`.
+    let mut best_asset: Option<(bool, (u32, u32, u32), UpdateArtifact)> = None;
+    for asset in assets {
+        let name = asset
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let lower = name.to_ascii_lowercase();
+        if !lower.ends_with(".exe") {
+            continue;
+        }
+        let size = asset.get("size").and_then(Value::as_u64).unwrap_or(0);
+        if size < 100_000 {
+            continue;
+        }
+        let is_installer = lower.contains("setup") || lower.contains("install");
+        let extracted = extract_setup_version(&name);
+        let asset_ver_tuple = if extracted > (0, 0, 1) {
+            extracted
+        } else if tag_tuple > (0, 0, 0) {
+            tag_tuple
+        } else {
+            continue;
+        };
+        let asset_api_url = asset
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let browser_download_url = asset
+            .get("browser_download_url")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if browser_download_url.is_empty() && asset_api_url.is_empty() {
+            continue;
+        }
+        let expected_sha256 = asset
+            .get("digest")
+            .and_then(Value::as_str)
+            .and_then(|d| d.strip_prefix("sha256:"))
+            .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
+            .map(|h| h.to_ascii_lowercase())
+            .or_else(|| body_sha.clone());
+
+        let art = UpdateArtifact::ReleaseAsset {
+            repo: repo.to_string(),
+            tag_name: raw_tag.clone(),
+            asset_api_url,
+            browser_download_url,
+            name,
+            size,
+            is_installer,
+            expected_sha256,
+        };
+        let replace = match &best_asset {
+            None => true,
+            Some((prev_inst, prev_ver, _)) => {
+                (is_installer && !prev_inst)
+                    || (is_installer == *prev_inst && asset_ver_tuple > *prev_ver)
+            }
+        };
+        if replace {
+            best_asset = Some((is_installer, asset_ver_tuple, art));
+        }
+    }
+
+    let (_, version_tuple, artifact) = best_asset?;
+    let version_str = format!(
+        "{}.{}.{}",
+        version_tuple.0, version_tuple.1, version_tuple.2
+    );
+    let title = rel_json
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            rel_json
+                .get("body")
+                .and_then(Value::as_str)
+                .and_then(|b| b.lines().find(|l| !l.trim().is_empty()))
+                .map(|l| l.trim().trim_start_matches('#').trim().to_string())
+        })
+        .unwrap_or_else(|| format!("Release {raw_tag}"));
+    let published_at = rel_json
+        .get("published_at")
+        .or_else(|| rel_json.get("created_at"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let author = rel_json
+        .pointer("/author/login")
+        .and_then(Value::as_str)
+        .unwrap_or("MyMasha")
+        .to_string();
+
+    Some(ParsedRelease {
+        tag_name: if raw_tag.is_empty() {
+            format!("v{version_str}")
+        } else {
+            raw_tag
+        },
+        version_str,
+        version_tuple,
+        title,
+        published_at,
+        author,
+        artifact,
+    })
+}
+
+/// Parses a release tag (e.g. `v1.0.2`) from a GitHub web redirect URL (`.../releases/tag/v1.0.2`).
+fn parse_tag_from_redirect_url(final_url: &str) -> Option<String> {
+    let idx = final_url.find("/releases/tag/")?;
+    let rest = &final_url[idx + "/releases/tag/".len()..];
+    let tag = rest
+        .split(['?', '#', '/'])
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(tag.to_string())
+}
+
+/// Zero-API-rate-limit public fallback: resolves `https://github.com/{repo}/releases/latest`
+/// redirect -> `/releases/tag/vX.Y.Z` and verifies `MashFlow-Setup-X.Y.Z.exe` via HTTP HEAD.
+fn check_latest_release_via_web_redirect(
+    client: &reqwest::blocking::Client,
+    web_base: &str,
+    repo: &str,
+) -> Result<ParsedRelease, String> {
+    let redirect_url = format!("{}/{repo}/releases/latest", web_base.trim_end_matches('/'));
+    let resp = client
+        .head(&redirect_url)
+        .send()
+        .or_else(|_| client.get(&redirect_url).send())
+        .map_err(|e| format!("Erreur réseau vers GitHub Releases : {e}"))?;
+    let final_url = resp.url().as_str().to_string();
+    let tag = parse_tag_from_redirect_url(&final_url).ok_or_else(|| {
+        format!("Impossible de déterminer la dernière release publique pour {repo}.")
+    })?;
+    let ver_tuple = parse_semver(&tag);
+    let ver_str = format!("{}.{}.{}", ver_tuple.0, ver_tuple.1, ver_tuple.2);
+    let name = format!("MashFlow-Setup-{ver_str}.exe");
+    let dl_url = format!(
+        "{}/{repo}/releases/download/{tag}/{name}",
+        web_base.trim_end_matches('/')
+    );
+    let head = client
+        .head(&dl_url)
+        .send()
+        .map_err(|e| format!("Impossible de vérifier l'installateur {name} : {e}"))?;
+    if !head.status().is_success() {
+        return Err(format!(
+            "Aucun installateur {name} trouvé sur la release publique {tag}."
+        ));
+    }
+    let size = head
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+
+    Ok(ParsedRelease {
+        tag_name: tag.clone(),
+        version_str: ver_str.clone(),
+        version_tuple: ver_tuple,
+        title: format!("MashFlow v{ver_str}"),
+        published_at: String::new(),
+        author: "MyMasha".to_string(),
+        artifact: UpdateArtifact::ReleaseAsset {
+            repo: repo.to_string(),
+            tag_name: tag,
+            asset_api_url: String::new(),
+            browser_download_url: dl_url,
+            name,
+            size,
+            is_installer: true,
+            expected_sha256: None,
+        },
+    })
+}
+
+/// Checks public GitHub Releases on `https://github.com/MyMasha/mashflow` for updates.
+/// Works without any GitHub token and respects GitHub's official `Latest` release tag.
 pub fn check_for_update(
     settings: &UpdaterSettings,
     gh: &crate::github::GitHubSettings,
+) -> Result<UpdateCheckResult, String> {
+    check_for_update_with_endpoints(settings, gh, GITHUB_API_BASE, GITHUB_WEB_BASE)
+}
+
+fn check_for_update_with_endpoints(
+    settings: &UpdaterSettings,
+    gh: &crate::github::GitHubSettings,
+    api_base: &str,
+    web_base: &str,
 ) -> Result<UpdateCheckResult, String> {
     let repo = if settings.repo.trim().is_empty() {
         DEFAULT_UPDATE_REPO
     } else {
         settings.repo.trim()
     };
-    let branch = if settings.branch.trim().is_empty() {
-        DEFAULT_UPDATE_BRANCH
-    } else {
-        settings.branch.trim()
-    };
     if !crate::github::is_valid_full_name(repo) {
         return Err(format!("Nom de dépôt de mise à jour invalide : « {repo} »."));
     }
-    if branch.is_empty()
-        || branch.starts_with('-')
-        || branch.starts_with('.')
-        || branch.contains("..")
-        || branch.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return Err(format!("Nom de branche de mise à jour invalide : « {branch} »."));
-    }
 
     let client = http_client(20)?;
-    let tokens = candidate_tokens(gh);
+    let public_first = repo.eq_ignore_ascii_case(DEFAULT_UPDATE_REPO);
+    let tokens = candidate_tokens(gh, public_first);
+    let api_root = api_base.trim_end_matches('/');
 
-    // 1. Fetch latest commit on `main`
-    let commit_url = format!("{GITHUB_API_BASE}/repos/{repo}/commits/{branch}");
-    let (commit_json, working_token) = get_json_with_tokens(&client, &commit_url, &tokens)
-        .map_err(|e| {
-            format!(
-                "Impossible de vérifier {repo} (branche {branch}) : {e}. \
-                 Si le dépôt est privé ou dans l'organisation MyMasha, vérifiez votre clé API GitHub / Organisation."
-            )
-        })?;
+    // 1. Query GitHub's official `/releases/latest` first (works anonymously on public repos
+    //    and guarantees we follow the latest public release, never an older legacy higher-semver tag).
+    let latest_url = format!("{api_root}/repos/{repo}/releases/latest");
+    let mut parsed: Option<ParsedRelease> = None;
+    let mut api_error: Option<String> = None;
 
-    let remote_sha = commit_json
-        .get("sha")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    if remote_sha.is_empty() {
-        return Err("Aucun SHA de commit trouvé sur la branche main.".to_string());
-    }
-    let short_sha: String = remote_sha.chars().take(7).collect();
-    let commit_message = commit_json
-        .pointer("/commit/message")
-        .and_then(Value::as_str)
-        .unwrap_or("Mise à jour sur main")
-        .lines()
-        .next()
-        .unwrap_or("Mise à jour sur main")
-        .trim()
-        .to_string();
-    let commit_date = commit_json
-        .pointer("/commit/committer/date")
-        .or_else(|| commit_json.pointer("/commit/author/date"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let author = commit_json
-        .pointer("/commit/author/name")
-        .or_else(|| commit_json.pointer("/author/login"))
-        .and_then(Value::as_str)
-        .unwrap_or("MyMasha")
-        .to_string();
-
-    let single_tok = vec![working_token.clone()];
-    let current_ver_tuple = parse_semver(CURRENT_VERSION);
-
-    // 2. Check GitHub Releases (`/releases?per_page=10` + `/releases/latest`) for the newest release
-    //    that actually has a compiled `.exe` installer attached!
-    let mut release_artifact: Option<UpdateArtifact> = None;
-    let mut release_ver_tuple = (0u32, 0u32, 0u32);
-    let mut release_ver_str = String::new();
-
-    let inspect_release_json = |rel_json: &Value,
-                                best_art: &mut Option<UpdateArtifact>,
-                                best_tuple: &mut (u32, u32, u32),
-                                best_str: &mut String| {
-        let tag_str = rel_json
-            .get("tag_name")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim()
-            .trim_start_matches('v')
-            .trim_start_matches('V')
-            .to_string();
-        let tag_tuple = if tag_str.is_empty() {
-            (0, 0, 0)
-        } else {
-            parse_semver(&tag_str)
-        };
-        if let Some(assets) = rel_json.get("assets").and_then(Value::as_array) {
-            for asset in assets {
-                let name = asset
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let lower = name.to_ascii_lowercase();
-                if !lower.ends_with(".exe") {
-                    continue;
-                }
-                let size = asset.get("size").and_then(Value::as_u64).unwrap_or(0);
-                if size < 100_000 {
-                    continue;
-                }
-                let extracted = extract_setup_version(&name);
-                let asset_ver_tuple = if extracted > (0, 0, 1) {
-                    extracted
-                } else {
-                    tag_tuple
-                };
-                if asset_ver_tuple > *best_tuple {
-                    let asset_api_url = asset
-                        .get("url")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    let browser_download_url = asset
-                        .get("browser_download_url")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    let expected_sha256 = asset
-                        .get("digest")
-                        .and_then(Value::as_str)
-                        .and_then(|d| d.strip_prefix("sha256:"))
-                        .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
-                        .map(|h| h.to_ascii_lowercase());
-                    let is_installer = lower.contains("setup") || lower.contains("install");
-                    *best_tuple = asset_ver_tuple;
-                    *best_str = format!(
-                        "{}.{}.{}",
-                        asset_ver_tuple.0, asset_ver_tuple.1, asset_ver_tuple.2
-                    );
-                    *best_art = Some(UpdateArtifact::ReleaseAsset {
-                        repo: repo.to_string(),
-                        asset_api_url,
-                        browser_download_url,
-                        name,
-                        size,
-                        is_installer,
-                        expected_sha256,
-                    });
-                }
-            }
-        }
-    };
-
-    let releases_list_url = format!("{GITHUB_API_BASE}/repos/{repo}/releases?per_page=10");
-    if let Ok((rel_list_json, _)) = get_json_with_tokens(&client, &releases_list_url, &single_tok) {
-        if let Some(arr) = rel_list_json.as_array() {
-            for rel_json in arr {
-                inspect_release_json(
-                    rel_json,
-                    &mut release_artifact,
-                    &mut release_ver_tuple,
-                    &mut release_ver_str,
-                );
-            }
-        }
-    }
-    if release_artifact.is_none() {
-        let rel_url = format!("{GITHUB_API_BASE}/repos/{repo}/releases/latest");
-        if let Ok((rel_json, _)) = get_json_with_tokens(&client, &rel_url, &single_tok) {
-            inspect_release_json(
-                &rel_json,
-                &mut release_artifact,
-                &mut release_ver_tuple,
-                &mut release_ver_str,
-            );
-        }
-    }
-
-    // 3. Inspect the `main` branch tree for prebuilt installers/binaries in `release/desktop/`
-    let mut tree_artifact: Option<UpdateArtifact> = None;
-    let mut tree_ver_tuple = (0u32, 0u32, 0u32);
-    let mut tree_ver_str = String::new();
-    let mut source_tag_ver = CURRENT_VERSION.to_string();
-
-    let tree_url = format!("{GITHUB_API_BASE}/repos/{repo}/git/trees/{remote_sha}?recursive=1");
-    if let Ok((tree_json, _)) = get_json_with_tokens(&client, &tree_url, &single_tok) {
-        if let Some(entries) = tree_json.get("tree").and_then(Value::as_array) {
-            let mut installer_candidates: Vec<(String, String, u64)> = Vec::new();
-            let mut exe_candidates: Vec<(String, String, u64)> = Vec::new();
-
-            for item in entries {
-                if item.get("type").and_then(Value::as_str) != Some("blob") {
-                    continue;
-                }
-                let path = item
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let sha = item
-                    .get("sha")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let size = item.get("size").and_then(Value::as_u64).unwrap_or(0);
-                if path.is_empty() || sha.is_empty() {
-                    continue;
-                }
-                if let Some(ver_part) = path.strip_prefix("desktop-version-") {
-                    if !ver_part.contains('/')
-                        && parse_semver(ver_part) > parse_semver(&source_tag_ver)
-                    {
-                        source_tag_ver = ver_part.trim().to_string();
+    match get_json_with_tokens(&client, &latest_url, &tokens) {
+        Ok((rel_json, working_token)) => {
+            if let Some(found) = extract_release_exe(repo, &rel_json) {
+                parsed = Some(found);
+            } else {
+                // Latest release exists but has no `.exe` attached yet (e.g. CI still building):
+                // check the most recent published releases chronologically as fallback.
+                let list_url = format!("{api_root}/repos/{repo}/releases?per_page=5");
+                let list_tok = vec![working_token];
+                if let Ok((list_json, _)) = get_json_with_tokens(&client, &list_url, &list_tok) {
+                    if let Some(arr) = list_json.as_array() {
+                        for item in arr {
+                            if let Some(found) = extract_release_exe(repo, item) {
+                                parsed = Some(found);
+                                break;
+                            }
+                        }
                     }
                 }
-                let lower = path.to_ascii_lowercase();
-                if lower.ends_with(".exe") && lower.contains("mashflow-setup") && size >= 100_000 {
-                    installer_candidates.push((path, sha, size));
-                } else if (lower.ends_with("/mashflow.exe") || lower == "mashflow.exe")
-                    && size >= 100_000
-                {
-                    exe_candidates.push((path, sha, size));
-                }
             }
+        }
+        Err(err) => {
+            api_error = Some(err);
+        }
+    }
 
-            // Sort installer candidates by highest version (`MashFlow-Setup-1.0.14.exe` > `1.0.13`)
-            installer_candidates.sort_by(|a, b| {
-                let va = extract_setup_version(&a.0);
-                let vb = extract_setup_version(&b.0);
-                vb.cmp(&va)
-                    .then_with(|| {
-                        let a_rel = a.0.starts_with("release/desktop/");
-                        let b_rel = b.0.starts_with("release/desktop/");
-                        b_rel.cmp(&a_rel)
-                    })
-                    .then_with(|| a.0.cmp(&b.0))
-            });
-
-            if let Some((path, blob_sha, size)) = installer_candidates.into_iter().next() {
-                let ver_t = extract_setup_version(&path);
-                if ver_t > (0, 0, 1) {
-                    tree_ver_tuple = ver_t;
-                    tree_ver_str = format!("{}.{}.{}", ver_t.0, ver_t.1, ver_t.2);
+    // 2. Zero-rate-limit public web redirect fallback when the GitHub REST API fails
+    //    (e.g. unauthenticated 60 req/hr IP rate limit on shared networks).
+    if parsed.is_none() {
+        match check_latest_release_via_web_redirect(&client, web_base, repo) {
+            Ok(found) => {
+                parsed = Some(found);
+            }
+            Err(web_err) => {
+                if let Some(e) = api_error {
+                    return Err(format!(
+                        "Impossible de vérifier les releases publiques de {repo} ({e} ; {web_err})."
+                    ));
                 }
-                tree_artifact = Some(UpdateArtifact::GitBlob {
-                    repo: repo.to_string(),
-                    branch: branch.to_string(),
-                    path,
-                    blob_sha,
-                    size,
-                    is_installer: true,
-                });
-            } else if let Some((path, blob_sha, size)) = exe_candidates.into_iter().next() {
-                tree_ver_tuple = parse_semver(&source_tag_ver);
-                tree_ver_str = source_tag_ver.clone();
-                tree_artifact = Some(UpdateArtifact::GitBlob {
-                    repo: repo.to_string(),
-                    branch: branch.to_string(),
-                    path,
-                    blob_sha,
-                    size,
-                    is_installer: false,
-                });
+                return Err(format!(
+                    "Aucune release Windows (.exe) trouvée sur {repo} ({web_err})."
+                ));
             }
         }
     }
 
-    // 4. Pick the artifact with the highest compiled binary version!
-    // Never advertise a version whose `.exe` hasn't finished building on GitHub Actions yet.
-    let (artifact, detected_remote_version, best_ver_tuple) =
-        if let Some(rel_art) = release_artifact.filter(|_| release_ver_tuple >= tree_ver_tuple) {
-            (
-                rel_art,
-                release_ver_str,
-                release_ver_tuple,
-            )
-        } else if let Some(t_art) = tree_artifact {
-            (t_art, tree_ver_str, tree_ver_tuple)
-        } else {
-            (
-                UpdateArtifact::SourceBranch {
-                    repo: repo.to_string(),
-                    branch: branch.to_string(),
-                    commit_sha: remote_sha.clone(),
-                },
-                CURRENT_VERSION.to_string(),
-                current_ver_tuple,
-            )
-        };
+    let rel = parsed.ok_or_else(|| {
+        format!("Aucune release Windows (.exe) disponible sur https://github.com/{repo}/releases.")
+    })?;
 
-    let update_available = best_ver_tuple > current_ver_tuple;
+    let current_ver_tuple = parse_semver(CURRENT_VERSION);
+    let update_available = rel.version_tuple > current_ver_tuple;
 
     Ok(UpdateCheckResult {
         repo: repo.to_string(),
-        branch: branch.to_string(),
-        remote_version: if detected_remote_version.is_empty() {
-            CURRENT_VERSION.to_string()
-        } else {
-            detected_remote_version
-        },
-        remote_sha,
-        short_sha,
-        commit_message,
-        commit_date,
-        author,
+        branch: "releases".to_string(),
+        remote_version: rel.version_str,
+        remote_sha: rel.tag_name.clone(),
+        short_sha: rel.tag_name,
+        commit_message: rel.title,
+        commit_date: rel.published_at,
+        author: rel.author,
         update_available,
-        artifact,
+        artifact: rel.artifact,
     })
 }
 
-/// Downloads and applies the update from `MyMasha/mashflow` (`main`), then spawns the
-/// installer or new executable so `MashFlow` restarts updated.
+/// Downloads and applies the update from the latest public GitHub Release on `MyMasha/mashflow`,
+/// then spawns the Windows installer (or executable swap) so `MashFlow` restarts updated.
 pub fn download_and_apply_update(
     info: &UpdateCheckResult,
     mut settings: UpdaterSettings,
     gh: &crate::github::GitHubSettings,
 ) -> Result<String, String> {
-    // Re-check live before downloading so we always grab the freshest ReleaseAsset / GitBlob
-    // and never use a stale cached artifact from before GitHub Actions finished building.
+    // Re-check live before downloading so we always grab the freshest published ReleaseAsset.
     let fresh_info = match check_for_update(&settings, gh) {
         Ok(fresh) if parse_semver(&fresh.remote_version) >= parse_semver(&info.remote_version) => {
             fresh
@@ -594,7 +619,8 @@ pub fn download_and_apply_update(
         ));
     }
 
-    let tokens = candidate_tokens(gh);
+    let public_first = info.repo.eq_ignore_ascii_case(DEFAULT_UPDATE_REPO);
+    let tokens = candidate_tokens(gh, public_first);
     let update_dir = crate::store::data_dir().join("updates");
     fs::create_dir_all(&update_dir).map_err(|e| format!("Dossier de mise à jour : {e}"))?;
     #[cfg(unix)]
@@ -604,67 +630,6 @@ pub fn download_and_apply_update(
     }
 
     match &info.artifact {
-        UpdateArtifact::GitBlob {
-            repo,
-            branch,
-            path,
-            blob_sha,
-            size,
-            is_installer,
-        } => {
-            if !crate::github::is_valid_full_name(repo) {
-                return Err(format!("Nom de dépôt invalide : « {repo} »."));
-            }
-            if *is_installer {
-                let blob_ver = extract_setup_version(path);
-                if blob_ver > (0, 0, 1) && blob_ver <= parse_semver(CURRENT_VERSION) {
-                    return Err(format!(
-                        "L'installateur v{} est encore en cours de compilation sur GitHub Actions. Réessayez dans ~1 minute.",
-                        info.remote_version
-                    ));
-                }
-            }
-            let client = http_client(180)?;
-            let bytes = download_git_blob(&client, repo, branch, path, blob_sha, &tokens)?;
-            if *size > 0 && bytes.len() as u64 != *size {
-                return Err(format!(
-                    "Intégrité du binaire compromise : taille reçue ({}) différente de la taille attendue ({size}).",
-                    bytes.len()
-                ));
-            }
-            validate_pe_executable(&bytes)?;
-
-            let filename = if *is_installer {
-                format!("MashFlow-Setup-{}.exe", info.remote_version)
-            } else {
-                format!("MashFlow-{}.exe", info.remote_version)
-            };
-            let dest_path = update_dir.join(filename);
-            fs::write(&dest_path, &bytes)
-                .map_err(|e| format!("Écriture du fichier de mise à jour : {e}"))?;
-
-            settings.installed_version = info.remote_version.clone();
-            settings.installed_commit_sha = info.remote_sha.clone();
-            settings.installed_blob_sha = blob_sha.clone();
-            settings.last_checked_at = chrono::Utc::now().to_rfc3339();
-            let _ = save_settings(&settings);
-
-            if *is_installer {
-                spawn_installer_and_relaunch(&dest_path)?;
-                Ok(format!(
-                    "Mise à jour v{} téléchargée ({:.1} Mo). Installation et redémarrage en cours…",
-                    info.remote_version,
-                    bytes.len() as f64 / (1024.0 * 1024.0)
-                ))
-            } else {
-                swap_running_exe_and_relaunch(&dest_path)?;
-                Ok(format!(
-                    "Exécutable MashFlow v{} mis à jour ({:.1} Mo). Redémarrage…",
-                    info.remote_version,
-                    bytes.len() as f64 / (1024.0 * 1024.0)
-                ))
-            }
-        }
         UpdateArtifact::ReleaseAsset {
             asset_api_url,
             browser_download_url,
@@ -708,6 +673,9 @@ pub fn download_and_apply_update(
 
             settings.installed_version = info.remote_version.clone();
             settings.installed_commit_sha = info.remote_sha.clone();
+            if let Some(sha) = expected_sha256 {
+                settings.installed_blob_sha = sha.clone();
+            }
             settings.last_checked_at = chrono::Utc::now().to_rfc3339();
             let _ = save_settings(&settings);
 
@@ -717,263 +685,44 @@ pub fn download_and_apply_update(
                 swap_running_exe_and_relaunch(&dest_path)?;
             }
             Ok(format!(
-                "Mise à jour v{} installée. Redémarrage de MashFlow…",
-                info.remote_version
-            ))
-        }
-        UpdateArtifact::SourceBranch {
-            repo,
-            branch,
-            commit_sha,
-        } => {
-            if !crate::github::is_valid_full_name(repo) {
-                return Err(format!("Nom de dépôt invalide : « {repo} »."));
-            }
-            if !crate::github::is_valid_branch_name(branch) {
-                return Err(format!("Nom de branche invalide : « {branch} »."));
-            }
-            let src_dir = update_dir.join("repo-main");
-            let auth_tok = tokens.iter().flatten().next().cloned().unwrap_or_default();
-            let remote_url = format!("https://github.com/{repo}.git");
-            let apply_git_auth = |cmd: &mut Command| {
-                cmd.stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped())
-                    .env("GIT_TERMINAL_PROMPT", "0")
-                    .env("GCM_INTERACTIVE", "never");
-                if !auth_tok.trim().is_empty() {
-                    use base64::Engine as _;
-                    let basic = base64::engine::general_purpose::STANDARD
-                        .encode(format!("x-access-token:{}", auth_tok.trim()));
-                    cmd.env("GIT_CONFIG_COUNT", "1")
-                        .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraheader")
-                        .env("GIT_CONFIG_VALUE_0", format!("AUTHORIZATION: basic {basic}"));
-                }
-            };
-
-            if src_dir.join(".git").is_dir() {
-                let mut fetch_cmd = Command::new("git");
-                fetch_cmd
-                    .current_dir(&src_dir)
-                    .args(["fetch", "--depth", "1", "--", &remote_url, branch]);
-                apply_git_auth(&mut fetch_cmd);
-                #[cfg(windows)]
-                fetch_cmd.creation_flags(CREATE_NO_WINDOW);
-                let fetch_out =
-                    crate::github::run_command_with_timeout(&mut fetch_cmd, Duration::from_secs(60))
-                        .map_err(|e| format!("Échec de git fetch sur {repo}@{branch} : {e}"))?;
-                if !fetch_out.status.success() {
-                    return Err(format!(
-                        "Échec de git fetch sur la branche {branch} depuis {repo}."
-                    ));
-                }
-
-                let mut reset_cmd = Command::new("git");
-                reset_cmd
-                    .current_dir(&src_dir)
-                    .args(["reset", "--hard", "FETCH_HEAD"])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped())
-                    .env("GIT_TERMINAL_PROMPT", "0")
-                    .env("GCM_INTERACTIVE", "never");
-                #[cfg(windows)]
-                reset_cmd.creation_flags(CREATE_NO_WINDOW);
-                let reset_out =
-                    crate::github::run_command_with_timeout(&mut reset_cmd, Duration::from_secs(30))
-                        .map_err(|e| format!("Échec de git reset --hard : {e}"))?;
-                if !reset_out.status.success() {
-                    return Err(format!(
-                        "Échec de la réinitialisation locale sur {repo}@{branch}."
-                    ));
-                }
-            } else {
-                let _ = fs::remove_dir_all(&src_dir);
-                let mut clone_cmd = Command::new("git");
-                clone_cmd.args([
-                    "clone",
-                    "--depth",
-                    "1",
-                    "--branch",
-                    branch,
-                    "--",
-                    &remote_url,
-                    &src_dir.display().to_string(),
-                ]);
-                apply_git_auth(&mut clone_cmd);
-                #[cfg(windows)]
-                clone_cmd.creation_flags(CREATE_NO_WINDOW);
-                let out = crate::github::run_command_with_timeout(
-                    &mut clone_cmd,
-                    Duration::from_secs(120),
-                )
-                .map_err(|e| format!("Impossible d'exécuter git clone : {e}"))?;
-                if !out.status.success() {
-                    return Err(format!(
-                        "Échec du téléchargement de la branche {branch} depuis {repo}."
-                    ));
-                }
-            }
-
-            // Check if the cloned repo contains a newer prebuilt installer in `release/desktop`
-            let rel_desk = src_dir.join("release").join("desktop");
-            if let Ok(rd) = fs::read_dir(&rel_desk) {
-                let mut installers: Vec<PathBuf> = rd
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| {
-                        p.extension()
-                            .and_then(|s| s.to_str())
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-                            && extract_setup_version(&p.to_string_lossy())
-                                > parse_semver(CURRENT_VERSION)
-                    })
-                    .collect();
-                installers.sort_by(|a, b| {
-                    extract_setup_version(&b.to_string_lossy())
-                        .cmp(&extract_setup_version(&a.to_string_lossy()))
-                });
-                if let Some(best_inst) = installers.into_iter().next() {
-                    settings.installed_version = info.remote_version.clone();
-                    settings.installed_commit_sha = commit_sha.clone();
-                    settings.last_checked_at = chrono::Utc::now().to_rfc3339();
-                    let _ = save_settings(&settings);
-                    spawn_installer_and_relaunch(&best_inst)?;
-                    return Ok(format!(
-                        "Mise à jour v{} installée depuis {repo}@{branch}. Redémarrage…",
-                        info.remote_version
-                    ));
-                }
-            }
-
-            // Otherwise compile from source using cargo if available
-            let mut cargo_cmd = Command::new("cargo");
-            cargo_cmd
-                .current_dir(&src_dir)
-                .args(["build", "--release", "-p", "canvas-desktop"])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .env("GCM_INTERACTIVE", "never");
-            #[cfg(windows)]
-            cargo_cmd.creation_flags(CREATE_NO_WINDOW);
-            let build_out = crate::github::run_command_with_timeout(
-                &mut cargo_cmd,
-                Duration::from_secs(600),
-            )
-            .map_err(|e| {
-                format!(
-                    "Aucun installateur .exe précompilé sur {repo}@{branch} et Cargo n'est pas disponible ou a expiré ({e})."
-                )
-            })?;
-            if !build_out.status.success() {
-                let stderr = String::from_utf8_lossy(&build_out.stderr);
-                return Err(format!(
-                    "Échec de la compilation de la mise à jour depuis {branch} : {}",
-                    stderr.lines().last().unwrap_or("erreur cargo")
-                ));
-            }
-            let built_exe = src_dir.join("target").join("release").join("MashFlow.exe");
-            if !built_exe.is_file() {
-                return Err("Binaire MashFlow.exe introuvable après compilation.".to_string());
-            }
-
-            settings.installed_commit_sha = commit_sha.clone();
-            settings.last_checked_at = chrono::Utc::now().to_rfc3339();
-            let _ = save_settings(&settings);
-            swap_running_exe_and_relaunch(&built_exe)?;
-            Ok(format!(
-                "Mise à jour {} compilée et installée depuis {repo}@{branch}. Redémarrage…",
-                info.short_sha
+                "Mise à jour v{} téléchargée ({:.1} Mo). Installation et redémarrage de MashFlow…",
+                info.remote_version,
+                bytes.len() as f64 / (1024.0 * 1024.0)
             ))
         }
     }
 }
 
-fn download_git_blob(
-    client: &reqwest::blocking::Client,
-    repo: &str,
-    branch: &str,
-    path: &str,
-    blob_sha: &str,
-    tokens: &[Option<String>],
-) -> Result<Vec<u8>, String> {
-    // 1. Try GitHub Git Blobs API with `Accept: application/vnd.github.raw`
-    let blob_url = format!("{GITHUB_API_BASE}/repos/{repo}/git/blobs/{blob_sha}");
-    for tok_opt in tokens {
-        let mut req = client
-            .get(&blob_url)
-            .header("Accept", "application/vnd.github.raw")
-            .header("X-GitHub-Api-Version", "2022-11-28");
-        if let Some(tok) = tok_opt {
-            req = req.bearer_auth(tok);
-        }
-        if let Ok(resp) = req.send() {
-            if resp.status().is_success() {
-                if let Ok(bytes) = resp.bytes() {
-                    if bytes.len() > 4 && &bytes[0..2] == b"MZ" {
-                        return Ok(bytes.to_vec());
-                    }
-                    // In case GitHub returned JSON with base64 content
-                    if let Ok(json_val) = serde_json::from_slice::<Value>(&bytes) {
-                        if let Some(b64) = json_val.get("content").and_then(Value::as_str) {
-                            let clean: String =
-                                b64.chars().filter(|c| !c.is_whitespace()).collect();
-                            use base64::Engine;
-                            if let Ok(decoded) =
-                                base64::engine::general_purpose::STANDARD.decode(clean)
-                            {
-                                if decoded.len() > 4 && &decoded[0..2] == b"MZ" {
-                                    return Ok(decoded);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. Fallback: raw contents API `/repos/{repo}/contents/{path}?ref={branch}`
-    let contents_url = format!("{GITHUB_API_BASE}/repos/{repo}/contents/{path}?ref={branch}");
-    for tok_opt in tokens {
-        let mut req = client
-            .get(&contents_url)
-            .header("Accept", "application/vnd.github.raw")
-            .header("X-GitHub-Api-Version", "2022-11-28");
-        if let Some(tok) = tok_opt {
-            req = req.bearer_auth(tok);
-        }
-        if let Ok(resp) = req.send() {
-            if resp.status().is_success() {
-                if let Ok(bytes) = resp.bytes() {
-                    if bytes.len() > 4 && &bytes[0..2] == b"MZ" {
-                        return Ok(bytes.to_vec());
-                    }
-                }
-            }
-        }
-    }
-
-    Err(format!(
-        "Impossible de télécharger le binaire {path} depuis {repo}@{branch}."
-    ))
-}
-
+/// Downloads a GitHub Release `.exe` asset, prioritizing the public CDN `browser_download_url`
+/// (zero token, zero API rate limit) before falling back to the authenticated REST `asset_api_url`.
 fn download_release_asset(
     client: &reqwest::blocking::Client,
     asset_api_url: &str,
     browser_download_url: &str,
     tokens: &[Option<String>],
 ) -> Result<Vec<u8>, String> {
-    for url in [asset_api_url, browser_download_url] {
-        if url.is_empty() {
-            continue;
+    // 1. Direct public CDN download (works anonymously for all public GitHub Releases)
+    if !browser_download_url.is_empty() {
+        if let Ok(resp) = client
+            .get(browser_download_url)
+            .header("Accept", "application/octet-stream")
+            .send()
+        {
+            if resp.status().is_success() {
+                if let Ok(bytes) = resp.bytes() {
+                    if bytes.len() > 4 && &bytes[0..2] == b"MZ" {
+                        return Ok(bytes.to_vec());
+                    }
+                }
+            }
         }
+    }
+
+    // 2. Fallback via GitHub REST asset API (supports private forks/mirrors with tokens)
+    if !asset_api_url.is_empty() {
         for tok_opt in tokens {
             let mut req = client
-                .get(url)
+                .get(asset_api_url)
                 .header("Accept", "application/octet-stream")
                 .header("X-GitHub-Api-Version", "2022-11-28");
             if let Some(tok) = tok_opt {
@@ -990,6 +739,7 @@ fn download_release_asset(
             }
         }
     }
+
     Err("Impossible de télécharger l'installateur depuis la release GitHub.".to_string())
 }
 
@@ -1227,5 +977,224 @@ mod tests {
         // Also test u32::MAX (0xFFFF_FFFF) for checked_add overflow safety
         fake[0x3C..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(validate_pe_executable(&fake).is_err());
+    }
+
+    #[test]
+    fn extract_release_exe_prefers_setup_installer_and_reads_sha256_digest() {
+        let sha = "a".repeat(64);
+        let rel = serde_json::json!({
+            "tag_name": "v1.0.1",
+            "name": "MashFlow — PC v1.0.1",
+            "draft": false,
+            "prerelease": false,
+            "published_at": "2026-12-18T10:00:00Z",
+            "author": {"login": "ProjectMasha"},
+            "assets": [
+                {
+                    "name": "MashFlow-Mobile-1.0.18.apk",
+                    "size": 314732,
+                    "browser_download_url": "https://github.com/MyMasha/mashflow/releases/download/v1.0.1/MashFlow-Mobile-1.0.18.apk"
+                },
+                {
+                    "name": "MashFlow.exe",
+                    "size": 9000000,
+                    "browser_download_url": "https://github.com/MyMasha/mashflow/releases/download/v1.0.1/MashFlow.exe"
+                },
+                {
+                    "name": "MashFlow-Setup-1.0.1.exe",
+                    "size": 8984144,
+                    "digest": format!("sha256:{sha}"),
+                    "url": "https://api.github.com/repos/MyMasha/mashflow/releases/assets/42",
+                    "browser_download_url": "https://github.com/MyMasha/mashflow/releases/download/v1.0.1/MashFlow-Setup-1.0.1.exe"
+                }
+            ]
+        });
+        let parsed = extract_release_exe("MyMasha/mashflow", &rel).expect("must extract setup exe");
+        assert_eq!(parsed.tag_name, "v1.0.1");
+        assert_eq!(parsed.version_str, "1.0.1");
+        assert_eq!(parsed.version_tuple, (1, 0, 1));
+        match parsed.artifact {
+            UpdateArtifact::ReleaseAsset {
+                name,
+                is_installer,
+                expected_sha256,
+                browser_download_url,
+                ..
+            } => {
+                assert_eq!(name, "MashFlow-Setup-1.0.1.exe");
+                assert!(is_installer);
+                assert_eq!(expected_sha256.as_deref(), Some(sha.as_str()));
+                assert!(browser_download_url.ends_with("/MashFlow-Setup-1.0.1.exe"));
+            }
+        }
+    }
+
+    #[test]
+    fn public_releases_latest_check_works_without_token_and_downloads_via_cdn() {
+        use sha2::{Digest, Sha256};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        // Build a minimal valid PE payload (> 100 KB) to test direct CDN download + SHA-256 + PE check
+        let mut fake_pe = vec![0u8; 105_000];
+        fake_pe[0] = b'M';
+        fake_pe[1] = b'Z';
+        let pe_off: u32 = 0x80;
+        fake_pe[0x3C..0x40].copy_from_slice(&pe_off.to_le_bytes());
+        fake_pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        fake_pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes()); // x86_64
+        fake_pe[0x86..0x88].copy_from_slice(&3u16.to_le_bytes()); // 3 sections
+        fake_pe[0x98..0x9A].copy_from_slice(&0x020Bu16.to_le_bytes()); // PE32+
+        let mut hasher = Sha256::new();
+        hasher.update(&fake_pe);
+        let pe_sha: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        let pe_len = fake_pe.len();
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let pe_bytes_srv = fake_pe.clone();
+        let pe_sha_srv = pe_sha.clone();
+        let server = std::thread::spawn(move || {
+            for round in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                // Public checks & CDN downloads must never require an Authorization header!
+                assert!(
+                    !req.to_ascii_lowercase().contains("authorization:"),
+                    "public release request must not send Authorization header: {first}"
+                );
+                if round == 0 && first.starts_with("GET /repos/MyMasha/mashflow/releases/latest ") {
+                    let body = format!(
+                        r#"{{"tag_name":"v1.0.0","name":"MashFlow v1.0.0","draft":false,"prerelease":false,"assets":[{{"name":"MashFlow-Setup-1.0.0.exe","size":{pe_len},"digest":"sha256:{pe_sha_srv}","browser_download_url":"http://127.0.0.1:{port}/dl/MashFlow-Setup-1.0.0.exe"}}]}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if round == 1
+                    && first.starts_with("GET /repos/MyMasha/mashflow/releases/latest ")
+                {
+                    let body = format!(
+                        r#"{{"tag_name":"v1.0.1","name":"MashFlow v1.0.1","draft":false,"prerelease":false,"assets":[{{"name":"MashFlow-Setup-1.0.1.exe","size":{pe_len},"digest":"sha256:{pe_sha_srv}","browser_download_url":"http://127.0.0.1:{port}/dl/MashFlow-Setup-1.0.1.exe"}}]}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if first.starts_with("GET /dl/MashFlow-Setup-1.0.1.exe ") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        pe_bytes_srv.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&pe_bytes_srv);
+                }
+                let _ = stream.flush();
+            }
+        });
+
+        let base = format!("http://127.0.0.1:{port}");
+        let settings = UpdaterSettings::default();
+        let empty_gh = crate::github::GitHubSettings::default();
+
+        // 1. Running v1.0.0 against latest v1.0.0 -> up to date (never downgrades to old v1.0.32!)
+        let r0 = check_for_update_with_endpoints(&settings, &empty_gh, &base, &base)
+            .expect("v1.0.0 check");
+        assert_eq!(r0.remote_version, "1.0.0");
+        assert_eq!(r0.short_sha, "v1.0.0");
+        assert!(!r0.update_available);
+
+        // 2. Latest release bumped to v1.0.1 -> update available + direct anonymous CDN download succeeds
+        let r1 = check_for_update_with_endpoints(&settings, &empty_gh, &base, &base)
+            .expect("v1.0.1 check");
+        assert_eq!(r1.remote_version, "1.0.1");
+        assert!(r1.update_available);
+        let UpdateArtifact::ReleaseAsset {
+            asset_api_url,
+            browser_download_url,
+            expected_sha256,
+            ..
+        } = r1.artifact;
+        let client = http_client(10).unwrap();
+        let downloaded =
+            download_release_asset(&client, &asset_api_url, &browser_download_url, &[None])
+                .expect("public CDN download");
+        assert_eq!(downloaded.len(), pe_len);
+        verify_sha256(&downloaded, expected_sha256.as_deref().unwrap()).expect("sha256 ok");
+        validate_pe_executable(&downloaded).expect("PE ok");
+
+        let _ = server.join();
+    }
+
+    #[test]
+    fn web_redirect_fallback_resolves_latest_release_when_api_is_rate_limited() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind redirect mock");
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let resp = if first.starts_with("GET /repos/MyMasha/mashflow/releases/latest ") {
+                    let body = r#"{"message":"API rate limit exceeded"}"#;
+                    format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else if first.contains("/MyMasha/mashflow/releases/latest ") {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/MyMasha/mashflow/releases/tag/v1.0.2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                } else if first.contains("/MyMasha/mashflow/releases/tag/v1.0.2 ") {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else if first.contains("/MyMasha/mashflow/releases/download/v1.0.2/MashFlow-Setup-1.0.2.exe ") {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 9123456\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let base = format!("http://127.0.0.1:{port}");
+        let settings = UpdaterSettings::default();
+        let empty_gh = crate::github::GitHubSettings::default();
+        let res = check_for_update_with_endpoints(&settings, &empty_gh, &base, &base)
+            .expect("web redirect fallback must succeed on API rate limit");
+        assert_eq!(res.remote_version, "1.0.2");
+        assert_eq!(res.short_sha, "v1.0.2");
+        assert!(res.update_available);
+        match res.artifact {
+            UpdateArtifact::ReleaseAsset {
+                name,
+                size,
+                browser_download_url,
+                ..
+            } => {
+                assert_eq!(name, "MashFlow-Setup-1.0.2.exe");
+                assert_eq!(size, 9_123_456);
+                assert!(browser_download_url.ends_with("/releases/download/v1.0.2/MashFlow-Setup-1.0.2.exe"));
+            }
+        }
+        let _ = server.join();
     }
 }

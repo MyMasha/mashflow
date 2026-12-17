@@ -2138,7 +2138,7 @@ impl DesktopApp {
 
         ui.add_space(16.0);
 
-        // ── 4. Auto-Updater (https://github.com/MyMasha/mashflow · branch main) ──
+        // ── 4. Auto-Updater (GitHub Releases publiques · MyMasha/mashflow) ──
         egui::Frame::NONE
             .fill(SURFACE)
             .stroke(egui::Stroke::new(1.0, BORDER))
@@ -2149,8 +2149,8 @@ impl DesktopApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new(self.tr(
-                            "Auto-Updater · MyMasha/mashflow (main)",
-                            "Auto-Updater · MyMasha/mashflow (branche main)",
+                            "Auto-Updater · GitHub Releases (MyMasha/mashflow)",
+                            "Auto-Updater · Releases GitHub (MyMasha/mashflow)",
                         ))
                         .font(theme::semibold(14.0))
                         .color(TEXT),
@@ -2175,13 +2175,13 @@ impl DesktopApp {
                         ui.label(
                             egui::RichText::new(if self.updater_installing {
                                 self.tr(
-                                    "Downloading & applying update from MyMasha/mashflow@main…",
-                                    "Téléchargement et installation depuis MyMasha/mashflow@main…",
+                                    "Downloading & installing update from GitHub Releases…",
+                                    "Téléchargement et installation depuis les Releases GitHub…",
                                 )
                             } else {
                                 self.tr(
-                                    "Checking https://github.com/MyMasha/mashflow (main)…",
-                                    "Vérification de https://github.com/MyMasha/mashflow (main)…",
+                                    "Checking public GitHub Releases (MyMasha/mashflow)…",
+                                    "Vérification des Releases GitHub publiques (MyMasha/mashflow)…",
                                 )
                             })
                             .size(12.0)
@@ -2195,16 +2195,17 @@ impl DesktopApp {
                             .color(RED),
                     );
                 } else if let Some(ref info) = self.updater_last_check {
+                    let cur = crate::updater::CURRENT_VERSION;
                     ui.label(
                         egui::RichText::new(if info.update_available {
                             format!(
-                                "⬆ Mise à jour disponible ({} · {}) : {}",
-                                info.branch, info.short_sha, info.commit_message
+                                "⬆ Mise à jour v{} disponible ({}) : {}",
+                                info.remote_version, info.short_sha, info.commit_message
                             )
                         } else {
                             format!(
-                                "✓ MashFlow est à jour sur {} (commit {})",
-                                info.branch, info.short_sha
+                                "✓ MashFlow v{cur} est à jour (dernière release : v{})",
+                                info.remote_version
                             )
                         })
                         .size(12.0)
@@ -2218,20 +2219,24 @@ impl DesktopApp {
                         .add_enabled(
                             !busy,
                             egui::Button::new(self.tr(
-                                "↻ Check MyMasha/mashflow (main)",
-                                "↻ Vérifier MyMasha/mashflow (main)",
+                                "↻ Check GitHub Releases",
+                                "↻ Vérifier les Releases GitHub",
                             )),
                         )
                         .clicked()
                     {
                         self.trigger_update_check(true);
                     }
+                    let has_update = self
+                        .updater_last_check
+                        .as_ref()
+                        .is_some_and(|u| u.update_available);
                     if ui
                         .add_enabled(
-                            !busy && self.updater_last_check.is_some(),
+                            !busy && has_update,
                             egui::Button::new(self.tr(
-                                "⬆ Update from main",
-                                "⬆ Mettre à jour depuis main",
+                                "⬆ Install latest release",
+                                "⬆ Installer la dernière release",
                             )),
                         )
                         .clicked()
