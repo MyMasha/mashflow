@@ -876,6 +876,19 @@ pub fn extract_inline_think(raw: &str) -> (String, String) {
     let mut reasoning_parts: Vec<String> = Vec::new();
     let mut cleaned = String::with_capacity(raw.len());
     let mut rest = raw;
+    // Many local servers (Strata, llama.cpp, vLLM, Ollama) inject `<think>\n` into the
+    // generation prompt template for Qwen3/Qwen4/DeepSeek-R1, so the model's output begins
+    // directly with thinking text and emits only the closing `</think>` tag.
+    if !rest.contains("<think>") {
+        if let Some(close_idx) = rest.find("</think>") {
+            let block = rest[..close_idx].trim();
+            if !block.is_empty() {
+                reasoning_parts.push(block.to_string());
+            }
+            rest = rest[close_idx + 8..].trim_start_matches(['\r', '\n']);
+            return (reasoning_parts.join("\n\n"), rest.trim().to_string());
+        }
+    }
     while let Some(open_idx) = rest.find("<think>") {
         cleaned.push_str(&rest[..open_idx]);
         let after_open = &rest[open_idx + 7..];

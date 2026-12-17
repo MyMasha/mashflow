@@ -1168,6 +1168,7 @@ pub fn provider_brand_color(provider_id: &str) -> egui::Color32 {
         "claude" => egui::Color32::from_rgb(0xD9, 0x77, 0x57),     // Anthropic Terracotta
         "chatgpt" => egui::Color32::from_rgb(0x10, 0xA3, 0x7F),    // OpenAI / ChatGPT Emerald
         "deepseek" => egui::Color32::from_rgb(0x4D, 0x6B, 0xFE),   // DeepSeek Indigo Blue
+        "qwen" => egui::Color32::from_rgb(0x63, 0x66, 0xF1),       // Qwen / Alibaba Indigo Violet
         "kimi" => egui::Color32::from_rgb(0x38, 0xBD, 0xF8),       // Kimi / Moonshot Sky Cyan
         "mimo" => egui::Color32::from_rgb(0xFF, 0x69, 0x00),       // Xiaomi MiMo Orange
         "openrouter" => egui::Color32::from_rgb(0xA7, 0x8B, 0xFA), // OpenRouter Violet
@@ -1183,6 +1184,7 @@ pub fn provider_brand_color(provider_id: &str) -> egui::Color32 {
 /// - `claude`: Anthropic / Claude sunburst spark
 /// - `chatgpt`: OpenAI hexagonal blossom / knot
 /// - `deepseek`: DeepSeek wave + spark
+/// - `qwen`: Alibaba Qwen geometric Q-orbit ring + tail
 /// - `kimi`: Moonshot AI crescent moon + star
 /// - `mimo`: Xiaomi MiMo geometric M-arch
 /// - `openrouter`: Routing split arrows
@@ -1257,6 +1259,18 @@ pub fn provider_icon(
                 stroke,
             );
             painter.circle_filled(c + egui::vec2(-s * 0.15, -s * 0.18), 1.5, color);
+        }
+        "qwen" => {
+            // Qwen geometric Q-ring with diagonal tail + inner spark
+            painter.circle_stroke(c, s * 0.76, stroke);
+            painter.line_segment(
+                [
+                    c + egui::vec2(s * 0.20, s * 0.20),
+                    c + egui::vec2(s * 0.92, s * 0.92),
+                ],
+                stroke,
+            );
+            painter.circle_filled(c, 1.5, color);
         }
         "kimi" => {
             // Moonshot AI crescent arc + orbital star dot

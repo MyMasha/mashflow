@@ -47,6 +47,13 @@ pub const PROVIDERS: &[ProviderInfo] = &[
         env_key: "DEEPSEEK_API_KEY",
     },
     ProviderInfo {
+        id: "qwen",
+        label: "Qwen (Alibaba)",
+        base_url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+        default_model: "qwen4-max",
+        env_key: "DASHSCOPE_API_KEY",
+    },
+    ProviderInfo {
         id: "kimi",
         label: "Kimi (Moonshot AI)",
         base_url: "https://api.moonshot.ai/v1",
@@ -258,6 +265,10 @@ pub fn provider_auth_url(id: &str) -> (&'static str, &'static str) {
             "https://platform.deepseek.com/api_keys",
             "Obtenir une clé API DeepSeek",
         ),
+        "qwen" => (
+            "https://modelstudio.console.alibabacloud.com/?tab=playground#/api-key",
+            "Obtenir une clé API Qwen (DashScope)",
+        ),
         "kimi" => (
             "https://platform.moonshot.ai/console/api-keys",
             "Obtenir une clé API Kimi (Moonshot)",
@@ -296,6 +307,10 @@ pub fn provider_api_key_url(id: &str) -> (&'static str, &'static str) {
         "deepseek" => (
             "https://platform.deepseek.com/api_keys",
             "Console Clés API DeepSeek",
+        ),
+        "qwen" => (
+            "https://modelstudio.console.alibabacloud.com/?tab=playground#/api-key",
+            "Console Clés API Qwen (DashScope)",
         ),
         "kimi" => (
             "https://platform.moonshot.ai/console/api-keys",
@@ -1549,7 +1564,23 @@ pub fn try_detect_cli_or_env_token(id: &str) -> Option<(String, String)> {
                 }
             }
         }
+        "qwen" => {
+            for var in ["QWEN_API_KEY", "ALIBABA_API_KEY"] {
+                if let Ok(val) = std::env::var(var) {
+                    let t = val.trim().to_string();
+                    if !t.is_empty() {
+                        return Some((t, format!("variable {var}")));
+                    }
+                }
+            }
+        }
         "local" => {
+            if let Ok(val) = std::env::var("STRATA_API_KEY") {
+                let t = val.trim().to_string();
+                if !t.is_empty() {
+                    return Some((t, "variable STRATA_API_KEY".to_string()));
+                }
+            }
             if let Ok(base) = std::env::var("OPENAI_BASE_URL") {
                 if is_local_base_url(&base) {
                     if let Ok(val) = std::env::var("OPENAI_API_KEY") {
@@ -1582,6 +1613,9 @@ pub fn popular_models(id: &str) -> &'static [&'static str] {
             "deepseek/deepseek-v4.1",
             "deepseek/deepseek-chat",
             "deepseek/deepseek-r1",
+            "qwen/qwen4-max",
+            "qwen/qwen4-35b-a3b",
+            "qwen/qwen3-coder",
             "LiquidAI/LFM3-1.7B",
             "liquid/lfm-3-1.7b:free",
             "anthropic/claude-opus-4-6",
@@ -1592,7 +1626,6 @@ pub fn popular_models(id: &str) -> &'static [&'static str] {
             "google/gemini-2.5-flash",
             "openai/gpt-5",
             "openai/gpt-4.1",
-            "qwen/qwen3-coder",
         ],
         "claude" => &[
             "claude-sonnet-4-6",
@@ -1607,6 +1640,15 @@ pub fn popular_models(id: &str) -> &'static [&'static str] {
             "deepseek-reasoner",
             "deepseek-v4.1",
             "deepseek-flash",
+        ],
+        "qwen" => &[
+            "qwen4-max",
+            "qwen4-35b-a3b",
+            "qwen3-coder-plus",
+            "qwen3.5-plus",
+            "qwen-max",
+            "qwen-plus",
+            "qwen-long",
         ],
         "kimi" => &[
             "kimi-k2-0711-preview",
@@ -1643,6 +1685,7 @@ pub fn popular_models(id: &str) -> &'static [&'static str] {
             "claude-opus-5-5",
         ],
         "ollama" => &[
+            "qwen4:35b-a3b",
             "LiquidAI/LFM3-1.7B",
             "qwen2.5-coder:14b",
             "qwen2.5-coder:7b",
@@ -1652,12 +1695,23 @@ pub fn popular_models(id: &str) -> &'static [&'static str] {
         ],
         "local" => &[
             "mashstar",
+            "strata",
+            "qwen4-35b-a3b",
             "local-model",
             "qwen2.5-coder:14b",
             "llama3.3:latest",
         ],
         _ => &["deepseek-v4.1"],
     }
+}
+
+/// Dynamically discovered token limits for a model served by a specific provider or local runtime
+/// (e.g. Strata, Ollama, LM Studio, llama.cpp, vLLM, DashScope/Qwen, OpenRouter, Gemini).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelLimits {
+    pub context_window: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1669,6 +1723,13 @@ pub struct ProviderEntry {
     pub base_url: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cached_models: Vec<String>,
+    /// Live-discovered context window sizes per model ID (tokens), fetched from the active
+    /// provider/software (`/v1/models`, `/props`, `/slots`, `/api/ps`, `/api/show`, `/api/v0/models`, etc.).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_context_limits: BTreeMap<String, u64>,
+    /// Live-discovered max output/completion token caps per model ID (when advertised).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_output_limits: BTreeMap<String, u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1689,6 +1750,8 @@ impl Default for LlmConfig {
                     model: info.default_model.to_string(),
                     base_url: String::new(),
                     cached_models: Vec::new(),
+                    model_context_limits: BTreeMap::new(),
+                    model_output_limits: BTreeMap::new(),
                 },
             );
         }
@@ -1730,13 +1793,32 @@ impl LlmConfig {
                 if (had_plaintext || added) && !decrypt_failed {
                     config.save();
                 }
+                config.hydrate_runtime_model_limits();
                 return config;
             }
         }
         let mut config = import_from_conversations().unwrap_or_default();
         config.ensure_defaults();
         config.save();
+        config.hydrate_runtime_model_limits();
         config
+    }
+
+    /// Hydrates the process-wide runtime model limits registry from persisted `config.json` entries.
+    pub fn hydrate_runtime_model_limits(&self) {
+        for (prov_id, entry) in &self.providers {
+            for (model_id, &ctx) in &entry.model_context_limits {
+                let max_out = entry.model_output_limits.get(model_id).copied();
+                record_model_limits(
+                    prov_id,
+                    model_id,
+                    ModelLimits {
+                        context_window: ctx,
+                        max_output_tokens: max_out,
+                    },
+                );
+            }
+        }
     }
 
     /// Ensures every known provider has an entry with at least a default model.
@@ -1754,6 +1836,8 @@ impl LlmConfig {
                     model: info.default_model.to_string(),
                     base_url: String::new(),
                     cached_models: Vec::new(),
+                    model_context_limits: BTreeMap::new(),
+                    model_output_limits: BTreeMap::new(),
                 }
             });
             let prev_len = entry.cached_models.len();
@@ -1816,7 +1900,83 @@ impl LlmConfig {
                 model: default_model,
                 base_url: String::new(),
                 cached_models: Vec::new(),
+                model_context_limits: BTreeMap::new(),
+                model_output_limits: BTreeMap::new(),
             })
+    }
+
+    /// Persists dynamically discovered context/output limits for `provider_id` into config and
+    /// hydrates the live runtime registry so both engine and UI see them immediately.
+    pub fn apply_model_limits(&mut self, provider_id: &str, limits: &BTreeMap<String, ModelLimits>) {
+        if limits.is_empty() {
+            return;
+        }
+        let pid = provider_id.trim().to_ascii_lowercase();
+        let entry = self.entry_mut(&pid);
+        for (model_id, lim) in limits {
+            let m = model_id.trim();
+            if m.is_empty() || lim.context_window < 512 || lim.context_window > 20_000_000 {
+                continue;
+            }
+            entry.model_context_limits.insert(m.to_string(), lim.context_window);
+            if let Some(out) = lim.max_output_tokens {
+                if out >= 256 && out <= lim.context_window {
+                    entry.model_output_limits.insert(m.to_string(), out);
+                }
+            }
+            record_model_limits(&pid, m, *lim);
+        }
+    }
+
+    /// Resolves the best-known context window for `(provider_id, model)`:
+    /// 1. Live runtime-discovered limits (Strata `/v1/models` & `/props`, Ollama `/api/ps` & `/api/show`,
+    ///    LM Studio `/api/v0/models`, llama.cpp `/props`/`/slots`, vLLM `max_model_len`, Qwen/DashScope,
+    ///    OpenRouter, Gemini `/v1beta/models`, or HTTP 400 auto-discovery)
+    /// 2. Persisted `ProviderEntry.model_context_limits` in `config.json`
+    /// 3. Public catalog / built-in model rules & provider fallback
+    pub fn context_limit_for(&self, provider_id: &str, model: &str) -> u64 {
+        let (eff_prov, eff_model) = split_provider_model_hint(model, provider_id);
+        if let Some(lim) = lookup_discovered_limits(&eff_model, &eff_prov) {
+            return lim.context_window;
+        }
+        if let Some(entry) = self.providers.get(&eff_prov) {
+            if let Some(&ctx) = lookup_map_case_insensitive(&entry.model_context_limits, &eff_model) {
+                if ctx >= 512 {
+                    return ctx;
+                }
+            }
+            let norm = normalize_model_id(&eff_model);
+            if let Some(&ctx) = lookup_map_case_insensitive(&entry.model_context_limits, &norm) {
+                if ctx >= 512 {
+                    return ctx;
+                }
+            }
+        }
+        context_limit(&eff_model, &eff_prov)
+    }
+
+    /// Resolves the discovered max output/completion token limit for `(provider_id, model)`, if known.
+    pub fn output_limit_for(&self, provider_id: &str, model: &str) -> Option<u64> {
+        let (eff_prov, eff_model) = split_provider_model_hint(model, provider_id);
+        if let Some(lim) = lookup_discovered_limits(&eff_model, &eff_prov) {
+            if lim.max_output_tokens.is_some() {
+                return lim.max_output_tokens;
+            }
+        }
+        if let Some(entry) = self.providers.get(&eff_prov) {
+            if let Some(&out) = lookup_map_case_insensitive(&entry.model_output_limits, &eff_model) {
+                if out >= 256 {
+                    return Some(out);
+                }
+            }
+            let norm = normalize_model_id(&eff_model);
+            if let Some(&out) = lookup_map_case_insensitive(&entry.model_output_limits, &norm) {
+                if out >= 256 {
+                    return Some(out);
+                }
+            }
+        }
+        output_limit(&eff_model, &eff_prov)
     }
 
     /// Returns the dynamically fetched API model list (`cached_models`) if available,
@@ -1961,6 +2121,20 @@ impl LlmConfig {
             "chatgpt"
         } else if lower.starts_with("deepseek") {
             "deepseek"
+        } else if (lower.starts_with("qwen4")
+            || lower.starts_with("qwen-max")
+            || lower.starts_with("qwen-plus")
+            || lower.starts_with("qwen-turbo")
+            || lower.starts_with("qwen-long")
+            || lower.starts_with("qwen-flash")
+            || lower.starts_with("qwen3.5")
+            || lower.starts_with("qwen3.6")
+            || lower.starts_with("qwen3.7")
+            || lower.starts_with("qwen3.8")
+            || lower.starts_with("qwq"))
+            && !lower.contains(':')
+        {
+            "qwen"
         } else if lower.starts_with("kimi") || lower.starts_with("moonshot") {
             "kimi"
         } else if lower.starts_with("mimo") {
@@ -2009,9 +2183,163 @@ impl LlmConfig {
     }
 }
 
-/// Context window for a model name, with a provider fallback.
+// ── Live Runtime Model Context & Output Limits Registry ────────────────────────────────────────
+
+static MODEL_LIMITS_REGISTRY: std::sync::OnceLock<
+    std::sync::RwLock<std::collections::HashMap<(String, String), ModelLimits>>,
+> = std::sync::OnceLock::new();
+
+fn limits_registry(
+) -> &'static std::sync::RwLock<std::collections::HashMap<(String, String), ModelLimits>> {
+    MODEL_LIMITS_REGISTRY
+        .get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+fn lookup_map_case_insensitive<'a>(
+    map: &'a BTreeMap<String, u64>,
+    key: &str,
+) -> Option<&'a u64> {
+    if let Some(v) = map.get(key) {
+        return Some(v);
+    }
+    map.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v)
+}
+
+fn split_provider_model_hint(model: &str, fallback_provider: &str) -> (String, String) {
+    let trimmed = model.trim();
+    if let Some((prefix, rest)) = trimmed.split_once(':') {
+        let p_trim = prefix.trim();
+        let m_trim = rest.trim();
+        if !m_trim.is_empty()
+            && PROVIDERS
+                .iter()
+                .any(|p| p.id.eq_ignore_ascii_case(p_trim))
+        {
+            return (p_trim.to_ascii_lowercase(), m_trim.to_string());
+        }
+    }
+    (
+        fallback_provider.trim().to_ascii_lowercase(),
+        trimmed.to_string(),
+    )
+}
+
+/// Records dynamically discovered context & output limits for `(provider_id, model)`.
+/// Local/Ollama limits stay strictly provider-scoped so a custom local `--context` (e.g. Strata
+/// 64K or Ollama 32K) never pollutes cloud models, and cloud catalog limits never override a
+/// local runtime's actual loaded context window.
+pub fn record_model_limits(provider_id: &str, model: &str, limits: ModelLimits) {
+    if limits.context_window < 512 || limits.context_window > 20_000_000 {
+        return;
+    }
+    let prov = provider_id.trim().to_ascii_lowercase();
+    let raw_model = model.trim().to_ascii_lowercase();
+    if raw_model.is_empty() {
+        return;
+    }
+    let clean_out = limits
+        .max_output_tokens
+        .filter(|&v| v >= 256 && v <= limits.context_window);
+    let clean = ModelLimits {
+        context_window: limits.context_window,
+        max_output_tokens: clean_out,
+    };
+    let norm_model = normalize_model_id(&raw_model);
+    if let Ok(mut reg) = limits_registry().write() {
+        reg.insert((prov.clone(), raw_model.clone()), clean);
+        if !norm_model.is_empty() && norm_model != raw_model {
+            reg.entry((prov.clone(), norm_model.clone()))
+                .and_modify(|existing| {
+                    existing.context_window = clean.context_window;
+                    if clean.max_output_tokens.is_some() {
+                        existing.max_output_tokens = clean.max_output_tokens;
+                    }
+                })
+                .or_insert(clean);
+        }
+        // Populate global cloud catalog fallback (never from local/ollama runtimes).
+        if !prov.is_empty() && !is_local_provider(&prov) && !norm_model.is_empty() {
+            reg.entry((String::new(), norm_model))
+                .and_modify(|existing| {
+                    if existing.context_window == 0 {
+                        existing.context_window = clean.context_window;
+                    }
+                    if existing.max_output_tokens.is_none() && clean.max_output_tokens.is_some() {
+                        existing.max_output_tokens = clean.max_output_tokens;
+                    }
+                })
+                .or_insert(clean);
+        }
+    }
+}
+
+/// Records an authoritative runtime context window (e.g. learned from `/props`, `/api/ps`,
+/// `/api/v0/models`, or an HTTP 400 error message), preserving any previously known output cap.
+pub fn record_runtime_context_limit(provider_id: &str, model: &str, context_window: u64) {
+    if !(512..=20_000_000).contains(&context_window) {
+        return;
+    }
+    let prev_out = lookup_discovered_limits(model, provider_id)
+        .and_then(|l| l.max_output_tokens)
+        .map(|o| o.min(context_window));
+    record_model_limits(
+        provider_id,
+        model,
+        ModelLimits {
+            context_window,
+            max_output_tokens: prev_out,
+        },
+    );
+}
+
+/// Bulk-records discovered model limits for a provider.
+pub fn record_provider_model_limits_batch(
+    provider_id: &str,
+    limits: &BTreeMap<String, ModelLimits>,
+) {
+    for (model_id, lim) in limits {
+        record_model_limits(provider_id, model_id, *lim);
+    }
+}
+
+/// Looks up live-discovered limits for `(model, provider)` from the runtime registry.
+/// Returns `None` when no provider/software metadata has been discovered yet.
+pub fn lookup_discovered_limits(model: &str, provider: &str) -> Option<ModelLimits> {
+    let (prov, eff_model) = split_provider_model_hint(model, provider);
+    let raw_model = eff_model.trim().to_ascii_lowercase();
+    if raw_model.is_empty() {
+        return None;
+    }
+    let norm_model = normalize_model_id(&raw_model);
+    let reg = limits_registry().read().ok()?;
+    if let Some(&lim) = reg.get(&(prov.clone(), raw_model.clone())) {
+        return Some(lim);
+    }
+    if !norm_model.is_empty() {
+        if let Some(&lim) = reg.get(&(prov.clone(), norm_model.clone())) {
+            return Some(lim);
+        }
+        // Only fall back to the shared cloud catalog for non-local providers; local runtimes
+        // (Strata, Ollama, LM Studio, llama.cpp) configure their own context window per instance.
+        if !is_local_provider(&prov) {
+            if let Some(&lim) = reg.get(&(String::new(), norm_model)) {
+                return Some(lim);
+            }
+        }
+    }
+    None
+}
+
+/// Context window for a model name, preferring live metadata discovered from the active
+/// software/provider before falling back to model-family defaults and provider fallbacks.
 pub fn context_limit(model: &str, provider: &str) -> u64 {
-    let name = model.to_ascii_lowercase();
+    let (eff_prov, eff_model) = split_provider_model_hint(model, provider);
+    if let Some(lim) = lookup_discovered_limits(&eff_model, &eff_prov) {
+        return lim.context_window;
+    }
+    let name = eff_model.to_ascii_lowercase();
     let rules: &[(&str, u64)] = &[
         ("deepseek-v4.1", 1_048_576),
         ("deepseek-flash", 1_048_576),
@@ -2028,7 +2356,17 @@ pub fn context_limit(model: &str, provider: &str) -> u64 {
         ("o3", 200_000),
         ("o4", 200_000),
         ("claude", 200_000),
+        ("qwen-long", 10_000_000),
+        ("qwen4", 1_048_576),
+        ("qwen-4", 1_048_576),
+        ("qwen3.8", 1_048_576),
+        ("qwen3.7", 1_048_576),
+        ("qwen3.6", 1_048_576),
+        ("qwen3.5-plus", 1_048_576),
+        ("qwen3.5-flash", 1_048_576),
         ("qwen3-coder", 262_144),
+        ("qwen3.5", 262_144),
+        ("qwen3", 262_144),
         ("qwen", 131_072),
         ("llama", 128_000),
         ("mistral", 128_000),
@@ -2039,8 +2377,9 @@ pub fn context_limit(model: &str, provider: &str) -> u64 {
             return *limit;
         }
     }
-    match provider {
+    match eff_prov.as_str() {
         "gemini" => 1_048_576,
+        "qwen" => 1_048_576,
         "claude" => 200_000,
         "chatgpt" => 1_047_576,
         "openrouter" => 200_000,
@@ -2048,6 +2387,40 @@ pub fn context_limit(model: &str, provider: &str) -> u64 {
         "ollama" | "local" => 128_000,
         _ => 128_000,
     }
+}
+
+/// Returns the live-discovered max output token limit for `(model, provider)`, if available.
+pub fn output_limit(model: &str, provider: &str) -> Option<u64> {
+    lookup_discovered_limits(model, provider).and_then(|l| l.max_output_tokens)
+}
+
+/// Estimates a generous, model-aware max output token ceiling (covering both reasoning and final
+/// response tokens) when calculating request budgets. Always prefers live-discovered output caps.
+pub fn estimated_max_output_tokens(model: &str, provider: &str, effort: &str) -> u64 {
+    let ctx = context_limit(model, provider);
+    if let Some(out) = output_limit(model, provider) {
+        return out.min(ctx);
+    }
+    let name = model.to_ascii_lowercase();
+    let thinking = !matches!(effort, "none");
+    let cap = if name.contains("qwen4") || name.contains("qwen-4") || name.contains("qwen3.8") || name.contains("qwen3.7") {
+        if thinking { 262_144 } else { 131_072 }
+    } else if name.contains("qwen3") {
+        if thinking { 65_536 } else { 32_768 }
+    } else if name.contains("deepseek-reasoner") || name.contains("deepseek-r1") || name.contains("deepseek-v4") {
+        65_536
+    } else if name.contains("claude") {
+        if thinking { 64_000 } else { 16_384 }
+    } else if name.contains("gemini-2.5") || name.contains("gemini-3") {
+        65_536
+    } else if name.contains("gpt-5") || name.starts_with("o3") || name.starts_with("o4") {
+        100_000
+    } else if matches!(effort, "high" | "max") {
+        65_536
+    } else {
+        16_384
+    };
+    cap.min(ctx)
 }
 
 /// Canonical, comparable form of a model id as returned by providers.
@@ -2168,6 +2541,12 @@ pub fn display_model_name(model: &str, provider: &str) -> String {
     if norm == "gpt-4.1" {
         return "GPT-4.1".to_string();
     }
+    if norm.contains("qwen4-max") {
+        return "Qwen 4 Max".to_string();
+    }
+    if norm.contains("qwen4-35b") {
+        return "Qwen 4 35B-A3B".to_string();
+    }
     if norm.contains("qwen3-coder") {
         return "Qwen 3 Coder".to_string();
     }
@@ -2235,6 +2614,8 @@ pub fn model_rates(model: &str, provider: &str) -> (f64, f64, f64) {
         (&["o1", "o3", "o4"], (2.00, 0.50, 8.00)),
         (&["gpt-5"], (1.25, 0.13, 10.00)),
         (&["gpt-4.1", "gpt-4o"], (2.00, 0.50, 8.00)),
+        (&["qwen4-max"], (1.41, 0.14, 4.24)),
+        (&["qwen4-35b"], (0.06, 0.003, 0.36)),
         (&["qwen"], (0.30, 0.08, 1.20)),
     ];
     for (needles, rates) in table {
@@ -2272,6 +2653,8 @@ pub fn provider_for_base_url(base_url: &str) -> Option<&'static str> {
     if let Some(found) = [
         ("openrouter", "openrouter"),
         ("deepseek", "deepseek"),
+        ("dashscope", "qwen"),
+        ("aliyuncs.com", "qwen"),
         ("generativelanguage", "gemini"),
         ("anthropic.com", "claude"),
         ("openai.com", "chatgpt"),
@@ -2801,5 +3184,46 @@ mod tests {
             html_escape("<script>alert(\"x\" & 'y')</script>"),
             "&lt;script&gt;alert(&quot;x&quot; &amp; &#x27;y&#x27;)&lt;/script&gt;"
         );
+    }
+
+    #[test]
+    fn qwen_provider_and_dynamic_model_limits_isolate_local_from_cloud() {
+        let mut cfg = LlmConfig::default();
+        assert_eq!(provider("qwen").id, "qwen");
+        assert_eq!(provider("qwen").default_model, "qwen4-max");
+        assert_eq!(
+            provider_for_base_url("https://dashscope-intl.aliyuncs.com/compatible-mode/v1"),
+            Some("qwen")
+        );
+        assert_eq!(
+            provider_for_base_url("https://dashscope.aliyuncs.com/compatible-mode/v1"),
+            Some("qwen")
+        );
+        assert_eq!(context_limit("qwen4-max", "qwen"), 1_048_576);
+        assert_eq!(context_limit("qwen-long", "qwen"), 10_000_000);
+        assert_eq!(context_limit("qwen3-coder", "opencode"), 262_144);
+
+        // Record a local Strata server limit for a unique test model name so global registry tests stay isolated
+        let local_model = "test-strata-qwen4-35b-a3b-ctx";
+        let mut local_limits = BTreeMap::new();
+        local_limits.insert(
+            local_model.to_string(),
+            ModelLimits {
+                context_window: 65_536,
+                max_output_tokens: Some(32_768),
+            },
+        );
+        cfg.apply_model_limits("local", &local_limits);
+
+        // Local provider sees the real server limit (65K), NOT Qwen cloud's 1M default!
+        assert_eq!(cfg.context_limit_for("local", local_model), 65_536);
+        assert_eq!(cfg.output_limit_for("local", local_model), Some(32_768));
+        // Cloud Qwen provider must NOT be polluted by the local 65K limit
+        assert_eq!(cfg.context_limit_for("qwen", local_model), 1_048_576);
+
+        // Runtime HTTP 400 auto-learning overrides the limit immediately
+        let learned_model = "test-runtime-learned-strata-model";
+        record_runtime_context_limit("local", learned_model, 49_152);
+        assert_eq!(context_limit(learned_model, "local"), 49_152);
     }
 }

@@ -2847,6 +2847,7 @@ impl DesktopApp {
                                             "claude" => "Claude",
                                             "chatgpt" => "ChatGPT",
                                             "deepseek" => "DeepSeek",
+                                            "qwen" => "Qwen",
                                             "kimi" => "Kimi",
                                             "mimo" => "MiMo",
                                             "openrouter" => "OpenRouter",
@@ -2860,12 +2861,13 @@ impl DesktopApp {
                                             "claude" => "Anthropic / CLI",
                                             "chatgpt" => "OpenAI",
                                             "deepseek" => "DeepSeek",
+                                            "qwen" => "Alibaba",
                                             "kimi" => "Moonshot AI",
                                             "mimo" => "Xiaomi",
                                             "openrouter" => "Multi-LLM",
                                             "opencode" => "Zen API",
                                             "ollama" => "Local",
-                                            "local" => "URL locale",
+                                            "local" => "Strata / Local",
                                             _ => "API",
                                         };
                                         let (card_r, card_resp) = ui.allocate_exact_size(
@@ -3069,28 +3071,61 @@ impl DesktopApp {
                                         );
                                     }
                                 } else {
+                                    let detected_ctx = self
+                                        .llm
+                                        .context_limit_for(&selected_prov_id, &selected_model_name);
+                                    let ctx_short = if detected_ctx >= 1_000_000 {
+                                        format!("{}M", detected_ctx / 1_000_000)
+                                    } else {
+                                        format!("{}K", (detected_ctx + 500) / 1_000)
+                                    };
                                     ui.painter().text(
                                         egui::pos2(r1.left(), r1.center().y + 12.0),
                                         egui::Align2::LEFT_CENTER,
                                         self.tr(
-                                            "✓ Default provider for new chats",
-                                            "✓ Fournisseur par défaut (nouveaux chats)",
+                                            &format!("✓ Default provider · Context: {ctx_short}"),
+                                            &format!("✓ Par défaut · Contexte : {ctx_short}"),
                                         ),
                                         egui::FontId::proportional(11.0),
                                         MUTED,
                                     );
                                 }
+                                let detected_ctx_all = self
+                                    .llm
+                                    .context_limit_for(&selected_prov_id, &selected_model_name);
+                                let detected_out_all = self
+                                    .llm
+                                    .output_limit_for(&selected_prov_id, &selected_model_name);
                                 let b1 = egui::Rect::from_min_size(
                                     egui::pos2(r1.right() - box_w, r1.center().y - box_h / 2.0),
                                     egui::vec2(box_w, box_h),
                                 );
+                                let ctx_hover = match detected_out_all {
+                                    Some(out_lim) => self.tr(
+                                        &format!(
+                                            "Detected context window: {detected_ctx_all} tokens (max output: {out_lim} tokens)"
+                                        ),
+                                        &format!(
+                                            "Limite de contexte détectée : {detected_ctx_all} tokens (sortie max : {out_lim} tokens)"
+                                        ),
+                                    ),
+                                    None => self.tr(
+                                        &format!(
+                                            "Detected context window: {detected_ctx_all} tokens"
+                                        ),
+                                        &format!(
+                                            "Limite de contexte détectée : {detected_ctx_all} tokens"
+                                        ),
+                                    ),
+                                };
                                 let b1_resp = ui
                                     .interact(
                                         b1,
                                         egui::Id::new("settings-row-provider-model"),
                                         egui::Sense::click(),
                                     )
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(ctx_hover);
                                 let model_popup_open = self.model_menu_open.is_some();
                                 ui.painter().rect_filled(b1, 8.0, box_bg);
                                 ui.painter().rect_stroke(
@@ -3457,8 +3492,8 @@ impl DesktopApp {
                                     );
                                     let url_sub = if selected_prov_id == "local" {
                                         self.tr(
-                                            "Any OpenAI-compatible URL (MashStarAI, llama.cpp, LM Studio…)",
-                                            "Toute URL locale compatible OpenAI (MashStarAI, llama.cpp…)",
+                                            "Any OpenAI-compatible URL (Strata, MashStarAI, llama.cpp, LM Studio, vLLM…)",
+                                            "Toute URL locale OpenAI (Strata, MashStarAI, llama.cpp, LM Studio, vLLM…)",
                                         )
                                     } else {
                                         self.tr(

@@ -547,3 +547,95 @@ test('coquille Android : AndroidManifest, network_security_config, MainActivity 
   assert.ok(!assetJava.includes('startsWith("localhost")'), 'AssetServer ne doit plus accepter localhost.evil.com');
 });
 
+test('ai.js : découverte des limites contexte (Strata/LM Studio/vLLM/OpenRouter), séparation </think> et poursuite après coupure en réflexion', async () => {
+  const ai = await import('../app/js/lib/ai.js');
+
+  // 1. Extraction des limites contexte/sortie selon le moteur utilisé
+  assert.deepEqual(
+    ai.extractModelLimitsFromJson({ id: 'qwen4-35b-a3b', meta: { n_ctx: 163840 }, limit: { context: 163840, output: 32768 } }),
+    { contextWindow: 163840, maxOutputTokens: 32768 },
+  );
+  assert.deepEqual(
+    ai.extractModelLimitsFromJson({ id: 'lm-model', loaded_context_length: 32768, max_context_length: 131072 }),
+    { contextWindow: 32768, maxOutputTokens: null },
+  );
+  assert.deepEqual(
+    ai.extractModelLimitsFromJson({ id: 'vllm-model', max_model_len: 262144 }),
+    { contextWindow: 262144, maxOutputTokens: null },
+  );
+
+  // 2. Découverte automatique `/v1/models` + `/props` sur un serveur local Strata sans clé API
+  const fetched = await ai.fetchProviderModels(
+    { aiProvider: 'custom', aiBaseUrl: 'http://127.0.0.1:8080/v1', aiApiKey: '' },
+    {
+      fetchImpl: async (url) => {
+        if (String(url).endsWith('/v1/models')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ data: [{ id: 'qwen4-35b-a3b' }] }),
+          };
+        }
+        if (String(url).endsWith('/props')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ default_generation_settings: { n_ctx: 98304 } }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    },
+  );
+  assert.deepEqual(fetched, ['qwen4-35b-a3b']);
+  assert.equal(ai.getDiscoveredModelLimits('custom', 'qwen4-35b-a3b')?.contextWindow, 98304);
+
+  // 3. Séparation propre d'une réflexion pré-remplie (`...</think>réponse`)
+  const prefilled = { choices: [{ message: { content: 'Analyse interne longue...</think>Réponse finale propre.' }, finish_reason: 'stop' }] };
+  assert.equal(ai.extractReasoning('custom', prefilled), 'Analyse interne longue...');
+  assert.equal(ai.extractText('custom', prefilled), 'Réponse finale propre.');
+
+  // 4. Poursuite automatique quand le modèle coupe en pleine réflexion (`finish_reason: length`, texte vide)
+  let calls = 0;
+  const turn = await ai.runChatTurn(
+    { aiProvider: 'custom', aiBaseUrl: 'http://127.0.0.1:8080/v1', aiModel: 'qwen4-35b-a3b' },
+    {
+      messages: [{ role: 'user', content: 'Explique le bug.' }],
+      fetchImpl: async () => {
+        calls += 1;
+        if (calls === 1) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => ({
+              choices: [
+                {
+                  message: { content: '', reasoning_content: 'Je vérifie this.posY mais coupé...' },
+                  finish_reason: 'length',
+                },
+              ],
+            }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            choices: [
+              {
+                message: { content: 'Voici la correction finale après reprise.' },
+                finish_reason: 'stop',
+              },
+            ],
+          }),
+        };
+      },
+    },
+  );
+  assert.equal(calls, 2, 'runChatTurn doit relancer automatiquement après une coupure mid-reasoning');
+  assert.equal(turn.text, 'Voici la correction finale après reprise.');
+});
+
+

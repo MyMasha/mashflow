@@ -1258,29 +1258,73 @@ pub fn spawn_subagent_followup(
                     had_err = true;
                     break;
                 }
+                let sub_prov_id = if sub_provider.is_empty() {
+                    config.info().id
+                } else {
+                    sub_provider
+                };
+                llm::ensure_model_limits_probed(sub_prov_id, &base_url, &api_key, &model);
+                let sub_ctx_limit = config.context_limit_for(sub_prov_id, &model);
+                let sub_input_budget = compute_safe_input_budget(sub_ctx_limit, &sub_effort);
+                fit_messages_to_context_budget(&mut msgs, &sub_tool_defs, sub_input_budget);
+
                 let mut streamed_text = String::new();
                 let mut streamed_reason = String::new();
-                let comp = {
-                    let mut on_text = |chunk: &str| {
-                        streamed_text.push_str(chunk);
-                        notify(EngineMsg::Stream(sub_id.clone(), chunk.to_string()));
+                let mut overflow_recovered = false;
+                let comp = loop {
+                    streamed_text.clear();
+                    streamed_reason.clear();
+                    let res = {
+                        let mut on_text = |chunk: &str| {
+                            streamed_text.push_str(chunk);
+                            notify(EngineMsg::Stream(sub_id.clone(), chunk.to_string()));
+                        };
+                        let mut on_reason = |chunk: &str| {
+                            streamed_reason.push_str(chunk);
+                            notify(EngineMsg::Reasoning(sub_id.clone(), chunk.to_string()));
+                        };
+                        llm::complete_streaming_with_effort(
+                            &base_url,
+                            &api_key,
+                            &model,
+                            &msgs,
+                            &sub_tool_defs,
+                            &sub_effort,
+                            &cancel,
+                            &mut on_text,
+                            &mut on_reason,
+                        )
                     };
-                    let mut on_reason = |chunk: &str| {
-                        streamed_reason.push_str(chunk);
-                        notify(EngineMsg::Reasoning(sub_id.clone(), chunk.to_string()));
-                    };
-                    match llm::complete_streaming_with_effort(
-                        &base_url,
-                        &api_key,
-                        &model,
-                        &msgs,
-                        &sub_tool_defs,
-                        &sub_effort,
-                        &cancel,
-                        &mut on_text,
-                        &mut on_reason,
-                    ) {
-                        Ok(c) => c,
+                    match res {
+                        Ok(c) => break c,
+                        Err(e)
+                            if !overflow_recovered
+                                && e != "cancelled"
+                                && llm::is_context_overflow_error(&e) =>
+                        {
+                            overflow_recovered = true;
+                            if let Some(learned) = llm::extract_context_limit_from_error(&e) {
+                                crate::providers::record_runtime_context_limit(
+                                    sub_prov_id,
+                                    &model,
+                                    learned,
+                                );
+                            }
+                            let known_ctx = llm::extract_context_limit_from_error(&e)
+                                .unwrap_or(sub_ctx_limit);
+                            let cur_est = llm::estimate_request_tokens(&msgs, &sub_tool_defs);
+                            let retry_budget = compute_safe_input_budget(known_ctx, "low")
+                                .min((cur_est.saturating_mul(65)) / 100)
+                                .max(1_024);
+                            fit_messages_to_context_budget(&mut msgs, &sub_tool_defs, retry_budget);
+                            if !streamed_text.is_empty() {
+                                notify(EngineMsg::Stream(sub_id.clone(), String::new()));
+                            }
+                            if !streamed_reason.is_empty() {
+                                notify(EngineMsg::Reasoning(sub_id.clone(), String::new()));
+                            }
+                            continue;
+                        }
                         Err(e) => {
                             had_err = true;
                             let err_text = format!("Sub-agent LLM error: {e}");
@@ -1295,10 +1339,13 @@ pub fn spawn_subagent_followup(
                                     timestamp: subagent_now_hm(),
                                 }),
                             );
-                            break;
+                            break llm::Completion::default();
                         }
                     }
                 };
+                if had_err {
+                    break;
+                }
                 if !streamed_text.is_empty() {
                     notify(EngineMsg::Stream(sub_id.clone(), String::new()));
                 }
@@ -1988,6 +2035,301 @@ pub fn build_messages_with_options(
         }
     }
     messages
+}
+
+/// Computes a safe input token budget given a model's active context window and reasoning effort,
+/// reserving generous output headroom so extended thinking does not slam into the context cap.
+pub fn compute_safe_input_budget(context_limit: u64, effort: &str) -> u64 {
+    if context_limit == 0 {
+        return 96_000;
+    }
+    // 8% safety margin for tokenizer differences between char-based estimates and model BPEs.
+    let usable = (context_limit.saturating_mul(92)) / 100;
+    let norm = llm::normalize_reasoning_effort(effort);
+    let reserve = match norm {
+        "max" | "high" => (usable / 3).clamp(1_024, 65_536),
+        "medium" => (usable / 4).clamp(1_024, 32_768),
+        _ => (usable / 5).clamp(512, 16_384),
+    };
+    usable.saturating_sub(reserve).max(512)
+}
+
+fn compact_middle_text(text: &str, max_chars: usize) -> Option<String> {
+    let total = text.chars().count();
+    if total <= max_chars || max_chars < 64 {
+        return None;
+    }
+    let head_len = (max_chars * 65) / 100;
+    let tail_len = max_chars.saturating_sub(head_len);
+    let head: String = text.chars().take(head_len).collect();
+    let tail: String = text.chars().skip(total.saturating_sub(tail_len)).collect();
+    Some(format!(
+        "{head}\n... [{} chars compacted for context window] ...\n{tail}",
+        total.saturating_sub(max_chars)
+    ))
+}
+
+fn compact_message_content(msg: &mut Value, max_chars: usize) -> bool {
+    if let Some(text) = msg.get("content").and_then(Value::as_str) {
+        if let Some(compacted) = compact_middle_text(text, max_chars) {
+            msg["content"] = json!(compacted);
+            return true;
+        }
+    } else if let Some(parts) = msg.get_mut("content").and_then(Value::as_array_mut) {
+        let mut changed = false;
+        for part in parts.iter_mut() {
+            if let Some(text) = part.get("text").and_then(Value::as_str) {
+                if let Some(compacted) = compact_middle_text(text, max_chars) {
+                    part["text"] = json!(compacted);
+                    changed = true;
+                }
+            }
+        }
+        return changed;
+    }
+    false
+}
+
+/// Partition `messages[1..]` into atomic turn groups so an `assistant` message with
+/// `tool_calls` is never separated from its following `role == "tool"` responses.
+fn partition_turn_groups(messages: &[Value]) -> Vec<std::ops::Range<usize>> {
+    let mut groups = Vec::new();
+    let mut i = 1usize;
+    while i < messages.len() {
+        let role = messages[i].get("role").and_then(Value::as_str).unwrap_or("");
+        let has_tools = role == "assistant"
+            && messages[i]
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+        let mut end = i + 1;
+        if has_tools {
+            while end < messages.len()
+                && messages[end].get("role").and_then(Value::as_str) == Some("tool")
+            {
+                end += 1;
+            }
+        } else if role == "tool" {
+            while end < messages.len()
+                && messages[end].get("role").and_then(Value::as_str) == Some("tool")
+            {
+                end += 1;
+            }
+        }
+        groups.push(i..end);
+        i = end;
+    }
+    groups
+}
+
+fn summarize_dropped_group(messages: &[Value], range: &std::ops::Range<usize>) -> String {
+    let mut parts = Vec::new();
+    for msg in &messages[range.clone()] {
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+        if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
+            let names: Vec<&str> = tcs
+                .iter()
+                .filter_map(|tc| tc["function"]["name"].as_str())
+                .collect();
+            if !names.is_empty() {
+                parts.push(format!("tools({})", names.join(",")));
+                continue;
+            }
+        }
+        if role == "tool" {
+            continue;
+        }
+        let snippet: String = msg
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(60)
+            .collect();
+        if !snippet.is_empty() {
+            parts.push(format!("{role}: {snippet}"));
+        }
+    }
+    parts.join(" -> ")
+}
+
+/// Purely in-memory tiered context compaction that guarantees `messages + tools` fit within
+/// `max_input_tokens` without ever touching on-disk conversation events or splitting tool-call pairs.
+/// Returns the number of compaction adjustments performed (0 when already within budget).
+pub fn fit_messages_to_context_budget(
+    messages: &mut Vec<Value>,
+    tools: &[Value],
+    max_input_tokens: u64,
+) -> usize {
+    if messages.is_empty()
+        || max_input_tokens == 0
+        || llm::estimate_request_tokens(messages, tools) <= max_input_tokens
+    {
+        return 0;
+    }
+    let mut actions = 0usize;
+
+    // Tier 1: Strip historical reasoning_content and tighten older tool outputs outside recent tail.
+    let len = messages.len();
+    let tail_start = len.saturating_sub(6).max(1);
+    for (idx, msg) in messages.iter_mut().enumerate() {
+        if idx < len.saturating_sub(2) {
+            if let Some(obj) = msg.as_object_mut() {
+                if obj.remove("reasoning_content").is_some() {
+                    actions += 1;
+                }
+            }
+        }
+        if idx < tail_start && msg.get("role").and_then(Value::as_str) == Some("tool") {
+            if compact_message_content(msg, 500) {
+                actions += 1;
+            }
+        }
+    }
+    if llm::estimate_request_tokens(messages, tools) <= max_input_tokens {
+        return actions;
+    }
+
+    // Tier 2: Compact older middle assistant/user messages and moderately trim recent huge tool outputs.
+    let mid_end = len.saturating_sub(4).max(2);
+    for (idx, msg) in messages.iter_mut().enumerate() {
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+        if role == "tool" {
+            let cap = if idx < tail_start { 220 } else { 3_500 };
+            if compact_message_content(msg, cap) {
+                actions += 1;
+            }
+        } else if idx >= 2 && idx < mid_end && matches!(role, "assistant" | "user") {
+            if compact_message_content(msg, 600) {
+                actions += 1;
+            }
+        }
+    }
+    if llm::estimate_request_tokens(messages, tools) <= max_input_tokens {
+        return actions;
+    }
+
+    // Tier 3: Drop oldest middle atomic turn groups (preserving system prompt, first user goal,
+    // recent tail, and assistant(tool_calls) <-> tool pairing).
+    let groups = partition_turn_groups(messages);
+    if groups.len() > 2 {
+        let mut keep_tail_groups = groups.len().saturating_sub(1).min(4).max(1);
+        let mut dropped_notes: Vec<String> = Vec::new();
+        let drop_start = 1usize; // group 0 is preserved as initial goal
+        let mut drop_end = 1usize;
+
+        while drop_end + keep_tail_groups < groups.len() {
+            let note = summarize_dropped_group(messages, &groups[drop_end]);
+            if !note.is_empty() && dropped_notes.len() < 12 {
+                dropped_notes.push(note);
+            }
+            drop_end += 1;
+
+            // Rebuild candidate slice to measure estimated tokens.
+            let mut candidate: Vec<Value> = Vec::with_capacity(messages.len());
+            candidate.push(messages[0].clone());
+            for g in &groups[..drop_start] {
+                candidate.extend(messages[g.clone()].iter().cloned());
+            }
+            for g in &groups[drop_end..] {
+                candidate.extend(messages[g.clone()].iter().cloned());
+            }
+            if llm::estimate_request_tokens(&candidate, tools) <= max_input_tokens {
+                break;
+            }
+            if drop_end + keep_tail_groups >= groups.len() && keep_tail_groups > 1 {
+                keep_tail_groups -= 1;
+            }
+        }
+
+        if drop_end > drop_start {
+            let summary = format!(
+                "[Context window compaction: {} earlier turn(s) omitted in-memory so the model has room to reason and finish cleanly. Earlier activity: {}]",
+                drop_end - drop_start,
+                if dropped_notes.is_empty() {
+                    "earlier conversation steps".to_string()
+                } else {
+                    dropped_notes.join(" | ")
+                }
+            );
+            let mut rebuilt: Vec<Value> = Vec::with_capacity(messages.len());
+            rebuilt.push(messages[0].clone());
+            for g in &groups[..drop_start] {
+                rebuilt.extend(messages[g.clone()].iter().cloned());
+            }
+            let prev_role = rebuilt
+                .last()
+                .and_then(|m| m.get("role"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let next_role = groups
+                .get(drop_end)
+                .and_then(|g| messages.get(g.start))
+                .and_then(|m| m.get("role"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if prev_role == "user" && next_role == "user" {
+                rebuilt.push(json!({"role": "assistant", "content": summary}));
+            } else if prev_role == "user" && next_role == "assistant" {
+                rebuilt.push(json!({"role": "assistant", "content": summary}));
+                rebuilt.push(json!({"role": "user", "content": "Continue using the remaining recent context below."}));
+            } else if prev_role != "user" && next_role != "user" {
+                rebuilt.push(json!({"role": "user", "content": summary}));
+            } else {
+                // prev != user, next == user: keep clean alternation by annotating the next user message later,
+                // or insert summary into system prompt if needed.
+                if let Some(sys) = rebuilt[0].get("content").and_then(Value::as_str) {
+                    rebuilt[0]["content"] = json!(format!("{sys}\n\n{summary}"));
+                }
+            }
+            for g in &groups[drop_end..] {
+                rebuilt.extend(messages[g.clone()].iter().cloned());
+            }
+            *messages = rebuilt;
+            actions += drop_end - drop_start;
+        }
+    }
+    if llm::estimate_request_tokens(messages, tools) <= max_input_tokens {
+        return actions;
+    }
+
+    // Tier 4: Emergency trim for small local context windows (e.g., 4K-8K) where even a single
+    // large tool result or system prompt exceeds budget.
+    for msg in messages.iter_mut() {
+        if let Some(obj) = msg.as_object_mut() {
+            if obj.remove("reasoning_content").is_some() {
+                actions += 1;
+            }
+        }
+    }
+    let tool_char_budget = ((max_input_tokens.saturating_mul(3)) / 4).clamp(400, 1_500) as usize;
+    for msg in messages.iter_mut().skip(1) {
+        if msg.get("role").and_then(Value::as_str) == Some("tool")
+            && compact_message_content(msg, tool_char_budget)
+        {
+            actions += 1;
+        }
+    }
+    if llm::estimate_request_tokens(messages, tools) > max_input_tokens {
+        let msg_char_budget = ((max_input_tokens.saturating_mul(3)) / 3).clamp(600, 4_000) as usize;
+        for msg in messages.iter_mut().skip(1) {
+            if compact_message_content(msg, msg_char_budget) {
+                actions += 1;
+            }
+        }
+    }
+    if llm::estimate_request_tokens(messages, tools) > max_input_tokens {
+        let sys_char_budget = ((max_input_tokens.saturating_mul(2)) / 1).clamp(800, 12_000) as usize;
+        if let Some(sys) = messages.first_mut() {
+            if compact_message_content(sys, sys_char_budget) {
+                actions += 1;
+            }
+        }
+    }
+    actions
 }
 
 fn supported_image(bytes: &[u8]) -> Option<(&'static str, Vec<u8>)> {
@@ -3929,32 +4271,78 @@ fn execute_spawn_subagent(
                         break;
                     }
                     let step_effort = Prefs::load().reasoning_effort;
+                    let sub_prov_id = if sub_provider.is_empty() {
+                        "local"
+                    } else {
+                        sub_provider
+                    };
+                    if !sub_provider.is_empty() {
+                        llm::ensure_model_limits_probed(sub_prov_id, base_url, api_key, model);
+                    }
+                    let sub_ctx_limit = crate::providers::context_limit(model, sub_prov_id);
+                    let sub_input_budget = compute_safe_input_budget(sub_ctx_limit, &step_effort);
+                    fit_messages_to_context_budget(&mut msgs, &sub_defs, sub_input_budget);
+
                     let mut streamed_text = String::new();
                     let mut streamed_reason = String::new();
-                    let comp = {
-                        let mut on_text = |chunk: &str| {
-                            streamed_text.push_str(chunk);
-                            notify(EngineMsg::Stream(sub_id.clone(), chunk.to_string()));
+                    let mut overflow_recovered = false;
+                    let comp = loop {
+                        streamed_text.clear();
+                        streamed_reason.clear();
+                        let res = {
+                            let mut on_text = |chunk: &str| {
+                                streamed_text.push_str(chunk);
+                                notify(EngineMsg::Stream(sub_id.clone(), chunk.to_string()));
+                            };
+                            let mut on_reason = |chunk: &str| {
+                                streamed_reason.push_str(chunk);
+                                notify(EngineMsg::Reasoning(
+                                    sub_id.clone(),
+                                    chunk.to_string(),
+                                ));
+                            };
+                            llm::complete_streaming_with_effort(
+                                base_url,
+                                api_key,
+                                model,
+                                &msgs,
+                                &sub_defs,
+                                &step_effort,
+                                cancel,
+                                &mut on_text,
+                                &mut on_reason,
+                            )
                         };
-                        let mut on_reason = |chunk: &str| {
-                            streamed_reason.push_str(chunk);
-                            notify(EngineMsg::Reasoning(
-                                sub_id.clone(),
-                                chunk.to_string(),
-                            ));
-                        };
-                        match llm::complete_streaming_with_effort(
-                            base_url,
-                            api_key,
-                            model,
-                            &msgs,
-                            &sub_defs,
-                            &step_effort,
-                            cancel,
-                            &mut on_text,
-                            &mut on_reason,
-                        ) {
-                            Ok(c) => c,
+                        match res {
+                            Ok(c) => break c,
+                            Err(e)
+                                if !overflow_recovered
+                                    && e != "cancelled"
+                                    && llm::is_context_overflow_error(&e) =>
+                            {
+                                overflow_recovered = true;
+                                if let Some(learned) = llm::extract_context_limit_from_error(&e) {
+                                    crate::providers::record_runtime_context_limit(
+                                        sub_prov_id,
+                                        model,
+                                        learned,
+                                    );
+                                }
+                                let known_ctx = llm::extract_context_limit_from_error(&e)
+                                    .unwrap_or(sub_ctx_limit);
+                                let cur_est = llm::estimate_request_tokens(&msgs, &sub_defs);
+                                let retry_budget = compute_safe_input_budget(known_ctx, "low")
+                                    .min((cur_est.saturating_mul(65)) / 100)
+                                    .max(1_024);
+                                fit_messages_to_context_budget(&mut msgs, &sub_defs, retry_budget);
+                                if !streamed_text.is_empty() {
+                                    notify(EngineMsg::Stream(sub_id.clone(), String::new()));
+                                }
+                                if !streamed_reason.is_empty() {
+                                    notify(EngineMsg::Reasoning(sub_id.clone(), String::new()));
+                                }
+                                continue;
+                            }
                             Err(e) => {
                                 had_err = true;
                                 final_output = format!("Sub-agent LLM error: {e}");
@@ -3985,10 +4373,13 @@ fn execute_spawn_subagent(
                                 );
                                 notify(EngineMsg::Changed(sub_id.clone()));
                                 notify(EngineMsg::Changed(conv_id.to_string()));
-                                break;
+                                break llm::Completion::default();
                             }
                         }
                     };
+                    if had_err {
+                        break;
+                    }
                     if !streamed_text.is_empty() {
                         notify(EngineMsg::Stream(sub_id.clone(), String::new()));
                     }
@@ -4772,55 +5163,97 @@ fn agent_loop(
             active_prefs.condenser_max_tool_chars,
         );
         inject_director_recency_anchor(&mut messages, &director);
+        let served_provider_hint = crate::providers::provider_for_base_url(&base_url)
+            .unwrap_or(active_cfg.info().id);
+        if !is_mock_loopback {
+            llm::ensure_model_limits_probed(served_provider_hint, &base_url, &api_key, &model);
+        }
+        let mut ctx_limit = active_cfg.context_limit_for(served_provider_hint, &model);
+        let safe_input_budget = compute_safe_input_budget(ctx_limit, effective_effort);
+        fit_messages_to_context_budget(&mut messages, &tool_defs, safe_input_budget);
+
         let mut streamed = String::new();
         let mut streamed_reasoning = String::new();
         let mut pending_text_batch = String::new();
         let mut pending_reason_batch = String::new();
-        let mut last_text_flush = std::time::Instant::now();
-        let mut last_reason_flush = std::time::Instant::now();
-        let served_provider_hint = crate::providers::provider_for_base_url(&base_url)
-            .unwrap_or(active_cfg.info().id);
-        let completion = {
-            let mut on_text = |chunk: &str| {
-                streamed.push_str(chunk);
-                pending_text_batch.push_str(chunk);
-                if last_text_flush.elapsed() >= std::time::Duration::from_millis(16)
-                    || pending_text_batch.len() >= 512
-                {
-                    notify(EngineMsg::Stream(
-                        id.to_string(),
-                        std::mem::take(&mut pending_text_batch),
-                    ));
-                    last_text_flush = std::time::Instant::now();
-                }
+        let mut overflow_recovered = false;
+        let mut completion = loop {
+            streamed.clear();
+            streamed_reasoning.clear();
+            pending_text_batch.clear();
+            pending_reason_batch.clear();
+            let mut last_text_flush = std::time::Instant::now();
+            let mut last_reason_flush = std::time::Instant::now();
+            let attempt = {
+                let mut on_text = |chunk: &str| {
+                    streamed.push_str(chunk);
+                    pending_text_batch.push_str(chunk);
+                    if last_text_flush.elapsed() >= std::time::Duration::from_millis(16)
+                        || pending_text_batch.len() >= 512
+                    {
+                        notify(EngineMsg::Stream(
+                            id.to_string(),
+                            std::mem::take(&mut pending_text_batch),
+                        ));
+                        last_text_flush = std::time::Instant::now();
+                    }
+                };
+                let mut on_reasoning = |chunk: &str| {
+                    streamed_reasoning.push_str(chunk);
+                    pending_reason_batch.push_str(chunk);
+                    if last_reason_flush.elapsed() >= std::time::Duration::from_millis(16)
+                        || pending_reason_batch.len() >= 512
+                    {
+                        notify(EngineMsg::Reasoning(
+                            id.to_string(),
+                            std::mem::take(&mut pending_reason_batch),
+                        ));
+                        last_reason_flush = std::time::Instant::now();
+                    }
+                };
+                llm::complete_streaming_with_effort(
+                    &base_url,
+                    &api_key,
+                    &model,
+                    &messages,
+                    &tool_defs,
+                    effective_effort,
+                    cancel,
+                    &mut on_text,
+                    &mut on_reasoning,
+                )
             };
-            let mut on_reasoning = |chunk: &str| {
-                streamed_reasoning.push_str(chunk);
-                pending_reason_batch.push_str(chunk);
-                if last_reason_flush.elapsed() >= std::time::Duration::from_millis(16)
-                    || pending_reason_batch.len() >= 512
-                {
-                    notify(EngineMsg::Reasoning(
-                        id.to_string(),
-                        std::mem::take(&mut pending_reason_batch),
-                    ));
-                    last_reason_flush = std::time::Instant::now();
-                }
-            };
-            match llm::complete_streaming_with_effort(
-                &base_url,
-                &api_key,
-                &model,
-                &messages,
-                &tool_defs,
-                effective_effort,
-                cancel,
-                &mut on_text,
-                &mut on_reasoning,
-            ) {
+            match attempt {
                 Ok(c) => {
                     crate::providers::record_provider_success(served_provider_hint);
-                    c
+                    break c;
+                }
+                Err(e)
+                    if !overflow_recovered
+                        && e != "cancelled"
+                        && llm::is_context_overflow_error(&e) =>
+                {
+                    overflow_recovered = true;
+                    if let Some(learned) = llm::extract_context_limit_from_error(&e) {
+                        crate::providers::record_runtime_context_limit(
+                            served_provider_hint,
+                            &model,
+                            learned,
+                        );
+                        ctx_limit = learned;
+                    }
+                    let cur_est = llm::estimate_request_tokens(&messages, &tool_defs);
+                    let retry_budget = compute_safe_input_budget(ctx_limit, "low")
+                        .min((cur_est.saturating_mul(65)) / 100)
+                        .max(1_024);
+                    fit_messages_to_context_budget(&mut messages, &tool_defs, retry_budget);
+                    if !streamed.is_empty() {
+                        notify(EngineMsg::Stream(id.to_string(), String::new()));
+                    }
+                    if !streamed_reasoning.is_empty() {
+                        notify(EngineMsg::Reasoning(id.to_string(), String::new()));
+                    }
+                    continue;
                 }
                 Err(e) => {
                     if e != "cancelled" {
@@ -4831,10 +5264,10 @@ fn agent_loop(
             }
         };
         if !pending_text_batch.is_empty() {
-            notify(EngineMsg::Stream(id.to_string(), pending_text_batch));
+            notify(EngineMsg::Stream(id.to_string(), std::mem::take(&mut pending_text_batch)));
         }
         if !pending_reason_batch.is_empty() {
-            notify(EngineMsg::Reasoning(id.to_string(), pending_reason_batch));
+            notify(EngineMsg::Reasoning(id.to_string(), std::mem::take(&mut pending_reason_batch)));
         }
         if let Some(usage) = &completion.usage {
             // Price the call with the model the provider really served, not the requested
@@ -4850,6 +5283,90 @@ fn agent_loop(
             return Err("cancelled".into());
         }
 
+        // If extended reasoning still hit the context/output limit with no visible answer or tool
+        // call even after llm.rs continuation rounds, compact the in-memory context aggressively
+        // and run one clean low-overhead finalization pass so the model can emit its final answer
+        // or tool call instead of silently dropping the turn.
+        if completion.tool_calls.is_empty()
+            && completion.text.trim().is_empty()
+            && !completion.reasoning.trim().is_empty()
+        {
+            let mut recovery_msgs = messages.clone();
+            let recovery_budget = ((safe_input_budget.saturating_mul(60)) / 100).max(1_024);
+            fit_messages_to_context_budget(&mut recovery_msgs, &tool_defs, recovery_budget);
+            let tail_chars_len = 2_400usize;
+            let total_rc = completion.reasoning.chars().count();
+            let reasoning_excerpt: String = if total_rc > tail_chars_len {
+                completion
+                    .reasoning
+                    .chars()
+                    .skip(total_rc - tail_chars_len)
+                    .collect()
+            } else {
+                completion.reasoning.clone()
+            };
+            recovery_msgs.push(json!({
+                "role": "user",
+                "content": format!(
+                    "Your previous extended thinking reached the model's token/context limit before producing a final output. Here is the end of your analysis:\n\n{}\n\nNow immediately provide your complete final answer (or invoke the required tool) directly, without repeating long internal reasoning.",
+                    reasoning_excerpt.trim()
+                ),
+            }));
+            let mut rec_pending_text = String::new();
+            let mut rec_last_flush = std::time::Instant::now();
+            let rec_res = {
+                let mut on_text = |chunk: &str| {
+                    streamed.push_str(chunk);
+                    rec_pending_text.push_str(chunk);
+                    if rec_last_flush.elapsed() >= std::time::Duration::from_millis(16)
+                        || rec_pending_text.len() >= 512
+                    {
+                        notify(EngineMsg::Stream(
+                            id.to_string(),
+                            std::mem::take(&mut rec_pending_text),
+                        ));
+                        rec_last_flush = std::time::Instant::now();
+                    }
+                };
+                let mut on_reasoning = |_chunk: &str| {};
+                llm::complete_streaming_with_effort(
+                    &base_url,
+                    &api_key,
+                    &model,
+                    &recovery_msgs,
+                    &tool_defs,
+                    "none",
+                    cancel,
+                    &mut on_text,
+                    &mut on_reasoning,
+                )
+            };
+            if !rec_pending_text.is_empty() {
+                notify(EngineMsg::Stream(id.to_string(), rec_pending_text));
+            }
+            if let Ok(rec) = rec_res {
+                if let Some(u) = &rec.usage {
+                    let served_model = rec
+                        .model
+                        .clone()
+                        .filter(|name| !name.trim().is_empty())
+                        .unwrap_or_else(|| model.clone());
+                    store::add_usage_with_model(id, u, &served_model, served_provider_hint);
+                }
+                if !rec.text.trim().is_empty() {
+                    completion.text = rec.text;
+                    completion.truncated = rec.truncated;
+                }
+                if !rec.tool_calls.is_empty() {
+                    completion.tool_calls = rec.tool_calls;
+                }
+                if !rec.reasoning.trim().is_empty() {
+                    completion.reasoning.push_str("\n\n");
+                    completion.reasoning.push_str(rec.reasoning.trim());
+                }
+            }
+        }
+
         if !streamed.is_empty() {
             notify(EngineMsg::Stream(id.to_string(), String::new()));
         }
@@ -4859,6 +5376,21 @@ fn agent_loop(
 
         if completion.tool_calls.is_empty() {
             if completion.text.trim().is_empty() {
+                if !completion.reasoning.trim().is_empty() {
+                    // Never dump truncated internal reasoning as plain assistant prose: keep it
+                    // inside `reasoning_content` and tell the user clearly why output stopped.
+                    let notice = format!(
+                        "La réflexion du modèle a atteint sa limite de contexte/sortie ({ctx_limit} tokens détectés) avant d'écrire la réponse finale. La réflexion partielle est conservée ci-dessus ; vous pouvez envoyer « Continue » pour obtenir la réponse, réduire l'effort de réflexion, ou augmenter la fenêtre de contexte du serveur."
+                    );
+                    let event = json!({
+                        "kind": "MessageEvent",
+                        "source": "agent",
+                        "llm_message": {"role": "assistant", "content": text_block(&notice)},
+                        "reasoning_content": completion.reasoning,
+                    });
+                    persist(event)?;
+                    return Ok(());
+                }
                 return Err("The model returned an empty response.".into());
             }
             let mut event = json!({
@@ -5753,6 +6285,90 @@ mod image_tests {
             ),
             "max"
         );
+    }
+
+    #[test]
+    fn compute_safe_input_budget_reserves_more_headroom_for_high_effort() {
+        let max_b = compute_safe_input_budget(65_536, "max");
+        let low_b = compute_safe_input_budget(65_536, "low");
+        assert!(max_b < low_b, "max effort must reserve more output headroom than low");
+        assert!(max_b >= 35_000 && max_b <= 45_000);
+        assert!(compute_safe_input_budget(4_096, "max") >= 1_500);
+        assert!(compute_safe_input_budget(1_048_576, "max") > 850_000);
+    }
+
+    #[test]
+    fn fit_messages_to_context_budget_preserves_system_goal_and_tool_pairs() {
+        let mut messages = vec![
+            json!({"role": "system", "content": "You are a helpful coding agent."}),
+            json!({"role": "user", "content": "Fix the renderer bug in Renderer.java"}),
+        ];
+        for i in 0..10 {
+            let cid = format!("call_{i}");
+            messages.push(json!({
+                "role": "assistant",
+                "content": format!("Step {i} analysis {}", "a".repeat(400)),
+                "reasoning_content": "r".repeat(600),
+                "tool_calls": [{
+                    "id": cid,
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": "{\"path\":\"Renderer.java\"}"}
+                }]
+            }));
+            messages.push(json!({
+                "role": "tool",
+                "tool_call_id": cid,
+                "content": format!("file chunk {i}: {}", "x".repeat(2500))
+            }));
+        }
+        messages.push(json!({"role": "user", "content": "Now apply the exact patch."}));
+
+        let tools = vec![json!({
+            "type": "function",
+            "function": {"name": "read_file", "description": "Read a file", "parameters": {"type": "object"}}
+        })];
+        let before = llm::estimate_request_tokens(&messages, &tools);
+        assert!(before > 6_000, "fixture should start well above target budget");
+
+        let actions = fit_messages_to_context_budget(&mut messages, &tools, 2_500);
+        let after = llm::estimate_request_tokens(&messages, &tools);
+        assert!(actions > 0);
+        assert!(
+            after <= 2_500,
+            "compacted messages ({after} est tokens) must fit within budget 2500"
+        );
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(messages[1]["role"], "user");
+        assert!(messages[1]["content"].as_str().unwrap().contains("Renderer.java"));
+        assert_eq!(messages.last().unwrap()["content"], "Now apply the exact patch.");
+
+        // Invariant: every `role == "tool"` message must belong to the preceding assistant tool_calls
+        let mut active_call_ids: Vec<String> = Vec::new();
+        for msg in &messages {
+            match msg["role"].as_str().unwrap_or("") {
+                "assistant" => {
+                    active_call_ids = msg
+                        .get("tool_calls")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|tc| tc["id"].as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                }
+                "tool" => {
+                    let tid = msg["tool_call_id"].as_str().unwrap_or("");
+                    assert!(
+                        active_call_ids.iter().any(|id| id == tid),
+                        "orphaned tool response `{tid}` after compaction"
+                    );
+                }
+                _ => {
+                    active_call_ids.clear();
+                }
+            }
+        }
     }
 }
 

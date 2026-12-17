@@ -15,7 +15,7 @@ import { readMirror, writeMirror } from './native.js';
 const KEY = 'mashflow.mobile.settings.v1';
 
 /** Fournisseurs d'IA proposés dans les Réglages. */
-export const AI_PROVIDERS = ['gemini', 'openai', 'anthropic', 'deepseek', 'kimi', 'mimo', 'openrouter', 'custom'];
+export const AI_PROVIDERS = ['gemini', 'openai', 'anthropic', 'deepseek', 'qwen', 'kimi', 'mimo', 'openrouter', 'custom'];
 
 /** Endpoints par défaut — la clé API saisie sur le téléphone est utilisée ici. */
 export const AI_ENDPOINTS = {
@@ -23,6 +23,7 @@ export const AI_ENDPOINTS = {
   openai: 'https://api.openai.com/v1',
   anthropic: 'https://api.anthropic.com/v1',
   deepseek: 'https://api.deepseek.com/v1',
+  qwen: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
   kimi: 'https://api.moonshot.ai/v1',
   mimo: 'https://api.xiaomimimo.com/v1',
   openrouter: 'https://openrouter.ai/api/v1',
@@ -35,6 +36,7 @@ export const AI_DEFAULT_MODELS = {
   openai: 'gpt-4o-mini',
   anthropic: 'claude-3-5-haiku-latest',
   deepseek: 'deepseek-chat',
+  qwen: 'qwen4-max',
   kimi: 'kimi-k2.5',
   mimo: 'mimo-v2-flash',
   openrouter: 'anthropic/claude-sonnet-4',

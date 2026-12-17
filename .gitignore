@@ -7,4 +7,4 @@
 *.keystore
 *.jks
 !mobile/android/debug.keystore
-
+release/desktop/*.exe

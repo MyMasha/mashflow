@@ -488,7 +488,7 @@ class BridgeTest(unittest.TestCase):
         self.assertNotIn("xyz789", redacted)
         self.assertNotIn("secretval", redacted)
         self.assertIn("safe=1", redacted)
-        self.assertEqual(bridge.APP_VERSION, "1.0.34")
+        self.assertEqual(bridge.APP_VERSION, "1.0.0")
 
 
 class AuthTest(unittest.TestCase):

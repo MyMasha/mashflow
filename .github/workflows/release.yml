@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag de la release GitHub (ex: v1.0.34)"
+        description: "Tag de la release GitHub (ex: v1.0.0)"
         required: false
-        default: "v1.0.34"
+        default: "v1.0.0"
       mobile_version:
         description: "Version de l'APK Mobile (laisser vide pour lire mobile/app/js/lib/updater.js)"
         required: false
@@ -229,15 +229,19 @@ jobs:
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add "$APK_FILE" "$EXE_FILE" "$MOBILE_MARKER" "$PC_MARKER" mobile/android/AndroidManifest.xml mobile/app/js/lib/updater.js
+          # Ne jamais committer les binaires .exe dans le dépôt public : ils sont publiés uniquement dans les Releases GitHub.
+          git add "$APK_FILE" "$MOBILE_MARKER" "$PC_MARKER" mobile/android/AndroidManifest.xml mobile/app/js/lib/updater.js
           if ! git diff --cached --quiet; then
-            git commit -m "chore(release): build PC v${PC_VER} ($(basename "$EXE_FILE")) & Mobile v${MOBILE_VER} ($(basename "$APK_FILE"))"
+            git commit -m "chore(release): publish PC v${PC_VER} & Mobile v${MOBILE_VER} ($(basename "$APK_FILE"))"
             git push origin HEAD:main || true
             git push origin HEAD:mobile || true
           fi
 
           ZIP_FILE="mobile/release/MashFlow-Mobile-${MOBILE_VER}.zip"
           zip -j "$ZIP_FILE" "$APK_FILE"
+
+          RELEASE_NOTES=$(printf "Release MashFlow incluant :\n- **Desktop Windows (v%s)** : \`%s\`\n- **Mobile Android (v%s)** : \`%s\` & \`%s\`\n\n### Nouveautés\n- Détection dynamique de la limite de contexte selon le logiciel / fournisseur utilisé (Qwen 4 / Alibaba DashScope, Strata, Ollama, LM Studio, llama.cpp, vLLM, MashStarAI, KoboldCpp, OpenRouter, Gemini)\n- Suppression des coupures brutales en pleine réflexion longue (timeouts streaming adaptés, dimensionnement dynamique de \`max_tokens\`, poursuite automatique après \`length\` / \`<think>\` non fermé, compaction mémoire sécurisée)" \
+            "$PC_VER" "$(basename "$EXE_FILE")" "$MOBILE_VER" "$(basename "$APK_FILE")" "$(basename "$ZIP_FILE")")
 
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" \
@@ -246,7 +250,7 @@ jobs:
               "$ZIP_FILE" \
               --title "MashFlow — PC v${PC_VER} & Mobile v${MOBILE_VER}" \
               --latest \
-              --notes "Release MashFlow incluant :\n- **Desktop Windows (v${PC_VER})** : \`$(basename "$EXE_FILE")\`\n- **Mobile Android (v${MOBILE_VER})** : \`$(basename "$APK_FILE")\` & \`$(basename "$ZIP_FILE")\`"
+              --notes "$RELEASE_NOTES"
           else
             gh release upload "$TAG" "$EXE_FILE" "$APK_FILE" "$ZIP_FILE" --clobber
             gh release edit "$TAG" --draft=false --latest || true

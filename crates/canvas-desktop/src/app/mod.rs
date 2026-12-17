@@ -415,11 +415,18 @@ enum Msg {
     },
     /// Auto-updater download & installation result.
     UpdateApplied(Result<String, String>),
-    /// Live API model list fetched from `/v1/models` (or `/v1beta/models` for Gemini).
+    /// Live API model list + discovered context/output limits fetched from the active server/API.
     ProviderModelsFetched {
         provider_id: String,
         silent: bool,
-        result: Result<(Vec<String>, Option<String>), String>,
+        result: Result<
+            (
+                Vec<String>,
+                Option<String>,
+                std::collections::BTreeMap<String, crate::providers::ModelLimits>,
+            ),
+            String,
+        >,
     },
     /// Keyless public catalog (`openrouter.ai/api/v1/models` + `models.dev/api.json` + `litellm`) for all providers.
     PublicCatalogFetched(Result<std::collections::BTreeMap<String, Vec<String>>, String>),
@@ -2348,7 +2355,8 @@ impl DesktopApp {
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let result = crate::llm::fetch_provider_models(&pid, &base_url, &api_key);
+            let result =
+                crate::llm::fetch_provider_models_with_limits(&pid, &base_url, &api_key);
             deliver(
                 &tx,
                 &ctx,
@@ -5343,7 +5351,13 @@ try {{ \
                 } => {
                     self.fetching_models_for.remove(&provider_id);
                     match result {
-                        Ok((models, base_override)) => {
+                        Ok((models, base_override, limits)) => {
+                            let has_limits = !limits.is_empty();
+                            if has_limits {
+                                self.llm.apply_model_limits(&provider_id, &limits);
+                                self.settings_draft.apply_model_limits(&provider_id, &limits);
+                                self.invalidate_context_tokens();
+                            }
                             if !models.is_empty() {
                                 {
                                     let entry = self.llm.entry_mut(&provider_id);
@@ -5379,23 +5393,35 @@ try {{ \
                                         self.settings_model = models[0].clone();
                                     }
                                 }
+                                self.invalidate_context_tokens();
                                 let _ = self.llm.save();
                                 if !silent {
                                     let p_name = crate::providers::provider(&provider_id).label;
+                                    let active_model_for_p = self.llm.model_for(&provider_id);
+                                    let ctx_lim = self
+                                        .llm
+                                        .context_limit_for(&provider_id, &active_model_for_p);
+                                    let ctx_label = if ctx_lim >= 1_000_000 {
+                                        format!("{}M ctx", ctx_lim / 1_000_000)
+                                    } else {
+                                        format!("{}K ctx", (ctx_lim + 500) / 1_000)
+                                    };
                                     self.toast(
                                         self.tr(
                                             &format!(
-                                                "{} models fetched via API ({p_name}) ✓",
+                                                "{} models fetched via API ({p_name} · {ctx_label}) ✓",
                                                 models.len()
                                             ),
                                             &format!(
-                                                "{} modèles récupérés via l'API ({p_name}) ✓",
+                                                "{} modèles récupérés via l'API ({p_name} · {ctx_label}) ✓",
                                                 models.len()
                                             ),
                                         ),
                                         false,
                                     );
                                 }
+                            } else if has_limits {
+                                let _ = self.llm.save();
                             }
                         }
                         Err(err) => {
@@ -5410,6 +5436,23 @@ try {{ \
                     for (provider_id, models) in catalog {
                         if models.is_empty() {
                             continue;
+                        }
+                        // Persist discovered public-catalog context/output limits for cloud providers
+                        // (never overwrite local/ollama live-probed limits with cloud catalog defaults).
+                        if !crate::providers::is_local_provider(&provider_id) {
+                            let mut discovered = std::collections::BTreeMap::new();
+                            for m in &models {
+                                if let Some(lim) =
+                                    crate::providers::lookup_discovered_limits(m, &provider_id)
+                                {
+                                    discovered.insert(m.clone(), lim);
+                                }
+                            }
+                            if !discovered.is_empty() {
+                                self.llm.apply_model_limits(&provider_id, &discovered);
+                                self.settings_draft.apply_model_limits(&provider_id, &discovered);
+                                changed = true;
+                            }
                         }
                         {
                             let entry = self.llm.entry_mut(&provider_id);
@@ -5442,6 +5485,7 @@ try {{ \
                         }
                     }
                     if changed {
+                        self.invalidate_context_tokens();
                         let _ = self.llm.save();
                     }
                 }

@@ -18,7 +18,8 @@
 import { aiEndpoint, aiModelName, aiKey } from './state.js';
 import { sha256Bytes } from './pc-client.js';
 
-const DEFAULT_TIMEOUT = 25000;
+const DEFAULT_TIMEOUT = 180000;
+const DEFAULT_MAX_TOKENS = 8192;
 
 export class AIError extends Error {
   constructor(message, { status = 0, provider = '', hint = '' } = {}) {
@@ -172,7 +173,7 @@ export function isLocalEndpoint(urlStr) {
 }
 
 /** Construit la requête HTTP du fournisseur. Exporté pour les tests. */
-export function buildRequest(settings, { system = '', messages = [], maxTokens = 1024, temperature = 0.4 } = {}) {
+export function buildRequest(settings, { system = '', messages = [], maxTokens = DEFAULT_MAX_TOKENS, temperature = 0.4 } = {}) {
   const s = settings || {};
   const provider = String(s.aiProvider || 'gemini');
   const base = aiEndpoint(s);
@@ -231,7 +232,7 @@ export function buildRequest(settings, { system = '', messages = [], maxTokens =
     };
   }
 
-  // openai, deepseek, kimi, mimo, openrouter & custom (compatibles OpenAI)
+  // openai, deepseek, qwen, kimi, mimo, openrouter & custom (compatibles OpenAI)
   return {
     url: `${base}/chat/completions`,
     provider,
@@ -291,6 +292,13 @@ export function providerAuthInfo(provider) {
         url: 'https://chat.deepseek.com/sign_in',
         labelFr: 'Se connecter à DeepSeek',
         labelEn: 'Sign in to DeepSeek',
+        supportsOAuth: false,
+      };
+    case 'qwen':
+      return {
+        url: 'https://dashscope.console.aliyun.com/',
+        labelFr: 'Se connecter à Qwen (Alibaba)',
+        labelEn: 'Sign in to Qwen (Alibaba)',
         supportsOAuth: false,
       };
     case 'kimi':
@@ -510,13 +518,69 @@ const OPENROUTER_PREFIX_BY_PROVIDER = {
   openai: 'openai/',
   anthropic: 'anthropic/',
   deepseek: 'deepseek/',
+  qwen: 'qwen/',
   kimi: 'moonshotai/',
   mimo: 'xiaomi/',
 };
 
+/** Registre dynamique des limites contexte/sortie découvertes par fournisseur & modèle (Strata, Ollama, LM Studio, llama.cpp, vLLM, Qwen, OpenRouter...). */
+const DISCOVERED_MODEL_LIMITS = new Map();
+
+function positiveLimit(v) {
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 512 && n <= 32_000_000 ? Math.floor(n) : null;
+}
+
+/** Extrait `{ contextWindow, maxOutputTokens }` d'une entrée modèle JSON (Strata, LM Studio, llama.cpp, vLLM, OpenRouter, Gemini, Qwen). */
+export function extractModelLimitsFromJson(item) {
+  if (!item || typeof item !== 'object') return null;
+  const ctx =
+    positiveLimit(item.loaded_context_length) ||
+    positiveLimit(item.meta && item.meta.n_ctx) ||
+    positiveLimit(item.n_ctx) ||
+    positiveLimit(item.max_model_len) ||
+    positiveLimit(item.limit && item.limit.context) ||
+    positiveLimit(item.context_length) ||
+    positiveLimit(item.top_provider && item.top_provider.context_length) ||
+    positiveLimit(item.max_context_length) ||
+    positiveLimit(item.context_window) ||
+    positiveLimit(item.max_input_tokens) ||
+    positiveLimit(item.inputTokenLimit) ||
+    positiveLimit(item.meta && item.meta.n_ctx_train);
+  if (!ctx) return null;
+  const maxOut =
+    positiveLimit(item.limit && item.limit.output) ||
+    positiveLimit(item.meta && item.meta.llamaswap && item.meta.llamaswap.max_output_tokens) ||
+    positiveLimit(item.max_output_tokens) ||
+    positiveLimit(item.max_completion_tokens) ||
+    positiveLimit(item.top_provider && item.top_provider.max_completion_tokens) ||
+    positiveLimit(item.outputTokenLimit) ||
+    null;
+  return { contextWindow: ctx, maxOutputTokens: maxOut };
+}
+
+export function recordDiscoveredModelLimits(provider, model, limits) {
+  if (!limits || !positiveLimit(limits.contextWindow)) return;
+  const p = String(provider || '').trim().toLowerCase();
+  const m = String(model || '').trim().toLowerCase();
+  if (!p || !m) return;
+  DISCOVERED_MODEL_LIMITS.set(`${p}::${m}`, {
+    contextWindow: Math.floor(limits.contextWindow),
+    maxOutputTokens: positiveLimit(limits.maxOutputTokens),
+  });
+}
+
+export function getDiscoveredModelLimits(provider, model) {
+  const p = String(provider || '').trim().toLowerCase();
+  const m = String(model || '').trim().toLowerCase();
+  if (!p || !m) return null;
+  return DISCOVERED_MODEL_LIMITS.get(`${p}::${m}`) || null;
+}
+
 /**
  * Récupère en direct la liste des modèles du fournisseur via `/v1/models` ou `/v1beta/models`,
- * avec repli automatique sur le catalogue public OpenRouter (`https://openrouter.ai/api/v1/models`).
+ * en enregistrant aussi les fenêtres de contexte réelles (Strata, LM Studio, llama.cpp, vLLM,
+ * Ollama, Qwen, OpenRouter), avec repli automatique sur le catalogue public OpenRouter.
  * En mode 100 % Local (`localOnlyMode === true`), tout appel réseau externe est bloqué.
  */
 export async function fetchProviderModels(settings, { fetchImpl, timeout = 12000 } = {}) {
@@ -531,8 +595,8 @@ export async function fetchProviderModels(settings, { fetchImpl, timeout = 12000
     return [];
   }
 
-  // 1. Appel direct à l'endpoint du fournisseur si une clé est présente (ou endpoint local)
-  if (base && (key || (localOnly && isLocalEndpoint(base)))) {
+  // 1. Appel direct à l'endpoint du fournisseur si une clé est présente ou s'il s'agit d'un serveur local (Strata, Ollama, LM Studio, llama.cpp…)
+  if (base && (key || isLocalEndpoint(base))) {
     const t = createAttemptSignal(timeout);
     try {
       const url = `${base}/models`;
@@ -554,9 +618,36 @@ export async function fetchProviderModels(settings, { fetchImpl, timeout = 12000
       if (res && res.ok) {
         const json = await res.json();
         const rawList = Array.isArray(json?.data) ? json.data : Array.isArray(json?.models) ? json.models : [];
-        const ids = rawList
-          .map((item) => String(item?.id || item?.name || '').replace(/^models\//, '').trim())
-          .filter((id) => id && !/embedding|tts|whisper|moderation|dall-e|aqa|imagen/i.test(id));
+        const ids = [];
+        for (const item of rawList) {
+          const id = String(item?.id || item?.name || '').replace(/^models\//, '').trim();
+          if (!id || /embedding|tts|whisper|moderation|dall-e|aqa|imagen/i.test(id)) continue;
+          ids.push(id);
+          const lim = extractModelLimitsFromJson(item);
+          if (lim) recordDiscoveredModelLimits(provider, id, lim);
+        }
+        // Sonde complémentaire pour serveurs locaux (Strata/llama.cpp `/props`, LM Studio `/api/v0/models`)
+        if (isLocalEndpoint(base) && ids.length) {
+          const root = base.replace(/\/v1$/i, '').replace(/\/+$/, '');
+          try {
+            const propsRes = await doFetch(`${root}/props`, { headers, signal: t.signal });
+            if (propsRes && propsRes.ok) {
+              const pJson = await propsRes.json().catch(() => null);
+              const nCtx =
+                positiveLimit(pJson?.default_generation_settings?.n_ctx) ||
+                positiveLimit(pJson?.n_ctx);
+              if (nCtx) {
+                for (const id of ids) {
+                  if (!getDiscoveredModelLimits(provider, id)) {
+                    recordDiscoveredModelLimits(provider, id, { contextWindow: nCtx, maxOutputTokens: null });
+                  }
+                }
+              }
+            }
+          } catch {
+            /* optionnel selon le moteur local */
+          }
+        }
         if (ids.length) return [...new Set(ids)];
       }
     } catch {
@@ -580,17 +671,28 @@ export async function fetchProviderModels(settings, { fetchImpl, timeout = 12000
       const json = await res.json();
       const data = Array.isArray(json?.data) ? json.data : [];
       if (provider === 'openrouter') {
-        return data
-          .map((m) => String(m?.id || '').trim())
-          .filter((id) => /^(anthropic|openai|google|deepseek|moonshotai|xiaomi)\//.test(id))
-          .slice(0, 40);
+        const out = [];
+        for (const m of data) {
+          const id = String(m?.id || '').trim();
+          if (!/^(anthropic|openai|google|deepseek|qwen|moonshotai|xiaomi)\//.test(id)) continue;
+          const lim = extractModelLimitsFromJson(m);
+          if (lim) recordDiscoveredModelLimits('openrouter', id, lim);
+          out.push(id);
+          if (out.length >= 40) break;
+        }
+        return out;
       }
       const prefix = OPENROUTER_PREFIX_BY_PROVIDER[provider];
       if (prefix) {
-        const list = data
-          .map((m) => String(m?.id || '').trim())
-          .filter((id) => id.startsWith(prefix))
-          .map((id) => id.slice(prefix.length).replace(/:free$/, ''));
+        const list = [];
+        for (const m of data) {
+          const rawId = String(m?.id || '').trim();
+          if (!rawId.startsWith(prefix)) continue;
+          const clean = rawId.slice(prefix.length).replace(/:free$/, '');
+          const lim = extractModelLimitsFromJson(m);
+          if (lim) recordDiscoveredModelLimits(provider, clean, lim);
+          list.push(clean);
+        }
         if (list.length) return [...new Set(list)].slice(0, 30);
       }
     }
@@ -602,23 +704,117 @@ export async function fetchProviderModels(settings, { fetchImpl, timeout = 12000
   return [];
 }
 
+/** Sépare `<think>...</think>` (ou `...</think>` pré-rempli) en `{ reasoning, text }`. */
+function splitInlineThink(raw) {
+  const s = String(raw || '');
+  const openTag = '<think>';
+  const closeTag = '</think>';
+  const openIdx = s.indexOf(openTag);
+  const closeIdx = s.indexOf(closeTag);
+  if (openIdx >= 0) {
+    if (closeIdx > openIdx) {
+      const before = s.slice(0, openIdx).trim();
+      const thought = s.slice(openIdx + openTag.length, closeIdx).trim();
+      const after = s.slice(closeIdx + closeTag.length).trim();
+      return { reasoning: thought, text: [before, after].filter(Boolean).join('\n').trim(), unclosedThink: false };
+    }
+    return {
+      reasoning: s.slice(openIdx + openTag.length).trim(),
+      text: s.slice(0, openIdx).trim(),
+      unclosedThink: true,
+    };
+  }
+  if (closeIdx >= 0) {
+    // Template-prefilled thinking (Qwen4 / Strata / llama.cpp): `...thought...</think>final answer`
+    return {
+      reasoning: s.slice(0, closeIdx).trim(),
+      text: s.slice(closeIdx + closeTag.length).trim(),
+      unclosedThink: false,
+    };
+  }
+  return { reasoning: '', text: s.trim(), unclosedThink: false };
+}
+
+/** Indique si un `finish_reason` fournisseur correspond à une coupure sur limite de tokens/contexte. */
+export function isLengthFinishReason(fr) {
+  const norm = String(fr || '').trim().toLowerCase();
+  return ['length', 'max_tokens', 'max_output_tokens', 'model_length', 'context_length'].includes(norm);
+}
+
+/** Extrait la raison de fin (`stop`, `length`, `max_tokens`, etc.). */
+export function extractFinishReason(provider, data) {
+  if (!data || typeof data !== 'object') return '';
+  if (provider === 'gemini') {
+    const cands = Array.isArray(data.candidates) ? data.candidates : [];
+    return String((cands[0] && cands[0].finishReason) || '');
+  }
+  if (provider === 'anthropic' || provider === 'claude') {
+    return String(data.stop_reason || '');
+  }
+  const choice = (Array.isArray(data.choices) && data.choices[0]) || null;
+  return String((choice && choice.finish_reason) || '');
+}
+
+/** Extrait le texte de réflexion (thinking/reasoning) d'une réponse fournisseur. */
+export function extractReasoning(provider, data) {
+  if (!data || typeof data !== 'object') return '';
+  if (provider === 'gemini') {
+    const cands = Array.isArray(data.candidates) ? data.candidates : [];
+    const parts = (cands[0] && cands[0].content && cands[0].content.parts) || [];
+    return parts
+      .filter((p) => p && p.thought === true && typeof p.text === 'string')
+      .map((p) => p.text)
+      .join('')
+      .trim();
+  }
+  if (provider === 'anthropic' || provider === 'claude') {
+    const parts = Array.isArray(data.content) ? data.content : [];
+    return parts
+      .filter((p) => p && p.type === 'thinking' && typeof p.thinking === 'string')
+      .map((p) => p.thinking)
+      .join('')
+      .trim();
+  }
+  const choice = (Array.isArray(data.choices) && data.choices[0]) || null;
+  const msg = choice && choice.message;
+  const direct =
+    (msg && (msg.reasoning_content || msg.reasoning || msg.thought)) || '';
+  if (typeof direct === 'string' && direct.trim()) return direct.trim();
+  if (msg && typeof msg.content === 'string') {
+    return splitInlineThink(msg.content).reasoning;
+  }
+  return '';
+}
+
 /** Extrait le texte d'une réponse fournisseur. Exporté pour les tests. */
 export function extractText(provider, data) {
   if (!data || typeof data !== 'object') return '';
   if (provider === 'gemini') {
     const cands = Array.isArray(data.candidates) ? data.candidates : [];
     const parts = (cands[0] && cands[0].content && cands[0].content.parts) || [];
-    return parts.map((p) => (p && typeof p.text === 'string' ? p.text : '')).join('').trim();
+    return parts
+      .filter((p) => p && p.thought !== true && typeof p.text === 'string')
+      .map((p) => p.text)
+      .join('')
+      .trim();
   }
   if (provider === 'anthropic' || provider === 'claude') {
     const parts = Array.isArray(data.content) ? data.content : [];
-    return parts.map((p) => (p && typeof p.text === 'string' ? p.text : '')).join('').trim();
+    return parts
+      .filter((p) => p && p.type !== 'thinking' && typeof p.text === 'string')
+      .map((p) => p.text)
+      .join('')
+      .trim();
   }
   const choice = (Array.isArray(data.choices) && data.choices[0]) || null;
   const msg = choice && choice.message;
-  if (msg && typeof msg.content === 'string') return msg.content.trim();
+  if (msg && typeof msg.content === 'string') {
+    const { text } = splitInlineThink(msg.content);
+    return text;
+  }
   if (msg && Array.isArray(msg.content)) {
-    return msg.content.map((p) => (p && typeof p.text === 'string' ? p.text : '')).join('').trim();
+    const joined = msg.content.map((p) => (p && typeof p.text === 'string' ? p.text : '')).join('');
+    return splitInlineThink(joined).text;
   }
   return '';
 }
@@ -744,7 +940,7 @@ export async function callChatCompletion(
     system = '',
     messages = [],
     tools = null,
-    maxTokens = 1024,
+    maxTokens = DEFAULT_MAX_TOKENS,
     temperature = 0.4,
     timeout = DEFAULT_TIMEOUT,
     maxRetries = 2,
@@ -757,7 +953,8 @@ export async function callChatCompletion(
   const doFetch = fetchImpl || (typeof fetch === 'function' ? fetch : null);
   if (!doFetch) throw new AIError('fetch indisponible', { hint: 'network' });
   const key = aiKey(settings);
-  if (!key && !(settings && settings.aiProvider === 'custom' && settings.aiBaseUrl)) {
+  const endpoint = aiEndpoint(settings);
+  if (!key && !((settings && settings.aiProvider === 'custom' && settings.aiBaseUrl) || isLocalEndpoint(endpoint))) {
     throw new AIError('clé API absente', { hint: 'key', provider: settings && settings.aiProvider });
   }
 
@@ -827,11 +1024,20 @@ export async function callChatCompletion(
       throw lastError;
     }
 
+    const finishReason = extractFinishReason(req.provider, data);
+    const rawMsgContent =
+      data && Array.isArray(data.choices) && data.choices[0] && data.choices[0].message
+        ? data.choices[0].message.content
+        : '';
+    const unclosedThink = typeof rawMsgContent === 'string' && splitInlineThink(rawMsgContent).unclosedThink;
     return {
       provider: req.provider,
       status: res.status,
       data,
       text: extractText(req.provider, data),
+      reasoning: extractReasoning(req.provider, data),
+      finishReason,
+      truncated: isLengthFinishReason(finishReason) || unclosedThink,
       toolCalls: extractToolCalls(req.provider, data),
     };
   }
@@ -896,7 +1102,8 @@ function canonicalizeToolSignature(toolName, rawArgs) {
  * Exécute un tour de chat complet avec support d'appels d'outils :
  * - Rejette les arguments JSON tronqués/invalides sans exécuter l'outil (Bug 1.4 & Amélioration 48)
  * - Détecte les boucles d'outils A <-> B si la même signature `(toolName + arguments)`
- *   se répète >= 3 fois dans les 8 derniers appels (Bug 1.5 & Amélioration 3).
+ *   se répète >= 3 fois dans les 8 derniers appels (Bug 1.5 & Amélioration 3)
+ * - Poursuit automatiquement si le modèle a été coupé en pleine réflexion (`length` / `<think>` non fermé).
  */
 export async function runChatTurn(
   settings,
@@ -906,7 +1113,7 @@ export async function runChatTurn(
     tools = [],
     executeTool,
     maxSteps = 10,
-    maxTokens = 1024,
+    maxTokens = DEFAULT_MAX_TOKENS,
     temperature = 0.4,
     timeout = DEFAULT_TIMEOUT,
     maxRetries = 2,
@@ -921,6 +1128,7 @@ export async function runChatTurn(
   const stepsLimit = Number.isFinite(Number(maxSteps)) ? Math.max(1, Math.min(30, Math.floor(Number(maxSteps)))) : 10;
   let loopDetected = false;
   let finalText = '';
+  let reasoningContinuations = 0;
 
   for (let step = 0; step < stepsLimit; step += 1) {
     const response = callModel
@@ -938,10 +1146,30 @@ export async function runChatTurn(
           fetchImpl,
         });
 
-    const text = typeof response.text === 'string' ? response.text : extractText(settings && settings.aiProvider, response.data || response);
+    const provider = settings && settings.aiProvider;
+    const text = typeof response.text === 'string' ? response.text : extractText(provider, response.data || response);
+    const reasoning =
+      typeof response.reasoning === 'string'
+        ? response.reasoning
+        : extractReasoning(provider, response.data || response);
+    const finishReason =
+      typeof response.finishReason === 'string'
+        ? response.finishReason
+        : extractFinishReason(provider, response.data || response);
+    const truncated = Boolean(response.truncated) || isLengthFinishReason(finishReason);
     const toolCalls = Array.isArray(response.toolCalls)
       ? response.toolCalls
-      : extractToolCalls(settings && settings.aiProvider, response.data || response);
+      : extractToolCalls(provider, response.data || response);
+
+    if (!toolCalls.length && !text && reasoning && truncated && reasoningContinuations < 2 && step + 1 < stepsLimit) {
+      reasoningContinuations += 1;
+      const tail = reasoning.slice(-2000);
+      history.push({
+        role: 'user',
+        content: `Your previous thinking was cut off by the token limit before producing a final response. End of your reasoning:\n${tail}\n\nNow immediately provide your complete final answer (or call the required tool) directly.`,
+      });
+      continue;
+    }
 
     history.push({
       role: 'assistant',
@@ -953,6 +1181,7 @@ export async function runChatTurn(
       finalText = text || '';
       return {
         text: finalText,
+        reasoning,
         messages: history,
         steps: step + 1,
         loopDetected: false,
@@ -1045,7 +1274,7 @@ export async function chat(
   {
     system = '',
     messages = [],
-    maxTokens = 1024,
+    maxTokens = DEFAULT_MAX_TOKENS,
     temperature = 0.4,
     timeout = DEFAULT_TIMEOUT,
     maxRetries = 2,

@@ -34,6 +34,7 @@ const PROVIDER_SHORT = {
   openai: 'ChatGPT',
   anthropic: 'Claude',
   deepseek: 'DeepSeek',
+  qwen: 'Qwen',
   kimi: 'Kimi',
   mimo: 'MiMo',
   openrouter: 'OpenRouter',
@@ -45,6 +46,7 @@ const PROVIDER_LABELS = {
   openai: 'settings.aiProviderOpenai',
   anthropic: 'settings.aiProviderAnthropic',
   deepseek: 'DeepSeek',
+  qwen: 'Qwen (Alibaba)',
   kimi: 'Kimi (Moonshot)',
   mimo: 'MiMo (Xiaomi)',
   openrouter: 'OpenRouter',
@@ -56,6 +58,7 @@ const KEY_HINTS = {
   openai: 'settings.aiKeyHintOpenai',
   anthropic: 'settings.aiKeyHintAnthropic',
   deepseek: 'settings.aiKeyHintOpenai',
+  qwen: 'settings.aiKeyHintOpenai',
   kimi: 'settings.aiKeyHintOpenai',
   mimo: 'settings.aiKeyHintOpenai',
   openrouter: 'settings.aiKeyHintOpenai',
@@ -67,10 +70,11 @@ const QUICK_MODELS = {
   openai: ['gpt-4o', 'gpt-4o-mini', 'gpt-4.1', 'o3-mini'],
   anthropic: ['claude-sonnet-4-6', 'claude-opus-4-6', 'claude-3-5-sonnet-latest'],
   deepseek: ['deepseek-chat', 'deepseek-reasoner'],
+  qwen: ['qwen4-max', 'qwen4-35b-a3b', 'qwen3-max'],
   kimi: ['kimi-k2.5', 'kimi-k2-turbo-preview', 'moonshot-v1-128k'],
   mimo: ['mimo-v2-flash', 'mimo-v2-pro', 'mimo-7b-rl'],
-  openrouter: ['anthropic/claude-sonnet-4', 'google/gemini-2.5-pro', 'deepseek/deepseek-chat'],
-  custom: ['llama3.1', 'deepseek-coder', 'qwen2.5-coder'],
+  openrouter: ['anthropic/claude-sonnet-4', 'google/gemini-2.5-pro', 'qwen/qwen4-max', 'deepseek/deepseek-chat'],
+  custom: ['qwen4-35b-a3b', 'strata', 'llama3.1', 'deepseek-coder'],
 };
 
 export function render(app) {

@@ -30,7 +30,7 @@ export const DEFAULT_REPO = 'MyMasha/mashflow';
 export const FALLBACK_VERSION = '1.0.18';
 
 /** Version actuelle de l'application PC Desktop (séparée de la version Mobile). */
-export const DESKTOP_VERSION = '1.0.34';
+export const DESKTOP_VERSION = '1.0.0';
 
 /** Intervalle minimum entre deux contrôles automatiques (24 h). */
 export const AUTO_CHECK_INTERVAL = 24 * 60 * 60 * 1000;

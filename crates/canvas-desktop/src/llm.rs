@@ -62,6 +62,157 @@ pub struct Completion {
     /// Model id the provider *actually* served (it may differ from the requested alias,
     /// e.g. `gpt-4.1-2025-04-14` for `gpt-4.1`). Used for accurate pricing.
     pub model: Option<String>,
+    /// Provider finish reason (`"stop"`, `"length"`, `"tool_calls"`, `"max_tokens"`, etc.).
+    pub finish_reason: String,
+    /// `true` when generation hit a token/context limit (`finish_reason == "length"` / `"max_tokens"`
+    /// or stopped inside an unclosed `<think>` block without producing a final answer).
+    pub truncated: bool,
+}
+
+/// Returns `true` when a provider `finish_reason` indicates truncation due to token/context limits.
+pub fn is_length_finish_reason(fr: &str) -> bool {
+    matches!(
+        fr.trim().to_ascii_lowercase().as_str(),
+        "length" | "max_tokens" | "model_length" | "max_output_tokens"
+    )
+}
+
+/// Estimates total prompt tokens for a chat completion request (messages + tool schemas).
+/// Handles multimodal image blocks cleanly without counting raw base64 payloads as text tokens.
+pub fn estimate_request_tokens(messages: &[Value], tools: &[Value]) -> u64 {
+    let mut chars: usize = 0;
+    let mut image_tokens: u64 = 0;
+    let mut overhead: u64 = 16;
+
+    for msg in messages {
+        overhead += 6;
+        if let Some(content) = msg.get("content") {
+            match content {
+                Value::String(s) => chars += s.chars().count(),
+                Value::Array(parts) => {
+                    for part in parts {
+                        if let Some(t) = part.get("text").and_then(Value::as_str) {
+                            chars += t.chars().count();
+                        } else if part.get("image_url").is_some()
+                            || part.get("type").and_then(Value::as_str) == Some("image")
+                        {
+                            image_tokens += 1_200;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(rc) = msg.get("reasoning_content").and_then(Value::as_str) {
+            chars += rc.chars().count();
+        }
+        if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
+            for tc in tcs {
+                overhead += 12;
+                if let Some(func) = tc.get("function") {
+                    if let Some(n) = func.get("name").and_then(Value::as_str) {
+                        chars += n.chars().count();
+                    }
+                    if let Some(a) = func.get("arguments").and_then(Value::as_str) {
+                        chars += a.chars().count();
+                    }
+                }
+            }
+        }
+    }
+
+    for tool in tools {
+        overhead += 24;
+        chars += tool.to_string().chars().count();
+    }
+
+    // ~3.5 chars/token conservative estimate (handles code, JSON, French/CJK better than /4).
+    let text_tokens = ((chars as u64).saturating_mul(10) / 35).max(1);
+    text_tokens.saturating_add(image_tokens).saturating_add(overhead)
+}
+
+/// Returns `true` when an HTTP error string indicates a prompt/context window overflow.
+pub fn is_context_overflow_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("context_length_exceeded")
+        || lower.contains("maximum context length")
+        || lower.contains("exceeds the available context size")
+        || lower.contains("exceed context limit")
+        || lower.contains("exceeds context")
+        || lower.contains("prompt is too long")
+        || lower.contains("input length and max_tokens exceed")
+        || lower.contains("too many tokens")
+        || (lower.contains("context window") && (lower.contains("exceed") || lower.contains("limit")))
+        || (lower.contains("n_ctx") && (lower.contains("exceed") || lower.contains("larger")))
+}
+
+fn parse_first_u64_token(raw: &str) -> Option<u64> {
+    let mut digits = String::new();
+    let mut started = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+            started = true;
+        } else if started && (ch == ',' || ch == '_') {
+            continue;
+        } else if started {
+            break;
+        }
+    }
+    digits.parse::<u64>().ok()
+}
+
+/// Attempts to parse the server's exact context window from an HTTP 400 error message returned by
+/// vLLM, Strata, llama.cpp, Ollama, OpenAI, Anthropic, DashScope/Qwen, or OpenRouter.
+pub fn extract_context_limit_from_error(err: &str) -> Option<u64> {
+    let lower = err.to_ascii_lowercase();
+    let anchors = [
+        "maximum context length is ",
+        "maximum context length: ",
+        "max_model_len is ",
+        "max_model_len=",
+        "max_model_len: ",
+        "available context size (",
+        "context size (",
+        "context size: ",
+        "context length is ",
+        "context limit is ",
+        "context window is ",
+        "n_ctx (",
+        "n_ctx=",
+        "n_ctx: ",
+    ];
+    for anchor in anchors {
+        if let Some(pos) = lower.find(anchor) {
+            let after = &err[pos + anchor.len()..];
+            if let Some(n) = parse_first_u64_token(after) {
+                if (512..=20_000_000).contains(&n) {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    // Pattern: `input length and max_tokens exceed context limit: 45000 + 32768 > 65536`
+    // or `prompt is too long: 210000 tokens > 200000 maximum`
+    if lower.contains("context") || lower.contains("too long") || lower.contains("maximum") {
+        if let Some(gt_idx) = err.find('>') {
+            let after = &err[gt_idx + 1..];
+            if let Some(n) = parse_first_u64_token(after) {
+                if (512..=20_000_000).contains(&n) {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn tail_chars(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    s.chars().skip(count.saturating_sub(max_chars)).collect()
 }
 
 /// Extracts the served model id from a completion payload or stream chunk.
@@ -118,6 +269,10 @@ struct ThinkStreamState {
 }
 
 impl ThinkStreamState {
+    fn ended_in_think(&self) -> bool {
+        self.mode == ThinkMode::InThink
+    }
+
     fn push_content(
         &mut self,
         chunk: &str,
@@ -230,7 +385,7 @@ impl ThinkStreamState {
     }
 }
 
-fn prepare_messages_for_wire(messages: &[Value], use_deepseek_reasoner: bool) -> Vec<Value> {
+fn prepare_messages_for_wire(messages: &[Value], preserve_turn_reasoning: bool) -> Vec<Value> {
     let last_user_idx = messages
         .iter()
         .rposition(|m| m.get("role").and_then(Value::as_str) == Some("user"))
@@ -239,7 +394,7 @@ fn prepare_messages_for_wire(messages: &[Value], use_deepseek_reasoner: bool) ->
     for (idx, msg) in messages.iter().enumerate() {
         let mut m = msg.clone();
         let role = m.get("role").and_then(Value::as_str).unwrap_or("").to_string();
-        if use_deepseek_reasoner {
+        if preserve_turn_reasoning {
             if role == "assistant" {
                 let rc = if idx > last_user_idx {
                     let raw = m
@@ -307,6 +462,25 @@ fn apply_delta(
     );
 }
 
+fn extract_reasoning_details(obj: &Value) -> String {
+    let Some(arr) = obj.get("reasoning_details").and_then(Value::as_array) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for item in arr {
+        if let Some(t) = item
+            .get("text")
+            .or_else(|| item.get("summary"))
+            .and_then(Value::as_str)
+        {
+            if !t.is_empty() {
+                out.push_str(t);
+            }
+        }
+    }
+    out
+}
+
 fn apply_delta_with_think(
     delta: &Value,
     want_reasoning: bool,
@@ -321,11 +495,18 @@ fn apply_delta_with_think(
         .get("reasoning_content")
         .or_else(|| delta.get("reasoning"))
         .or_else(|| delta.get("thinking"))
+        .or_else(|| delta.get("thought"))
         .and_then(Value::as_str)
     {
         if !reasoning_chunk.is_empty() && want_reasoning {
             reasoning.push_str(reasoning_chunk);
             on_reasoning(reasoning_chunk);
+        }
+    } else if want_reasoning {
+        let details = extract_reasoning_details(delta);
+        if !details.is_empty() {
+            reasoning.push_str(&details);
+            on_reasoning(&details);
         }
     }
     if let Some(chunk) = delta.get("content").and_then(Value::as_str) {
@@ -436,6 +617,8 @@ pub fn normalize_wire_model_for_endpoint(base_url: &str, model: &str, effort: &s
             Some("google")
         } else if lower.starts_with("deepseek-") {
             Some("deepseek")
+        } else if lower.starts_with("qwen") || lower.starts_with("qwq") {
+            Some("qwen")
         } else if lower.starts_with("kimi-") || lower.starts_with("moonshot-") {
             Some("moonshotai")
         } else if lower.starts_with("mimo-") {
@@ -458,6 +641,7 @@ pub fn normalize_wire_model_for_endpoint(base_url: &str, model: &str, effort: &s
         "google/",
         "gemini/",
         "deepseek/",
+        "qwen/",
         "moonshotai/",
         "moonshot/",
         "xiaomi/",
@@ -519,9 +703,12 @@ fn shared_streaming_client() -> Result<reqwest::blocking::Client, String> {
     if let Some(c) = CLIENT.get() {
         return Ok(c.clone());
     }
+    // Deliberately omit a hard total request `.timeout(...)`: large local thinking models
+    // (e.g. Qwen 4 on Strata / Ollama / llama.cpp with Effort: Max) can legitimately stream
+    // reasoning for > 10 minutes. Cancellation (`cancel`) and the two-phase inactivity watchdog
+    // in the streaming loop guard against stalled sockets without killing active generation.
     let built = reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(600))
+        .connect_timeout(Duration::from_secs(15))
         .pool_max_idle_per_host(8)
         .pool_idle_timeout(Duration::from_secs(90))
         .tcp_keepalive(Duration::from_secs(30))
@@ -545,77 +732,92 @@ pub fn compute_retry_backoff_ms(attempt: u64, retry_after_secs: Option<u64>) -> 
     (base_ms + jitter_ms).min(20_000)
 }
 
-/// Streams a chat completion with an explicit reasoning effort (`"none" | "low" | "medium" | "high" | "max"`).
-pub fn complete_streaming_with_effort(
+struct StreamRoundOutput {
+    text: String,
+    reasoning: String,
+    tool_calls: Vec<ToolCall>,
+    usage: Option<Usage>,
+    served_model: Option<String>,
+    finish_reason: String,
+    ended_in_unclosed_think: bool,
+}
+
+fn merge_usage(acc: &mut Option<Usage>, next: Option<Usage>, total_secs: f32) {
+    let Some(n) = next else {
+        return;
+    };
+    match acc {
+        Some(existing) => {
+            if n.prompt_tokens > 0 {
+                existing.prompt_tokens = n.prompt_tokens;
+            }
+            if n.cached_tokens > 0 {
+                existing.cached_tokens = n.cached_tokens;
+            }
+            existing.completion_tokens = existing.completion_tokens.saturating_add(n.completion_tokens);
+            existing.total_tokens = existing.prompt_tokens.saturating_add(existing.completion_tokens);
+            if total_secs > 0.08 && existing.completion_tokens > 0 {
+                existing.tokens_per_sec = (existing.completion_tokens as f32) / total_secs;
+            } else if n.tokens_per_sec > 0.0 {
+                existing.tokens_per_sec = n.tokens_per_sec;
+            }
+        }
+        None => {
+            *acc = Some(n);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_single_streaming_round(
+    client: &reqwest::blocking::Client,
     base_url: &str,
     api_key: &str,
     model: &str,
     messages: &[Value],
     tools: &[Value],
-    reasoning_effort: &str,
+    effort: &str,
     cancel: &AtomicBool,
     on_text: &mut dyn FnMut(&str),
     on_reasoning: &mut dyn FnMut(&str),
-) -> Result<Completion, String> {
+) -> Result<StreamRoundOutput, String> {
     use std::io::Read;
 
-    let normalized_effort = normalize_reasoning_effort(reasoning_effort);
-    let effort = if normalized_effort == "auto" {
-        crate::engine::route_reasoning_effort_from_messages(messages)
-    } else {
-        normalized_effort
-    };
     let want_reasoning = effort != "none";
-    let client = shared_streaming_client()?;
     let base_lower = base_url.to_ascii_lowercase();
     let is_deepseek = base_lower.contains("api.deepseek.com");
     let is_openrouter = base_lower.contains("openrouter.ai");
     let is_anthropic = base_lower.contains("api.anthropic.com");
     let is_gemini = base_lower.contains("generativelanguage.googleapis.com");
     let is_openai = base_lower.contains("api.openai.com");
+    let is_qwen_api = base_lower.contains("dashscope") || base_lower.contains("aliyuncs.com");
     let model_lower = model.trim().to_ascii_lowercase();
+    let is_qwen4 = model_lower.contains("qwen4")
+        || model_lower.contains("qwen-4")
+        || model_lower.contains("qwen3.8");
     let use_ephemeral_cache = (is_openrouter || is_anthropic)
         && (model_lower.starts_with("anthropic/") || model_lower.contains("claude"));
+
+    let clean_base = {
+        let norm = crate::providers::normalize_custom_base_url(base_url);
+        if norm.is_empty() {
+            base_url.trim().trim_end_matches('/').to_string()
+        } else {
+            norm
+        }
+    };
+    let is_local = crate::providers::is_local_base_url(&clean_base);
+    let provider_hint = crate::providers::provider_for_base_url(&clean_base)
+        .unwrap_or(if is_local { "local" } else { "openrouter" });
 
     let wire_model_owned = normalize_wire_model_for_endpoint(base_url, model, effort);
     let mut wire_model = wire_model_owned.as_str();
     let use_ds_reasoner = is_deepseek && wire_model.eq_ignore_ascii_case("deepseek-reasoner");
-    let mut wire_messages = prepare_messages_for_wire(messages, use_ds_reasoner);
+    // Preserve bounded turn-scoped reasoning_content for DeepSeek reasoner & Qwen4 (`preserve_thinking`).
+    let preserve_turn_reasoning = use_ds_reasoner || (is_qwen4 && (is_qwen_api || is_local));
+    let mut wire_messages = prepare_messages_for_wire(messages, preserve_turn_reasoning);
     let mut wire_tools = tools.to_vec();
 
-    if is_gemini {
-        let mut effective_key = api_key.trim().to_string();
-        if effective_key.is_empty() {
-            if let Some((detected_tok, _)) = crate::providers::try_detect_cli_or_env_token("gemini")
-            {
-                effective_key = detected_tok.trim().to_string();
-            }
-        }
-        if effective_key.is_empty() {
-            if let Ok((oauth_tok, _)) = crate::providers::start_browser_oauth_flow("gemini") {
-                effective_key = oauth_tok.trim().to_string();
-                let mut cfg = crate::providers::LlmConfig::load();
-                cfg.entry_mut("gemini").api_key = effective_key.clone();
-                cfg.save();
-            }
-        }
-        if effective_key.starts_with("ya29.") {
-            let (fresh_tok, project_id) =
-                crate::providers::ensure_fresh_gemini_oauth_session(&effective_key);
-            return complete_gemini_code_assist_streaming(
-                &client,
-                &fresh_tok,
-                &project_id,
-                wire_model,
-                &wire_messages,
-                &wire_tools,
-                effort,
-                cancel,
-                on_text,
-                on_reasoning,
-            );
-        }
-    }
     if use_ephemeral_cache {
         if let Some(first) = wire_messages.first_mut() {
             if first.get("role").and_then(Value::as_str) == Some("system") {
@@ -634,6 +836,16 @@ pub fn complete_streaming_with_effort(
             }
         }
     }
+
+    // Dynamic context & output budget derived from the active software/provider's real limits.
+    let discovered_limits = crate::providers::lookup_discovered_limits(model, provider_hint);
+    let ctx_limit = crate::providers::context_limit(model, provider_hint);
+    let est_prompt = estimate_request_tokens(&wire_messages, &wire_tools);
+    let safety_margin = (ctx_limit / 20).clamp(512, 4_096);
+    let remaining_ctx = ctx_limit
+        .saturating_sub(est_prompt.saturating_add(safety_margin))
+        .max(1_024);
+
     let mut body = json!({
         "model": wire_model,
         "messages": wire_messages,
@@ -643,18 +855,43 @@ pub fn complete_streaming_with_effort(
     if is_deepseek {
         if wire_model.eq_ignore_ascii_case("deepseek-reasoner") {
             let max_tok = match effort {
-                "low" | "none" => 8_192,
-                "medium" => 12_288,
-                "high" => 16_384,
-                _ => 32_768,
-            };
+                "low" | "none" => 8_192u64,
+                "medium" => 16_384,
+                "high" => 32_768,
+                _ => 65_536,
+            }
+            .min(remaining_ctx);
             body["max_tokens"] = json!(max_tok);
         } else {
-            body["max_tokens"] = json!(8192);
+            body["max_tokens"] = json!(8_192u64.min(remaining_ctx));
         }
+    } else if is_qwen_api {
+        // Qwen4 / DashScope: `max_tokens` covers BOTH thinking + final answer combined,
+        // and `reasoning_effort` must NOT be combined with `thinking_budget`.
+        if want_reasoning {
+            let qwen_effort = match effort {
+                "low" => "low",
+                "medium" | "high" => "high",
+                _ => if is_qwen4 { "xhigh" } else { "high" },
+            };
+            body["reasoning_effort"] = json!(qwen_effort);
+        } else {
+            body["enable_thinking"] = json!(false);
+        }
+        let max_tok = crate::providers::estimated_max_output_tokens(model, "qwen", effort)
+            .min(remaining_ctx);
+        body["max_tokens"] = json!(max_tok);
+    } else if is_anthropic {
+        let max_tok = crate::providers::estimated_max_output_tokens(model, "claude", effort)
+            .min(remaining_ctx)
+            .max(4_096.min(remaining_ctx));
+        body["max_tokens"] = json!(max_tok);
     } else if is_openrouter {
-        if matches!(effort, "high" | "max") {
-            body["reasoning"] = json!({"effort": "high"});
+        match effort {
+            "low" => body["reasoning"] = json!({"effort": "low"}),
+            "medium" => body["reasoning"] = json!({"effort": "medium"}),
+            "high" | "max" => body["reasoning"] = json!({"effort": "high"}),
+            _ => {}
         }
     } else if is_gemini && (model_lower.contains("gemini-2.5") || model_lower.contains("gemini-3")) {
         if matches!(effort, "high" | "max") {
@@ -676,25 +913,56 @@ pub fn complete_streaming_with_effort(
         } else if model_lower.contains("gpt-5") {
             body["reasoning_effort"] = json!("minimal");
         }
+    } else if is_local {
+        // Local inference runtimes (Strata, llama.cpp, Ollama, LM Studio, MashStarAI, vLLM):
+        // Pass standard `reasoning_effort` (auto-stripped on 400 if unsupported) and set a
+        // generous `max_tokens` derived from the server's live-discovered context window so
+        // proxies with low default caps (e.g. 2048/4096) never truncate long reasoning.
+        let local_effort = match effort {
+            "none" => "none",
+            "low" => "low",
+            "medium" => "medium",
+            "high" => "high",
+            _ => if is_qwen4 { "xhigh" } else { "high" },
+        };
+        body["reasoning_effort"] = json!(local_effort);
+        if let Some(lim) = discovered_limits {
+            let target_out = lim
+                .max_output_tokens
+                .unwrap_or(remaining_ctx)
+                .min(remaining_ctx)
+                .min(262_144);
+            if target_out >= 1_024 {
+                body["max_tokens"] = json!(target_out);
+            }
+        }
     }
     if !wire_tools.is_empty() {
         body["tools"] = Value::Array(wire_tools);
     }
-    let clean_base = {
-        let norm = crate::providers::normalize_custom_base_url(base_url);
-        if norm.is_empty() {
-            base_url.trim().trim_end_matches('/').to_string()
-        } else {
-            norm
-        }
-    };
-    let is_local = crate::providers::is_local_base_url(&clean_base);
+
     let mut url = format!("{clean_base}/chat/completions");
     let mut tried_v1_fallback = false;
     let mut last_error = String::new();
     let mut downgraded_400 = false;
     let mut retry_after_hint: Option<u64> = None;
-    for attempt in 0..4u64 {
+    let mut adjusted_max_tokens_400 = false;
+    // Two-phase inactivity timeouts:
+    // - Long-context local prefill (e.g. Strata/Ollama/llama.cpp at 128K-262K) can take 2-5+ minutes
+    //   before emitting the first token.
+    // - Inter-chunk stalls still trigger reliably if the server hangs mid-stream.
+    let prefill_watchdog = if is_local || matches!(effort, "high" | "max") {
+        Duration::from_secs(600)
+    } else {
+        Duration::from_secs(180)
+    };
+    let stream_watchdog = if is_local || matches!(effort, "high" | "max") {
+        Duration::from_secs(180)
+    } else {
+        Duration::from_secs(120)
+    };
+
+    for attempt in 0..5u64 {
         if cancel.load(Ordering::Relaxed) {
             return Err("cancelled".into());
         }
@@ -726,7 +994,10 @@ pub fn complete_streaming_with_effort(
                 if req_url.to_ascii_lowercase().contains("api.anthropic.com") {
                     req = req.header("anthropic-version", "2023-06-01");
                     if req_key.starts_with("sk-ant-oat") {
-                        req = req.header("anthropic-beta", "oauth-2025-04-20,prompt-caching-2024-07-31");
+                        req = req.header(
+                            "anthropic-beta",
+                            "oauth-2025-04-20,prompt-caching-2024-07-31",
+                        );
                     } else {
                         req = req.header("anthropic-beta", "prompt-caching-2024-07-31");
                         req = req.header("x-api-key", &req_key);
@@ -854,9 +1125,17 @@ pub fn complete_streaming_with_effort(
                     msg
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    if last_activity_at.elapsed() >= Duration::from_secs(60) {
-                        last_error = "LLM stream stalled (60s inactivity watchdog)".to_string();
-                        if !saw_stream && attempt + 1 < 4 {
+                    let active_limit = if saw_stream {
+                        stream_watchdog
+                    } else {
+                        prefill_watchdog
+                    };
+                    if last_activity_at.elapsed() >= active_limit {
+                        last_error = format!(
+                            "LLM stream stalled ({}s inactivity watchdog)",
+                            active_limit.as_secs()
+                        );
+                        if !saw_stream && attempt + 1 < 5 {
                             retry_needed = true;
                             break;
                         }
@@ -876,6 +1155,33 @@ pub fn complete_streaming_with_effort(
                     break;
                 }
                 Err((false, _ra, fatal_err)) => {
+                    // Always learn the server's exact context limit if reported in a 400 error.
+                    if let Some(learned_ctx) = extract_context_limit_from_error(&fatal_err) {
+                        crate::providers::record_runtime_context_limit(
+                            provider_hint,
+                            model,
+                            learned_ctx,
+                        );
+                        if !adjusted_max_tokens_400 && body.get("max_tokens").is_some() {
+                            adjusted_max_tokens_400 = true;
+                            if est_prompt.saturating_add(768) < learned_ctx {
+                                let fitted = learned_ctx
+                                    .saturating_sub(est_prompt.saturating_add(512))
+                                    .max(512);
+                                if is_local {
+                                    if let Some(obj) = body.as_object_mut() {
+                                        obj.remove("max_tokens");
+                                    }
+                                } else {
+                                    body["max_tokens"] = json!(fitted);
+                                }
+                                last_error = fatal_err;
+                                retry_needed = true;
+                                downgraded_400 = true;
+                                break;
+                            }
+                        }
+                    }
                     if !tried_v1_fallback
                         && is_local
                         && has_no_url_path(&clean_base)
@@ -888,11 +1194,42 @@ pub fn complete_streaming_with_effort(
                         downgraded_400 = true;
                         break;
                     }
-                    if attempt == 0 {
-                        if is_deepseek && wire_model.eq_ignore_ascii_case("deepseek-reasoner") {
+                    if attempt < 3 {
+                        let err_lower = fatal_err.to_ascii_lowercase();
+                        if !adjusted_max_tokens_400
+                            && body.get("max_tokens").is_some()
+                            && (err_lower.contains("max_tokens")
+                                || err_lower.contains("max_completion_tokens")
+                                || err_lower.contains("exceed")
+                                || err_lower.contains("range"))
+                            && !is_context_overflow_error(&fatal_err)
+                        {
+                            adjusted_max_tokens_400 = true;
+                            if is_local || is_qwen_api {
+                                if let Some(obj) = body.as_object_mut() {
+                                    obj.remove("max_tokens");
+                                }
+                            } else if let Some(cur) = body.get("max_tokens").and_then(Value::as_u64) {
+                                body["max_tokens"] = json!((cur / 2).clamp(2_048, 16_384));
+                            }
+                            last_error = fatal_err;
+                            retry_needed = true;
+                            downgraded_400 = true;
+                            break;
+                        } else if body.get("reasoning_effort") == Some(&json!("xhigh")) {
+                            // Some OpenAI-compatible servers accept `high` but reject `xhigh`.
+                            body["reasoning_effort"] = json!("high");
+                            last_error = fatal_err;
+                            retry_needed = true;
+                            downgraded_400 = true;
+                            break;
+                        } else if is_deepseek
+                            && wire_model.eq_ignore_ascii_case("deepseek-reasoner")
+                            && attempt == 0
+                        {
                             wire_model = "deepseek-chat";
                             body["model"] = json!("deepseek-chat");
-                            body["max_tokens"] = json!(8192);
+                            body["max_tokens"] = json!(8_192u64.min(remaining_ctx));
                             body["messages"] =
                                 Value::Array(prepare_messages_for_wire(messages, false));
                             last_error = fatal_err;
@@ -901,10 +1238,12 @@ pub fn complete_streaming_with_effort(
                             break;
                         } else if body.get("reasoning_effort").is_some()
                             || body.get("reasoning").is_some()
+                            || body.get("enable_thinking").is_some()
                         {
                             if let Some(obj) = body.as_object_mut() {
                                 obj.remove("reasoning_effort");
                                 obj.remove("reasoning");
+                                obj.remove("enable_thinking");
                             }
                             last_error = fatal_err;
                             retry_needed = true;
@@ -958,9 +1297,23 @@ pub fn complete_streaming_with_effort(
             let mut comp = parse_completion(&value)?;
             if !want_reasoning {
                 comp.reasoning.clear();
+            } else if !comp.reasoning.is_empty() {
+                on_reasoning(&comp.reasoning);
             }
-            return Ok(comp);
+            if !comp.text.is_empty() {
+                on_text(&comp.text);
+            }
+            return Ok(StreamRoundOutput {
+                text: comp.text,
+                reasoning: comp.reasoning,
+                tool_calls: comp.tool_calls,
+                usage: comp.usage,
+                served_model: comp.model,
+                finish_reason: comp.finish_reason,
+                ended_in_unclosed_think: comp.truncated,
+            });
         }
+        let ended_in_unclosed_think = think_state.ended_in_think();
         think_state.finish(
             want_reasoning,
             &mut text,
@@ -968,8 +1321,8 @@ pub fn complete_streaming_with_effort(
             on_text,
             on_reasoning,
         );
-        // Also extract any remaining inline `<think>...</think>` blocks if they occurred mid-text
-        if text.contains("<think>") {
+        // Extract any remaining inline `<think>...</think>` or template-prefilled `...</think>` blocks.
+        if text.contains("<think>") || text.contains("</think>") {
             let (inline_r, cleaned_t) = crate::model::extract_inline_think(&text);
             if !inline_r.is_empty() && want_reasoning {
                 if !reasoning.is_empty() && !reasoning.ends_with('\n') {
@@ -988,9 +1341,9 @@ pub fn complete_streaming_with_effort(
                 continue;
             }
             if serde_json::from_str::<Value>(arguments).is_err() {
-                if last_finish_reason == "length" || arguments.len() >= 16_000 {
+                if is_length_finish_reason(&last_finish_reason) || arguments.len() >= 16_000 {
                     continue_truncated_tool_arguments(
-                        &client,
+                        client,
                         base_url,
                         api_key,
                         wire_model,
@@ -1031,9 +1384,6 @@ pub fn complete_streaming_with_effort(
                 arguments,
             })
             .collect();
-        if text.trim().is_empty() && tool_calls.is_empty() && !reasoning.trim().is_empty() {
-            text = reasoning.clone();
-        }
         let gen_secs = first_token_at
             .map(|t| t.elapsed().as_secs_f32())
             .unwrap_or_else(|| req_started.elapsed().as_secs_f32())
@@ -1043,8 +1393,6 @@ pub fn complete_streaming_with_effort(
                 .iter()
                 .map(|tc| tc.name.chars().count() + tc.arguments.chars().count())
                 .sum();
-            // Count characters, not bytes: accented/UTF-8 text used to inflate the token
-            // estimate (and therefore the displayed tk/s) by up to 50%.
             let out_chars = text.chars().count() + reasoning.chars().count() + tool_chars;
             (out_chars / 4).max(1) as u64
         };
@@ -1075,15 +1423,262 @@ pub fn complete_streaming_with_effort(
             }
             _ => served_model,
         };
-        return Ok(Completion {
+        return Ok(StreamRoundOutput {
             text,
             reasoning,
             tool_calls,
             usage,
-            model: final_model,
+            served_model: final_model,
+            finish_reason: last_finish_reason,
+            ended_in_unclosed_think,
         });
     }
     Err(last_error)
+}
+
+/// Streams a chat completion with an explicit reasoning effort (`"none" | "low" | "medium" | "high" | "max"`).
+///
+/// Automatically continues generation if a long-thinking model (e.g. Qwen 4, DeepSeek-R1, Strata,
+/// Ollama, llama.cpp) is cut off mid-reasoning or mid-answer by a token cap (`finish_reason == "length"`
+/// or an unclosed `<think>` block) while context headroom remains, instead of silently dumping
+/// truncated reasoning as the final reply.
+pub fn complete_streaming_with_effort(
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    messages: &[Value],
+    tools: &[Value],
+    reasoning_effort: &str,
+    cancel: &AtomicBool,
+    on_text: &mut dyn FnMut(&str),
+    on_reasoning: &mut dyn FnMut(&str),
+) -> Result<Completion, String> {
+    let normalized_effort = normalize_reasoning_effort(reasoning_effort);
+    let effort = if normalized_effort == "auto" {
+        crate::engine::route_reasoning_effort_from_messages(messages)
+    } else {
+        normalized_effort
+    };
+    let client = shared_streaming_client()?;
+    let base_lower = base_url.to_ascii_lowercase();
+    let is_gemini = base_lower.contains("generativelanguage.googleapis.com");
+
+    if is_gemini {
+        let mut effective_key = api_key.trim().to_string();
+        if effective_key.is_empty() {
+            if let Some((detected_tok, _)) = crate::providers::try_detect_cli_or_env_token("gemini")
+            {
+                effective_key = detected_tok.trim().to_string();
+            }
+        }
+        if effective_key.is_empty() {
+            if let Ok((oauth_tok, _)) = crate::providers::start_browser_oauth_flow("gemini") {
+                effective_key = oauth_tok.trim().to_string();
+                let mut cfg = crate::providers::LlmConfig::load();
+                cfg.entry_mut("gemini").api_key = effective_key.clone();
+                cfg.save();
+            }
+        }
+        if effective_key.starts_with("ya29.") {
+            let (fresh_tok, project_id) =
+                crate::providers::ensure_fresh_gemini_oauth_session(&effective_key);
+            let wire_model_owned = normalize_wire_model_for_endpoint(base_url, model, effort);
+            let wire_messages = prepare_messages_for_wire(messages, false);
+            return complete_gemini_code_assist_streaming(
+                &client,
+                &fresh_tok,
+                &project_id,
+                &wire_model_owned,
+                &wire_messages,
+                tools,
+                effort,
+                cancel,
+                on_text,
+                on_reasoning,
+            );
+        }
+    }
+
+    let total_started = Instant::now();
+    let round = run_single_streaming_round(
+        &client,
+        base_url,
+        api_key,
+        model,
+        messages,
+        tools,
+        effort,
+        cancel,
+        on_text,
+        on_reasoning,
+    )?;
+
+    let mut acc_text = round.text;
+    let mut acc_reasoning = round.reasoning;
+    let mut acc_tool_calls = round.tool_calls;
+    let mut acc_usage = round.usage;
+    let mut acc_model = round.served_model;
+    let mut last_finish_reason = round.finish_reason;
+    let mut ended_in_unclosed_think = round.ended_in_unclosed_think;
+
+    let provider_hint = crate::providers::provider_for_base_url(base_url).unwrap_or("local");
+    let ctx_limit = crate::providers::context_limit(model, provider_hint);
+
+    // Phase 1: Seamless auto-continuation when the model was cut off MID-REASONING
+    // (empty visible text & no tool calls, truncated by token limit or unclosed `<think>`).
+    const MAX_REASONING_CONTINUATIONS: usize = 3;
+    for cont_idx in 0..MAX_REASONING_CONTINUATIONS {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        let truncated_in_reasoning = acc_text.trim().is_empty()
+            && acc_tool_calls.is_empty()
+            && !acc_reasoning.trim().is_empty()
+            && (is_length_finish_reason(&last_finish_reason) || ended_in_unclosed_think);
+        if !truncated_in_reasoning {
+            break;
+        }
+        let mut cont_msgs = messages.to_vec();
+        let reasoning_tail = tail_chars(acc_reasoning.trim(), 3_500);
+        cont_msgs.push(json!({
+            "role": "user",
+            "content": format!(
+                "Ta réflexion précédente a atteint la limite de tokens et s'est coupée avant la réponse finale.\n\
+                 Voici la fin de ton raisonnement déjà effectué :\n\
+                 <partial_reasoning>\n{reasoning_tail}\n</partial_reasoning>\n\n\
+                 Conclus brièvement ton raisonnement sans tout répéter et fournis immédiatement ta réponse finale ou appelle directement les outils nécessaires."
+            )
+        }));
+        let est_cont = estimate_request_tokens(&cont_msgs, tools);
+        if est_cont.saturating_add(1_024) >= ctx_limit {
+            break;
+        }
+        // Step down reasoning effort across retries so the model exits thinking and produces output.
+        let cont_effort = match cont_idx {
+            0 => match effort {
+                "max" | "high" => "medium",
+                "medium" => "low",
+                _ => "none",
+            },
+            1 => "low",
+            _ => "none",
+        };
+        if !acc_reasoning.ends_with('\n') {
+            acc_reasoning.push('\n');
+            on_reasoning("\n");
+        }
+        match run_single_streaming_round(
+            &client,
+            base_url,
+            api_key,
+            model,
+            &cont_msgs,
+            tools,
+            cont_effort,
+            cancel,
+            on_text,
+            on_reasoning,
+        ) {
+            Ok(next) => {
+                if !next.reasoning.is_empty() {
+                    if !acc_reasoning.is_empty() && !acc_reasoning.ends_with('\n') {
+                        acc_reasoning.push('\n');
+                    }
+                    acc_reasoning.push_str(&next.reasoning);
+                }
+                acc_text.push_str(&next.text);
+                if !next.tool_calls.is_empty() {
+                    acc_tool_calls = next.tool_calls;
+                }
+                if acc_model.is_none() {
+                    acc_model = next.served_model;
+                }
+                last_finish_reason = next.finish_reason;
+                ended_in_unclosed_think = next.ended_in_unclosed_think;
+                merge_usage(
+                    &mut acc_usage,
+                    next.usage,
+                    total_started.elapsed().as_secs_f32(),
+                );
+            }
+            Err(_) => break,
+        }
+    }
+
+    // Phase 2: Seamless auto-continuation when the visible final answer text was cut off by `length`.
+    const MAX_TEXT_CONTINUATIONS: usize = 4;
+    for _ in 0..MAX_TEXT_CONTINUATIONS {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        let truncated_text = !acc_text.trim().is_empty()
+            && acc_tool_calls.is_empty()
+            && is_length_finish_reason(&last_finish_reason);
+        if !truncated_text {
+            break;
+        }
+        let mut cont_msgs = messages.to_vec();
+        let text_tail = tail_chars(&acc_text, 8_000);
+        cont_msgs.push(json!({"role": "assistant", "content": text_tail}));
+        cont_msgs.push(json!({
+            "role": "user",
+            "content": "Ta réponse précédente a été coupée par la limite de tokens. Continue EXACTEMENT là où tu t'es arrêté, sans répéter le début ni ajouter d'introduction."
+        }));
+        let est_cont = estimate_request_tokens(&cont_msgs, &[]);
+        if est_cont.saturating_add(1_024) >= ctx_limit {
+            break;
+        }
+        match run_single_streaming_round(
+            &client,
+            base_url,
+            api_key,
+            model,
+            &cont_msgs,
+            &[],
+            "none",
+            cancel,
+            on_text,
+            on_reasoning,
+        ) {
+            Ok(next) => {
+                if next.text.is_empty() {
+                    break;
+                }
+                acc_text.push_str(&next.text);
+                last_finish_reason = next.finish_reason;
+                ended_in_unclosed_think = next.ended_in_unclosed_think;
+                merge_usage(
+                    &mut acc_usage,
+                    next.usage,
+                    total_started.elapsed().as_secs_f32(),
+                );
+            }
+            Err(_) => break,
+        }
+    }
+
+    let final_truncated = is_length_finish_reason(&last_finish_reason)
+        || (acc_text.trim().is_empty() && acc_tool_calls.is_empty() && ended_in_unclosed_think);
+
+    // Only promote reasoning to text if the model stopped CLEANLY (not truncated!) without
+    // emitting separate visible text. Never silently dump a cut-off thinking trace as a final reply.
+    if !final_truncated
+        && acc_text.trim().is_empty()
+        && acc_tool_calls.is_empty()
+        && !acc_reasoning.trim().is_empty()
+    {
+        acc_text = acc_reasoning.clone();
+    }
+
+    Ok(Completion {
+        text: acc_text,
+        reasoning: acc_reasoning,
+        tool_calls: acc_tool_calls,
+        usage: acc_usage,
+        model: acc_model,
+        finish_reason: last_finish_reason,
+        truncated: final_truncated,
+    })
 }
 
 fn sanitize_gemini_schema(schema: &Value) -> Value {
@@ -1484,6 +2079,7 @@ fn complete_gemini_code_assist_streaming(
     let mut tool_calls: Vec<ToolCall> = Vec::new();
     let mut usage: Option<Usage> = None;
     let mut line_buf: Vec<u8> = Vec::new();
+    let mut finish_reason = String::new();
 
     let (chunk_tx, chunk_rx) = std::sync::mpsc::sync_channel::<Result<Vec<u8>, String>>(256);
     std::thread::spawn(move || {
@@ -1522,6 +2118,11 @@ fn complete_gemini_code_assist_streaming(
         let inner = chunk.get("response").unwrap_or(&chunk);
         if let Some(cands) = inner.get("candidates").and_then(Value::as_array) {
             for cand in cands {
+                if let Some(fr) = cand.get("finishReason").and_then(Value::as_str) {
+                    if !fr.trim().is_empty() {
+                        finish_reason = fr.trim().to_string();
+                    }
+                }
                 if let Some(parts) = cand
                     .pointer("/content/parts")
                     .and_then(Value::as_array)
@@ -1591,6 +2192,11 @@ fn complete_gemini_code_assist_streaming(
         }
     };
 
+    let gemini_watchdog = if matches!(effort, "high" | "max") {
+        Duration::from_secs(240)
+    } else {
+        Duration::from_secs(120)
+    };
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err("cancelled".into());
@@ -1601,8 +2207,11 @@ fn complete_gemini_code_assist_streaming(
                 msg
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if last_activity_at.elapsed() >= Duration::from_secs(60) {
-                    return Err("Gemini SSE stream stalled (60s inactivity watchdog)".into());
+                if last_activity_at.elapsed() >= gemini_watchdog {
+                    return Err(format!(
+                        "Gemini SSE stream stalled ({}s inactivity watchdog)",
+                        gemini_watchdog.as_secs()
+                    ));
                 }
                 continue;
             }
@@ -1652,12 +2261,15 @@ fn complete_gemini_code_assist_streaming(
         });
     }
 
+    let truncated = is_length_finish_reason(&finish_reason);
     Ok(Completion {
         text,
         reasoning,
         tool_calls,
         usage,
         model: Some(served_model_id),
+        finish_reason,
+        truncated,
     })
 }
 
@@ -1926,7 +2538,7 @@ pub fn complete_once_long(
         }
         let (chunk, finish_reason) = chat_completion_request(&client, base_url, api_key, &body)?;
         out.push_str(&chunk);
-        if finish_reason != "length" || attempt == MAX_CONTINUATIONS {
+        if !is_length_finish_reason(&finish_reason) || attempt == MAX_CONTINUATIONS {
             break;
         }
         messages.push(json!({"role": "assistant", "content": chunk}));
@@ -2001,7 +2613,9 @@ fn continue_truncated_tool_arguments(
             break;
         }
         arguments.push_str(chunk);
-        if serde_json::from_str::<Value>(arguments).is_ok() || finish_reason != "length" {
+        if serde_json::from_str::<Value>(arguments).is_ok()
+            || !is_length_finish_reason(&finish_reason)
+        {
             break;
         }
     }
@@ -2104,24 +2718,33 @@ pub fn repair_truncated_json_arguments(raw: &str) -> String {
 }
 
 fn parse_completion(value: &Value) -> Result<Completion, String> {
-    let message = value
+    let choice = value
         .get("choices")
         .and_then(|choices| choices.get(0))
-        .and_then(|choice| choice.get("message"))
         .ok_or_else(|| "empty response from model".to_string())?;
+    let message = choice
+        .get("message")
+        .ok_or_else(|| "empty response from model".to_string())?;
+    let finish_reason = choice
+        .get("finish_reason")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let raw_text = message
         .get("content")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let has_unclosed_think = raw_text.contains("<think>") && !raw_text.contains("</think>");
     let (inline_reasoning, mut text) = crate::model::extract_inline_think(&raw_text);
     let explicit_reasoning = message
         .get("reasoning_content")
         .or_else(|| message.get("reasoning"))
         .or_else(|| message.get("thinking"))
+        .or_else(|| message.get("thought"))
         .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+        .map(str::to_string)
+        .unwrap_or_else(|| extract_reasoning_details(message));
     let reasoning = if !explicit_reasoning.is_empty() && !inline_reasoning.is_empty() {
         format!("{explicit_reasoning}\n\n{inline_reasoning}")
     } else if !explicit_reasoning.is_empty() {
@@ -2160,7 +2783,10 @@ fn parse_completion(value: &Value) -> Result<Completion, String> {
                 .collect()
         })
         .unwrap_or_default();
-    if text.trim().is_empty() && tool_calls.is_empty() && !reasoning.trim().is_empty() {
+    let truncated = is_length_finish_reason(&finish_reason)
+        || (text.trim().is_empty() && tool_calls.is_empty() && has_unclosed_think);
+    if !truncated && text.trim().is_empty() && tool_calls.is_empty() && !reasoning.trim().is_empty()
+    {
         text = reasoning.clone();
     }
     Ok(Completion {
@@ -2169,32 +2795,493 @@ fn parse_completion(value: &Value) -> Result<Completion, String> {
         tool_calls,
         usage: parse_usage(value),
         model: response_model(value),
+        finish_reason,
+        truncated,
     })
 }
 
-/// Fetches the live model list from a provider's `/v1/models` (or `/v1beta/models`) API endpoint:
-/// - Claude (Anthropic): `GET https://api.anthropic.com/v1/models`
-/// - GPT (OpenAI):       `GET https://api.openai.com/v1/models`
-/// - Gemini (Google):    `GET https://generativelanguage.googleapis.com/v1beta/models` (with fallback to `/v1beta/openai/models`)
-/// - DeepSeek:           `GET https://api.deepseek.com/v1/models`
-/// - Kimi (Moonshot AI): `GET https://api.moonshot.ai/v1/models` + automatic fallback `GET https://api.moonshot.cn/v1/models`
-/// - MiMo (Xiaomi):      `GET https://api.xiaomimimo.com/v1/models`
-///
-/// Returns `(models, resolved_base_url_override)` where `resolved_base_url_override` is `Some`
-/// when Kimi automatically switched between Global (`.ai`) and China (`.cn`) endpoints.
+// ── Dynamic Context Window & Max Output Discovery (Strata, Ollama, LM Studio, llama.cpp, vLLM, Qwen, Cloud) ──
+
+fn positive_u64(val: Option<&Value>) -> Option<u64> {
+    let v = val?;
+    if let Some(n) = v.as_u64() {
+        return (n > 0).then_some(n);
+    }
+    if let Some(i) = v.as_i64() {
+        return (i > 0).then_some(i as u64);
+    }
+    if let Some(s) = v.as_str() {
+        if let Ok(n) = s.trim().parse::<u64>() {
+            return (n > 0).then_some(n);
+        }
+    }
+    None
+}
+
+/// Extracts `(context_window, max_output_tokens)` from a model metadata JSON object returned by
+/// Strata, llama.cpp, LM Studio (`/api/v0/models` & `/v1/models`), vLLM, SGLang, OpenRouter,
+/// Gemini, Anthropic, DashScope/Qwen, Ollama `/api/tags`, `models.dev`, or LiteLLM.
+pub fn extract_limits_from_model_json(item: &Value) -> Option<crate::providers::ModelLimits> {
+    // Priority order: actual runtime/loaded context first, architectural/training max last.
+    let ctx_candidates = [
+        positive_u64(item.get("loaded_context_length")),
+        positive_u64(item.pointer("/meta/n_ctx")),
+        positive_u64(item.get("n_ctx")),
+        positive_u64(item.get("max_model_len")),
+        positive_u64(item.pointer("/limit/context")),
+        positive_u64(item.get("context_length")),
+        positive_u64(item.pointer("/top_provider/context_length")),
+        positive_u64(item.get("max_context_length")),
+        positive_u64(item.get("context_window")),
+        positive_u64(item.get("max_input_tokens")),
+        positive_u64(item.get("inputTokenLimit")),
+        positive_u64(item.get("input_token_limit")),
+        positive_u64(item.get("maxInputTokens")),
+        positive_u64(item.pointer("/meta/context")),
+        positive_u64(item.pointer("/metadata/context_length")),
+        positive_u64(item.pointer("/parameters/max_seq_len")),
+        positive_u64(item.pointer("/details/context_length")),
+        positive_u64(item.pointer("/meta/n_ctx_train")),
+        positive_u64(item.get("n_ctx_train")),
+    ];
+    let ctx = ctx_candidates
+        .into_iter()
+        .flatten()
+        .find(|&n| (512..=20_000_000).contains(&n))?;
+
+    let out_candidates = [
+        positive_u64(item.pointer("/limit/output")),
+        positive_u64(item.pointer("/meta/llamaswap/max_output_tokens")),
+        positive_u64(item.get("max_output_tokens")),
+        positive_u64(item.get("max_completion_tokens")),
+        positive_u64(item.pointer("/top_provider/max_completion_tokens")),
+        positive_u64(item.get("outputTokenLimit")),
+        positive_u64(item.get("output_token_limit")),
+        positive_u64(item.get("maxOutputTokens")),
+        positive_u64(item.get("max_tokens")),
+    ];
+    let max_out = out_candidates
+        .into_iter()
+        .flatten()
+        .find(|&n| n >= 256 && n <= ctx);
+
+    Some(crate::providers::ModelLimits {
+        context_window: ctx,
+        max_output_tokens: max_out,
+    })
+}
+
+/// Extracts per-model limits from a `/v1/models`, `/v1beta/models`, `/api/v0/models`, or `/api/tags` payload.
+pub fn parse_models_limits_from_response(
+    value: &Value,
+) -> std::collections::BTreeMap<String, crate::providers::ModelLimits> {
+    let mut out = std::collections::BTreeMap::new();
+    for arr_key in ["data", "models"] {
+        if let Some(arr) = value.get(arr_key).and_then(Value::as_array) {
+            for item in arr {
+                let Some(raw_id) = item
+                    .get("id")
+                    .or_else(|| item.get("name"))
+                    .or_else(|| item.get("model"))
+                    .and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                let clean = raw_id
+                    .trim()
+                    .strip_prefix("models/")
+                    .unwrap_or(raw_id.trim())
+                    .to_string();
+                if clean.is_empty() {
+                    continue;
+                }
+                if let Some(lim) = extract_limits_from_model_json(item) {
+                    out.insert(clean, lim);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Parses Ollama `POST /api/show` JSON (`parameters` `num_ctx` / `num_predict`, and
+/// `model_info["<arch>.context_length"]`). Explicit `num_ctx` overrides native `context_length`.
+pub fn parse_ollama_show_limits(val: &Value) -> Option<crate::providers::ModelLimits> {
+    let mut param_num_ctx: Option<u64> = None;
+    let mut param_num_predict: Option<u64> = None;
+    if let Some(params) = val.get("parameters").and_then(Value::as_str) {
+        for line in params.lines() {
+            let mut parts = line.split_whitespace();
+            let Some(k) = parts.next() else {
+                continue;
+            };
+            let Some(v_str) = parts.next() else {
+                continue;
+            };
+            if k.eq_ignore_ascii_case("num_ctx") {
+                if let Ok(n) = v_str.parse::<u64>() {
+                    if (512..=20_000_000).contains(&n) {
+                        param_num_ctx = Some(n);
+                    }
+                }
+            } else if k.eq_ignore_ascii_case("num_predict") {
+                if let Ok(n) = v_str.parse::<i64>() {
+                    if n >= 256 {
+                        param_num_predict = Some(n as u64);
+                    }
+                }
+            }
+        }
+    }
+    let mut arch_ctx: Option<u64> = None;
+    if let Some(info) = val.get("model_info").and_then(Value::as_object) {
+        for (k, v) in info {
+            if k.ends_with(".context_length") || k == "context_length" {
+                if let Some(n) = positive_u64(Some(v)) {
+                    if (512..=20_000_000).contains(&n) {
+                        arch_ctx = Some(n);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let ctx = param_num_ctx.or(arch_ctx)?;
+    let max_out = param_num_predict.filter(|&n| n >= 256 && n <= ctx);
+    Some(crate::providers::ModelLimits {
+        context_window: ctx,
+        max_output_tokens: max_out,
+    })
+}
+
+/// Parses llama.cpp / Strata `GET /props`, `GET /slots`, or `GET /health` JSON for the active
+/// served context window (`n_ctx` / `max_context` / `context_length`) and optional `n_predict`.
+pub fn parse_server_props_limits(val: &Value) -> Option<crate::providers::ModelLimits> {
+    if let Some(arr) = val.as_array() {
+        for slot in arr {
+            if let Some(n_ctx) = positive_u64(slot.get("n_ctx")) {
+                if (512..=20_000_000).contains(&n_ctx) {
+                    return Some(crate::providers::ModelLimits {
+                        context_window: n_ctx,
+                        max_output_tokens: None,
+                    });
+                }
+            }
+        }
+        return None;
+    }
+    let ctx_candidates = [
+        positive_u64(val.pointer("/default_generation_settings/n_ctx")),
+        positive_u64(val.get("n_ctx")),
+        positive_u64(val.get("max_context")),
+        positive_u64(val.get("max_model_len")),
+        positive_u64(val.get("context_length")),
+        positive_u64(val.get("max_context_length")),
+        positive_u64(val.get("ctx_size")),
+        positive_u64(val.get("context_window")),
+        positive_u64(val.get("value")), // KoboldCpp `/api/extra/true_max_context_length`
+    ];
+    let ctx = ctx_candidates
+        .into_iter()
+        .flatten()
+        .find(|&n| (512..=20_000_000).contains(&n))?;
+    let max_out = [
+        positive_u64(val.pointer("/default_generation_settings/n_predict")),
+        positive_u64(val.get("max_output_tokens")),
+        positive_u64(val.get("max_tokens")),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|&n| n >= 256 && n <= ctx);
+    Some(crate::providers::ModelLimits {
+        context_window: ctx,
+        max_output_tokens: max_out,
+    })
+}
+
+fn local_host_root(base_url: &str) -> String {
+    let clean = crate::providers::normalize_custom_base_url(base_url);
+    let eff = if clean.is_empty() {
+        base_url.trim().trim_end_matches('/').to_string()
+    } else {
+        clean
+    };
+    for suffix in ["/api/v1", "/api/v0", "/v1"] {
+        if let Some(root) = eff.strip_suffix(suffix) {
+            return root.trim_end_matches('/').to_string();
+        }
+    }
+    eff
+}
+
+fn build_probe_get(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    api_key: &str,
+) -> reqwest::blocking::RequestBuilder {
+    let mut req = client
+        .get(url)
+        .header("Accept", "application/json")
+        .header("User-Agent", "MashFlow-Desktop/1.0");
+    let k = api_key.trim();
+    if !k.is_empty() && k != "ollama" && k != "sk-local" {
+        req = req.bearer_auth(k);
+    }
+    req
+}
+
+fn probe_ollama_model_limits(
+    client: &reqwest::blocking::Client,
+    host_root: &str,
+    models: &[String],
+    limits_out: &mut std::collections::BTreeMap<String, crate::providers::ModelLimits>,
+) {
+    // 1. `/api/ps` gives the LIVE allocated `context_length` for currently loaded models
+    //    (honoring `OLLAMA_CONTEXT_LENGTH` and active `num_ctx`).
+    let mut live_ps_models: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Ok(resp) = client
+        .get(format!("{host_root}/api/ps"))
+        .header("Accept", "application/json")
+        .send()
+    {
+        if resp.status().is_success() {
+            if let Ok(val) = resp.json::<Value>() {
+                if let Some(arr) = val.get("models").and_then(Value::as_array) {
+                    for item in arr {
+                        let Some(name) = item
+                            .get("name")
+                            .or_else(|| item.get("model"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            continue;
+                        };
+                        if let Some(ctx) = positive_u64(item.get("context_length")) {
+                            if (512..=20_000_000).contains(&ctx) {
+                                limits_out.insert(
+                                    name.to_string(),
+                                    crate::providers::ModelLimits {
+                                        context_window: ctx,
+                                        max_output_tokens: None,
+                                    },
+                                );
+                                live_ps_models.insert(name.to_ascii_lowercase());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. `POST /api/show` for models not already answered by live `/api/ps`.
+    for model in models.iter().take(12) {
+        let m = model.trim();
+        if m.is_empty() || live_ps_models.contains(&m.to_ascii_lowercase()) {
+            continue;
+        }
+        if let Ok(resp) = client
+            .post(format!("{host_root}/api/show"))
+            .header("Accept", "application/json")
+            .json(&json!({ "name": m }))
+            .send()
+        {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<Value>() {
+                    if let Some(lim) = parse_ollama_show_limits(&val) {
+                        limits_out.insert(m.to_string(), lim);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn probe_local_server_limits(
+    client: &reqwest::blocking::Client,
+    host_root: &str,
+    api_key: &str,
+    models: &[String],
+    limits_out: &mut std::collections::BTreeMap<String, crate::providers::ModelLimits>,
+) {
+    let all_known = |map: &std::collections::BTreeMap<String, crate::providers::ModelLimits>| {
+        !models.is_empty() && models.iter().all(|m| map.contains_key(m))
+    };
+    if all_known(limits_out) {
+        return;
+    }
+
+    // 1. LM Studio native REST API (`GET /api/v0/models`): carries `loaded_context_length` & `max_context_length`.
+    if let Ok(resp) = build_probe_get(client, &format!("{host_root}/api/v0/models"), api_key).send()
+    {
+        if resp.status().is_success() {
+            if let Ok(val) = resp.json::<Value>() {
+                for (m, lim) in parse_models_limits_from_response(&val) {
+                    limits_out.insert(m, lim);
+                }
+            }
+        }
+    }
+    if all_known(limits_out) {
+        return;
+    }
+
+    // 2. Strata / llama.cpp (`GET /props`, `GET /slots`), MashStarAI / custom (`GET /health`),
+    //    and KoboldCpp (`GET /api/extra/true_max_context_length`).
+    let mut server_wide_limit: Option<crate::providers::ModelLimits> = None;
+    let probe_paths = [
+        format!("{host_root}/props"),
+        format!("{host_root}/slots"),
+        format!("{host_root}/health"),
+        format!("{host_root}/api/extra/true_max_context_length"),
+    ];
+    for probe_url in probe_paths {
+        if let Ok(resp) = build_probe_get(client, &probe_url, api_key).send() {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<Value>() {
+                    if let Some(lim) = parse_server_props_limits(&val) {
+                        server_wide_limit = Some(lim);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(lim) = server_wide_limit {
+        for m in models {
+            limits_out.entry(m.clone()).or_insert(lim);
+        }
+    }
+}
+
+/// Fast, TTL-cached on-demand probe that fetches the live context window and output limit for the
+/// active `(provider_id, base_url, model)` right before an agent turn if not recently probed.
+/// Ensures switching models or changing `--context` in Strata / Ollama / LM Studio / llama.cpp /
+/// MashStarAI / vLLM takes effect immediately without requiring a manual settings refresh.
+pub fn ensure_model_limits_probed(
+    provider_id: &str,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+) -> Option<crate::providers::ModelLimits> {
+    static PROBE_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(String, String, String), Instant>>,
+    > = std::sync::OnceLock::new();
+
+    let prov = provider_id.trim().to_ascii_lowercase();
+    let m = model.trim();
+    if m.is_empty() {
+        return None;
+    }
+    let clean_base = crate::providers::normalize_custom_base_url(base_url);
+    let is_local = crate::providers::is_local_provider(&prov)
+        || crate::providers::is_local_base_url(&clean_base);
+    if !is_local {
+        return crate::providers::lookup_discovered_limits(m, &prov);
+    }
+
+    let ttl = Duration::from_secs(60);
+    let cache_key = (prov.clone(), clean_base.clone(), m.to_ascii_lowercase());
+    let cache = PROBE_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(ts) = guard.get(&cache_key) {
+            if ts.elapsed() < ttl {
+                return crate::providers::lookup_discovered_limits(m, &prov);
+            }
+        }
+    }
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(cache_key, Instant::now());
+    }
+
+    let Ok(client) = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(4))
+        .build()
+    else {
+        return crate::providers::lookup_discovered_limits(m, &prov);
+    };
+
+    let host_root = local_host_root(&clean_base);
+    let mut discovered = std::collections::BTreeMap::new();
+    let single = vec![m.to_string()];
+
+    // Check `/v1/models` first (Strata, vLLM, SGLang, llama.cpp, MashStarAI).
+    let models_url = if clean_base.ends_with("/v1") || clean_base.ends_with("/api/v1") {
+        format!("{clean_base}/models")
+    } else {
+        format!("{host_root}/v1/models")
+    };
+    if let Ok(resp) = build_probe_get(&client, &models_url, api_key).send() {
+        if resp.status().is_success() {
+            if let Ok(val) = resp.json::<Value>() {
+                for (mid, lim) in parse_models_limits_from_response(&val) {
+                    discovered.insert(mid, lim);
+                }
+            }
+        }
+    }
+
+    let is_ollama = prov == "ollama"
+        || host_root.contains("11434")
+        || host_root.to_ascii_lowercase().contains("ollama");
+    if is_ollama {
+        probe_ollama_model_limits(&client, &host_root, &single, &mut discovered);
+    }
+    if !discovered.keys().any(|k| k.eq_ignore_ascii_case(m)) {
+        probe_local_server_limits(&client, &host_root, api_key, &single, &mut discovered);
+    }
+    // If Ollama wasn't inferred from the URL (e.g. Ollama on a custom port via `local`), try it as fallback.
+    if !is_ollama && !discovered.keys().any(|k| k.eq_ignore_ascii_case(m)) {
+        probe_ollama_model_limits(&client, &host_root, &single, &mut discovered);
+    }
+
+    crate::providers::record_provider_model_limits_batch(&prov, &discovered);
+    crate::providers::lookup_discovered_limits(m, &prov)
+}
+
+/// Fetches the live model list from a provider's `/v1/models` (or `/v1beta/models`) API endpoint
+/// and automatically records discovered context-window and output-token limits in the runtime registry.
 pub fn fetch_provider_models(
     provider_id: &str,
     base_url: &str,
     api_key: &str,
 ) -> Result<(Vec<String>, Option<String>), String> {
+    let (models, base_override, _limits) =
+        fetch_provider_models_with_limits(provider_id, base_url, api_key)?;
+    Ok((models, base_override))
+}
+
+/// Same as [`fetch_provider_models`], also returning the discovered per-model `ModelLimits`
+/// (context window + optional max output tokens) so callers can persist them in `config.json`.
+pub fn fetch_provider_models_with_limits(
+    provider_id: &str,
+    base_url: &str,
+    api_key: &str,
+) -> Result<
+    (
+        Vec<String>,
+        Option<String>,
+        std::collections::BTreeMap<String, crate::providers::ModelLimits>,
+    ),
+    String,
+> {
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| e.to_string())?;
+    let probe_client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(4))
+        .build()
+        .unwrap_or_else(|_| client.clone());
 
     let trimmed_base = base_url.trim().trim_end_matches('/');
     let trimmed_key = api_key.trim();
+    let mut discovered_limits: std::collections::BTreeMap<String, crate::providers::ModelLimits> =
+        std::collections::BTreeMap::new();
 
     if provider_id == "gemini" {
         let mut oauth_tok = if trimmed_key.starts_with("ya29.") {
@@ -2232,15 +3319,21 @@ pub fn fetch_provider_models(
                         if resp.status().is_success() {
                             if let Ok(val) = resp.json::<Value>() {
                                 if let Some(obj) = val.get("models").and_then(Value::as_object) {
-                                    for k in obj.keys() {
+                                    for (k, v) in obj {
                                         let clean =
                                             k.trim().strip_prefix("models/").unwrap_or(k.trim());
                                         if clean.starts_with("gemini-") && !clean.contains("argon")
                                         {
                                             models.push(clean.to_string());
+                                            if let Some(lim) = extract_limits_from_model_json(v) {
+                                                discovered_limits.insert(clean.to_string(), lim);
+                                            }
                                         }
                                     }
                                 } else {
+                                    for (m, lim) in parse_models_limits_from_response(&val) {
+                                        discovered_limits.insert(m, lim);
+                                    }
                                     models.extend(parse_models_response("gemini", &val));
                                 }
                             }
@@ -2254,8 +3347,6 @@ pub fn fetch_provider_models(
                     break;
                 }
             }
-            // Also merge with the live public catalog (`openrouter.ai` / `models.dev` / `litellm`)
-            // so the latest Gemini 3.x / 2.5 models are always present!
             if let Ok(mut catalog) = fetch_public_catalog_all_providers_with_client(&client) {
                 if let Some(cat_models) = catalog.remove("gemini") {
                     for cm in cat_models {
@@ -2270,7 +3361,12 @@ pub fn fetch_provider_models(
                     models.push(default_m.to_string());
                 }
             }
-            return Ok((filter_and_sort_model_ids("gemini", models), None));
+            crate::providers::record_provider_model_limits_batch("gemini", &discovered_limits);
+            return Ok((
+                filter_and_sort_model_ids("gemini", models),
+                None,
+                discovered_limits,
+            ));
         }
     }
 
@@ -2291,6 +3387,31 @@ pub fn fetch_provider_models(
             ("https://api.deepseek.com/v1/models".to_string(), None),
             ("https://api.deepseek.com/models".to_string(), None),
         ],
+        "qwen" => {
+            if trimmed_base.contains("dashscope.aliyuncs.com") {
+                vec![
+                    (
+                        "https://dashscope.aliyuncs.com/compatible-mode/v1/models".to_string(),
+                        Some("https://dashscope.aliyuncs.com/compatible-mode/v1".to_string()),
+                    ),
+                    (
+                        "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/models".to_string(),
+                        Some("https://dashscope-intl.aliyuncs.com/compatible-mode/v1".to_string()),
+                    ),
+                ]
+            } else {
+                vec![
+                    (
+                        "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/models".to_string(),
+                        Some("https://dashscope-intl.aliyuncs.com/compatible-mode/v1".to_string()),
+                    ),
+                    (
+                        "https://dashscope.aliyuncs.com/compatible-mode/v1/models".to_string(),
+                        Some("https://dashscope.aliyuncs.com/compatible-mode/v1".to_string()),
+                    ),
+                ]
+            }
+        }
         "kimi" => {
             if trimmed_base.contains("moonshot.cn") {
                 vec![
@@ -2325,10 +3446,7 @@ pub fn fetch_provider_models(
             } else {
                 clean
             };
-            let host = base
-                .strip_suffix("/v1")
-                .unwrap_or(&base)
-                .trim_end_matches('/');
+            let host = local_host_root(&base);
             vec![
                 (format!("{base}/models"), None),
                 (format!("{host}/api/tags"), None),
@@ -2341,10 +3459,7 @@ pub fn fetch_provider_models(
             } else {
                 clean
             };
-            let host_root = base
-                .strip_suffix("/v1")
-                .unwrap_or(&base)
-                .trim_end_matches('/');
+            let host_root = local_host_root(&base);
             if has_no_url_path(&base) {
                 let v1_base = format!("{base}/v1");
                 vec![
@@ -2369,7 +3484,6 @@ pub fn fetch_provider_models(
         }
     };
 
-    // If the user configured a custom base_url for a standard provider, try `{trimmed_base}/models` first
     if !trimmed_base.is_empty() && !crate::providers::is_local_provider(provider_id) {
         let custom_models_url = format!("{trimmed_base}/models");
         if !endpoints.iter().any(|(u, _)| u.eq_ignore_ascii_case(&custom_models_url))
@@ -2381,7 +3495,6 @@ pub fn fetch_provider_models(
 
     let mut last_err = "Impossible de récupérer la liste des modèles".to_string();
 
-    // 1. Try direct provider endpoint when API key is provided (or for keyless openrouter/local/ollama)
     let try_direct = !trimmed_key.is_empty()
         || provider_id == "openrouter"
         || crate::providers::is_local_provider(provider_id);
@@ -2442,7 +3555,55 @@ pub fn fetch_provider_models(
                     };
                     let mut models = parse_models_response(provider_id, &value);
                     if !models.is_empty() {
-                        if !crate::providers::is_local_provider(provider_id) {
+                        for (m, lim) in parse_models_limits_from_response(&value) {
+                            discovered_limits.insert(m, lim);
+                        }
+                        if provider_id == "ollama" {
+                            let host_root = local_host_root(if trimmed_base.is_empty() {
+                                "http://127.0.0.1:11434/v1"
+                            } else {
+                                trimmed_base
+                            });
+                            probe_ollama_model_limits(
+                                &probe_client,
+                                &host_root,
+                                &models,
+                                &mut discovered_limits,
+                            );
+                        } else if provider_id == "local"
+                            || crate::providers::is_local_base_url(&raw_url)
+                        {
+                            let effective_base = base_override
+                                .as_deref()
+                                .unwrap_or(if trimmed_base.is_empty() {
+                                    "http://127.0.0.1:8420/v1"
+                                } else {
+                                    trimmed_base
+                                });
+                            let host_root = local_host_root(effective_base);
+                            let missing_any = models.iter().any(|m| {
+                                !discovered_limits
+                                    .keys()
+                                    .any(|k| k.eq_ignore_ascii_case(m))
+                            });
+                            if missing_any {
+                                probe_local_server_limits(
+                                    &probe_client,
+                                    &host_root,
+                                    trimmed_key,
+                                    &models,
+                                    &mut discovered_limits,
+                                );
+                            }
+                            if raw_url.ends_with("/api/tags") {
+                                probe_ollama_model_limits(
+                                    &probe_client,
+                                    &host_root,
+                                    &models,
+                                    &mut discovered_limits,
+                                );
+                            }
+                        } else {
                             for &flagship in crate::providers::popular_models(provider_id) {
                                 if !models.iter().any(|m| m.eq_ignore_ascii_case(flagship)) {
                                     models.push(flagship.to_string());
@@ -2450,7 +3611,11 @@ pub fn fetch_provider_models(
                             }
                             models = filter_and_sort_model_ids(provider_id, models);
                         }
-                        return Ok((models, base_override));
+                        crate::providers::record_provider_model_limits_batch(
+                            provider_id,
+                            &discovered_limits,
+                        );
+                        return Ok((models, base_override, discovered_limits));
                     }
                     last_err = "Aucun modèle compatible trouvé dans la réponse API".to_string();
                 }
@@ -2472,7 +3637,14 @@ pub fn fetch_provider_models(
                 }
                 models = filter_and_sort_model_ids(provider_id, models);
                 if !models.is_empty() {
-                    return Ok((models, None));
+                    for m in &models {
+                        if let Some(lim) =
+                            crate::providers::lookup_discovered_limits(m, provider_id)
+                        {
+                            discovered_limits.insert(m.clone(), lim);
+                        }
+                    }
+                    return Ok((models, None, discovered_limits));
                 }
             }
         }
@@ -2482,8 +3654,8 @@ pub fn fetch_provider_models(
 }
 
 /// Fetches the live model catalog for all supported providers (`claude`, `chatgpt`, `gemini`,
-/// `deepseek`, `kimi`, `mimo`, `openrouter`) from public, keyless endpoints:
-/// 1. `https://openrouter.ai/api/v1/models` (filtering `^(anthropic|openai|google|deepseek|moonshotai|xiaomi)/`)
+/// `deepseek`, `qwen`, `kimi`, `mimo`, `openrouter`) from public, keyless endpoints:
+/// 1. `https://openrouter.ai/api/v1/models`
 /// 2. `https://models.dev/api.json`
 /// 3. `https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json`
 pub fn fetch_public_catalog_all_providers(
@@ -2520,8 +3692,8 @@ fn fetch_public_catalog_all_providers_with_client(
         }
     }
 
-    // Source 2: models.dev (`https://models.dev/api.json`) — enriches native IDs or acts as fallback
-    if merged.len() < 6 {
+    // Source 2: models.dev (`https://models.dev/api.json`) — enriches native IDs & token limits
+    if merged.len() < 7 {
         if let Ok(resp) = client
             .get("https://models.dev/api.json")
             .header("Accept", "application/json")
@@ -2583,8 +3755,7 @@ fn merge_catalog_maps(
     }
 }
 
-/// Parses `https://openrouter.ai/api/v1/models` using the exact prefix filter:
-/// `.data[].id | select(test("^(anthropic|openai|google|deepseek|moonshotai|xiaomi)/"))`
+/// Parses `https://openrouter.ai/api/v1/models` and records context/output limits for all matched models.
 pub fn parse_openrouter_catalog_by_provider(
     value: &Value,
 ) -> std::collections::BTreeMap<String, Vec<String>> {
@@ -2599,6 +3770,7 @@ pub fn parse_openrouter_catalog_by_provider(
         ("openai/", "chatgpt"),
         ("google/", "gemini"),
         ("deepseek/", "deepseek"),
+        ("qwen/", "qwen"),
         ("moonshotai/", "kimi"),
         ("xiaomi/", "mimo"),
     ];
@@ -2608,19 +3780,24 @@ pub fn parse_openrouter_catalog_by_provider(
             continue;
         };
         let id = raw_id.trim();
+        let limits = extract_limits_from_model_json(item);
         for (prefix, prov_id) in vendor_map {
             if let Some(stripped) = id.strip_prefix(prefix) {
-                // Keep the full `vendor/model` ID for OpenRouter
                 let or_list = map.entry("openrouter".to_string()).or_default();
                 if !or_list.iter().any(|e| e.eq_ignore_ascii_case(id)) {
                     or_list.push(id.to_string());
                 }
-                // Strip any OpenRouter `:free` / `:thinking` / `:extended` router tag for the native provider list
+                if let Some(lim) = limits {
+                    crate::providers::record_model_limits("openrouter", id, lim);
+                }
                 let native_id = stripped.split(':').next().unwrap_or(stripped).trim();
                 if !native_id.is_empty() {
                     let p_list = map.entry(prov_id.to_string()).or_default();
                     if !p_list.iter().any(|e| e.eq_ignore_ascii_case(native_id)) {
                         p_list.push(native_id.to_string());
+                    }
+                    if let Some(lim) = limits {
+                        crate::providers::record_model_limits(prov_id, native_id, lim);
                     }
                 }
                 break;
@@ -2634,7 +3811,7 @@ pub fn parse_openrouter_catalog_by_provider(
     map
 }
 
-/// Parses `https://models.dev/api.json` into per-provider model lists.
+/// Parses `https://models.dev/api.json` into per-provider model lists and records context/output limits.
 pub fn parse_models_dev_catalog_by_provider(
     value: &Value,
 ) -> std::collections::BTreeMap<String, Vec<String>> {
@@ -2649,6 +3826,10 @@ pub fn parse_models_dev_catalog_by_provider(
         ("openai", "chatgpt"),
         ("google", "gemini"),
         ("deepseek", "deepseek"),
+        ("alibaba", "qwen"),
+        ("alibaba-cn", "qwen"),
+        ("dashscope", "qwen"),
+        ("qwen", "qwen"),
         ("moonshotai", "kimi"),
         ("moonshot", "kimi"),
         ("kimi", "kimi"),
@@ -2676,8 +3857,13 @@ pub fn parse_models_dev_catalog_by_provider(
                     .or_else(|| id_str.strip_prefix("models/"))
                     .unwrap_or(id_str)
                     .trim();
-                if !clean.is_empty() && !p_list.iter().any(|e| e.eq_ignore_ascii_case(clean)) {
-                    p_list.push(clean.to_string());
+                if !clean.is_empty() {
+                    if !p_list.iter().any(|e| e.eq_ignore_ascii_case(clean)) {
+                        p_list.push(clean.to_string());
+                    }
+                    if let Some(lim) = extract_limits_from_model_json(v) {
+                        crate::providers::record_model_limits(prov_id, clean, lim);
+                    }
                 }
             }
         } else if let Some(models_arr) = models_val.as_array() {
@@ -2689,8 +3875,13 @@ pub fn parse_models_dev_catalog_by_provider(
                         .strip_prefix(&format!("{src_key}/"))
                         .or_else(|| id_str.trim().strip_prefix("models/"))
                         .unwrap_or(id_str.trim());
-                    if !clean.is_empty() && !p_list.iter().any(|e| e.eq_ignore_ascii_case(clean)) {
-                        p_list.push(clean.to_string());
+                    if !clean.is_empty() {
+                        if !p_list.iter().any(|e| e.eq_ignore_ascii_case(clean)) {
+                            p_list.push(clean.to_string());
+                        }
+                        if let Some(lim) = extract_limits_from_model_json(v) {
+                            crate::providers::record_model_limits(prov_id, clean, lim);
+                        }
                     }
                 }
             }
@@ -2704,7 +3895,7 @@ pub fn parse_models_dev_catalog_by_provider(
 }
 
 /// Parses `https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json`
-/// into per-provider chat model lists.
+/// into per-provider chat model lists and records context/output limits.
 pub fn parse_litellm_catalog_by_provider(
     value: &Value,
 ) -> std::collections::BTreeMap<String, Vec<String>> {
@@ -2740,6 +3931,11 @@ pub fn parse_litellm_catalog_by_provider(
             Some("gemini")
         } else if raw_key.starts_with("deepseek/") || litellm_prov == "deepseek" {
             Some("deepseek")
+        } else if raw_key.starts_with("dashscope/")
+            || raw_key.starts_with("qwen/")
+            || litellm_prov == "dashscope"
+        {
+            Some("qwen")
         } else if raw_key.starts_with("moonshot/")
             || raw_key.starts_with("moonshotai/")
             || litellm_prov == "moonshot"
@@ -2762,6 +3958,9 @@ pub fn parse_litellm_catalog_by_provider(
                 if !p_list.iter().any(|e| e.eq_ignore_ascii_case(clean)) {
                     p_list.push(clean.to_string());
                 }
+                if let Some(lim) = extract_limits_from_model_json(spec) {
+                    crate::providers::record_model_limits(prov_id, clean, lim);
+                }
             }
         }
     }
@@ -2777,7 +3976,7 @@ pub fn parse_litellm_catalog_by_provider(
 pub fn parse_models_response(provider_id: &str, value: &Value) -> Vec<String> {
     let mut raw_ids: Vec<String> = Vec::new();
 
-    // 1. Standard OpenAI / Anthropic / DeepSeek / Kimi / MiMo / OpenRouter `{ "data": [ { "id": "..." } ] }`
+    // 1. Standard OpenAI / Anthropic / DeepSeek / Qwen / Kimi / MiMo / OpenRouter `{ "data": [ { "id": "..." } ] }`
     if let Some(arr) = value.get("data").and_then(Value::as_array) {
         for item in arr {
             if let Some(id_str) = item
@@ -2797,8 +3996,7 @@ pub fn parse_models_response(provider_id: &str, value: &Value) -> Vec<String> {
         }
     }
 
-    // 2. Google Gemini `/v1beta/models` (`{ "models": [ { "name": "models/gemini-2.5-pro", "supportedGenerationMethods": [...] } ] }`)
-    //    or Ollama `/api/tags` (`{ "models": [ { "name": "qwen2.5-coder:14b" } ] }`)
+    // 2. Google Gemini `/v1beta/models` or Ollama `/api/tags`
     if let Some(arr) = value.get("models").and_then(Value::as_array) {
         for item in arr {
             if let Some(methods) = item
@@ -2864,6 +4062,7 @@ fn filter_and_sort_model_ids(provider_id: &str, raw_ids: Vec<String>) -> Vec<Str
         "openai/",
         "google/",
         "deepseek/",
+        "qwen/",
         "moonshotai/",
         "xiaomi/",
     ];
@@ -3253,15 +4452,21 @@ mod tests {
     #[test]
     fn local_provider_fetches_models_and_tests_connection_with_or_without_v1() {
         use std::io::{Read, Write};
-        use std::net::TcpListener;
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::Arc;
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = stop.clone();
         let server = std::thread::spawn(move || {
-            for _ in 0..5 {
+            for _ in 0..32 {
                 let Ok((mut stream, _)) = listener.accept() else {
                     break;
                 };
+                if stop_srv.load(Ordering::Relaxed) {
+                    break;
+                }
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                 let mut buf = [0u8; 4096];
                 let n = stream.read(&mut buf).unwrap_or(0);
@@ -3304,6 +4509,325 @@ mod tests {
         assert_eq!(models_bare, vec!["mashstar"]);
         assert_eq!(override_bare.as_deref(), Some(v1_url.as_str()));
         assert!(test_connection(&bare_url, "sk-local", "mashstar").is_ok());
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(format!("127.0.0.1:{port}"));
+        let _ = server.join();
+    }
+
+    #[test]
+    fn extracts_context_and_output_limits_from_all_server_schemas() {
+        // Strata / llama-swap `/v1/models` item
+        let strata = extract_limits_from_model_json(&json!({
+            "id": "qwen4-35b-a3b",
+            "max_model_len": 163840,
+            "meta": {
+                "n_ctx": 163840,
+                "llamaswap": {"max_output_tokens": 32768}
+            },
+            "limit": {"context": 163840, "output": 32768}
+        }))
+        .expect("strata limits");
+        assert_eq!(strata.context_window, 163_840);
+        assert_eq!(strata.max_output_tokens, Some(32_768));
+
+        // LM Studio `/api/v0/models` item: `loaded_context_length` must beat architectural `max_context_length`
+        let lms = extract_limits_from_model_json(&json!({
+            "id": "qwen4-35b-a3b",
+            "loaded_context_length": 32768,
+            "max_context_length": 1048576
+        }))
+        .expect("lm studio limits");
+        assert_eq!(lms.context_window, 32_768);
+
+        // vLLM / SGLang item
+        let vllm = extract_limits_from_model_json(&json!({
+            "id": "Qwen/Qwen4-35B-A3B",
+            "max_model_len": 262144
+        }))
+        .expect("vllm limits");
+        assert_eq!(vllm.context_window, 262_144);
+
+        // OpenRouter item
+        let or = extract_limits_from_model_json(&json!({
+            "id": "qwen/qwen4-max",
+            "context_length": 1048576,
+            "top_provider": {"max_completion_tokens": 65536}
+        }))
+        .expect("openrouter limits");
+        assert_eq!(or.context_window, 1_048_576);
+        assert_eq!(or.max_output_tokens, Some(65_536));
+
+        // Gemini `/v1beta/models` item
+        let gem = extract_limits_from_model_json(&json!({
+            "name": "models/gemini-2.5-pro",
+            "inputTokenLimit": 1048576,
+            "outputTokenLimit": 65536
+        }))
+        .expect("gemini limits");
+        assert_eq!(gem.context_window, 1_048_576);
+        assert_eq!(gem.max_output_tokens, Some(65_536));
+
+        // Ollama `/api/show`: explicit `num_ctx` in `parameters` beats `model_info` architectural max
+        let ollama_with_param = parse_ollama_show_limits(&json!({
+            "parameters": "temperature 0.6\nnum_ctx 49152\n",
+            "model_info": {"qwen4.context_length": 1048576}
+        }))
+        .expect("ollama num_ctx");
+        assert_eq!(ollama_with_param.context_window, 49_152);
+
+        let ollama_fallback = parse_ollama_show_limits(&json!({
+            "parameters": "temperature 0.6\n",
+            "model_info": {"qwen4.context_length": 262144}
+        }))
+        .expect("ollama model_info fallback");
+        assert_eq!(ollama_fallback.context_window, 262_144);
+
+        // Strata/llama.cpp `/props`, `/slots`, and KoboldCpp
+        let props = parse_server_props_limits(&json!({
+            "default_generation_settings": {"n_ctx": 98304, "n_predict": -1}
+        }))
+        .expect("props");
+        assert_eq!(props.context_window, 98_304);
+        assert_eq!(props.max_output_tokens, None);
+
+        let slots = parse_server_props_limits(&json!([{"id": 0, "n_ctx": 65536}])).expect("slots");
+        assert_eq!(slots.context_window, 65_536);
+
+        let kobold = parse_server_props_limits(&json!({"value": 16384})).expect("kobold");
+        assert_eq!(kobold.context_window, 16_384);
+    }
+
+    #[test]
+    fn detects_and_learns_context_limit_from_overflow_errors() {
+        let vllm_err = "API error 400: This model's maximum context length is 131072 tokens. However, your request has 140000 input tokens.";
+        assert!(is_context_overflow_error(vllm_err));
+        assert_eq!(extract_context_limit_from_error(vllm_err), Some(131_072));
+
+        let llama_err = "API error 400: request (40000 tokens) exceeds the available context size (32768 tokens)";
+        assert!(is_context_overflow_error(llama_err));
+        assert_eq!(extract_context_limit_from_error(llama_err), Some(32_768));
+
+        let anthropic_err = "API error 400: prompt is too long: 210000 tokens > 200000 maximum";
+        assert!(is_context_overflow_error(anthropic_err));
+        assert_eq!(extract_context_limit_from_error(anthropic_err), Some(200_000));
+
+        assert!(!is_context_overflow_error("API error 401: Invalid API key"));
+    }
+
+    #[test]
+    fn end_to_end_local_strata_and_ollama_servers_discover_real_context_windows() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::Arc;
+
+        // 1. Mock Strata server: `/v1/models` returns model without context fields; `/props` returns n_ctx = 98304
+        let strata_listener = TcpListener::bind("127.0.0.1:0").expect("bind strata");
+        let strata_port = strata_listener.local_addr().unwrap().port();
+        let stop_strata = Arc::new(AtomicBool::new(false));
+        let stop_s = stop_strata.clone();
+        let strata_srv = std::thread::spawn(move || {
+            for _ in 0..16 {
+                let Ok((mut stream, _)) = strata_listener.accept() else {
+                    break;
+                };
+                if stop_s.load(Ordering::Relaxed) {
+                    break;
+                }
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let (status, body) = if first.starts_with("GET /v1/models ") {
+                    (
+                        "200 OK",
+                        r#"{"object":"list","data":[{"id":"strata-qwen4-e2e-test","object":"model"}]}"#,
+                    )
+                } else if first.starts_with("GET /props ") {
+                    (
+                        "200 OK",
+                        r#"{"default_generation_settings":{"n_ctx":98304,"n_predict":-1}}"#,
+                    )
+                } else {
+                    ("404 Not Found", r#"{"error":"not found"}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let strata_url = format!("http://127.0.0.1:{strata_port}/v1");
+        let (models, _, limits) =
+            fetch_provider_models_with_limits("local", &strata_url, "sk-local")
+                .expect("fetch strata models with limits");
+        assert_eq!(models, vec!["strata-qwen4-e2e-test"]);
+        assert_eq!(
+            limits.get("strata-qwen4-e2e-test").map(|l| l.context_window),
+            Some(98_304)
+        );
+        assert_eq!(
+            crate::providers::context_limit("strata-qwen4-e2e-test", "local"),
+            98_304
+        );
+        stop_strata.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(format!("127.0.0.1:{strata_port}"));
+        let _ = strata_srv.join();
+
+        // 2. Mock Ollama server: `/api/ps` returns live 32768 for loaded model, `/api/show` returns num_ctx 65536 for unloaded model
+        let ollama_listener = TcpListener::bind("127.0.0.1:0").expect("bind ollama");
+        let ollama_port = ollama_listener.local_addr().unwrap().port();
+        let stop_ollama = Arc::new(AtomicBool::new(false));
+        let stop_o = stop_ollama.clone();
+        let ollama_srv = std::thread::spawn(move || {
+            for _ in 0..16 {
+                let Ok((mut stream, _)) = ollama_listener.accept() else {
+                    break;
+                };
+                if stop_o.load(Ordering::Relaxed) {
+                    break;
+                }
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let (status, body) = if first.starts_with("GET /api/tags ") {
+                    (
+                        "200 OK",
+                        r#"{"models":[{"name":"ollama-qwen4-live:35b"},{"name":"ollama-r1-idle:14b"}]}"#,
+                    )
+                } else if first.starts_with("GET /api/ps ") {
+                    (
+                        "200 OK",
+                        r#"{"models":[{"name":"ollama-qwen4-live:35b","context_length":32768}]}"#,
+                    )
+                } else if first.starts_with("POST /api/show ") {
+                    (
+                        "200 OK",
+                        r#"{"parameters":"num_ctx 65536\n","model_info":{"qwen2.context_length":131072}}"#,
+                    )
+                } else {
+                    ("404 Not Found", r#"{"error":"not found"}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let ollama_url = format!("http://127.0.0.1:{ollama_port}/v1");
+        let (o_models, _, o_limits) =
+            fetch_provider_models_with_limits("ollama", &ollama_url, "ollama")
+                .expect("fetch ollama models with limits");
+        assert!(o_models.contains(&"ollama-qwen4-live:35b".to_string()));
+        assert!(o_models.contains(&"ollama-r1-idle:14b".to_string()));
+        assert_eq!(
+            o_limits.get("ollama-qwen4-live:35b").map(|l| l.context_window),
+            Some(32_768),
+            "live /api/ps context_length must win for loaded Ollama model"
+        );
+        assert_eq!(
+            o_limits.get("ollama-r1-idle:14b").map(|l| l.context_window),
+            Some(65_536),
+            "unloaded Ollama model must use /api/show num_ctx"
+        );
+        stop_ollama.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(format!("127.0.0.1:{ollama_port}"));
+        let _ = ollama_srv.join();
+    }
+
+    #[test]
+    fn streaming_auto_continues_after_mid_reasoning_cutoff_and_splits_prefilled_think() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind streaming mock");
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for round in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut buf = [0u8; 16384];
+                let _ = stream.read(&mut buf);
+                let sse_body = match round {
+                    // Round 0: model cuts off MID-REASONING (`finish_reason: "length"`, empty content)
+                    0 => concat!(
+                        "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"reasoning_content\":\"Checking this.posY and camera offset...\"},\"finish_reason\":null}]}\n\n",
+                        "data: {\"id\":\"1\",\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    ),
+                    // Round 1: automatic continuation emits the actual final answer!
+                    1 => concat!(
+                        "data: {\"id\":\"2\",\"choices\":[{\"delta\":{\"content\":\"Voici la correction complète de this.posY.\"},\"finish_reason\":null}]}\n\n",
+                        "data: {\"id\":\"2\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    ),
+                    // Round 2: template-prefilled reasoning (`...</think>Final answer` with no opening `<think>`)
+                    _ => concat!(
+                        "data: {\"id\":\"3\",\"choices\":[{\"delta\":{\"content\":\"Internal prefilled analysis</think>Réponse finale propre.\"},\"finish_reason\":null}]}\n\n",
+                        "data: {\"id\":\"3\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    ),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse_body}",
+                    sse_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}/v1");
+        let cancel = AtomicBool::new(false);
+        let msgs = vec![json!({"role": "user", "content": "Fix posY bug"})];
+
+        // 1. Mid-reasoning cutoff automatically continues into final answer instead of dumping thinking into text
+        let mut streamed_text = String::new();
+        let mut streamed_reason = String::new();
+        let comp = complete_streaming_with_effort(
+            &url,
+            "sk-local",
+            "mashstar",
+            &msgs,
+            &[],
+            "max",
+            &cancel,
+            &mut |c| streamed_text.push_str(c),
+            &mut |r| streamed_reason.push_str(r),
+        )
+        .expect("mid-reasoning continuation must succeed");
+        assert_eq!(comp.text, "Voici la correction complète de this.posY.");
+        assert!(comp.reasoning.contains("Checking this.posY"));
+        assert!(!comp.truncated);
+
+        // 2. Template-prefilled `...</think>Final answer` splits cleanly
+        let mut t2 = String::new();
+        let mut r2 = String::new();
+        let comp2 = complete_streaming_with_effort(
+            &url,
+            "sk-local",
+            "qwen4-35b-a3b",
+            &msgs,
+            &[],
+            "high",
+            &cancel,
+            &mut |c| t2.push_str(c),
+            &mut |r| r2.push_str(r),
+        )
+        .expect("prefilled think split must succeed");
+        assert_eq!(comp2.text, "Réponse finale propre.");
+        assert_eq!(comp2.reasoning, "Internal prefilled analysis");
 
         let _ = server.join();
     }

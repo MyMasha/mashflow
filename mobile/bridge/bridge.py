@@ -57,7 +57,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 
 def _detect_app_version() -> str:
-    """Lit la version depuis Cargo.toml à la racine du dépôt, avec repli sur 1.0.34."""
+    """Lit la version depuis Cargo.toml à la racine du dépôt, avec repli sur 1.0.0."""
     try:
         cargo = Path(__file__).resolve().parent.parent.parent / "Cargo.toml"
         if cargo.is_file():
@@ -67,7 +67,7 @@ def _detect_app_version() -> str:
                 return match.group(1).strip()
     except OSError:
         pass
-    return "1.0.34"
+    return "1.0.0"
 
 
 APP_VERSION = _detect_app_version()

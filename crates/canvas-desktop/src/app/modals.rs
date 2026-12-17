@@ -2070,8 +2070,8 @@ impl DesktopApp {
                     ui.add_space(12.0);
                     ui.label(
                         egui::RichText::new(self.tr(
-                            "2. Local Server URL (OpenAI-compatible)",
-                            "2. URL du serveur local (compatible OpenAI)",
+                            "2. Local Server URL (Strata, Ollama, LM Studio, llama.cpp, vLLM…)",
+                            "2. URL du serveur local (Strata, Ollama, LM Studio, llama.cpp, vLLM…)",
                         ))
                         .font(theme::semibold(12.5))
                         .color(TEXT_SOFT),

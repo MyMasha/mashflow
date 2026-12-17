@@ -824,16 +824,10 @@ impl DesktopApp {
     }
 
     pub(super) fn context_limit(&self) -> u64 {
-        // Use the model this conversation is really chatting with. Falling back to the global
-        // default made the ring show the wrong window right after switching model.
-        let conversation_model = self
-            .current_conversation()
-            .and_then(|conv| conv.llm_model.clone())
-            .filter(|model| !model.trim().is_empty());
-        match conversation_model {
-            Some(model) => providers::context_limit(&model, self.llm.info().id),
-            None => providers::context_limit(&self.llm.model(), self.llm.info().id),
-        }
+        // Resolve the real (provider, model) pair for the active conversation and query
+        // live-probed / persisted limits first before falling back to model heuristics.
+        let (prov_id, model_id) = self.active_conversation_provider_and_model();
+        self.llm.context_limit_for(&prov_id, &model_id)
     }
 
     /// Drops the memoized context-token estimate; call it whenever the event list changes.
@@ -843,12 +837,16 @@ impl DesktopApp {
     }
 
     pub(super) fn context_tokens(&mut self) -> u64 {
-        // The cache is keyed by the active model: switching model changes the window and the
-        // ring must follow immediately instead of showing the previous model's numbers.
-        let cache_key = self
-            .current_conversation()
-            .and_then(|conv| conv.llm_model.clone())
-            .unwrap_or_default();
+        // The cache is keyed by the active model and live context limit so that model switches
+        // or newly probed server limits update the ring immediately.
+        let limit_now = self.context_limit().max(1);
+        let cache_key = format!(
+            "{}:{}",
+            self.current_conversation()
+                .and_then(|conv| conv.llm_model.clone())
+                .unwrap_or_default(),
+            limit_now
+        );
         if let Some((key, cached)) = self.context_tokens_cache.clone() {
             if key == cache_key {
                 return cached;
@@ -857,7 +855,7 @@ impl DesktopApp {
         if self.events.is_empty() {
             return 0;
         }
-        let limit = self.context_limit().max(1);
+        let limit = limit_now;
         let keep_tail = self.prefs.condenser_keep_tail.max(4);
         let max_tool_chars = self.prefs.condenser_max_tool_chars.max(200);
         let boundary = self.events.len().saturating_sub(keep_tail);
